@@ -370,6 +370,7 @@ pub fn build_vz_runtime_args(
     vm_dir: &Path,
     meta: &MacosVmMeta,
     workspace_root: &Path,
+    workspace_id: crate::host_mounts::FileIdentity,
     cage_home_dir: &Path,
     etc_dir: &Path,
     shim_port: u16,
@@ -446,13 +447,11 @@ pub fn build_vz_runtime_args(
         args.push("--mount-ctl-nonce-file".into());
         args.push(nonce_file.to_string_lossy().into_owned());
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let Ok(meta) = fs::metadata(workspace_root) {
-            args.push("--share-id".into());
-            args.push(format!("workspace={}:{}", meta.dev(), meta.ino()));
-        }
+    // Bind the workspace share strictly to the `(st_dev, st_ino)` captured when `MountSession`
+    // approved the workspace directory — NEVER re-stat the pathname here (prevents TOCTOU swaps)!
+    if workspace_id.dev != 0 || workspace_id.ino != 0 {
+        args.push("--share-id".into());
+        args.push(format!("workspace={}:{}", workspace_id.dev, workspace_id.ino));
     }
     args
 }
@@ -1386,7 +1385,7 @@ pub fn launch_macos_vm(
         let ctl_tmp = tempfile::Builder::new()
             .prefix("berth-vm-ctl-")
             .tempdir()?;
-        let (initial_ext_gen, live_dirs_snapshot, staging_snapshot) =
+        let (initial_ext_gen, live_dirs_snapshot, staging_snapshot, workspace_id) =
             if let Some(ms) = &spec.mount_session {
                 let guard = ms
                     .lock()
@@ -1395,10 +1394,23 @@ pub fn launch_macos_vm(
                     guard.generation(),
                     guard.live_dirs().to_vec(),
                     Some(guard.staging_dir.clone()),
+                    guard.workspace.host_root_id,
                 )
             } else {
-                (0, spec.ext_dirs.clone(), spec.ext_staging_dir.clone())
+                (
+                    0,
+                    spec.ext_dirs.clone(),
+                    spec.ext_staging_dir.clone(),
+                    crate::host_mounts::FileIdentity::default(),
+                )
             };
+        #[cfg(unix)]
+        if workspace_id.dev == 0 && workspace_id.ino == 0 {
+            return Err(BerthError::Io(
+                "refusing Micro-VM launch without verified workspace file identity (dev, ino) from MountSession"
+                    .into(),
+            ));
+        }
         let _ctl_server = if let Some(ms) = &spec.mount_session {
             Some(start_mount_ctl_server(ctl_tmp.path(), std::sync::Arc::clone(ms))?)
         } else {
@@ -1410,6 +1422,7 @@ pub fn launch_macos_vm(
             &vm_dir,
             &meta,
             ws_root,
+            workspace_id,
             &spec.account_home.home_dir,
             etc_tmp.path(),
             shim.listen_addr().port(),
@@ -3355,6 +3368,10 @@ var fsDevices: [VZDirectorySharingDeviceConfiguration] = []
 var pinnedShareFds: [Int32] = []
 for s in shares {
     let expected = shareExpectedIds[s.tag] ?? (0, 0)
+    if s.tag == "workspace" && expected.0 == 0 && expected.1 == 0 {
+        fputs("berth-vz: FATAL missing required --share-id for writable workspace share\n", stderr)
+        exit(1)
+    }
     guard let (fd, verifiedUrl) = openAndVerifyExtDir(path: s.path, expectedDev: expected.0, expectedIno: expected.1) else {
         fputs("berth-vz: FATAL share directory identity verification failed for \(s.tag)=\(s.path)\n", stderr)
         exit(1)
@@ -3766,6 +3783,7 @@ mod tests {
             Path::new("/Users/alice/.local/state/berth/vm"),
             &MacosVmMeta::default(),
             Path::new("/Users/alice/code/demo"),
+            crate::host_mounts::FileIdentity { dev: 42, ino: 9999 },
             Path::new("/Users/alice/.local/state/berth/cages/acct-25/ws-a1b2c3d4e5f6/home"),
             Path::new("/tmp/berth-vm-etc-1"),
             41001,
@@ -3782,6 +3800,7 @@ mod tests {
         assert!(!args.contains(&"--linux-setup".to_string()));
         assert!(args.iter().any(|a| a.contains("rootflags=noload")));
         assert!(args.windows(2).any(|w| w == ["--share-rw", "workspace=/Users/alice/code/demo"]));
+        assert!(args.windows(2).any(|w| w == ["--share-id", "workspace=42:9999"]));
         assert!(args.windows(2).any(|w| w == ["--share-rw", "cagehome=/Users/alice/.local/state/berth/cages/acct-25/ws-a1b2c3d4e5f6/home"]));
         assert!(args.windows(2).any(|w| w == ["--share-ro", "cageetc=/tmp/berth-vm-etc-1"]));
         assert!(args.windows(2).any(|w| w == ["--ext-staging", "/tmp/berth-ext-files-1"]));

@@ -1305,7 +1305,9 @@ fn build_bwrap_args_with_pinned_sources(
     ];
 
     // Mount standard Linux root directories read-only, respecting Arch/modern merged-usr symlinks.
-    for top in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt", "/var"] {
+    // Intentionally omit wholesale `/var` and `/opt` to avoid exposing host service state/secrets;
+    // provide a clean synthetic `/var/tmp` tmpfs instead.
+    for top in ["/usr", "/bin", "/sbin", "/lib", "/lib64"] {
         let p = Path::new(top);
         match fs::symlink_metadata(p) {
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -1323,6 +1325,10 @@ fn build_bwrap_args_with_pinned_sources(
             _ => {}
         }
     }
+    args.push("--tmpfs".into());
+    args.push("/var".into());
+    args.push("--dir".into());
+    args.push("/var/tmp".into());
 
     // Synthetic /etc: inherit host /etc entries read-only EXCEPT identity/network posture files.
     args.push("--tmpfs".into());
@@ -1361,6 +1367,15 @@ fn build_bwrap_args_with_pinned_sources(
                         | "gshadow"
                         | "sudoers"
                         | "sudoers.d"
+                        | "berth"
+                        | "berth-edge"
+                        | "docker"
+                        | "kubernetes"
+                        | "postgresql"
+                        | "redis"
+                        | "nginx"
+                        | "caddy"
+                        | "letsencrypt"
                 )
             })
             .collect();
@@ -1514,24 +1529,24 @@ fn build_bwrap_args_with_pinned_sources(
 
     if stock_bin_in_ws.is_none() {
         if stock_bin_in_home.is_none() {
-            if let Some(bin_parent) = stock_bin.parent() {
-                let bp_str = bin_parent.to_string_lossy();
-                let covered_by_sys = ["/usr", "/bin", "/sbin", "/opt", "/var"]
-                    .iter()
-                    .any(|p| bp_str.starts_with(p));
-                if !covered_by_sys && bin_parent.is_dir() && !bin_parent.starts_with(real_home) {
-                    args.push("--ro-bind".into());
-                    args.push(bin_parent.as_os_str().to_os_string());
-                    args.push(bin_parent.as_os_str().to_os_string());
-                }
+            // Bind ONLY the specific custom CLI executable (and its canonical target if symlinked),
+            // never its entire parent directory, and only when not already mounted via /usr|/bin|/sbin.
+            let covered_by_sys = |p: &Path| {
+                let s = p.to_string_lossy();
+                ["/usr", "/bin", "/sbin"].iter().any(|pref| s.starts_with(pref))
+            };
+            if !covered_by_sys(stock_bin)
+                && stock_bin.is_file()
+                && !stock_bin.starts_with(real_home)
+                && !is_sensitive_home_path(stock_bin)
+            {
+                args.push("--ro-bind".into());
+                args.push(stock_bin.as_os_str().to_os_string());
+                args.push(stock_bin.as_os_str().to_os_string());
             }
             if let Ok(resolved_bin) = fs::canonicalize(stock_bin) {
-                let rb_str = resolved_bin.to_string_lossy();
-                let covered_by_sys = ["/usr", "/bin", "/sbin", "/opt", "/var"]
-                    .iter()
-                    .any(|p| rb_str.starts_with(p));
                 if resolved_bin != stock_bin
-                    && !covered_by_sys
+                    && !covered_by_sys(&resolved_bin)
                     && resolved_bin.is_file()
                     && !resolved_bin.starts_with(real_home)
                     && !is_sensitive_home_path(&resolved_bin)

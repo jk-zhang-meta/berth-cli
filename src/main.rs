@@ -3010,6 +3010,16 @@ fn resolve_unified_session(
         }
         _ => (None, selector),
     };
+    if !require_local_source && (raw_id.starts_with("vlt_") || raw_id.starts_with("loc_")) {
+        if let Some(orig) = from_origin {
+            let want = orig.trim().to_ascii_lowercase();
+            if matches!(want.as_str(), "host" | "cage") {
+                anyhow::bail!(
+                    "immutable vault/store ID `{raw_id}` cannot be combined with `--from {want}` (omit `--from` or use `--from cloud` / `--from store`)"
+                );
+            }
+        }
+    }
     let discovery = berth::session_hub::discover_unified_sessions(paths, true, provider_hint);
     let mut matches: Vec<berth::session_hub::UnifiedSessionRow> = discovery
         .rows
@@ -3342,10 +3352,12 @@ impl LeaseRenewalHandle {
                             updater.update_lease_token(renewed.lease_token);
                             next_wait = compute_wait(&renewed.expires_at);
                         }
-                        Err(berth::berth::BerthError::ApiStatus { status, .. })
+                        Err(berth::berth::BerthError::ApiStatus { status, body, .. })
                             if matches!(status, 401 | 403 | 404 | 409) =>
                         {
-                            // Lease revoked/expired/unauthorized: stop renewing cleanly.
+                            eprintln!(
+                                "[berth] warning: background lease renewal rejected permanently (HTTP {status}: {body}); active session will expire unless re-launched"
+                            );
                             return;
                         }
                         Err(_) => {
@@ -3354,8 +3366,16 @@ impl LeaseRenewalHandle {
                         }
                     }
                 }
-            })
-            .ok();
+            });
+        let thread = match thread {
+            Ok(h) => Some(h),
+            Err(err) => {
+                eprintln!(
+                    "[berth] warning: failed to spawn background lease renewal thread: {err}"
+                );
+                None
+            }
+        };
         Self { stop, thread }
     }
 
@@ -3616,17 +3636,13 @@ fn cmd_delete_native(
 
     let quota = match &named.backend {
         berth::vault_sync::StoreBackendConfig::Berth => {
-            let q = berth::vault_sync::berth_vault_delete(&paths, vault_id)?;
-            if let Ok(cache) = berth::vault_sync::store_cache_root(&paths, active) {
-                let _ = berth::vault_sync::local_dir_purge_matching(&cache, vault_id, None);
-            }
+            let q = berth::vault_sync::berth_vault_delete_and_purge(&paths, vault_id)?;
             Some(q)
         }
         berth::vault_sync::StoreBackendConfig::Local { path } => {
             berth::vault_sync::local_dir_delete(path, vault_id)?;
-            if let Ok(cache) = berth::vault_sync::store_cache_root(&paths, active) {
-                let _ = berth::vault_sync::local_dir_delete(&cache, vault_id);
-            }
+            let cache = berth::vault_sync::store_cache_root(&paths, active)?;
+            let _ = berth::vault_sync::local_dir_delete(&cache, vault_id);
             None
         }
         _ => {
@@ -4305,10 +4321,18 @@ fn cmd_berth_launch_inner(
                     return Err(e);
                 }
             };
+            let passthrough_rewritten = if let Some(ms_arc) = &mount_session_arc {
+                let mut guard = ms_arc
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("mount session mutex poisoned"))?;
+                guard.rewrite_startup_add_dirs(canonical_agent, &pending.passthrough_args)?
+            } else {
+                pending.passthrough_args.clone()
+            };
             current_args = build_resumed_agent_args(
                 pending.target_agent,
                 &prepared.native_resume_args,
-                &pending.passthrough_args,
+                &passthrough_rewritten,
             );
             if !json_mode {
                 for w in &prepared.warnings {

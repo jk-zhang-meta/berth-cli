@@ -457,6 +457,51 @@ impl Antigravity {
     }
 }
 
+fn safe_python_cwd() -> PathBuf {
+    #[cfg(unix)]
+    {
+        PathBuf::from("/")
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir()
+    }
+}
+
+fn ensure_real_dir_under(base: &Path, rel_components: &[&str]) -> anyhow::Result<PathBuf> {
+    if let Ok(meta) = std::fs::symlink_metadata(base) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!(
+                "refusing symlinked Antigravity cage base directory {}",
+                base.display()
+            );
+        }
+    }
+    std::fs::create_dir_all(base)?;
+    let mut cur = base.to_path_buf();
+    for seg in rel_components {
+        if seg.is_empty() || *seg == "." || *seg == ".." || seg.contains('/') || seg.contains('\\') {
+            anyhow::bail!("invalid relative path component `{seg}` in Antigravity cage write");
+        }
+        cur = cur.join(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    anyhow::bail!(
+                        "refusing symlinked or non-directory path component {} in Antigravity cage write",
+                        cur.display()
+                    );
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&cur)?;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(cur)
+}
+
 fn python_with_sdk() -> Option<PathBuf> {
     let configured = std::env::var_os(ANTIGRAVITY_PYTHON_ENV)
         .filter(|value| !value.is_empty())
@@ -471,7 +516,12 @@ fn python_with_sdk() -> Option<PathBuf> {
 
     candidates.into_iter().find(|python| {
         Command::new(python)
-            .args(["-c", SDK_PROBE])
+            // `-I` (isolated mode) prevents CWD/workspace module hijacking, user site-packages, and PYTHON* env injection!
+            .args(["-I", "-c", SDK_PROBE])
+            .current_dir(safe_python_cwd())
+            .env_remove("PYTHONPATH")
+            .env_remove("PYTHONHOME")
+            .env_remove("PYTHONSTARTUP")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -591,7 +641,12 @@ fn run_sdk_bridge(
         turns: &projection.turns,
     };
     let mut child = Command::new(python)
-        .args(["-c", SDK_BRIDGE])
+        // `-I` (isolated mode) + trusted CWD prevents workspace-controlled Python code execution on host!
+        .args(["-I", "-c", SDK_BRIDGE])
+        .current_dir(safe_python_cwd())
+        .env_remove("PYTHONPATH")
+        .env_remove("PYTHONHOME")
+        .env_remove("PYTHONSTARTUP")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -974,25 +1029,7 @@ impl Antigravity {
         session: &CanonicalSession,
         _opts: &WriteOptions,
     ) -> anyhow::Result<WrittenSession> {
-        if let Ok(meta) = std::fs::symlink_metadata(cli_dir) {
-            if meta.file_type().is_symlink() {
-                anyhow::bail!(
-                    "refusing to write Antigravity session through symlinked home {}",
-                    cli_dir.display()
-                );
-            }
-        }
-        std::fs::create_dir_all(cli_dir)?;
-        let conversations_dir = cli_dir.join("conversations");
-        if let Ok(meta) = std::fs::symlink_metadata(&conversations_dir) {
-            if meta.file_type().is_symlink() {
-                anyhow::bail!(
-                    "refusing to write Antigravity session through symlinked conversations dir {}",
-                    conversations_dir.display()
-                );
-            }
-        }
-        std::fs::create_dir_all(&conversations_dir)?;
+        let conversations_dir = ensure_real_dir_under(cli_dir, &["conversations"])?;
         let python = python_with_sdk().ok_or_else(|| anyhow::anyhow!(ANTIGRAVITY_SDK_REQUIRED))?;
         let projection = project_replay(session)?;
         let response = run_sdk_bridge(&python, cli_dir, &conversations_dir, &projection)?;
@@ -1039,7 +1076,20 @@ impl Antigravity {
             });
         }
 
-        let transcript_path = Self::transcript_path(&cli_dir, &response.conversation_id);
+        let logs_dir = ensure_real_dir_under(
+            cli_dir,
+            &["brain", &response.conversation_id, ".system_generated", "logs"],
+        )?;
+        let transcript_path = logs_dir.join("transcript.jsonl");
+        if let Ok(meta) = std::fs::symlink_metadata(&transcript_path) {
+            if meta.file_type().is_symlink() {
+                let _ = std::fs::remove_file(&db_path);
+                anyhow::bail!(
+                    "refusing to overwrite symlinked Antigravity transcript {}",
+                    transcript_path.display()
+                );
+            }
+        }
         let transcript = match render_import_transcript(session) {
             Ok(transcript) => transcript,
             Err(error) => {

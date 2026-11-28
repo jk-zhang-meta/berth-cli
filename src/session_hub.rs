@@ -30,8 +30,8 @@ use crate::providers::codex::Codex;
 use crate::providers::{Provider, WriteOptions};
 use crate::sandbox::AccountCageHome;
 use crate::vault_sync::{
-    BerthQuotaInfo, StoreBackendConfig, VaultRecordSummary, berth_vault_delete,
-    berth_vault_download, berth_vault_list, berth_vault_patch, default_age_identity_path,
+    BerthQuotaInfo, StoreBackendConfig, VaultRecordSummary, berth_vault_download,
+    berth_vault_list, berth_vault_patch, default_age_identity_path,
     format_bytes_human, load_store_registry, local_cache_root, local_dir_delete,
     local_dir_get_bundle, local_dir_load_index, render_quota_bar, save_session_file_to_store,
 };
@@ -1297,17 +1297,17 @@ fn compute_workspace_id_for_cwd(paths: &BerthPaths, cwd: &Path) -> Option<String
 }
 
 fn row_matches_workspace(r: &UnifiedSessionRow, cwd_key: &str, cwd_ws_id: Option<&str>) -> bool {
+    // When BOTH row and current workspace have known canonical workspace IDs, compare strictly by ID
+    // (never falling through to case-folded string equality or directory prefix matching!).
     if let (Some(row_ws_id), Some(target_ws_id)) = (r.workspace_id.as_deref(), cwd_ws_id) {
-        if row_ws_id == target_ws_id {
-            return true;
-        }
+        return row_ws_id == target_ws_id;
     }
     if !r.workspace.is_empty() {
         let rk = normalize_workspace_key(&r.workspace);
         if rk == cwd_key {
             return true;
         }
-        // Also match sessions from subdirectories inside the same project root or vice versa.
+        // Also match sessions from subdirectories inside the same project root when no workspace ID exists.
         if !cwd_key.is_empty() && !rk.is_empty() && rk.starts_with(&format!("{cwd_key}/")) {
             return true;
         }
@@ -1638,7 +1638,8 @@ fn run_interactive_tui(
                                         .unwrap_or_else(|| local_cache_root(paths));
                                     local_dir_delete(&dir, vid).map(|_| None)
                                 }
-                                _ => berth_vault_delete(paths, vid).map(Some),
+                                _ => crate::vault_sync::berth_vault_delete_and_purge(paths, vid)
+                                    .map(Some),
                             };
                             match res {
                                 Ok(new_q) => {

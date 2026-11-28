@@ -1280,19 +1280,31 @@ pub struct VaultHttpResponse {
 /// Resolves the vault-owner credential strictly from the logged-in Berth account JWT
 /// (refreshing if expired) or the root static Berth API key — NEVER via per-agent/account
 /// pool key selection (`resolve_auth_for_agent`).
-pub fn resolve_vault_owner_token(
+/// Returns `(bearer_token, auth_kind, owner_partition_key)` where `owner_partition_key` is
+/// bound strictly to the ACTUAL credential that will authenticate the request so degrading
+/// from a stale JWT to a different user's API key can never mix offline cache partitions.
+pub fn resolve_vault_owner_token_with_partition(
     config: &mut BerthConfig,
     paths: &BerthPaths,
-) -> Result<(String, String), BerthError> {
+) -> Result<(String, String, String), BerthError> {
     if config.user_session.is_some() {
         match ensure_fresh_user_session(paths, config) {
             Ok(Some(session)) if !session.access_token.trim().is_empty() => {
-                return Ok((session.access_token, "jwt".to_string()));
+                let owner_key = if !session.email.trim().is_empty() {
+                    format!("user:{}", session.email.trim().to_ascii_lowercase())
+                } else if session.user_id > 0 {
+                    format!("uid:{}", session.user_id)
+                } else {
+                    let h = sha256_hex_str(session.access_token.trim());
+                    format!("jwt:{}", &h[..16])
+                };
+                return Ok((session.access_token, "jwt".to_string(), owner_key));
             }
             Ok(_) => {}
             Err(err) => {
                 // If an explicit API key is configured alongside an expired/revoked user session,
-                // degrade cleanly to the API key rather than breaking Vault operations.
+                // degrade cleanly to the API key rather than breaking Vault operations — and bind
+                // the cache partition strictly to the API key owner, NOT the stale session email!
                 if config.api_key.trim().is_empty() {
                     return Err(err);
                 }
@@ -1300,9 +1312,26 @@ pub fn resolve_vault_owner_token(
         }
     }
     if !config.api_key.trim().is_empty() {
-        return Ok((config.api_key.clone(), "api_key".to_string()));
+        let h = sha256_hex_str(config.api_key.trim());
+        let owner_key = format!("key:{}", &h[..16]);
+        return Ok((config.api_key.clone(), "api_key".to_string(), owner_key));
     }
     Err(BerthError::NotConfigured)
+}
+
+fn sha256_hex_str(input: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(input.as_bytes());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn resolve_vault_owner_token(
+    config: &mut BerthConfig,
+    paths: &BerthPaths,
+) -> Result<(String, String), BerthError> {
+    let (tok, kind, _) = resolve_vault_owner_token_with_partition(config, paths)?;
+    Ok((tok, kind))
 }
 
 /// Executes an authenticated HTTPS/HTTP request against Berth Cloud Vault (`/api/v1/berth/vault/*`)
