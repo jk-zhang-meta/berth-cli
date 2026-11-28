@@ -1122,6 +1122,16 @@ fn validate_resume_passthrough_args(target_agent: &str, args: &[String]) -> anyh
 
 fn main() -> ExitCode {
     let raw: Vec<OsString> = std::env::args_os().collect();
+    #[cfg(unix)]
+    if raw.len() == 3 && raw[1] == "__internal-merge-codex-goal" {
+        match berth::rebind_continue::run_pinned_codex_goal_merge_helper(Path::new(&raw[2])) {
+            Ok(()) => return ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("[berth] internal pinned codex goal merge failed: {err:#}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let (prefix_raw, passthrough_os) = split_at_double_dash(raw);
 
     let selector = prefix_raw
@@ -4579,6 +4589,24 @@ fn cmd_berth_launch_inner(
         } else {
             std::collections::BTreeSet::new()
         };
+        let pre_launch_grok_sessions = if canonical_agent == "grok" {
+            berth::rebind_continue::snapshot_grok_session_ids(&inspect_home_for_attempt)
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        let (grok_explicit_resume_id, grok_expected_prompt) = if canonical_agent == "grok" {
+            berth::rebind_continue::extract_grok_launch_evidence_from_args(&current_args)
+        } else {
+            (None, None)
+        };
+        let active_launch_guard = if uses_isolated_cage_home {
+            berth::rebind_continue::CageActiveLaunchGuard::acquire(
+                &account_home.root_dir,
+                canonical_agent,
+            )
+        } else {
+            None
+        };
 
         if isolation_mode == berth::berth::IsolationMode::Vm
             && !json_mode
@@ -4673,12 +4701,22 @@ fn cmd_berth_launch_inner(
                     .as_ref()
                     .map(|p| p.guest_cwd.as_path())
                     .unwrap_or(&workspace_dir);
-                let detected = berth::rebind_continue::inspect_cage_session(
+                let grok_evidence = berth::rebind_continue::GrokLaunchEvidence {
+                    explicit_resume_id: grok_explicit_resume_id,
+                    expected_prompt: grok_expected_prompt,
+                    pre_launch_session_ids: pre_launch_grok_sessions,
+                    sibling_launch_overlapped: active_launch_guard
+                        .as_ref()
+                        .is_some_and(|g| g.sibling_overlapped()),
+                };
+                drop(active_launch_guard);
+                let detected = berth::rebind_continue::inspect_cage_session_with_evidence(
                     canonical_agent,
                     &inspect_home_for_attempt,
                     rebind_visible_ws,
                     Some(launch_started_at),
                     &pre_launch_codex_paused,
+                    &grok_evidence,
                 );
                 eprintln!(
                     "[berth] cage rebind required ({} -> {}, ref={}); state={:?}; rebinding and relaunching...",

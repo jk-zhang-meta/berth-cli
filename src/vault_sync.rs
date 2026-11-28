@@ -171,6 +171,16 @@ pub struct StoreIndexFile {
     /// confirmed deleted on the server.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub pending_reconcile_vault_ids: BTreeSet<String>,
+    /// Minimum observed server `change_seq` that a locked reconciliation for `vault_id` MUST
+    /// satisfy before installing a record or clearing `pending_reconcile_vault_ids` (closing
+    /// concurrent stale-pull races where a losing delete settled at an older `source_change_seq`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_reconcile_min_seq: BTreeMap<String, i64>,
+    /// Monotonic per-ID reconciliation generation bumped on every deferral or 409 conflict so
+    /// a concurrent pull/404-check that snapshotted an older generation can NEVER clear a newer
+    /// reconciliation request!
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_reconcile_gen: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -573,32 +583,94 @@ pub fn sanitize_url_credentials(raw: &str) -> String {
     result
 }
 
+fn leading_uri_scheme_sep(s: &str) -> Option<usize> {
+    let sep = s.find("://")?;
+    if sep == 0 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if !bytes[0].is_ascii_alphabetic() {
+        return None;
+    }
+    if bytes[1..sep]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        Some(sep)
+    } else {
+        None
+    }
+}
+
 /// Whole-value sanitizer for a single configured Git remote URL (e.g. `stores.json` display).
-/// Unlike token-based log redaction, does NOT stop authority scanning at ASCII whitespace so even
-/// a malformed saved entry with spaces inside its password (`https://user:my pass@host/repo.git`)
-/// can NEVER leak credentials into CLI output or `--json`!
+/// Parses strictly from index 0 (valid URI scheme OR unambiguous SCP-style remote) and fails
+/// closed to `<redacted-remote>` whenever credentials appear inside whitespace, nested URIs,
+/// or ambiguous syntax (e.g. `alice:secret@host:org/https://bob:inner@other/repo.git`)!
 pub fn sanitize_remote_url_value(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Some(sep) = trimmed.find("://") {
+    if let Some(sep) = leading_uri_scheme_sep(trimmed) {
         let auth_start = sep + 3;
         let rest = &trimmed[auth_start..];
         let auth_end = rest
             .find(|c: char| matches!(c, '/' | '?' | '#'))
             .unwrap_or(rest.len());
         let authority = &rest[..auth_end];
+        let suffix = &rest[auth_end..];
+        let has_ws_or_ctrl = trimmed.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20);
         if let Some(at_pos) = authority.rfind('@') {
+            let hostport = &authority[at_pos + 1..];
+            if hostport.is_empty()
+                || hostport.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20)
+                || suffix.contains('@')
+                || suffix.contains("://")
+            {
+                return "<redacted-remote>".to_string();
+            }
             return format!(
-                "{}<redacted>@{}",
+                "{}<redacted>@{}{}",
                 &trimmed[..auth_start],
-                &rest[at_pos + 1..]
+                hostport,
+                suffix
             );
         }
-        return sanitize_url_credentials(trimmed);
+        if suffix.contains('@') || suffix.contains("://") || has_ws_or_ctrl {
+            if trimmed.contains('@') {
+                return "<redacted-remote>".to_string();
+            }
+        }
+        return trimmed.to_string();
     }
-    if trimmed.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20) && trimmed.contains('@') {
+
+    // Not starting with an explicit URI scheme: fail closed on any nested `://` or whitespace
+    // whenever `@` is present so an outer credential prefix can NEVER be copied verbatim!
+    if trimmed.contains('@') {
+        if trimmed.contains("://")
+            || trimmed.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20)
+        {
+            return "<redacted-remote>".to_string();
+        }
+        // Strict unambiguous SCP syntax: `[userinfo@]host:path` with no `/` before `:`,
+        // single `@` in host prefix, clean hostname, and no `@` in path.
+        if let Some(colon) = trimmed.find(':') {
+            let prefix = &trimmed[..colon];
+            let path_part = &trimmed[colon..];
+            if !prefix.contains('/') && !path_part.contains('@') {
+                if let Some(at) = prefix.rfind('@') {
+                    let userinfo = &prefix[..at];
+                    let host = &prefix[at + 1..];
+                    let host_ok = !host.is_empty()
+                        && host
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
+                    if host_ok && !userinfo.contains('@') {
+                        return format!("<redacted>@{host}{path_part}");
+                    }
+                }
+            }
+        }
         return "<redacted-remote>".to_string();
     }
-    sanitize_url_credentials(trimmed)
+    trimmed.to_string()
 }
 
 /// Returns a copy of `NamedStore` with any embedded remote URL credentials redacted for safe output.
@@ -1415,6 +1487,8 @@ pub fn local_dir_load_index(dir: &Path) -> Result<StoreIndexFile> {
             records: BTreeMap::new(),
             tombstones: BTreeMap::new(),
             pending_reconcile_vault_ids: BTreeSet::new(),
+            pending_reconcile_min_seq: BTreeMap::new(),
+            pending_reconcile_gen: BTreeMap::new(),
         });
     }
     let raw = String::from_utf8(read_regular_file_no_symlink(&idx_path)?)?;
@@ -2102,7 +2176,7 @@ pub fn sync_sftp_store(
     };
     let local_cache = store_cache_root_for_backend(paths, store_name, &backend)?;
     fs::create_dir_all(&local_cache)?;
-    let tmp = tempfile::Builder::new().prefix("berth-sftp-sync-").tempdir()?;
+    let tmp = crate::sandbox::create_private_tempdir("berth-sftp-sync-")?;
     let remote_idx_tmp = tmp.path().join(LOCAL_INDEX_FILE);
     let rdir = remote_dir.trim_end_matches('/');
 
@@ -2296,6 +2370,8 @@ pub fn sync_sftp_store(
             records: BTreeMap::new(),
             tombstones: BTreeMap::new(),
             pending_reconcile_vault_ids: BTreeSet::new(),
+            pending_reconcile_min_seq: BTreeMap::new(),
+            pending_reconcile_gen: BTreeMap::new(),
         }
     };
     let local_idx = local_dir_load_index(&local_cache)?;
@@ -2627,7 +2703,10 @@ fn sync_berth_cloud(
     //    All Berth Cloud identity tracking is keyed strictly by `vault_id` (while physical `.bhv1`
     //    blob storage remains content-addressed & ref-counted by `sha256`) so distinct logical
     //    records sharing identical bytes NEVER clobber or unlink each other!
-    let sync_tmp = tempfile::Builder::new().prefix("berth-cloud-sync-").tempdir()?;
+    let sync_tmp = crate::sandbox::create_private_tempdir("berth-cloud-sync-")?;
+    let snap_last_change_seq = local_idx.last_change_seq;
+    let snap_reconcile_min_seq = local_idx.pending_reconcile_min_seq.clone();
+    let snap_reconcile_gen = local_idx.pending_reconcile_gen.clone();
     let mut cursor = local_idx.last_change_seq;
     // `(logical_id, sha256)` pairs already live on the server, used solely to avoid duplicating
     // offline `loc_*` uploads in Step 3.
@@ -2648,13 +2727,14 @@ fn sync_berth_cloud(
     // we reconcile & install the winning revision!
     let mut deferred_live_records: std::collections::HashMap<String, VaultRecordSummary> =
         std::collections::HashMap::new();
-    // Vault IDs that MUST be persisted in `fresh.pending_reconcile_vault_ids` if not installed or
-    // deleted during this sync (closing PullOnly -> PushOnly -> PullOnly missed-winner gaps).
-    let mut deferred_reconcile_ids: BTreeSet<String> = BTreeSet::new();
-    // `(vault_id, confirmed_seq)` entries confirmed absent/deleted or already up-to-date on the
-    // server outside `pending_pulled_records`/`pending_remote_tombstones`. Under `StoreDirLock`,
-    // cleared ONLY if no newer conflict/tombstone or live revision > confirmed_seq arrived!
-    let mut reconciled_confirmed_clear: Vec<(String, i64)> = Vec::new();
+    // Vault IDs -> minimum observed winner `change_seq` that MUST be persisted in
+    // `fresh.pending_reconcile_vault_ids` / `pending_reconcile_min_seq` if not installed or
+    // deleted during this sync (closing PullOnly -> PushOnly -> PullOnly missed-winner & stale-pull races).
+    let mut deferred_reconcile_targets: BTreeMap<String, i64> = BTreeMap::new();
+    // `(vault_id, confirmed_seq, is_not_found_404)` entries confirmed absent/deleted or already
+    // up-to-date on the server outside `pending_pulled_records`/`pending_remote_tombstones`.
+    // Under `StoreDirLock`, cleared ONLY if the observed minimum revision & generation match!
+    let mut reconciled_confirmed_clear: Vec<(String, i64, bool)> = Vec::new();
     // Keyed by `vault_id` -> `(sha256, snapshot_deleted_at, snapshot_source_seq, server_delete_seq)`
     // so Step 4 ONLY settles the exact intent observed at sync start!
     let mut propagated_tombstone_intents: std::collections::HashMap<
@@ -2692,7 +2772,7 @@ fn sync_berth_cloud(
                     bail!("invalid tombstone sha256 `{tsha}` from Berth Cloud Vault");
                 }
                 deferred_live_records.remove(&item.vault_id);
-                deferred_reconcile_ids.remove(&item.vault_id);
+                deferred_reconcile_targets.remove(&item.vault_id);
                 let prev_seq = remote_tombstone_seqs
                     .entry(item.vault_id.clone())
                     .or_insert(0);
@@ -2747,7 +2827,10 @@ fn sync_berth_cloud(
                     if replace {
                         deferred_live_records.insert(item.vault_id.clone(), item.clone());
                     }
-                    deferred_reconcile_ids.insert(item.vault_id.clone());
+                    let min_entry = deferred_reconcile_targets
+                        .entry(item.vault_id.clone())
+                        .or_insert(0);
+                    *min_entry = (*min_entry).max(item.change_seq);
                 }
                 let revived_by_server = local_ts.is_some_and(|ts| {
                     ts.propagated && (ts.change_seq == 0 || item.change_seq > ts.change_seq)
@@ -2870,8 +2953,8 @@ fn sync_berth_cloud(
                                     0,
                                 ));
                             entry.3 = entry.3.max(new_seq);
-                            deferred_reconcile_ids.remove(&ts.vault_id);
-                            reconciled_confirmed_clear.push((ts.vault_id.clone(), new_seq));
+                            deferred_reconcile_targets.remove(&ts.vault_id);
+                            reconciled_confirmed_clear.push((ts.vault_id.clone(), new_seq, false));
                         }
                         Ok(VaultDeleteOutcome::NotFound) => {
                             propagated_tombstone_intents
@@ -2882,9 +2965,9 @@ fn sync_berth_cloud(
                                     ts.source_change_seq,
                                     0,
                                 ));
-                            deferred_reconcile_ids.remove(&ts.vault_id);
+                            deferred_reconcile_targets.remove(&ts.vault_id);
                             reconciled_confirmed_clear
-                                .push((ts.vault_id.clone(), ts.source_change_seq));
+                                .push((ts.vault_id.clone(), ts.source_change_seq, true));
                         }
                         Ok(VaultDeleteOutcome::Conflict) => {
                             // Server revived/updated past this stale offline delete intent!
@@ -2913,13 +2996,23 @@ fn sync_berth_cloud(
                                 staged_pulled_blobs
                                     .insert(winner_summary.sha256.clone(), staged_path);
                                 pending_pulled_records.push(winner_summary);
-                                deferred_reconcile_ids.remove(&ts.vault_id);
+                                deferred_reconcile_targets.remove(&ts.vault_id);
                                 pulled += 1;
                             } else {
-                                // PushOnly: persist durable reconciliation state so a future
-                                // PullOnly/Both downloads the winning revision even though
-                                // `last_change_seq` may already have passed it!
-                                deferred_reconcile_ids.insert(ts.vault_id.clone());
+                                // PushOnly: persist durable reconciliation state with minimum winner
+                                // revision strictly > source_change_seq (and >= last_change_seq under lock)
+                                // so an older concurrent pull can NEVER install a stale revision or erase
+                                // the pending reconcile!
+                                let min_entry = deferred_reconcile_targets
+                                    .entry(ts.vault_id.clone())
+                                    .or_insert(0);
+                                let observed = deferred_live_records
+                                    .get(&ts.vault_id)
+                                    .map(|r| r.change_seq)
+                                    .unwrap_or(0);
+                                *min_entry = (*min_entry)
+                                    .max(observed)
+                                    .max(ts.source_change_seq.saturating_add(1));
                             }
                         }
                         Err(err) => {
@@ -2939,7 +3032,7 @@ fn sync_berth_cloud(
     if direction != SyncDirection::PushOnly {
         for vid in &local_idx.pending_reconcile_vault_ids {
             if !vid.starts_with("vlt_") {
-                reconciled_confirmed_clear.push((vid.clone(), i64::MAX));
+                reconciled_confirmed_clear.push((vid.clone(), i64::MAX, false));
                 continue;
             }
             // If STILL blocked by an unpropagated local delete intent that wasn't settled in Step 2,
@@ -2965,7 +3058,10 @@ fn sync_berth_cloud(
             }
             match berth_vault_get_meta_with_auth(&central_url, &token, vid)? {
                 None => {
-                    reconciled_confirmed_clear.push((vid.clone(), cursor));
+                    // Record 404 strictly as a snapshot-freshness-guarded clear (NOT using
+                    // feed-wide cursor!) so any concurrent conflict/deferral/cursor advance
+                    // prevents a stale 404 from dropping pending reconciliation.
+                    reconciled_confirmed_clear.push((vid.clone(), 0, true));
                 }
                 Some(meta) if meta.deleted_at.is_some() => {
                     let tsha = meta
@@ -3001,7 +3097,7 @@ fn sync_berth_cloud(
                         .join(&meta.sha256[..2])
                         .join(format!("{}.bhv1", meta.sha256));
                     if existing_up_to_date && blob_path.is_file() {
-                        reconciled_confirmed_clear.push((vid.clone(), meta.change_seq));
+                        reconciled_confirmed_clear.push((vid.clone(), meta.change_seq, false));
                     } else {
                         pulled += 1;
                         if !dry_run {
@@ -3146,10 +3242,19 @@ fn sync_berth_cloud(
             unlink_blob_if_unreferenced(&local_cache, &remaining_after, &tsha, None)?;
             fresh.records = remaining_after;
             if !keep_existing_ts {
+                let required_min = fresh
+                    .pending_reconcile_min_seq
+                    .get(&ts.vault_id)
+                    .copied()
+                    .unwrap_or(0);
+                if ts.change_seq < required_min {
+                    continue;
+                }
                 remove_matching_tombstone(&mut fresh.tombstones, &ts.vault_id, &tsha);
                 let tkey = tombstone_key_for(&ts.vault_id, &tsha);
                 fresh.tombstones.insert(tkey, ts.clone());
                 fresh.pending_reconcile_vault_ids.remove(&ts.vault_id);
+                fresh.pending_reconcile_min_seq.remove(&ts.vault_id);
             }
         }
         for (vid, (sha, snap_del_at, snap_src_seq, server_seq)) in &propagated_tombstone_intents {
@@ -3176,15 +3281,42 @@ fn sync_berth_cloud(
                         remove_matching_tombstone(&mut fresh.tombstones, vid, sha);
                     } else if let Some(ts) = fresh.tombstones.get_mut(&tkey) {
                         // PushOnly: settle the defeated intent at `source_change_seq` while
-                        // persisting `vid` in `pending_reconcile_vault_ids` so the next Pull/Both
-                        // restores the winning server revision even past `last_change_seq`!
+                        // raising `pending_reconcile_min_seq[vid]` to at least
+                        // `max(existing_min, fresh.last_change_seq, source_change_seq + 1)`
+                        // and bumping `pending_reconcile_gen[vid]` so NO older concurrent pull
+                        // can install a stale revision or erase the pending reconciliation!
                         ts.propagated = true;
                         ts.change_seq = ts.source_change_seq;
+                        let floor = fresh
+                            .last_change_seq
+                            .max(ts.source_change_seq.saturating_add(1));
+                        let min_entry = fresh
+                            .pending_reconcile_min_seq
+                            .entry(vid.clone())
+                            .or_insert(0);
+                        *min_entry = (*min_entry).max(floor);
+                        let gen_entry = fresh
+                            .pending_reconcile_gen
+                            .entry(vid.clone())
+                            .or_insert(0);
+                        *gen_entry = gen_entry.saturating_add(1);
+                        fresh.pending_reconcile_vault_ids.insert(vid.clone());
                     }
                 }
             }
         }
         for item in pending_pulled_records {
+            // Require the staged item to satisfy any pending minimum observed winner revision!
+            // If an older pull staged rev 10 while a newer pull/conflict already required rev >= 11,
+            // refuse to install rev 10 AND preserve `pending_reconcile_*`!
+            let required_min = fresh
+                .pending_reconcile_min_seq
+                .get(&item.vault_id)
+                .copied()
+                .unwrap_or(0);
+            if required_min > 0 && item.change_seq < required_min {
+                continue;
+            }
             let tkey_opt = find_tombstone_key(&fresh.tombstones, &item.vault_id, &item.sha256);
             let blocked = match tkey_opt.as_deref().and_then(|k| fresh.tombstones.get(k)) {
                 Some(ts) if !ts.propagated => true,
@@ -3232,16 +3364,18 @@ fn sync_berth_cloud(
                             && r.logical_id == item.logical_id)
                     });
                     fresh.pending_reconcile_vault_ids.remove(&item.vault_id);
+                    fresh.pending_reconcile_min_seq.remove(&item.vault_id);
                     fresh.records.insert(item.vault_id.clone(), item);
                 } else if let Some(cur) = fresh.records.get(&item.vault_id) {
                     // Already up-to-date in `fresh.records`; clear pending reconciliation ONLY if
-                    // its physical `.bhv1` blob is present on disk!
+                    // its revision satisfies `required_min` AND its physical `.bhv1` blob exists!
                     let cur_blob = local_cache
                         .join("objects")
                         .join(&cur.sha256[..2])
                         .join(format!("{}.bhv1", cur.sha256));
-                    if cur_blob.is_file() {
+                    if cur.change_seq >= required_min && cur_blob.is_file() {
                         fresh.pending_reconcile_vault_ids.remove(&item.vault_id);
+                        fresh.pending_reconcile_min_seq.remove(&item.vault_id);
                     }
                 }
             }
@@ -3267,38 +3401,68 @@ fn sync_berth_cloud(
                 None => false,
             };
             if !blocked {
-                let should_apply = fresh.records.get(&uploaded.vault_id).is_none_or(|cur| {
-                    uploaded.change_seq > cur.change_seq
-                        || (uploaded.change_seq == cur.change_seq
-                            && uploaded.updated_at >= cur.updated_at)
-                });
+                let required_min = fresh
+                    .pending_reconcile_min_seq
+                    .get(&uploaded.vault_id)
+                    .copied()
+                    .unwrap_or(0);
+                let should_apply = uploaded.change_seq >= required_min
+                    && fresh.records.get(&uploaded.vault_id).is_none_or(|cur| {
+                        uploaded.change_seq > cur.change_seq
+                            || (uploaded.change_seq == cur.change_seq
+                                && uploaded.updated_at >= cur.updated_at)
+                    });
                 if should_apply {
                     let staged_bytes = read_regular_file_no_symlink(&staged_upload_path)?;
                     store_verified_object_bytes(&local_cache, &uploaded.sha256, &staged_bytes)?;
                     fresh.records.remove(&old_id);
                     fresh.pending_reconcile_vault_ids.remove(&uploaded.vault_id);
+                    fresh.pending_reconcile_min_seq.remove(&uploaded.vault_id);
                     fresh.records.insert(uploaded.vault_id.clone(), uploaded);
                 } else if old_id != uploaded.vault_id {
                     fresh.records.remove(&old_id);
                 }
             }
         }
-        for (vid, confirmed_seq) in reconciled_confirmed_clear {
-            // Clear pending reconciliation ONLY if no unpropagated local delete AND no newer
-            // tombstone/conflict or live revision > confirmed_seq arrived while awaiting lock!
+        for (vid, confirmed_seq, is_not_found_404) in reconciled_confirmed_clear {
+            let required_min = fresh
+                .pending_reconcile_min_seq
+                .get(&vid)
+                .copied()
+                .unwrap_or(0);
+            let fresh_gen = fresh
+                .pending_reconcile_gen
+                .get(&vid)
+                .copied()
+                .unwrap_or(0);
+            let snap_gen = snap_reconcile_gen.get(&vid).copied().unwrap_or(0);
+            let snap_min = snap_reconcile_min_seq.get(&vid).copied().unwrap_or(0);
             let blocked_by_newer_state = fresh.tombstones.values().any(|ts| {
                 ts.vault_id == vid
-                    && (!ts.propagated || ts.change_seq > confirmed_seq)
+                    && (!ts.propagated || (!is_not_found_404 && ts.change_seq > confirmed_seq))
             }) || fresh
                 .records
                 .get(&vid)
-                .is_some_and(|r| r.change_seq > confirmed_seq);
-            if !blocked_by_newer_state {
+                .is_some_and(|r| is_not_found_404 || r.change_seq > confirmed_seq);
+            let safe_to_clear = if is_not_found_404 {
+                !blocked_by_newer_state
+                    && fresh_gen == snap_gen
+                    && required_min == snap_min
+                    && snap_last_change_seq >= fresh.last_change_seq
+            } else {
+                !blocked_by_newer_state && confirmed_seq >= required_min
+            };
+            if safe_to_clear {
                 fresh.pending_reconcile_vault_ids.remove(&vid);
+                fresh.pending_reconcile_min_seq.remove(&vid);
             }
         }
-        for vid in deferred_reconcile_ids {
-            fresh.pending_reconcile_vault_ids.insert(vid);
+        for (vid, min_seq) in deferred_reconcile_targets {
+            fresh.pending_reconcile_vault_ids.insert(vid.clone());
+            let min_entry = fresh.pending_reconcile_min_seq.entry(vid.clone()).or_insert(0);
+            *min_entry = (*min_entry).max(min_seq);
+            let gen_entry = fresh.pending_reconcile_gen.entry(vid).or_insert(0);
+            *gen_entry = gen_entry.saturating_add(1);
         }
         fresh.updated_at = Utc::now();
         local_dir_save_index(&local_cache, &fresh)?;
@@ -4229,6 +4393,8 @@ mod tests {
             records: BTreeMap::new(),
             tombstones: BTreeMap::new(),
             pending_reconcile_vault_ids: BTreeSet::new(),
+            pending_reconcile_min_seq: BTreeMap::new(),
+            pending_reconcile_gen: BTreeMap::new(),
         };
         idx.tombstones.insert(
             "vlt_r7_sync_winner".into(),
@@ -4268,6 +4434,8 @@ mod tests {
             records: BTreeMap::new(),
             tombstones: BTreeMap::new(),
             pending_reconcile_vault_ids: BTreeSet::new(),
+            pending_reconcile_min_seq: BTreeMap::new(),
+            pending_reconcile_gen: BTreeMap::new(),
         };
         idx2.tombstones.insert(
             built.sha256.clone(),
@@ -4305,6 +4473,8 @@ mod tests {
             records: BTreeMap::new(),
             tombstones: BTreeMap::new(),
             pending_reconcile_vault_ids: BTreeSet::new(),
+            pending_reconcile_min_seq: BTreeMap::new(),
+            pending_reconcile_gen: BTreeMap::new(),
         };
         idx3.tombstones.insert(
             "vlt_r7_sync_winner".into(),
@@ -4466,9 +4636,41 @@ mod tests {
         assert!(!sanitized_json.contains("my secret"), "sanitized store registry JSON must redact whitespace password: {sanitized_json}");
         assert!(sanitized_json.contains("https://<redacted>@github.com/org/repo.git"));
 
-        // 2c. Older pull (`seq=10`) racing with a newer conflict (`propagated tombstone seq=11`
-        //     + `pending_reconcile_vault_ids`) MUST reject the stale seq=10 record AND preserve
-        //     the pending reconcile ID so a subsequent pull restores the winning revision!
+        // 2b-ii. Ambiguous saved remote (credential-bearing SCP prefix whose path contains an
+        //        inner URI with userinfo) MUST NEVER leak EITHER outer or inner secret in
+        //        EITHER JSON store registry output OR human-readable store listing!
+        let nested_ambig = "alice:supersecret@git.example.com:org/https://bob:inner@other/repo.git";
+        let nested_backend = StoreBackendConfig::Git {
+            url: nested_ambig.into(),
+            branch: "main".into(),
+        };
+        let mut reg_nested = StoreRegistryConfig::default();
+        reg_nested.stores.insert(
+            "nested".into(),
+            NamedStore {
+                name: "nested".into(),
+                backend: nested_backend.clone(),
+                encrypt_by_default: false,
+            },
+        );
+        let nested_json = serde_json::to_string(&sanitize_store_registry(&reg_nested)).unwrap();
+        let nested_text = crate::session_hub::format_store_backend(&nested_backend);
+        for (label, out) in [("JSON", &nested_json), ("text", &nested_text)] {
+            assert!(!out.contains("supersecret"), "{label} listing leaked outer secret: {out}");
+            assert!(!out.contains("inner"), "{label} listing leaked inner secret: {out}");
+            assert!(!out.contains("alice:"), "{label} listing leaked outer userinfo: {out}");
+            assert!(out.contains("<redacted-remote>"), "{label} listing must collapse ambiguous remote: {out}");
+        }
+
+        // 2c. Exact R10 6-step race:
+        //     - Pull 1 stages rev=10 while a local delete targets source_change_seq=5.
+        //     - Pull 2 observes rev=11, defers it (min_seq=11, gen=1), and advances last_change_seq=11.
+        //     - PushOnly receives 409 Conflict and settles the losing delete at source_change_seq=5
+        //       (propagated=true, change_seq=5), bumping gen=2 and keeping min_seq=11!
+        //     - Now Pull 1 acquires StoreDirLock with staged rev=10 (`10 > 5` on tombstone, yet
+        //       `10 < min_seq=11`!): MUST refuse to install rev=10 AND MUST preserve
+        //       `pending_reconcile_vault_ids` + `pending_reconcile_min_seq=11` so the next pull
+        //       downloads and installs the true rev=11 winner!
         {
             use std::io::{Read as _, Write as _};
             use std::net::TcpListener;
@@ -4477,6 +4679,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let stale_item = make_sib("vlt_r9_race", "claude-code:r9-race", 10);
+            let winner_item = make_sib("vlt_r9_race", "claude-code:r9-race", 11);
             let bytes_srv = built.bytes.clone();
             let tmp_race = TempDir::new().unwrap();
             let paths = BerthPaths {
@@ -4503,10 +4706,12 @@ mod tests {
             let mut init_idx = StoreIndexFile {
                 schema_version: 1,
                 updated_at: Utc::now(),
-                last_change_seq: 12,
+                last_change_seq: 10,
                 records: BTreeMap::new(),
                 tombstones: BTreeMap::new(),
                 pending_reconcile_vault_ids: BTreeSet::from(["vlt_r9_race".to_string()]),
+                pending_reconcile_min_seq: BTreeMap::new(),
+                pending_reconcile_gen: BTreeMap::new(),
             };
             init_idx.tombstones.insert(
                 "vlt_r9_race".into(),
@@ -4524,10 +4729,10 @@ mod tests {
 
             let cache_for_srv = owner_cache.clone();
             let sha_for_srv = built.sha256.clone();
-            let injected = Arc::new(Mutex::new(false));
-            let injected_srv = Arc::clone(&injected);
+            let phase = Arc::new(Mutex::new(0usize));
+            let phase_srv = Arc::clone(&phase);
             let srv = std::thread::spawn(move || {
-                for _ in 0..8 {
+                for _ in 0..12 {
                     let Ok((mut stream, _)) = listener.accept() else {
                         break;
                     };
@@ -4537,22 +4742,22 @@ mod tests {
                         continue;
                     }
                     let first = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string();
+                    let cur_phase = *phase_srv.lock().unwrap();
                     if first.starts_with("GET /api/v1/berth/vault/changes") {
-                        let body = r#"{"code":0,"message":"ok","data":{"items":[],"next_seq":12}}"#;
+                        let body = r#"{"code":0,"message":"ok","data":{"items":[],"next_seq":11}}"#;
                         let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                         let _ = stream.write_all(resp.as_bytes());
                     } else if first.contains("meta_only=1") {
-                        let body = serde_json::json!({"code":0,"message":"ok","data":stale_item}).to_string();
+                        let item = if cur_phase == 0 { &stale_item } else { &winner_item };
+                        let body = serde_json::json!({"code":0,"message":"ok","data":item}).to_string();
                         let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                         let _ = stream.write_all(resp.as_bytes());
                     } else if first.starts_with("GET /api/v1/berth/vault/sessions/") {
-                        // Simulate a concurrent PushOnly 409 conflict advancing the settled
-                        // tombstone to seq=11 and re-queuing `vlt_r9_race` BEFORE this older
-                        // seq=10 pull acquires StoreDirLock!
-                        let mut flag = injected_srv.lock().unwrap();
-                        if !*flag {
-                            *flag = true;
+                        let item = if cur_phase == 0 {
+                            // Inject Pull 2 deferring rev=11 (last_change_seq=11, min_seq=11) +
+                            // PushOnly 409 settling the losing delete at source_change_seq=5!
                             let mut cur = local_dir_load_index(&cache_for_srv).unwrap();
+                            cur.last_change_seq = 11;
                             cur.tombstones.insert(
                                 "vlt_r9_race".into(),
                                 TombstoneEntry {
@@ -4561,15 +4766,21 @@ mod tests {
                                     sha256: sha_for_srv.clone(),
                                     deleted_at: Utc::now(),
                                     propagated: true,
-                                    change_seq: 11,
-                                    source_change_seq: 11,
+                                    change_seq: 5,
+                                    source_change_seq: 5,
                                 },
                             );
                             cur.pending_reconcile_vault_ids.insert("vlt_r9_race".into());
+                            cur.pending_reconcile_min_seq.insert("vlt_r9_race".into(), 11);
+                            cur.pending_reconcile_gen.insert("vlt_r9_race".into(), 2);
                             local_dir_save_index(&cache_for_srv, &cur).unwrap();
-                        }
+                            *phase_srv.lock().unwrap() = 1;
+                            &stale_item
+                        } else {
+                            &winner_item
+                        };
                         let meta_b64 = base64::engine::general_purpose::STANDARD
-                            .encode(serde_json::to_vec(&stale_item).unwrap());
+                            .encode(serde_json::to_vec(item).unwrap());
                         let hdr = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Berth-Vault-Meta: {meta_b64}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             bytes_srv.len()
@@ -4580,13 +4791,21 @@ mod tests {
                 }
             });
 
+            // Stale Pull 1 (rev=10) MUST NOT install rev=10 and MUST NOT clear pending_reconcile!
             let _ = sync_berth_cloud(&paths, "berth", SyncDirection::PullOnly, false).unwrap();
-            let after_race = local_dir_load_index(&owner_cache).unwrap();
-            assert!(!after_race.records.contains_key("vlt_r9_race"), "stale seq=10 pull must be rejected by newer seq=11 tombstone");
+            let after_stale = local_dir_load_index(&owner_cache).unwrap();
+            assert!(!after_stale.records.contains_key("vlt_r9_race"), "stale rev=10 pull must NOT install when pending_reconcile_min_seq is 11 (even though losing tombstone settled at 5)");
             assert!(
-                after_race.pending_reconcile_vault_ids.contains("vlt_r9_race"),
-                "stale rejected pull MUST NOT clear a newer pending_reconcile_vault_ids entry"
+                after_stale.pending_reconcile_vault_ids.contains("vlt_r9_race"),
+                "stale pull MUST NOT clear pending_reconcile_vault_ids"
             );
+            assert_eq!(after_stale.pending_reconcile_min_seq.get("vlt_r9_race").copied(), Some(11));
+
+            // Subsequent Pull fetches rev=11 -> installs rev=11 cleanly and clears pending_reconcile!
+            let _ = sync_berth_cloud(&paths, "berth", SyncDirection::PullOnly, false).unwrap();
+            let after_winner = local_dir_load_index(&owner_cache).unwrap();
+            assert_eq!(after_winner.records.get("vlt_r9_race").map(|r| r.change_seq), Some(11));
+            assert!(!after_winner.pending_reconcile_vault_ids.contains("vlt_r9_race"));
             drop(srv);
         }
 

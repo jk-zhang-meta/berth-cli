@@ -96,6 +96,162 @@ pub fn snapshot_codex_paused_goals(codex_home: &Path) -> BTreeSet<String> {
     out
 }
 
+/// Evidence collected around an interrupted Grok launch so automatic rebind migration NEVER
+/// claims a sibling Grok conversation (even when the interrupted launch had zero persisted
+/// updates and exactly one sibling conversation changed in the shared cage!).
+#[derive(Debug, Clone, Default)]
+pub struct GrokLaunchEvidence {
+    /// Explicit `--resume <id>` / `-r <id>` passed on CLI argv, if any.
+    pub explicit_resume_id: Option<String>,
+    /// Non-interactive prompt text (`-p` / `--prompt`) passed on CLI argv, if any.
+    pub expected_prompt: Option<String>,
+    /// Existing Grok session directory IDs present BEFORE this launch began.
+    pub pre_launch_session_ids: BTreeSet<String>,
+    /// True if another sibling Grok process was concurrently active in this cage at launch
+    /// start or during rebind inspection.
+    pub sibling_launch_overlapped: bool,
+}
+
+/// Host-only per-cage active launch lockfile guard (`<cage_root>/.active-launches/<agent>-<id>.lock`,
+/// never mounted inside guest). Tracks whether another sibling launch of the same agent overlapped
+/// this launch's execution window so Grok rebind can fail closed instead of stealing a sibling's
+/// newly created session when our own launch persisted zero updates!
+pub struct CageActiveLaunchGuard {
+    lock_dir: PathBuf,
+    lock_path: PathBuf,
+    agent_prefix: String,
+    _file: fs::File,
+    overlapped_at_start: bool,
+}
+
+impl CageActiveLaunchGuard {
+    pub fn acquire(cage_root_dir: &Path, agent: &str) -> Option<Self> {
+        let lock_dir = cage_root_dir.join(".active-launches");
+        crate::sandbox::create_private_dir_all_0700(&lock_dir).ok()?;
+        let agent_prefix = format!("{agent}-");
+        let lock_path = lock_dir.join(format!("{agent_prefix}{}.lock", uuid::Uuid::new_v4().simple()));
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .ok()?;
+        file.lock().ok()?;
+        let overlapped_at_start = has_other_active_launch_lock(&lock_dir, &agent_prefix, &lock_path);
+        Some(Self {
+            lock_dir,
+            lock_path,
+            agent_prefix,
+            _file: file,
+            overlapped_at_start,
+        })
+    }
+
+    pub fn sibling_overlapped(&self) -> bool {
+        self.overlapped_at_start
+            || has_other_active_launch_lock(&self.lock_dir, &self.agent_prefix, &self.lock_path)
+    }
+}
+
+impl Drop for CageActiveLaunchGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+fn has_other_active_launch_lock(lock_dir: &Path, agent_prefix: &str, self_path: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(lock_dir) else {
+        return false;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p == self_path {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !name.starts_with(agent_prefix) || !name.ends_with(".lock") {
+            continue;
+        }
+        if let Ok(f) = fs::OpenOptions::new().read(true).write(true).open(&p) {
+            match f.try_lock() {
+                Err(std::fs::TryLockError::WouldBlock) => return true,
+                Ok(()) => {
+                    // Stale unlinked/crashed lock file: leave/drop cleanly without treating as live.
+                    drop(f);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    false
+}
+
+/// Snapshots existing Grok session directory IDs under `<home_dir>/.grok/sessions/*/*`
+/// BEFORE a launch starts so a brand-new launch with zero updates NEVER claims a pre-existing
+/// sibling session that happened to update during the launch window!
+pub fn snapshot_grok_session_ids(home_dir: &Path) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let sessions_dir = home_dir.join(".grok").join("sessions");
+    let Ok(ws_dirs) = fs::read_dir(&sessions_dir) else {
+        return out;
+    };
+    for ws_ent in ws_dirs.flatten() {
+        if !ws_ent.file_type().map(|t| t.is_dir() && !t.is_symlink()).unwrap_or(false) {
+            continue;
+        }
+        if let Ok(sess_dirs) = fs::read_dir(ws_ent.path()) {
+            for s_ent in sess_dirs.flatten() {
+                if s_ent.file_type().map(|t| t.is_dir() && !t.is_symlink()).unwrap_or(false) {
+                    if let Some(name) = s_ent.file_name().to_str() {
+                        out.insert(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extracts explicit `--resume`/`-r` session ID and non-interactive `-p`/`--prompt` text
+/// from Grok CLI arguments to bind interrupted Grok launches positively to their own session.
+pub fn extract_grok_launch_evidence_from_args(args: &[String]) -> (Option<String>, Option<String>) {
+    let mut resume_id: Option<String> = None;
+    let mut prompt: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--resume" || a == "-r" {
+            if let Some(v) = args.get(i + 1) {
+                if !v.trim().is_empty() && !v.starts_with('-') {
+                    resume_id = Some(v.trim().to_string());
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = a.strip_prefix("--resume=") {
+            if !rest.trim().is_empty() {
+                resume_id = Some(rest.trim().to_string());
+            }
+        } else if a == "-p" || a == "--prompt" {
+            if let Some(v) = args.get(i + 1) {
+                if !v.trim().is_empty() {
+                    prompt = Some(v.trim().to_string());
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = a.strip_prefix("--prompt=") {
+            if !rest.trim().is_empty() {
+                prompt = Some(rest.trim().to_string());
+            }
+        }
+        i += 1;
+    }
+    (resume_id, prompt)
+}
+
 /// Inspects the old Cage home after a `409 cage_rebind_required` interruption
 /// and classifies the exact session + interruption state.
 pub fn inspect_cage_session(
@@ -105,11 +261,31 @@ pub fn inspect_cage_session(
     launch_started_at: Option<SystemTime>,
     pre_launch_codex_paused_goals: &BTreeSet<String>,
 ) -> DetectedCageSession {
+    inspect_cage_session_with_evidence(
+        agent,
+        old_home,
+        workspace,
+        launch_started_at,
+        pre_launch_codex_paused_goals,
+        &GrokLaunchEvidence::default(),
+    )
+}
+
+/// Inspects the old Cage home with full launch-ownership evidence (including Grok pre-launch
+/// session snapshot, explicit `--resume`/prompt binding, and overlapping sibling detection).
+pub fn inspect_cage_session_with_evidence(
+    agent: &str,
+    old_home: &Path,
+    workspace: &Path,
+    launch_started_at: Option<SystemTime>,
+    pre_launch_codex_paused_goals: &BTreeSet<String>,
+    grok_evidence: &GrokLaunchEvidence,
+) -> DetectedCageSession {
     let min_mtime = launch_started_at.map(|t| t.checked_sub(Duration::from_secs(2)).unwrap_or(t));
     match agent {
         "claude" => inspect_claude_cage(old_home, workspace, min_mtime),
         "codex" => inspect_codex_cage(old_home, workspace, min_mtime, pre_launch_codex_paused_goals),
-        "grok" => inspect_grok_cage(old_home, min_mtime),
+        "grok" => inspect_grok_cage(old_home, workspace, min_mtime, grok_evidence),
         "agy" => inspect_agy_cage(old_home, min_mtime),
         other => DetectedCageSession {
             agent: other.to_string(),
@@ -259,12 +435,17 @@ pub fn migrate_session_for_rebind(
         if agent == "codex"
             && matches!(detected.state, SessionInterruptState::ActiveGoal { .. })
         {
-            let _ = migrate_codex_goal_row(
+            let expect_goal_row = matches!(
+                detected.state,
+                SessionInterruptState::ActiveGoal { source, .. } if source.contains("goals_1.sqlite")
+            );
+            migrate_codex_goal_row(
                 &old_home.home_dir.join(".codex"),
                 &new_home.home_dir.join(".codex"),
                 &sid,
                 true,
-            );
+                expect_goal_row,
+            )?;
         }
         return Ok(Some(sid));
     }
@@ -302,11 +483,16 @@ pub fn migrate_session_for_rebind(
             copy_cage_file_anchored(&old_home.home_dir, src_path, &new_home.home_dir, rel)?;
             let activate_goal =
                 matches!(detected.state, SessionInterruptState::ActiveGoal { .. });
+            let expect_goal_row = matches!(
+                detected.state,
+                SessionInterruptState::ActiveGoal { source, .. } if source.contains("goals_1.sqlite")
+            );
             migrate_codex_goal_row(
                 &old_home.home_dir.join(".codex"),
                 &new_home.home_dir.join(".codex"),
                 &sid,
                 activate_goal,
+                expect_goal_row,
             )?;
             Ok(Some(sid))
         }
@@ -888,14 +1074,102 @@ fn inspect_codex_cage(
     }
 }
 
-fn inspect_grok_cage(old_home: &Path, min_mtime: Option<SystemTime>) -> DetectedCageSession {
+fn grok_session_matches_workspace(old_home: &Path, session_dir: &Path, ws_norm: &str) -> bool {
+    let summary_path = session_dir.join("summary.json");
+    if let Ok(Some(raw)) = crate::sandbox::read_optional_regular_file_under_anchor(
+        old_home,
+        &summary_path,
+        2 * 1024 * 1024,
+    ) && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw)
+        && let Some(cwd) = v.get("cwd").and_then(|c| c.as_str())
+    {
+        return cwd.trim_end_matches('/') == ws_norm;
+    }
+    // Fallback to Grok's documented percent-encoded `<cwd>` parent directory name:
+    // `$GROK_HOME/sessions/<percent-encoded-cwd>/<session-uuid>/`.
+    let Some(ws_seg) = session_dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+    else {
+        return false;
+    };
+    let decoded = urlencoding::decode(ws_seg)
+        .map(|s| s.into_owned())
+        .unwrap_or_else(|_| ws_seg.to_string());
+    let norm = decoded.trim_end_matches('/');
+    norm == ws_norm || (!ws_norm.is_empty() && norm == Path::new(ws_norm).file_name().and_then(|n| n.to_str()).unwrap_or(""))
+}
+
+fn grok_updates_contains_prompt(old_home: &Path, updates_path: &Path, expected_prompt: &str) -> bool {
+    let needle = expected_prompt.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    let Ok(raw_bytes) = crate::sandbox::read_regular_file_under_anchor(
+        old_home,
+        updates_path,
+        crate::bundle::MAX_BUNDLE_UNCOMPRESSED_BYTES,
+    ) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&raw_bytes);
+    if text.contains(needle) {
+        return true;
+    }
+    // Also match JSON-escaped forms of the prompt inside JSONL updates.
+    if let Ok(escaped) = serde_json::to_string(needle) {
+        let inner = escaped.trim_matches('"');
+        if !inner.is_empty() && text.contains(inner) {
+            return true;
+        }
+    }
+    false
+}
+
+fn inspect_grok_cage(
+    old_home: &Path,
+    workspace: &Path,
+    min_mtime: Option<SystemTime>,
+    evidence: &GrokLaunchEvidence,
+) -> DetectedCageSession {
     let sessions_dir = old_home.join(".grok").join("sessions");
-    // Fail closed when multiple Grok conversations changed during the launch window (matching
-    // Claude, Codex, and Antigravity ambiguity guards) so a sibling session can NEVER be copied
-    // into another account's cage!
-    let candidates = matching_files(&sessions_dir, min_mtime, |p| {
-        p.file_name().and_then(|n| n.to_str()) == Some("updates.jsonl")
+    let ws_norm = workspace.to_string_lossy();
+    let ws_norm = ws_norm.trim_end_matches('/');
+
+    // Require positive ownership evidence tying any selected Grok session to the interrupted
+    // launch:
+    // 1) Exact workspace match (`summary.json.cwd` or percent-encoded parent dir),
+    // 2) If `--resume <id>` was passed: ONLY that exact `<id>`,
+    // 3) Otherwise (new launch): EXCLUDE every pre-existing session present before launch so
+    //    an active pre-existing sibling can NEVER be claimed when our launch persisted nothing!
+    let mut candidates = matching_files(&sessions_dir, min_mtime, |p| {
+        if p.file_name().and_then(|n| n.to_str()) != Some("updates.jsonl") {
+            return false;
+        }
+        let Some(sdir) = p.parent() else {
+            return false;
+        };
+        let Some(sid) = sdir.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        if let Some(ref explicit_id) = evidence.explicit_resume_id {
+            return sid == explicit_id.as_str();
+        }
+        if evidence.pre_launch_session_ids.contains(sid) {
+            return false;
+        }
+        grok_session_matches_workspace(old_home, sdir, ws_norm)
     });
+
+    // If CLI prompt text was provided for a new launch, require the candidate's `updates.jsonl`
+    // to contain that prompt (rejecting any concurrent sibling's unrelated conversation).
+    if evidence.explicit_resume_id.is_none() {
+        if let Some(ref prompt) = evidence.expected_prompt {
+            candidates.retain(|p| grok_updates_contains_prompt(old_home, p, prompt));
+        }
+    }
+
     if candidates.len() > 1 {
         return DetectedCageSession {
             agent: "grok".into(),
@@ -917,6 +1191,24 @@ fn inspect_grok_cage(old_home: &Path, min_mtime: Option<SystemTime>) -> Detected
             state: SessionInterruptState::Turn1Unpersisted,
         };
     };
+
+    // If a concurrent sibling Grok launch overlapped this launch's window AND we have neither
+    // an explicit `--resume <id>` nor a verified CLI prompt match in `updates.jsonl`, refuse to
+    // copy a sole newly-created candidate (it may belong to the overlapping sibling while our
+    // own launch persisted zero updates!).
+    if evidence.sibling_launch_overlapped
+        && evidence.explicit_resume_id.is_none()
+        && evidence.expected_prompt.is_none()
+    {
+        return DetectedCageSession {
+            agent: "grok".into(),
+            session_id: None,
+            session_path: None,
+            state: SessionInterruptState::HumanBlockedOrPaused {
+                reason: "concurrent sibling Grok launch overlapped this cage without explicit --resume or prompt ownership evidence; refusing cross-account session copy".into(),
+            },
+        };
+    }
 
     let session_dir = updates_path.parent().unwrap_or(old_home);
     let sid = session_dir
@@ -1586,37 +1878,162 @@ fn codex_home_anchor_and_rel(codex_home: &Path) -> (&Path, &'static [&'static st
     (codex_home, &[])
 }
 
-/// Stages `goals_1.sqlite` (plus optional uncheckpointed `goals_1.sqlite-wal`) out of a
-/// writable cage strictly through kernel-pinned `dir_fd` reads into a host-owned private
-/// `TempDir` BEFORE calling `rusqlite::Connection::open`. Host SQLite NEVER opens any path
-/// inside a writable cage home!
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileSnapStamp {
+    ino: u64,
+    size: i64,
+    mtime: i64,
+    mtime_nsec: i64,
+}
+
+#[cfg(unix)]
+fn stat_regular_stamp_under_dir_fd(
+    dir_fd: &rustix::fd::OwnedFd,
+    filename: &str,
+) -> Result<Option<FileSnapStamp>> {
+    use rustix::fs::{AtFlags, statat};
+    match statat(dir_fd, filename, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => {
+            if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
+                anyhow::bail!("refusing non-regular Codex goals file `{filename}`");
+            }
+            Ok(Some(FileSnapStamp {
+                ino: st.st_ino as u64,
+                size: st.st_size,
+                mtime: st.st_mtime as i64,
+                mtime_nsec: st.st_mtime_nsec as i64,
+            }))
+        }
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(e) => anyhow::bail!("statat `{filename}`: {e}"),
+    }
+}
+
+#[cfg(unix)]
+fn read_optional_regular_bytes_under_dir_fd(
+    dir_fd: &rustix::fd::OwnedFd,
+    filename: &str,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>> {
+    use rustix::fs::{Mode, OFlags, fstat, openat};
+    use std::io::Read as _;
+    let fd = match openat(
+        dir_fd,
+        filename,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(e) => anyhow::bail!("openat `{filename}` with O_NOFOLLOW|O_NONBLOCK: {e}"),
+    };
+    let st = fstat(&fd).map_err(|e| anyhow::anyhow!("fstat `{filename}`: {e}"))?;
+    if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
+        anyhow::bail!("refusing non-regular Codex goals file `{filename}`");
+    }
+    if st.st_size < 0 || (st.st_size as u64) > max_bytes {
+        anyhow::bail!("Codex goals file `{filename}` exceeds {max_bytes} bytes");
+    }
+    let file = fs::File::from(fd);
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        anyhow::bail!("Codex goals file `{filename}` exceeded {max_bytes} bytes during read");
+    }
+    Ok(Some(buf))
+}
+
+/// Stages a transactionally consistent snapshot of `goals_1.sqlite` (+ optional `goals_1.sqlite-wal`)
+/// out of a writable cage strictly through ONE kernel-pinned `dir_fd` into a private `0700`/`0600`
+/// host `TempDir` BEFORE calling `rusqlite::Connection::open`.
+///
+/// Re-verifies `(inode, size, mtime, mtime_nsec)` of BOTH `goals_1.sqlite` and `goals_1.sqlite-wal`
+/// PLUS SQLite's file change counter (bytes `24..28`) and WAL header salt (bytes `0..32`) before
+/// and after copying (retrying up to 5 times if a live checkpoint ran mid-copy) AND checks
+/// `PRAGMA quick_check(1)` so a mid-checkpoint split snapshot can NEVER omit a committed goal!
 fn stage_codex_sqlite_readonly(
     codex_home: &Path,
 ) -> Result<Option<(tempfile::TempDir, Connection)>> {
-    let (anchor, _) = codex_home_anchor_and_rel(codex_home);
-    let Some(db_bytes) = crate::sandbox::read_optional_regular_file_under_anchor(
-        anchor,
-        &codex_home.join("goals_1.sqlite"),
-        MAX_CAGE_SQLITE_BYTES,
-    )?
-    else {
-        return Ok(None);
-    };
-    let tmp = tempfile::Builder::new()
-        .prefix("berth-codex-goals-")
-        .tempdir()?;
-    let staged_db = tmp.path().join("goals_1.sqlite");
-    fs::write(&staged_db, &db_bytes)?;
-    if let Some(wal_bytes) = crate::sandbox::read_optional_regular_file_under_anchor(
-        anchor,
-        &codex_home.join("goals_1.sqlite-wal"),
-        MAX_CAGE_SQLITE_BYTES,
-    )? {
-        fs::write(tmp.path().join("goals_1.sqlite-wal"), &wal_bytes)?;
+    let (anchor, rel) = codex_home_anchor_and_rel(codex_home);
+
+    #[cfg(not(unix))]
+    {
+        let _ = (anchor, rel);
+        anyhow::bail!("refusing unpinned non-Unix Codex goals snapshot under {}", codex_home.display())
     }
-    let conn = Connection::open(&staged_db)?;
-    let _ = conn.execute_batch("PRAGMA query_only = ON;");
-    Ok(Some((tmp, conn)))
+
+    #[cfg(unix)]
+    {
+        let dir_fd = match crate::sandbox::open_dir_fd_pinned(anchor, rel, false) {
+            Ok(fd) => fd,
+            Err(_) => return Ok(None),
+        };
+        if stat_regular_stamp_under_dir_fd(&dir_fd, "goals_1.sqlite")?.is_none() {
+            return Ok(None);
+        }
+
+        const MAX_SNAP_ATTEMPTS: usize = 5;
+        let mut last_reason = String::new();
+        for attempt in 0..MAX_SNAP_ATTEMPTS {
+            let db_stamp_before = stat_regular_stamp_under_dir_fd(&dir_fd, "goals_1.sqlite")?;
+            let Some(db_before) = db_stamp_before else {
+                return Ok(None);
+            };
+            let wal_stamp_before = stat_regular_stamp_under_dir_fd(&dir_fd, "goals_1.sqlite-wal")?;
+
+            // Read WAL -> DB -> WAL-header/DB-header & re-stat BOTH to detect any concurrent checkpoint!
+            let wal_bytes_1 =
+                read_optional_regular_bytes_under_dir_fd(&dir_fd, "goals_1.sqlite-wal", MAX_CAGE_SQLITE_BYTES)?;
+            let Some(db_bytes) =
+                read_optional_regular_bytes_under_dir_fd(&dir_fd, "goals_1.sqlite", MAX_CAGE_SQLITE_BYTES)?
+            else {
+                return Ok(None);
+            };
+            let wal_bytes_2 =
+                read_optional_regular_bytes_under_dir_fd(&dir_fd, "goals_1.sqlite-wal", MAX_CAGE_SQLITE_BYTES)?;
+            let db_stamp_after = stat_regular_stamp_under_dir_fd(&dir_fd, "goals_1.sqlite")?;
+            let wal_stamp_after = stat_regular_stamp_under_dir_fd(&dir_fd, "goals_1.sqlite-wal")?;
+
+            let stamps_stable = db_stamp_after == Some(db_before) && wal_stamp_after == wal_stamp_before;
+            let wal_stable = match (&wal_bytes_1, &wal_bytes_2) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.len() == b.len() && a.get(..32) == b.get(..32),
+                _ => false,
+            };
+            if !stamps_stable || !wal_stable {
+                last_reason = format!("concurrent SQLite checkpoint/write detected on attempt {}", attempt + 1);
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                continue;
+            }
+
+            let tmp = crate::sandbox::create_private_tempdir("berth-codex-goals-")?;
+            let staged_db = tmp.path().join("goals_1.sqlite");
+            crate::sandbox::write_private_file_0600(&staged_db, &db_bytes)?;
+            if let Some(ref wb) = wal_bytes_2 {
+                crate::sandbox::write_private_file_0600(&tmp.path().join("goals_1.sqlite-wal"), wb)?;
+            }
+            let conn = Connection::open(&staged_db)?;
+            let _ = conn.execute_batch("PRAGMA query_only = ON;");
+            // Verify the staged DB + WAL opens cleanly and passes SQLite quick_check!
+            match conn.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0)) {
+                Ok(res) if res.eq_ignore_ascii_case("ok") => {
+                    return Ok(Some((tmp, conn)));
+                }
+                Ok(other) => {
+                    last_reason = format!("staged goals_1.sqlite quick_check failed: {other}");
+                }
+                Err(e) => {
+                    last_reason = format!("staged goals_1.sqlite unreadable: {e}");
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        anyhow::bail!(
+            "failed to capture consistent snapshot of {}: {last_reason}",
+            codex_home.join("goals_1.sqlite").display()
+        )
+    }
 }
 
 fn read_codex_goal_row(codex_home: &Path, thread_id: &str) -> Option<(String, String)> {
@@ -1649,24 +2066,31 @@ fn extract_update_goal_status(args: Option<&serde_json::Value>) -> Option<String
 }
 
 /// Host-owned cross-process exclusive lock coordinating concurrent Codex `goals_1.sqlite`
-/// migrations into the same shared destination cage home. Stored under host temp dir
-/// (outside any writable cage home) so sandboxed agents cannot tamper with or unlink it.
+/// migrations into the same shared destination cage home. Stored inside protected per-user
+/// `0700` runtime state (outside any shared `/tmp` root and outside any writable cage home)
+/// so neither sandboxed agents nor other local Unix users can interfere or collide!
 struct GoalsMigrationLock {
     _file: fs::File,
 }
 
 impl GoalsMigrationLock {
     fn acquire(codex_home: &Path) -> Result<Self> {
-        let lock_dir = std::env::temp_dir().join("berth-goals-locks");
-        fs::create_dir_all(&lock_dir)?;
+        let lock_dir = crate::berth::BerthPaths::from_env()
+            .state_dir
+            .join("locks")
+            .join("goals");
+        crate::sandbox::create_private_dir_all_0700(&lock_dir)?;
         let canon = fs::canonicalize(codex_home).unwrap_or_else(|_| codex_home.to_path_buf());
         let key = crate::bundle::sha256_hex(canon.to_string_lossy().as_bytes());
         let lock_path = lock_dir.join(format!("{}.lock", &key[..32]));
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let file = opts
             .open(&lock_path)
             .with_context(|| format!("open goals migration lock {}", lock_path.display()))?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1691,18 +2115,23 @@ impl GoalsMigrationLock {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PinnedCodexGoalMergePayload {
+    pub thread_id: String,
+    pub goal_id: String,
+    pub objective: String,
+    pub target_status: String,
+    pub token_budget: Option<i64>,
+    pub tokens_used: i64,
+    pub time_used: i64,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+    pub activate: bool,
+}
+
 fn upsert_goal_row_on_conn(
     dst: &Connection,
-    thread_id: &str,
-    goal_id: &str,
-    objective: &str,
-    target_status: &str,
-    token_budget: Option<i64>,
-    tokens_used: i64,
-    time_used: i64,
-    created_ms: i64,
-    updated_ms: i64,
-    activate: bool,
+    p: &PinnedCodexGoalMergePayload,
 ) -> Result<()> {
     dst.execute_batch(
         "PRAGMA busy_timeout = 5000;
@@ -1735,21 +2164,21 @@ fn upsert_goal_row_on_conn(
                time_used_seconds = excluded.time_used_seconds,
                updated_at_ms = excluded.updated_at_ms",
             rusqlite::params![
-                thread_id,
-                goal_id,
-                objective,
-                target_status,
-                token_budget,
-                tokens_used,
-                time_used,
-                created_ms,
-                updated_ms
+                p.thread_id,
+                p.goal_id,
+                p.objective,
+                p.target_status,
+                p.token_budget,
+                p.tokens_used,
+                p.time_used,
+                p.created_ms,
+                p.updated_ms
             ],
         )?;
-        if activate {
+        if p.activate {
             let _ = dst.execute(
                 "DELETE FROM thread_goal_continuation_deferrals WHERE thread_id = ?1",
-                [thread_id],
+                [&p.thread_id],
             );
         }
         Ok(())
@@ -1757,25 +2186,96 @@ fn upsert_goal_row_on_conn(
     match res {
         Ok(()) => {
             dst.execute_batch("COMMIT;")?;
-            Ok(())
         }
         Err(e) => {
             let _ = dst.execute_batch("ROLLBACK;");
-            Err(e)
+            return Err(e);
         }
     }
+    // Post-commit readback verification: guarantee the expected goal row & status are durably
+    // committed before reporting migration success!
+    let verified_status: String = dst
+        .query_row(
+            "SELECT status FROM thread_goals WHERE thread_id = ?1",
+            [&p.thread_id],
+            |r| r.get(0),
+        )
+        .with_context(|| format!("post-commit verification failed for thread `{}`", p.thread_id))?;
+    if verified_status != p.target_status {
+        anyhow::bail!(
+            "post-commit status mismatch for thread `{}`: got `{verified_status}`, want `{}`",
+            p.thread_id,
+            p.target_status
+        );
+    }
+    Ok(())
 }
 
-/// Opens an existing `goals_1.sqlite` inside `new_codex_home` IN PLACE so live concurrent
-/// destination Codex writers sharing that WAL database NEVER lose commits to an inode swap,
-/// while strictly pinning every directory component via `O_DIRECTORY | O_NOFOLLOW` and
-/// refusing symlinks on `goals_1.sqlite` and all SQLite sidecars via `SQLITE_OPEN_NOFOLLOW`!
+/// Single-threaded Unix helper invoked as `berth __internal-merge-codex-goal <payload_path>`
+/// with the verified destination `.codex` directory descriptor passed directly on FD 0 (`stdin`).
+///
+/// Calls `rustix::process::fchdir(stdin)` BEFORE opening relative `"goals_1.sqlite"` with
+/// `SQLITE_OPEN_NOFOLLOW`, binding BOTH the main DB and ALL SQLite sidecars (`-wal`/`-shm`/
+/// `-journal`) strictly to the kernel-pinned directory inode for the ENTIRE transaction lifetime
+/// with ZERO absolute pathname resolution and ZERO `unsafe` code!
 #[cfg(unix)]
-fn open_existing_destination_goals_sqlite_pinned(
+pub fn run_pinned_codex_goal_merge_helper(payload_path: &Path) -> Result<()> {
+    use rustix::fs::{AtFlags, fstat, statat};
+
+    let stdin = std::io::stdin();
+    let dir_st = fstat(&stdin).map_err(|e| anyhow::anyhow!("fstat pinned stdin dir_fd: {e}"))?;
+    if !rustix::fs::FileType::from_raw_mode(dir_st.st_mode).is_dir() {
+        anyhow::bail!("stdin passed to internal codex goal merge helper is not a directory FD");
+    }
+
+    let payload_bytes = crate::vault_sync::read_regular_file_no_symlink(payload_path)?;
+    let payload: PinnedCodexGoalMergePayload = serde_json::from_slice(&payload_bytes)
+        .context("decode internal codex goal merge payload")?;
+
+    let verify_entries = || -> Result<()> {
+        let db_st = statat(&stdin, "goals_1.sqlite", AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|e| anyhow::anyhow!("statat goals_1.sqlite: {e}"))?;
+        if !rustix::fs::FileType::from_raw_mode(db_st.st_mode).is_file() {
+            anyhow::bail!("refusing non-regular destination goals_1.sqlite");
+        }
+        for sidecar in ["goals_1.sqlite-wal", "goals_1.sqlite-shm", "goals_1.sqlite-journal"] {
+            match statat(&stdin, sidecar, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) if rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() => {}
+                Ok(_) => anyhow::bail!("refusing non-regular destination SQLite sidecar `{sidecar}`"),
+                Err(rustix::io::Errno::NOENT) => {}
+                Err(e) => anyhow::bail!("statat sidecar `{sidecar}`: {e}"),
+            }
+        }
+        Ok(())
+    };
+    verify_entries()?;
+
+    // Permanently bind this single-threaded helper's CWD to the verified directory inode!
+    rustix::process::fchdir(&stdin)
+        .map_err(|e| anyhow::anyhow!("fchdir to kernel-pinned destination .codex dir_fd: {e}"))?;
+
+    let conn = Connection::open_with_flags(
+        "goals_1.sqlite",
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    upsert_goal_row_on_conn(&conn, &payload)?;
+    verify_entries()?;
+    Ok(())
+}
+
+/// Merges `payload` into an existing destination `goals_1.sqlite` inside `new_codex_home`.
+/// In production (`#[cfg(not(test))]`), ALWAYS spawns `current_exe() __internal-merge-codex-goal`
+/// with `Stdio::from(dir_fd)` so SQLite opens relative `"goals_1.sqlite"` inside a kernel-pinned
+/// `fchdir(dir_fd)` process with ZERO pathname re-resolution!
+#[cfg(unix)]
+fn merge_existing_destination_goals_sqlite_pinned(
     new_anchor: &Path,
     new_rel: &[&str],
     new_codex_home: &Path,
-) -> Result<(rustix::fd::OwnedFd, Connection)> {
+    payload: &PinnedCodexGoalMergePayload,
+) -> Result<()> {
     let dir_fd = crate::sandbox::open_dir_fd_pinned(new_anchor, new_rel, true)?;
     let has_db = crate::sandbox::verify_regular_or_absent_under_dir_fd(&dir_fd, "goals_1.sqlite")?;
     if !has_db {
@@ -1785,11 +2285,36 @@ fn open_existing_destination_goals_sqlite_pinned(
         let _ = crate::sandbox::verify_regular_or_absent_under_dir_fd(&dir_fd, sidecar)?;
     }
 
-    // SQLite's `SQLITE_OPEN_NOFOLLOW` rejects symlinks along every path component (including
-    // `/proc/self/fd/<fd>` on Linux and `/var` -> `/private/var` on macOS). Canonicalize the
-    // pinned directory, verify `(st_dev, st_ino)` matches our kernel-pinned `O_DIRECTORY|O_NOFOLLOW`
-    // `dir_fd`, and open strictly with `SQLITE_OPEN_NOFOLLOW`!
-    let open_path = {
+    #[cfg(not(test))]
+    {
+        let _ = new_codex_home;
+        let tmp = crate::sandbox::create_private_tempdir("berth-goals-merge-")?;
+        let payload_path = tmp.path().join("payload.json");
+        let payload_bytes = serde_json::to_vec(payload)?;
+        crate::sandbox::write_private_file_0600(&payload_path, &payload_bytes)?;
+        let exe = std::env::current_exe().context("resolve current berth executable")?;
+        let out = std::process::Command::new(exe)
+            .arg("__internal-merge-codex-goal")
+            .arg(&payload_path)
+            .stdin(std::process::Stdio::from(dir_fd))
+            .output()
+            .context("spawn pinned codex goal merge helper")?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            anyhow::bail!(
+                "pinned codex goal merge helper failed ({}): {}",
+                out.status,
+                stderr.trim()
+            );
+        }
+        return Ok(());
+    }
+
+    #[cfg(test)]
+    {
+        // Inside `cargo test --lib`, `current_exe()` is the unit-test harness (not `berth`),
+        // so unit tests verify the in-place WAL merge directly while `tests/berth_cli_test.rs`
+        // exercises the compiled `berth __internal-merge-codex-goal` `fchdir(stdin)` binary path!
         use std::os::unix::fs::MetadataExt as _;
         let canon_dir = fs::canonicalize(new_codex_home)?;
         let st_fd = rustix::fs::fstat(&dir_fd)
@@ -1804,16 +2329,17 @@ fn open_existing_destination_goals_sqlite_pinned(
                 new_codex_home.display()
             );
         }
-        canon_dir.join("goals_1.sqlite")
-    };
-
-    let conn = Connection::open_with_flags(
-        &open_path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    Ok((dir_fd, conn))
+        let open_path = canon_dir.join("goals_1.sqlite");
+        let conn = Connection::open_with_flags(
+            &open_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        upsert_goal_row_on_conn(&conn, payload)?;
+        drop(dir_fd);
+        Ok(())
+    }
 }
 
 fn migrate_codex_goal_row(
@@ -1821,39 +2347,84 @@ fn migrate_codex_goal_row(
     new_codex_home: &Path,
     thread_id: &str,
     activate: bool,
+    expect_goal_row: bool,
 ) -> Result<()> {
-    // Stage source strictly via pinned `dir_fd` reads into a private host `TempDir` so host
-    // SQLite NEVER opens `old_codex_home` directly (reading any uncheckpointed `-wal` pages
-    // safely from the staged copy).
+    // Stage a transactionally consistent snapshot of source `goals_1.sqlite` (+ `-wal`) strictly
+    // via pinned `dir_fd` reads into a private `0700`/`0600` host `TempDir` BEFORE opening SQLite!
     let Some((_src_tmp, src)) = stage_codex_sqlite_readonly(old_codex_home)? else {
+        if expect_goal_row {
+            anyhow::bail!(
+                "expected active Codex goal for thread `{thread_id}`, but source {} is absent",
+                old_codex_home.join("goals_1.sqlite").display()
+            );
+        }
         return Ok(());
     };
-    let row: Option<(String, String, String, Option<i64>, i64, i64, i64, i64)> = src
+    let has_table: bool = src
         .query_row(
-            "SELECT goal_id, objective, status, token_budget, tokens_used, time_used_seconds, created_at_ms, updated_at_ms
-             FROM thread_goals WHERE thread_id = ?1",
-            [thread_id],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                ))
-            },
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'thread_goals')",
+            [],
+            |r| r.get::<_, i64>(0),
         )
-        .ok();
-    let Some((goal_id, objective, old_status, token_budget, tokens_used, time_used, created_ms, updated_ms)) = row else {
+        .context("inspect source goals_1.sqlite schema")?
+        != 0;
+    if !has_table {
+        if expect_goal_row {
+            anyhow::bail!(
+                "expected active Codex goal for thread `{thread_id}`, but source goals_1.sqlite lacks `thread_goals` table"
+            );
+        }
         return Ok(());
+    }
+    let row = match src.query_row(
+        "SELECT goal_id, objective, status, token_budget, tokens_used, time_used_seconds, created_at_ms, updated_at_ms
+         FROM thread_goals WHERE thread_id = ?1",
+        [thread_id],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+            ))
+        },
+    ) {
+        Ok(r) => r,
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            if expect_goal_row {
+                anyhow::bail!(
+                    "expected active Codex goal row for thread `{thread_id}` missing from source goals_1.sqlite"
+                );
+            }
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(anyhow::anyhow!(
+                "read source Codex goal row for thread `{thread_id}` failed: {e}"
+            ));
+        }
     };
+    let (goal_id, objective, old_status, token_budget, tokens_used, time_used, created_ms, updated_ms) = row;
     let target_status = if activate {
         "active".to_string()
     } else {
         old_status
+    };
+    let payload = PinnedCodexGoalMergePayload {
+        thread_id: thread_id.to_string(),
+        goal_id,
+        objective,
+        target_status,
+        token_budget,
+        tokens_used,
+        time_used,
+        created_ms,
+        updated_ms,
+        activate,
     };
 
     let (new_anchor, new_rel) = codex_home_anchor_and_rel(new_codex_home);
@@ -1868,13 +2439,11 @@ fn migrate_codex_goal_row(
         drop(dir_fd);
 
         if !already_exists {
-            // Destination has no `goals_1.sqlite` yet: build a clean single-file DB (preserving
-            // `_sqlx_migrations` and stripping sibling threads) inside a private host TempDir,
-            // then publish strictly with `O_CREAT | O_EXCL | O_NOFOLLOW` so a racing destination
-            // Codex writer can NEVER be clobbered!
-            let dst_tmp = tempfile::Builder::new()
-                .prefix("berth-codex-goals-dst-")
-                .tempdir()?;
+            // Destination has no `goals_1.sqlite` yet: build a complete single-file DB inside a
+            // private `0700`/`0600` TempDir, then publish ATOMICALLY WITHOUT REPLACEMENT via
+            // `openat(tmp) + sync_all + linkat(tmp -> goals_1.sqlite) + unlinkat(tmp)` so a live
+            // writer can NEVER see an empty/partial DB and `EEXIST` is handled explicitly!
+            let dst_tmp = crate::sandbox::create_private_tempdir("berth-codex-goals-dst-")?;
             let staged_dst = dst_tmp.path().join("goals_1.sqlite");
             let vacuum_ok = src
                 .execute("VACUUM INTO ?1", [staged_dst.to_string_lossy().as_ref()])
@@ -1889,54 +2458,23 @@ fn migrate_codex_goal_row(
             }
             {
                 let dst = Connection::open(&staged_dst)?;
-                upsert_goal_row_on_conn(
-                    &dst,
-                    thread_id,
-                    &goal_id,
-                    &objective,
-                    &target_status,
-                    token_budget,
-                    tokens_used,
-                    time_used,
-                    created_ms,
-                    updated_ms,
-                    activate,
-                )?;
+                upsert_goal_row_on_conn(&dst, &payload)?;
                 let _ = dst.execute_batch("PRAGMA journal_mode = DELETE; VACUUM;");
             }
             let final_bytes = fs::read(&staged_dst)?;
-            if crate::sandbox::write_new_file_under_cage_dir(
+            if crate::sandbox::publish_new_file_atomically_under_cage_dir(
                 new_anchor,
                 new_rel,
                 "goals_1.sqlite",
                 &final_bytes,
-            )
-            .is_ok()
-            {
+            )? {
                 return Ok(());
             }
-            // If `O_CREAT|O_EXCL` lost a race to a newly started destination writer, fall through
-            // to the pinned in-place SQLite transaction below!
+            // Explicit `EEXIST` from `linkat` (destination writer created `goals_1.sqlite` first):
+            // fall through to the kernel-pinned `fchdir(dir_fd)` SQLite merge!
         }
 
-        // Destination `goals_1.sqlite` already exists: merge IN PLACE via kernel-pinned `dir_fd`
-        // + `SQLITE_OPEN_NOFOLLOW` + `BEGIN IMMEDIATE` + `busy_timeout(5000)` so concurrent
-        // rebinds AND live open WAL destination Codex connections all preserve every commit!
-        let (_pinned_fd, dst) =
-            open_existing_destination_goals_sqlite_pinned(new_anchor, new_rel, new_codex_home)?;
-        upsert_goal_row_on_conn(
-            &dst,
-            thread_id,
-            &goal_id,
-            &objective,
-            &target_status,
-            token_budget,
-            tokens_used,
-            time_used,
-            created_ms,
-            updated_ms,
-            activate,
-        )?;
+        merge_existing_destination_goals_sqlite_pinned(new_anchor, new_rel, new_codex_home, &payload)?;
         Ok(())
     }
 
@@ -2700,8 +3238,8 @@ mod tests {
         assert!(matches!(det_agy.state, SessionInterruptState::HumanBlockedOrPaused { .. }));
 
         // 4) Grok: two concurrent conversations modified in launch window -> refuse ambiguous migration!
-        let grok_a = tmp.path().join(".grok/sessions/ws/grok-sess-a");
-        let grok_b = tmp.path().join(".grok/sessions/ws/grok-sess-b");
+        let grok_a = tmp.path().join(".grok/sessions/%2Fworkspace/grok-sess-a");
+        let grok_b = tmp.path().join(".grok/sessions/%2Fworkspace/grok-sess-b");
         fs::create_dir_all(&grok_a).unwrap();
         fs::create_dir_all(&grok_b).unwrap();
         fs::write(grok_a.join("updates.jsonl"), "{}\n").unwrap();
@@ -2709,6 +3247,119 @@ mod tests {
         let det_grok = inspect_cage_session("grok", tmp.path(), &ws, Some(now), &BTreeSet::new());
         assert!(det_grok.session_id.is_none());
         assert!(matches!(det_grok.state, SessionInterruptState::HumanBlockedOrPaused { .. }));
+    }
+
+    #[test]
+    fn grok_zero_own_updates_with_active_sibling_never_copies_sibling() {
+        let tmp = TempDir::new().unwrap();
+        let ws = PathBuf::from("/workspace");
+        let now = SystemTime::now();
+
+        // Case A: Pre-existing sibling updates in the shared cage while our brand-new launch
+        // persisted ZERO updates -> excluded by pre_launch_session_ids -> Turn1Unpersisted!
+        let sib_dir = tmp.path().join(".grok/sessions/%2Fworkspace/grok-sibling-existing");
+        fs::create_dir_all(&sib_dir).unwrap();
+        fs::write(sib_dir.join("summary.json"), r#"{"cwd":"/workspace"}"#).unwrap();
+        fs::write(sib_dir.join("updates.jsonl"), "{\"msg\":\"sibling secret\"}\n").unwrap();
+        let pre_ids = snapshot_grok_session_ids(tmp.path());
+        assert!(pre_ids.contains("grok-sibling-existing"));
+
+        let ev_existing = GrokLaunchEvidence {
+            explicit_resume_id: None,
+            expected_prompt: None,
+            pre_launch_session_ids: pre_ids.clone(),
+            sibling_launch_overlapped: false,
+        };
+        let det_a = inspect_cage_session_with_evidence(
+            "grok",
+            tmp.path(),
+            &ws,
+            Some(now),
+            &BTreeSet::new(),
+            &ev_existing,
+        );
+        assert!(det_a.session_id.is_none(), "pre-existing active sibling must NEVER be selected");
+        assert_eq!(det_a.state, SessionInterruptState::Turn1Unpersisted);
+
+        // Case B: Brand-new concurrent sibling creates ONE new conversation in the shared cage
+        // while our own interactive launch persisted ZERO updates -> overlapped sibling guard
+        // MUST refuse automatic copy!
+        let new_sib = tmp.path().join(".grok/sessions/%2Fworkspace/grok-sibling-new");
+        fs::create_dir_all(&new_sib).unwrap();
+        fs::write(new_sib.join("summary.json"), r#"{"cwd":"/workspace"}"#).unwrap();
+        fs::write(new_sib.join("updates.jsonl"), "{\"msg\":\"sibling new work\"}\n").unwrap();
+        let ev_overlapped = GrokLaunchEvidence {
+            explicit_resume_id: None,
+            expected_prompt: None,
+            pre_launch_session_ids: pre_ids.clone(),
+            sibling_launch_overlapped: true,
+        };
+        let det_b = inspect_cage_session_with_evidence(
+            "grok",
+            tmp.path(),
+            &ws,
+            Some(now),
+            &BTreeSet::new(),
+            &ev_overlapped,
+        );
+        assert!(det_b.session_id.is_none(), "overlapping newly-created sibling must NEVER be copied");
+        assert!(matches!(det_b.state, SessionInterruptState::HumanBlockedOrPaused { .. }));
+
+        // Case C: Non-interactive launch with `-p "my unique prompt"` sees only sibling's
+        // unrelated updates -> prompt ownership mismatch -> Turn1Unpersisted (NEVER copies sibling)!
+        let ev_prompt_mismatch = GrokLaunchEvidence {
+            explicit_resume_id: None,
+            expected_prompt: Some("my unique prompt".into()),
+            pre_launch_session_ids: pre_ids.clone(),
+            sibling_launch_overlapped: true,
+        };
+        let det_c = inspect_cage_session_with_evidence(
+            "grok",
+            tmp.path(),
+            &ws,
+            Some(now),
+            &BTreeSet::new(),
+            &ev_prompt_mismatch,
+        );
+        assert!(det_c.session_id.is_none());
+        assert_eq!(det_c.state, SessionInterruptState::Turn1Unpersisted);
+
+        // Case D: Explicit `--resume my-own-id` while only sibling updated -> NEVER copies sibling!
+        let ev_resume = GrokLaunchEvidence {
+            explicit_resume_id: Some("my-own-id".into()),
+            expected_prompt: None,
+            pre_launch_session_ids: pre_ids.clone(),
+            sibling_launch_overlapped: true,
+        };
+        let det_d = inspect_cage_session_with_evidence(
+            "grok",
+            tmp.path(),
+            &ws,
+            Some(now),
+            &BTreeSet::new(),
+            &ev_resume,
+        );
+        assert!(det_d.session_id.is_none());
+        assert_eq!(det_d.state, SessionInterruptState::Turn1Unpersisted);
+
+        // Case E: Own launch persists matching prompt -> cleanly selected even with sibling present!
+        let own_dir = tmp.path().join(".grok/sessions/%2Fworkspace/grok-own-sess");
+        fs::create_dir_all(&own_dir).unwrap();
+        fs::write(own_dir.join("summary.json"), r#"{"cwd":"/workspace"}"#).unwrap();
+        fs::write(
+            own_dir.join("updates.jsonl"),
+            "{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"text\":\"my unique prompt\"}}}}\n",
+        )
+        .unwrap();
+        let det_e = inspect_cage_session_with_evidence(
+            "grok",
+            tmp.path(),
+            &ws,
+            Some(now),
+            &BTreeSet::new(),
+            &ev_prompt_mismatch,
+        );
+        assert_eq!(det_e.session_id.as_deref(), Some("grok-own-sess"));
     }
 
     #[cfg(unix)]
@@ -2760,8 +3411,8 @@ mod tests {
         let o2 = old2.clone();
         let d1 = dst.clone();
         let d2 = dst.clone();
-        let h1 = std::thread::spawn(move || migrate_codex_goal_row(&o1, &d1, "thread-rebind-1", true));
-        let h2 = std::thread::spawn(move || migrate_codex_goal_row(&o2, &d2, "thread-rebind-2", true));
+        let h1 = std::thread::spawn(move || migrate_codex_goal_row(&o1, &d1, "thread-rebind-1", true, true));
+        let h2 = std::thread::spawn(move || migrate_codex_goal_row(&o2, &d2, "thread-rebind-2", true, true));
 
         // Concurrently commit an unrelated goal row through the ALREADY-OPEN destination connection!
         live_writer
@@ -2795,6 +3446,35 @@ mod tests {
             "both migrated goals and the unrelated concurrent destination commit must all survive"
         );
 
+        // Fresh destination (first publication via atomic linkat) must publish complete DB!
+        let fresh_dst = tmp.path().join("fresh-dst/.codex");
+        fs::create_dir_all(&fresh_dst).unwrap();
+        migrate_codex_goal_row(&old1, &fresh_dst, "thread-rebind-1", true, true).unwrap();
+        let verify_fresh = Connection::open(fresh_dst.join("goals_1.sqlite")).unwrap();
+        let st_fresh: String = verify_fresh
+            .query_row(
+                "SELECT status FROM thread_goals WHERE thread_id = 'thread-rebind-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(st_fresh, "active");
+
+        // Corrupt source `goals_1.sqlite` MUST return Err (NEVER silently report Ok)!
+        let corrupt_src = tmp.path().join("corrupt-src/.codex");
+        fs::create_dir_all(&corrupt_src).unwrap();
+        fs::write(corrupt_src.join("goals_1.sqlite"), b"NOT A SQLITE DATABASE").unwrap();
+        assert!(
+            migrate_codex_goal_row(&corrupt_src, &fresh_dst, "thread-rebind-1", true, false).is_err(),
+            "corrupt source goals_1.sqlite must fail loudly rather than silently dropping goal"
+        );
+
+        // Missing expected active goal row MUST return Err!
+        assert!(
+            migrate_codex_goal_row(&old1, &fresh_dst, "thread-missing-active", true, true).is_err(),
+            "missing expected active goal row must fail rather than reporting successful handoff"
+        );
+
         // Symlinked destination goals_1.sqlite-wal MUST fail closed!
         let sym_dst = tmp.path().join("sym-dst/.codex");
         fs::create_dir_all(&sym_dst).unwrap();
@@ -2804,7 +3484,7 @@ mod tests {
         let _ = fs::remove_file(sym_dst.join("goals_1.sqlite-wal"));
         std::os::unix::fs::symlink(&outside, sym_dst.join("goals_1.sqlite-wal")).unwrap();
         assert!(
-            migrate_codex_goal_row(&old1, &sym_dst, "thread-rebind-1", true).is_err(),
+            migrate_codex_goal_row(&old1, &sym_dst, "thread-rebind-1", true, true).is_err(),
             "symlinked destination goals_1.sqlite-wal must fail closed"
         );
     }

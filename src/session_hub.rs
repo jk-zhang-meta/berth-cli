@@ -1213,12 +1213,54 @@ pub fn materialize_session_into_cage(
     })
 }
 
+fn safe_staged_id_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(96)
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "session".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Stages a single session file strictly inside a `0700` private `TempDir` with `0600` file
+/// permissions (independent of host umask `022`), preserving provider-expected subdirectory
+/// structure so Antigravity DB-only (`conversations/<id>.db`) and direct transcript
+/// (`brain/<id>/.system_generated/logs/transcript.jsonl`) lookups stay strictly confined
+/// inside the private staging root AND derive the authoritative session ID cleanly!
+fn stage_private_session_file(
+    tmp_root: &Path,
+    provider_slug: &str,
+    authoritative_id: &str,
+    fname: &str,
+    bytes: &[u8],
+) -> Result<PathBuf> {
+    let staged_dir = if provider_slug == "antigravity" && fname.ends_with(".jsonl") {
+        let sid_seg = safe_staged_id_segment(authoritative_id);
+        tmp_root
+            .join("staged")
+            .join("brain")
+            .join(sid_seg)
+            .join(".system_generated")
+            .join("logs")
+    } else {
+        tmp_root.join("staged").join("conversations")
+    };
+    crate::sandbox::create_private_dir_all_0700(&staged_dir)?;
+    let staged = staged_dir.join(fname);
+    crate::sandbox::write_private_file_0600(&staged, bytes)?;
+    Ok(staged)
+}
+
 fn read_local_row_canonical(row: &UnifiedSessionRow) -> Result<Option<CanonicalSession>> {
     // Only read live local files when the resolved row actually originates from Host or Cage!
     // For writable Cage homes, pin EVERY intermediate directory and the leaf via kernel `dir_fd`
     // (`O_DIRECTORY|O_NOFOLLOW` + `O_RDONLY|O_NOFOLLOW|O_NONBLOCK`) and stage into a host-owned
-    // private tempdir before passing to `provider.read_session` so no cage symlink, FIFO, or
-    // TOCTOU swap can EVER read a foreign account/host file or stall the host!
+    // private `0700`/`0600` tempdir before passing to `provider.read_session` so no cage symlink,
+    // FIFO, umask exposure, or TOCTOU swap can EVER leak or redirect host reads!
     if matches!(row.origin, SessionOrigin::Cage(_)) {
         if let Some(ref src) = row.source_path {
             let anchor = row.cage_home_root.as_deref().ok_or_else(|| {
@@ -1232,19 +1274,27 @@ fn read_local_row_canonical(row: &UnifiedSessionRow) -> Result<Option<CanonicalS
                 src,
                 crate::bundle::MAX_BUNDLE_UNCOMPRESSED_BYTES,
             )?;
-            let tmp = tempfile::Builder::new().prefix("berth-cage-src-").tempdir()?;
+            let tmp = crate::sandbox::create_private_tempdir("berth-cage-src-")?;
             let fname = src
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("session.jsonl");
-            // Nest staged files inside `tmp/staged/conversations/<fname>` so providers like
-            // Antigravity that inspect `path.parent().parent()` (expecting `conversations/<id>.db`)
-            // remain strictly confined inside our private 0700 TempDir and can NEVER escape to `/tmp`!
-            let staged_dir = tmp.path().join("staged").join("conversations");
-            fs::create_dir_all(&staged_dir)?;
-            let staged = staged_dir.join(fname);
-            fs::write(&staged, &bytes)?;
-            return Ok(Some(read_canonical_file(&row.provider, &staged)?));
+            let staged = stage_private_session_file(
+                tmp.path(),
+                &row.provider,
+                &row.session_id,
+                fname,
+                &bytes,
+            )?;
+            let mut sess = read_canonical_file(&row.provider, &staged)?;
+            if !row.session_id.is_empty()
+                && (sess.session_id.is_empty()
+                    || sess.session_id.starts_with("berth-")
+                    || matches!(sess.session_id.as_str(), "transcript" | "unknown" | "session"))
+            {
+                sess.session_id = row.session_id.clone();
+            }
+            return Ok(Some(sess));
         }
     }
     if matches!(row.origin, SessionOrigin::Host) {
@@ -1283,7 +1333,7 @@ pub fn load_canonical_session(
         _ => berth_vault_download(paths, vid, decryption)?.1,
     };
 
-    let tmp = tempfile::Builder::new().prefix("berth-unpack-").tempdir()?;
+    let tmp = crate::sandbox::create_private_tempdir("berth-unpack-")?;
     let primary = unpacked
         .manifest
         .files
@@ -1299,16 +1349,19 @@ pub fn load_canonical_session(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("session.jsonl");
-    let staged_dir = tmp.path().join("staged").join("conversations");
-    fs::create_dir_all(&staged_dir)?;
-    let staged_file = staged_dir.join(fname);
-    fs::write(&staged_file, bytes)?;
+    let staged_file = stage_private_session_file(
+        tmp.path(),
+        &unpacked.manifest.provider,
+        &unpacked.manifest.source_session_id,
+        fname,
+        bytes,
+    )?;
     let mut sess = read_canonical_file(&unpacked.manifest.provider, &staged_file)?;
     if !unpacked.manifest.source_session_id.is_empty()
-        && (sess.session_id.is_empty()
-            || sess.session_id == "transcript"
-            || sess.session_id == "unknown"
-            || sess.session_id == "session")
+        && (unpacked.manifest.provider == "antigravity"
+            || sess.session_id.is_empty()
+            || sess.session_id.starts_with("berth-")
+            || matches!(sess.session_id.as_str(), "transcript" | "unknown" | "session"))
     {
         sess.session_id = unpacked.manifest.source_session_id.clone();
     }
@@ -1325,7 +1378,8 @@ fn read_canonical_file(provider_slug: &str, path: &Path) -> Result<CanonicalSess
     {
         anyhow::bail!("refusing to read symlinked session file {}", path.display());
     }
-    // Support zstd-compressed Codex rollouts transparently with strict anti-zip-bomb cap!
+    // Support zstd-compressed Codex rollouts transparently with strict anti-zip-bomb cap
+    // and private `0700`/`0600` staging independent of process umask!
     if provider_slug == "codex" && path.to_string_lossy().ends_with(".jsonl.zst") {
         let compressed = crate::vault_sync::read_regular_file_no_symlink(path)?;
         let decoded = crate::bundle::decompress_zstd_bounded(
@@ -1333,9 +1387,9 @@ fn read_canonical_file(provider_slug: &str, path: &Path) -> Result<CanonicalSess
             crate::bundle::MAX_BUNDLE_UNCOMPRESSED_BYTES,
         )
         .with_context(|| format!("bounded decompress zstd rollout {}", path.display()))?;
-        let tmp = tempfile::Builder::new().prefix("berth-zst-").tempdir()?;
+        let tmp = crate::sandbox::create_private_tempdir("berth-zst-")?;
         let out = tmp.path().join("rollout.jsonl");
-        fs::write(&out, decoded)?;
+        crate::sandbox::write_private_file_0600(&out, &decoded)?;
         return Codex.read_session(&out);
     }
     let registry = ProviderRegistry::default_registry();
@@ -2225,6 +2279,44 @@ mod tests {
         assert!(
             !preview.contains("DECOY_OUTSIDE_TEMP_SECRET"),
             "DB-only Antigravity preview must never read transcripts outside private staging dir, got:\n{preview}"
+        );
+
+        // Staged direct Antigravity `transcript.jsonl` MUST retain its authoritative session ID
+        // (NEVER adopting the random `berth-cage-src-*` TempDir name!).
+        let agy_log_dir = tmp
+            .path()
+            .join("cage-home-2/.gemini/antigravity-cli/brain/agy-real-id-42/.system_generated/logs");
+        fs::create_dir_all(&agy_log_dir).unwrap();
+        let agy_tr = agy_log_dir.join("transcript.jsonl");
+        fs::write(
+            &agy_tr,
+            "{\"source\":\"USER_EXPLICIT\",\"content\":\"<USER_REQUEST>hello agy</USER_REQUEST>\"}\n",
+        )
+        .unwrap();
+        let tr_row = UnifiedSessionRow {
+            session_id: "agy-real-id-42".into(),
+            provider: "antigravity".into(),
+            origin: SessionOrigin::Cage("acct-1".into()),
+            title: "agy".into(),
+            custom_name: None,
+            workspace: String::new(),
+            workspace_id: None,
+            git_branch: String::new(),
+            message_count: 1,
+            size_bytes: 80,
+            updated_at: Utc::now(),
+            pinned: false,
+            encrypted: false,
+            in_cloud: false,
+            vault_id: None,
+            source_path: Some(agy_tr),
+            local_store_cache_dir: None,
+            cage_home_root: Some(tmp.path().join("cage-home-2")),
+        };
+        let loaded = read_local_row_canonical(&tr_row).unwrap().unwrap();
+        assert_eq!(
+            loaded.session_id, "agy-real-id-42",
+            "staged Antigravity transcript.jsonl must retain authoritative session ID"
         );
     }
 }

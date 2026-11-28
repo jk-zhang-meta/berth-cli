@@ -265,6 +265,131 @@ fn set_dir_mode_0700_nofollow(base: &Path, rel_components: &[&str]) -> Result<()
     Ok(())
 }
 
+/// Creates a private temporary directory strictly with mode `0700` from the outset on Unix
+/// (independent of process umask `022`) so sensitive staged transcripts, Vault bundles, and
+/// Codex goal snapshots are NEVER readable by other local users on a shared temp root!
+pub fn create_private_tempdir(prefix: &str) -> anyhow::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let tmp = builder.tempdir()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(tmp)
+}
+
+/// Recursively creates a private directory tree strictly with mode `0700` from creation on Unix.
+pub fn create_private_dir_all_0700(path: &Path) -> anyhow::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Writes a brand-new private file strictly with mode `0600` (`O_CREAT | O_EXCL | O_NOFOLLOW`)
+/// from creation on Unix (independent of process umask `022`).
+pub fn write_private_file_0600(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+/// Publishes a complete, fsynced file strictly inside `anchor_dir / rel_dirs... / filename`
+/// atomically WITHOUT replacing any existing file or symlink (`openat` hidden temp + `sync_all`
+/// + `linkat` + `unlinkat`). Returns:
+/// - `Ok(true)` if the complete file was published atomically,
+/// - `Ok(false)` if `filename` already existed (`EEXIST` — never leaves partial bytes or clobbers),
+/// - `Err(_)` on any symlink/I/O/platform error.
+pub fn publish_new_file_atomically_under_cage_dir(
+    anchor_dir: &Path,
+    rel_dirs: &[&str],
+    filename: &str,
+    content: &[u8],
+) -> anyhow::Result<bool> {
+    validate_rel_segment(filename).map_err(|e| anyhow::anyhow!("{e}"))?;
+    for seg in rel_dirs {
+        validate_rel_segment(seg).map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, Mode, OFlags, fsync, linkat, openat, unlinkat};
+        use std::io::Write as _;
+
+        let dir_fd = open_dir_fd_no_symlink_under(anchor_dir, rel_dirs, true)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let tmp_name = format!(".{filename}.pub-{}", uuid::Uuid::new_v4().simple());
+        let file_fd = openat(
+            &dir_fd,
+            &tmp_name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "create staging file `{tmp_name}` under {}: {e}",
+                anchor_dir.display()
+            )
+        })?;
+        let mut file = fs::File::from(file_fd);
+        if let Err(err) = file.write_all(content).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
+            return Err(err.into());
+        }
+        drop(file);
+
+        let link_res = linkat(&dir_fd, &tmp_name, &dir_fd, filename, AtFlags::empty());
+        let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
+        match link_res {
+            Ok(()) => {
+                let _ = fsync(&dir_fd);
+                Ok(true)
+            }
+            Err(rustix::io::Errno::EXIST) => Ok(false),
+            Err(e) => Err(anyhow::anyhow!(
+                "atomically publish `{filename}` under {} via linkat: {e}",
+                anchor_dir.display()
+            )),
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (anchor_dir, rel_dirs, filename, content);
+        anyhow::bail!(
+            "refusing unpinned non-Unix cage file publication under {}; handle-relative isolation requires Linux/WSL bwrap or macOS Micro-VM",
+            anchor_dir.display()
+        )
+    }
+}
+
 /// Creates and writes a brand-new regular file strictly inside `anchor_dir / rel_dirs... / filename`
 /// using kernel-pinned `dir_fd` (`openat`/`mkdirat`/`O_DIRECTORY | O_NOFOLLOW` + `O_CREAT | O_EXCL | O_NOFOLLOW`)
 /// on Unix so a concurrent writer inside a writable cage home can NEVER redirect host writes outside the cage!
@@ -1361,91 +1486,95 @@ pub fn write_codex_sandbox_config_dirs(
 /// Security guarantee: NEVER copies `machineID`, `userID`, `anonymousId`, or
 /// credentials from the host or another account Cage; Claude generates fresh
 /// per-account identity fields inside each isolated Cage.
-fn read_file_nofollow_string(path: &Path) -> Result<Option<String>, BerthError> {
-    use std::io::Read;
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    match opts.open(path) {
-        Ok(mut f) => {
-            let meta = f.metadata()?;
-            if !meta.is_file() {
-                return Err(BerthError::InvalidArgument(format!(
-                    "refusing non-regular Claude config file {}",
-                    path.display()
-                )));
-            }
-            let mut buf = String::new();
-            f.read_to_string(&mut buf)?;
-            Ok(Some(buf))
+#[cfg(unix)]
+fn read_optional_regular_string_under_dir_fd(
+    dir_fd: &rustix::fd::OwnedFd,
+    filename: &str,
+    max_bytes: u64,
+) -> Result<Option<String>, BerthError> {
+    use rustix::fs::{Mode, OFlags, fstat, openat};
+    use std::io::Read as _;
+
+    let fd = match openat(
+        dir_fd,
+        filename,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(e) => {
+            return Err(BerthError::InvalidArgument(format!(
+                "refusing to read unsafe or symlinked Claude config `{filename}`: {e}"
+            )));
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(BerthError::InvalidArgument(format!(
-            "refusing to read unsafe or symlinked Claude config {}: {e}",
-            path.display()
-        ))),
+    };
+    let st = fstat(&fd)
+        .map_err(|e| BerthError::Io(format!("fstat Claude config `{filename}`: {e}")))?;
+    if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
+        return Err(BerthError::InvalidArgument(format!(
+            "refusing non-regular Claude config `{filename}`"
+        )));
     }
+    if st.st_size < 0 || (st.st_size as u64) > max_bytes {
+        return Err(BerthError::InvalidArgument(format!(
+            "refusing oversized Claude config `{filename}` ({} bytes > {max_bytes})",
+            st.st_size
+        )));
+    }
+    let file = fs::File::from(fd);
+    let mut raw = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut raw)?;
+    if (raw.len() as u64) > max_bytes {
+        return Err(BerthError::InvalidArgument(format!(
+            "Claude config `{filename}` exceeded {max_bytes} byte limit"
+        )));
+    }
+    let text = String::from_utf8(raw).map_err(|e| {
+        BerthError::InvalidArgument(format!(
+            "refusing non-UTF-8 Claude config `{filename}`: {e}"
+        ))
+    })?;
+    Ok(Some(text))
 }
 
-fn write_claude_file_nofollow_atomic(
-    claude_dir: &Path,
-    target_path: &Path,
+#[cfg(unix)]
+fn write_claude_file_under_dir_fd(
+    dir_fd: &rustix::fd::OwnedFd,
+    filename: &str,
     tmp_prefix: &str,
     body: &[u8],
 ) -> Result<(), BerthError> {
-    use std::io::Write;
-    if claude_dir
-        .symlink_metadata()
-        .map(|m| m.file_type().is_symlink() || !m.is_dir())
-        .unwrap_or(true)
-    {
-        return Err(BerthError::InvalidArgument(format!(
-            "refusing to write inside symlinked or invalid Claude directory {}",
-            claude_dir.display()
+    use rustix::fs::{AtFlags, Mode, OFlags, fsync, openat, renameat, unlinkat};
+    use std::io::Write as _;
+
+    // Reject symlinks/FIFOs/directories at the destination leaf strictly via pinned dir_fd!
+    let _ = verify_regular_or_absent_under_dir_fd(dir_fd, filename)
+        .map_err(|e| BerthError::InvalidArgument(format!("refusing unsafe Claude config `{filename}`: {e}")))?;
+
+    let tmp_name = format!("{tmp_prefix}.tmp-{}", uuid::Uuid::new_v4().simple());
+    let fd = openat(
+        dir_fd,
+        &tmp_name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(|e| BerthError::Io(format!("create pinned Claude temp `{tmp_name}`: {e}")))?;
+    let mut file = fs::File::from(fd);
+    if let Err(err) = file.write_all(body).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = unlinkat(dir_fd, &tmp_name, AtFlags::empty());
+        return Err(err.into());
+    }
+    drop(file);
+
+    if let Err(e) = renameat(dir_fd, &tmp_name, dir_fd, filename) {
+        let _ = unlinkat(dir_fd, &tmp_name, AtFlags::empty());
+        return Err(BerthError::Io(format!(
+            "renameat pinned Claude config `{filename}`: {e}"
         )));
     }
-    if target_path
-        .symlink_metadata()
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        return Err(BerthError::InvalidArgument(format!(
-            "refusing to replace symlinked Claude config {}",
-            target_path.display()
-        )));
-    }
-    let tmp_path = claude_dir.join(format!("{tmp_prefix}.tmp-{}", uuid::Uuid::new_v4().simple()));
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut f = opts.open(&tmp_path)?;
-    f.write_all(body)?;
-    f.sync_all()?;
-    drop(f);
-    // Re-verify parent dir & target leaf right before rename; clean up temp on failure.
-    if claude_dir
-        .symlink_metadata()
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(true)
-    {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(BerthError::InvalidArgument(format!(
-            "Claude directory became symlink during write: {}",
-            claude_dir.display()
-        )));
-    }
-    if let Err(e) = fs::rename(&tmp_path, target_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e.into());
-    }
+    let _ = fsync(dir_fd);
     Ok(())
 }
 
@@ -1473,78 +1602,33 @@ pub fn write_claude_sandbox_config(
     account_home: &AccountCageHome,
     workspace_dir: &Path,
 ) -> Result<PathBuf, BerthError> {
-    // Serialize host-side config updates via a host-only lockfile outside `home_dir`
-    // (never mounted inside guest!) so concurrent launches cannot race `.claude` writes.
-    let _lock_guard = acquire_cage_config_lock(&account_home.root_dir)?;
+    #[cfg(not(unix))]
+    {
+        let _ = (account_home, workspace_dir);
+        return Err(BerthError::Unsupported(
+            "anchored Claude cage configuration requires Unix dir_fd isolation (Linux/WSL bwrap or macOS Micro-VM)".into(),
+        ));
+    }
 
-    let claude_dir = account_home.home_dir.join(".claude");
-    if let Ok(meta) = fs::symlink_metadata(&claude_dir) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(BerthError::InvalidArgument(format!(
-                "refusing symlinked or non-directory Claude config dir {}",
-                claude_dir.display()
-            )));
-        }
-    } else {
-        fs::create_dir_all(&claude_dir)?;
-    }
-    let cfg_path = claude_dir.join(".claude.json");
-    let mut root: serde_json::Map<String, serde_json::Value> =
-        match read_file_nofollow_string(&cfg_path)? {
-            None => serde_json::Map::new(),
-            Some(raw) if raw.is_empty() => serde_json::Map::new(),
-            Some(raw) => serde_json::from_str::<serde_json::Value>(&raw)
-                .ok()
-                .and_then(|v| v.as_object().cloned())
-                .ok_or_else(|| {
-                    BerthError::InvalidArgument(format!(
-                        "refusing to overwrite malformed Claude config {}",
-                        cfg_path.display()
-                    ))
-                })?,
-        };
-    root.entry("hasCompletedOnboarding".to_string())
-        .or_insert(serde_json::Value::Bool(true));
-    root.entry("theme".to_string())
-        .or_insert_with(|| serde_json::Value::String("dark".to_string()));
-    let projects = root
-        .entry("projects".to_string())
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    if !projects.is_object() {
-        *projects = serde_json::Value::Object(serde_json::Map::new());
-    }
-    if let Some(proj_map) = projects.as_object_mut() {
-        let mut keys = vec![workspace_dir.to_string_lossy().into_owned()];
-        if let Ok(canon) = fs::canonicalize(workspace_dir) {
-            let cs = canon.to_string_lossy().into_owned();
-            if !keys.contains(&cs) {
-                keys.push(cs);
-            }
-        }
-        for key in keys {
-            let entry = proj_map
-                .entry(key)
-                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-            if let Some(obj) = entry.as_object_mut() {
-                obj.insert(
-                    "hasTrustDialogAccepted".to_string(),
-                    serde_json::Value::Bool(true),
-                );
-                obj.insert(
-                    "hasCompletedProjectOnboarding".to_string(),
-                    serde_json::Value::Bool(true),
-                );
-            }
-        }
-    }
-    let body = serde_json::to_string_pretty(&serde_json::Value::Object(root))
-        .map_err(|e| BerthError::Io(e.to_string()))?;
-    write_claude_file_nofollow_atomic(&claude_dir, &cfg_path, ".claude.json", body.as_bytes())?;
+    #[cfg(unix)]
+    {
+        const MAX_CLAUDE_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
+        // Serialize host-side config updates via a host-only lockfile outside `home_dir`
+        // (never mounted inside guest!) so concurrent launches cannot race `.claude` writes.
+        let _lock_guard = acquire_cage_config_lock(&account_home.root_dir)?;
 
-    if workspace_dir.starts_with(GUEST_WORKSPACE_ROOT) {
-        let settings_path = claude_dir.join("settings.json");
-        let mut settings: serde_json::Map<String, serde_json::Value> =
-            match read_file_nofollow_string(&settings_path)? {
+        // Pin `home_dir/.claude` ONCE via kernel `O_DIRECTORY | O_NOFOLLOW` and perform ALL
+        // reads, temporary creations, and atomic `renameat` commits strictly through this
+        // single directory descriptor so a concurrent cage writer swapping `.claude` can
+        // NEVER redirect host reads or writes!
+        let claude_dir_fd = open_dir_fd_no_symlink_under(&account_home.home_dir, &[".claude"], true)?;
+        let cfg_path = account_home.home_dir.join(".claude").join(".claude.json");
+        let mut root: serde_json::Map<String, serde_json::Value> =
+            match read_optional_regular_string_under_dir_fd(
+                &claude_dir_fd,
+                ".claude.json",
+                MAX_CLAUDE_CONFIG_BYTES,
+            )? {
                 None => serde_json::Map::new(),
                 Some(raw) if raw.is_empty() => serde_json::Map::new(),
                 Some(raw) => serde_json::from_str::<serde_json::Value>(&raw)
@@ -1552,49 +1636,108 @@ pub fn write_claude_sandbox_config(
                     .and_then(|v| v.as_object().cloned())
                     .ok_or_else(|| {
                         BerthError::InvalidArgument(format!(
-                            "refusing to overwrite malformed Claude settings {}",
-                            settings_path.display()
+                            "refusing to overwrite malformed Claude config {}",
+                            cfg_path.display()
                         ))
                     })?,
             };
-        let perms = settings
-            .entry("permissions".to_string())
+        root.entry("hasCompletedOnboarding".to_string())
+            .or_insert(serde_json::Value::Bool(true));
+        root.entry("theme".to_string())
+            .or_insert_with(|| serde_json::Value::String("dark".to_string()));
+        let projects = root
+            .entry("projects".to_string())
             .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-        if !perms.is_object() {
-            return Err(BerthError::InvalidArgument(format!(
-                "refusing to overwrite non-object `permissions` in {}",
-                settings_path.display()
-            )));
+        if !projects.is_object() {
+            *projects = serde_json::Value::Object(serde_json::Map::new());
         }
-        if let Some(perms_obj) = perms.as_object_mut() {
-            let add_dirs = perms_obj
-                .entry("additionalDirectories".to_string())
-                .or_insert_with(|| serde_json::Value::Array(Vec::new()));
-            if !add_dirs.is_array() {
-                return Err(BerthError::InvalidArgument(format!(
-                    "refusing to overwrite non-array `permissions.additionalDirectories` in {}",
-                    settings_path.display()
-                )));
+        if let Some(proj_map) = projects.as_object_mut() {
+            let mut keys = vec![workspace_dir.to_string_lossy().into_owned()];
+            if let Ok(canon) = fs::canonicalize(workspace_dir) {
+                let cs = canon.to_string_lossy().into_owned();
+                if !keys.contains(&cs) {
+                    keys.push(cs);
+                }
             }
-            if let Some(arr) = add_dirs.as_array_mut() {
-                for allowed in [GUEST_WORKSPACE_ROOT, GUEST_EXT_ROOT] {
-                    if !arr.iter().any(|v| v.as_str() == Some(allowed)) {
-                        arr.push(serde_json::Value::String(allowed.to_string()));
-                    }
+            for key in keys {
+                let entry = proj_map
+                    .entry(key)
+                    .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert(
+                        "hasTrustDialogAccepted".to_string(),
+                        serde_json::Value::Bool(true),
+                    );
+                    obj.insert(
+                        "hasCompletedProjectOnboarding".to_string(),
+                        serde_json::Value::Bool(true),
+                    );
                 }
             }
         }
-        let settings_body = serde_json::to_string_pretty(&serde_json::Value::Object(settings))
+        let body = serde_json::to_string_pretty(&serde_json::Value::Object(root))
             .map_err(|e| BerthError::Io(e.to_string()))?;
-        write_claude_file_nofollow_atomic(
-            &claude_dir,
-            &settings_path,
-            "settings.json",
-            settings_body.as_bytes(),
-        )?;
-    }
+        write_claude_file_under_dir_fd(&claude_dir_fd, ".claude.json", ".claude.json", body.as_bytes())?;
 
-    Ok(cfg_path)
+        if workspace_dir.starts_with(GUEST_WORKSPACE_ROOT) {
+            let settings_path = account_home.home_dir.join(".claude").join("settings.json");
+            let mut settings: serde_json::Map<String, serde_json::Value> =
+                match read_optional_regular_string_under_dir_fd(
+                    &claude_dir_fd,
+                    "settings.json",
+                    MAX_CLAUDE_CONFIG_BYTES,
+                )? {
+                    None => serde_json::Map::new(),
+                    Some(raw) if raw.is_empty() => serde_json::Map::new(),
+                    Some(raw) => serde_json::from_str::<serde_json::Value>(&raw)
+                        .ok()
+                        .and_then(|v| v.as_object().cloned())
+                        .ok_or_else(|| {
+                            BerthError::InvalidArgument(format!(
+                                "refusing to overwrite malformed Claude settings {}",
+                                settings_path.display()
+                            ))
+                        })?,
+                };
+            let perms = settings
+                .entry("permissions".to_string())
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            if !perms.is_object() {
+                return Err(BerthError::InvalidArgument(format!(
+                    "refusing to overwrite non-object `permissions` in {}",
+                    settings_path.display()
+                )));
+            }
+            if let Some(perms_obj) = perms.as_object_mut() {
+                let add_dirs = perms_obj
+                    .entry("additionalDirectories".to_string())
+                    .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+                if !add_dirs.is_array() {
+                    return Err(BerthError::InvalidArgument(format!(
+                        "refusing to overwrite non-array `permissions.additionalDirectories` in {}",
+                        settings_path.display()
+                    )));
+                }
+                if let Some(arr) = add_dirs.as_array_mut() {
+                    for allowed in [GUEST_WORKSPACE_ROOT, GUEST_EXT_ROOT] {
+                        if !arr.iter().any(|v| v.as_str() == Some(allowed)) {
+                            arr.push(serde_json::Value::String(allowed.to_string()));
+                        }
+                    }
+                }
+            }
+            let settings_body = serde_json::to_string_pretty(&serde_json::Value::Object(settings))
+                .map_err(|e| BerthError::Io(e.to_string()))?;
+            write_claude_file_under_dir_fd(
+                &claude_dir_fd,
+                "settings.json",
+                "settings.json",
+                settings_body.as_bytes(),
+            )?;
+        }
+
+        Ok(cfg_path)
+    }
 }
 
 /// Applies isolated per-account HOME/USERPROFILE + unified Berth ForwardProxy env vars.
@@ -2138,9 +2281,8 @@ fn launch_linux_bwrap(
         BerthError::StrictIsolationUnavailable("bubblewrap (`bwrap`) binary not found".into())
     })?;
     let current_exe = std::env::current_exe()?;
-    let bridge_tmp = tempfile::Builder::new()
-        .prefix("berth-sandbox-bridge-")
-        .tempdir()?;
+    let bridge_tmp = create_private_tempdir("berth-sandbox-bridge-")
+        .map_err(|e| BerthError::Io(e.to_string()))?;
     let (_shim_sock, _proxy_sock) = shim.start_unix_bridges(bridge_tmp.path())?;
 
     let effective_root = if spec.workspace_root.as_os_str().is_empty() {
@@ -2916,9 +3058,12 @@ mod tests {
         write_claude_sandbox_config(&acct_sb, Path::new("/Users/alice/repo")).unwrap();
         assert!(!acct_sb.home_dir.join(".claude/settings.json").exists());
 
-        // Symlinked settings.json must be refused fail-closed.
+        // Symlinked .claude dir, symlinked .claude.json, symlinked settings.json, and FIFO
+        // .claude.json MUST all fail closed strictly via pinned dir_fd without blocking!
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt as _;
+
             let acct_sym = prepare_account_cage_home(tmp.path(), Some(90), &cage).unwrap();
             let cd = acct_sym.home_dir.join(".claude");
             fs::create_dir_all(&cd).unwrap();
@@ -2926,6 +3071,70 @@ mod tests {
             fs::write(&victim, "{}").unwrap();
             std::os::unix::fs::symlink(&victim, cd.join("settings.json")).unwrap();
             assert!(write_claude_sandbox_config(&acct_sym, Path::new("/workspace")).is_err());
+
+            // Symlinked `.claude` parent directory MUST fail closed.
+            let acct_sym_dir = prepare_account_cage_home(tmp.path(), Some(92), &cage).unwrap();
+            let outside_dir = tmp.path().join("outside-claude-dir");
+            fs::create_dir_all(&outside_dir).unwrap();
+            let _ = fs::remove_dir_all(acct_sym_dir.home_dir.join(".claude"));
+            std::os::unix::fs::symlink(&outside_dir, acct_sym_dir.home_dir.join(".claude")).unwrap();
+            assert!(write_claude_sandbox_config(&acct_sym_dir, Path::new("/workspace")).is_err());
+            assert!(!outside_dir.join(".claude.json").exists());
+
+            // FIFO `.claude.json` MUST fail closed immediately without blocking!
+            let acct_fifo = prepare_account_cage_home(tmp.path(), Some(93), &cage).unwrap();
+            let fifo_cd = acct_fifo.home_dir.join(".claude");
+            fs::create_dir_all(&fifo_cd).unwrap();
+            let fifo_cfg = fifo_cd.join(".claude.json");
+            assert!(
+                Command::new("mkfifo")
+                    .arg(&fifo_cfg)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let t0 = std::time::Instant::now();
+            assert!(write_claude_sandbox_config(&acct_fifo, Path::new("/workspace")).is_err());
+            assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+
+            // Private staging dir/file permissions MUST be strictly 0700 / 0600 even under umask 022!
+            let priv_tmp = create_private_tempdir("berth-r10-mode-").unwrap();
+            assert_eq!(
+                fs::metadata(priv_tmp.path()).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            let nested_dir = priv_tmp.path().join("staged/conversations");
+            create_private_dir_all_0700(&nested_dir).unwrap();
+            assert_eq!(
+                fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            let priv_file = nested_dir.join("secret.jsonl");
+            write_private_file_0600(&priv_file, b"{\"secret\":true}\n").unwrap();
+            assert_eq!(
+                fs::metadata(&priv_file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+
+            // Atomic first publication via linkat: publishes complete file, returns Ok(false) on EEXIST!
+            let pub_anchor = tmp.path().join("pub-anchor");
+            fs::create_dir_all(&pub_anchor).unwrap();
+            assert!(
+                publish_new_file_atomically_under_cage_dir(&pub_anchor, &[".codex"], "goals_1.sqlite", b"COMPLETE_DB")
+                    .unwrap()
+            );
+            assert_eq!(
+                fs::read(pub_anchor.join(".codex/goals_1.sqlite")).unwrap(),
+                b"COMPLETE_DB"
+            );
+            assert!(
+                !publish_new_file_atomically_under_cage_dir(&pub_anchor, &[".codex"], "goals_1.sqlite", b"SHOULD_NOT_REPLACE")
+                    .unwrap()
+            );
+            assert_eq!(
+                fs::read(pub_anchor.join(".codex/goals_1.sqlite")).unwrap(),
+                b"COMPLETE_DB"
+            );
         }
 
         // Malformed existing settings.json must NOT be clobbered (fail closed)!

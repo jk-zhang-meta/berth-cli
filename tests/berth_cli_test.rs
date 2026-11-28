@@ -1846,3 +1846,100 @@ fn cli_macos_rejects_seatbelt_tz_overlay_and_strict_modes() {
         String::from_utf8_lossy(&ok.stderr)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let codex_dir = home.join(".codex");
+    let victim_dir = dir.path().join("victim");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    std::fs::create_dir_all(&victim_dir).unwrap();
+
+    let seed = |p: &std::path::Path, tid: &str| {
+        let conn = rusqlite::Connection::open(p).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE thread_goals (
+                thread_id TEXT PRIMARY KEY NOT NULL,
+                goal_id TEXT NOT NULL,
+                objective TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('active','paused','blocked','usage_limited','budget_limited','complete')),
+                token_budget INTEGER,
+                tokens_used INTEGER NOT NULL DEFAULT 0,
+                time_used_seconds INTEGER NOT NULL DEFAULT 0,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE thread_goal_continuation_deferrals (
+                thread_id TEXT PRIMARY KEY NOT NULL REFERENCES thread_goals(thread_id) ON DELETE CASCADE
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO thread_goals VALUES (?1, 'g0', 'Seed', 'active', NULL, 0, 0, 1, 2)",
+            [tid],
+        )
+        .unwrap();
+    };
+    seed(&codex_dir.join("goals_1.sqlite"), "thread-orig");
+    seed(&victim_dir.join("goals_1.sqlite"), "thread-victim");
+
+    // Pin `.codex` directory descriptor BEFORE the attacker replaces `$HOME/.codex` with a symlink!
+    let dir_fd = berth::sandbox::open_dir_fd_pinned(&home, &[".codex"], false).unwrap();
+    let moved_dir = home.join(".codex.moved");
+    std::fs::rename(&codex_dir, &moved_dir).unwrap();
+    std::os::unix::fs::symlink(&victim_dir, &codex_dir).unwrap();
+
+    let payload = berth::rebind_continue::PinnedCodexGoalMergePayload {
+        thread_id: "thread-migrated".into(),
+        goal_id: "g-mig".into(),
+        objective: "Ship safely".into(),
+        target_status: "active".into(),
+        token_budget: None,
+        tokens_used: 5,
+        time_used: 10,
+        created_ms: 100,
+        updated_ms: 200,
+        activate: true,
+    };
+    let payload_path = dir.path().join("payload.json");
+    berth::sandbox::write_private_file_0600(&payload_path, &serde_json::to_vec(&payload).unwrap())
+        .unwrap();
+
+    let out = Command::new(ags_bin())
+        .arg("__internal-merge-codex-goal")
+        .arg(&payload_path)
+        .stdin(std::process::Stdio::from(dir_fd))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "pinned helper must succeed via fchdir(stdin) despite parent dir replacement: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Original pinned DB (now at `.codex.moved/goals_1.sqlite`) MUST have BOTH rows!
+    let verify_orig = rusqlite::Connection::open(moved_dir.join("goals_1.sqlite")).unwrap();
+    let mut orig_ids: Vec<String> = verify_orig
+        .prepare("SELECT thread_id FROM thread_goals ORDER BY thread_id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .flatten()
+        .collect();
+    orig_ids.sort();
+    assert_eq!(orig_ids, vec!["thread-migrated", "thread-orig"]);
+
+    // Victim DB behind the swapped `.codex` symlink MUST remain 100% untouched!
+    let verify_victim = rusqlite::Connection::open(victim_dir.join("goals_1.sqlite")).unwrap();
+    let victim_ids: Vec<String> = verify_victim
+        .prepare("SELECT thread_id FROM thread_goals ORDER BY thread_id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(victim_ids, vec!["thread-victim"]);
+}
