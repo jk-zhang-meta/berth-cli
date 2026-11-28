@@ -173,30 +173,42 @@ impl Codex {
     }
 
     /// List live Codex rollout sessions inside an explicit `codex_home` (e.g. a Berth Sandbox
-    /// cage home) without mutating process environment variables.
+    /// cage home) without mutating process environment variables, refusing symlinks at every level.
     pub fn list_sessions_in_home(codex_home: &Path) -> SessionListing {
         let sessions_dir = codex_home.join(SESSIONS_DIR);
         let archived_dir = codex_home.join(ARCHIVED_SESSIONS_DIR);
         let roots = vec![sessions_dir.clone(), archived_dir];
         let mut listing = SessionListing::default();
-        if !sessions_dir.is_dir() {
+        if std::fs::symlink_metadata(codex_home)
+            .map(|m| m.file_type().is_symlink() || !m.is_dir())
+            .unwrap_or(true)
+        {
             return listing;
         }
-        for entry in WalkDir::new(&sessions_dir).max_depth(4) {
+        if std::fs::symlink_metadata(&sessions_dir)
+            .map(|m| m.file_type().is_symlink() || !m.is_dir())
+            .unwrap_or(true)
+        {
+            return listing;
+        }
+        for entry in WalkDir::new(&sessions_dir).follow_links(false).max_depth(4) {
             let Some(entry) = walk_entry_reporting(entry, &mut listing.unreadable) else {
                 continue;
             };
-            let path = entry.path();
-            if !path.is_file() {
+            if entry.path_is_symlink() || !entry.file_type().is_file() {
                 continue;
             }
+            let path = entry.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
             if !is_rollout_file_name(name) || !is_rollout_layout(path, &roots) {
                 continue;
             }
-            let meta = session_meta_payload(path);
+            let Ok(file) = crate::sandbox::open_regular_file_under_anchor(codex_home, path) else {
+                continue;
+            };
+            let meta = session_meta_payload_from_file(file);
             if meta.as_ref().is_some_and(is_subagent_rollout) {
                 continue;
             }
@@ -2316,31 +2328,17 @@ fn codex_parse_arguments_value(value: &serde_json::Value) -> serde_json::Value {
 /// callers must not read "unknown" as "no" — [`Codex::list_sessions`] lists a
 /// rollout it could not classify rather than dropping it.
 fn session_meta_payload(path: &Path) -> Option<serde_json::Value> {
-    /// Just the discriminator, so a line can be ruled out without building a
-    /// [`serde_json::Value`] for it.
-    ///
-    /// Everything this function reads is on the one line that *is* the
-    /// `session_meta`; the other 63 are looked at only to reject them. Building
-    /// a full `Value` to reject a line allocates the whole tree first, and a
-    /// Codex rollout line carrying a tool result can be large. Deserializing
-    /// into this struct instead lexes the line and discards every other field
-    /// through serde's `IgnoredAny`, allocating one short string.
-    ///
-    /// Measured on 2,767 local rollouts: `ags convert list --provider codex` spent
-    /// 10.8s, against 1.4s for the file reads themselves.
-    /// [`Codex::list_sessions`] calls this once per rollout before any limit is
-    /// applied, so that cost lands on every listing.
-    ///
-    /// The answer is unchanged. Each of the three inputs the old `Value` path
-    /// treated as "not this line" — unparseable, not an object, `type` not a
-    /// string — fails this deserialize too, and leaves by the same `continue`.
+    let file = std::fs::File::open(path).ok()?;
+    session_meta_payload_from_file(file)
+}
+
+fn session_meta_payload_from_file(file: std::fs::File) -> Option<serde_json::Value> {
     #[derive(serde::Deserialize)]
     struct EnvelopeKind {
         #[serde(rename = "type", default)]
         kind: Option<String>,
     }
 
-    let file = std::fs::File::open(path).ok()?;
     let reader = BufReader::new(file);
     for line in reader.lines().map_while(Result::ok).take(64) {
         let trimmed = line.trim();

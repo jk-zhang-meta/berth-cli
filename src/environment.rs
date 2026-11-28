@@ -485,6 +485,7 @@ pub enum CapabilityState {
 }
 
 impl CapabilityState {
+    #[allow(dead_code)]
     const fn satisfies_required(self) -> bool {
         matches!(
             self,

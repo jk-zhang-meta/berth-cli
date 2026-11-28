@@ -33,7 +33,8 @@ use crate::vault_sync::{
     BerthQuotaInfo, StoreBackendConfig, VaultRecordSummary, berth_vault_download,
     berth_vault_patch, default_age_identity_path,
     format_bytes_human, load_store_registry, local_dir_delete,
-    local_dir_get_bundle, local_dir_load_index, render_quota_bar, save_session_file_to_store,
+    local_dir_get_bundle, local_dir_load_index, render_quota_bar,
+    save_session_file_to_store_anchored,
 };
 
 const SESSION_LABELS_FILE: &str = "session-labels.json";
@@ -86,6 +87,8 @@ pub struct UnifiedSessionRow {
     pub source_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_store_cache_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cage_home_root: Option<PathBuf>,
 }
 
 impl UnifiedSessionRow {
@@ -369,6 +372,12 @@ fn map_guest_workspace_to_host(guest_ws: &str, host_ws_root: Option<&str>) -> St
     trimmed.to_string()
 }
 
+fn is_real_dir_no_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+        .unwrap_or(false)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_provider_homes(
     home_root: &Path,
@@ -381,14 +390,21 @@ fn collect_provider_homes(
     out: &mut Vec<UnifiedSessionRow>,
 ) {
     let start_len = out.len();
+    let is_cage = matches!(origin, SessionOrigin::Cage(_));
+    let cage_anchor = is_cage.then_some(home_root);
+    if is_cage && !is_real_dir_no_symlink(home_root) {
+        return;
+    }
 
     // Claude Code
     if provider_filter.is_none_or(|f| matches_provider_filter("claude-code", f)) {
         let claude_dir = home_root.join(".claude");
-        if claude_dir.is_dir() {
+        if (!is_cage && claude_dir.is_dir()) || (is_cage && is_real_dir_no_symlink(&claude_dir)) {
             let listing = ClaudeCode::list_sessions_in_home(&claude_dir);
             for (sid, path) in listing.sessions {
-                if let Some(mut row) = quick_inspect_claude_jsonl(&sid, &path, origin.clone()) {
+                if let Some(mut row) =
+                    quick_inspect_claude_jsonl(&sid, &path, origin.clone(), cage_anchor)
+                {
                     apply_cloud_and_labels(&mut row, cloud_ids, labels);
                     out.push(row);
                 }
@@ -399,13 +415,23 @@ fn collect_provider_homes(
     // Codex
     if provider_filter.is_none_or(|f| matches_provider_filter("codex", f)) {
         let codex_dir = home_root.join(".codex");
-        if codex_dir.is_dir() {
-            let db_titles = Codex::read_thread_titles_in_home(&codex_dir);
+        if (!is_cage && codex_dir.is_dir()) || (is_cage && is_real_dir_no_symlink(&codex_dir)) {
+            // NEVER open SQLite by host pathname inside a writable cage home (rollout JSONL
+            // already provides title/cwd/git_branch under kernel-pinned dir_fd!).
+            let db_titles = if is_cage {
+                std::collections::HashMap::new()
+            } else {
+                Codex::read_thread_titles_in_home(&codex_dir)
+            };
             let listing = Codex::list_sessions_in_home(&codex_dir);
             for (sid, path) in listing.sessions {
-                if let Some(mut row) =
-                    quick_inspect_codex_rollout(&sid, &path, origin.clone(), db_titles.get(&sid))
-                {
+                if let Some(mut row) = quick_inspect_codex_rollout(
+                    &sid,
+                    &path,
+                    origin.clone(),
+                    db_titles.get(&sid),
+                    cage_anchor,
+                ) {
                     apply_cloud_and_labels(&mut row, cloud_ids, labels);
                     out.push(row);
                 }
@@ -415,22 +441,37 @@ fn collect_provider_homes(
 
     // Grok
     if provider_filter.is_none_or(|f| matches_provider_filter("grok", f)) {
-        let grok_sessions = home_root.join(".grok").join("sessions");
-        if grok_sessions.is_dir() {
-            collect_grok_sessions(&grok_sessions, origin, cloud_ids, labels, out);
+        let grok_dir = home_root.join(".grok");
+        let grok_sessions = grok_dir.join("sessions");
+        let ok_dir = if is_cage {
+            is_real_dir_no_symlink(&grok_dir) && is_real_dir_no_symlink(&grok_sessions)
+        } else {
+            grok_sessions.is_dir()
+        };
+        if ok_dir {
+            collect_grok_sessions(&grok_sessions, origin, cage_anchor, cloud_ids, labels, out);
         }
     }
 
     // Antigravity (`agy`)
     if provider_filter.is_none_or(|f| matches_provider_filter("antigravity", f)) {
-        let agy_dir = home_root.join(".gemini").join("antigravity-cli");
-        if agy_dir.is_dir() {
-            collect_agy_sessions(&agy_dir, origin, cloud_ids, labels, out);
+        let gemini_dir = home_root.join(".gemini");
+        let agy_dir = gemini_dir.join("antigravity-cli");
+        let ok_dir = if is_cage {
+            is_real_dir_no_symlink(&gemini_dir) && is_real_dir_no_symlink(&agy_dir)
+        } else {
+            agy_dir.is_dir()
+        };
+        if ok_dir {
+            collect_agy_sessions(&agy_dir, origin, cage_anchor, cloud_ids, labels, out);
         }
     }
 
-    // Attach workspace_id and translate guest `/workspace` -> host project root for cage sessions.
+    // Attach workspace_id, pinned cage_home_root, and translate guest `/workspace` -> host project root.
     for row in &mut out[start_len..] {
+        if let Some(anchor) = cage_anchor {
+            row.cage_home_root = Some(anchor.to_path_buf());
+        }
         if let Some(id) = ws_id {
             row.workspace_id = Some(id.to_string());
         }
@@ -490,6 +531,7 @@ fn row_from_vault_summary(item: &VaultRecordSummary, origin: SessionOrigin) -> U
         vault_id: Some(item.vault_id.clone()),
         source_path: None,
         local_store_cache_dir: None,
+        cage_home_root: None,
     }
 }
 
@@ -498,14 +540,20 @@ fn quick_inspect_claude_jsonl(
     session_id: &str,
     path: &Path,
     origin: SessionOrigin,
+    cage_anchor: Option<&Path>,
 ) -> Option<UnifiedSessionRow> {
-    let meta = fs::metadata(path).ok()?;
+    let file = if let Some(anchor) = cage_anchor {
+        crate::sandbox::open_regular_file_under_anchor(anchor, path).ok()?
+    } else {
+        File::open(path).ok()?
+    };
+    let meta = file.metadata().ok()?;
     let size_bytes = meta.len();
     if size_bytes == 0 {
         return None;
     }
     let updated_at = file_mtime_utc(&meta);
-    let (head_lines, tail_lines) = read_head_and_tail_lines(path, 32, 64 * 1024).ok()?;
+    let (head_lines, tail_lines) = read_head_and_tail_lines_from_file(file, 32, 64 * 1024).ok()?;
 
     let mut workspace = String::new();
     let mut git_branch = String::new();
@@ -602,6 +650,7 @@ fn quick_inspect_claude_jsonl(
         vault_id: None,
         source_path: Some(path.to_path_buf()),
         local_store_cache_dir: None,
+        cage_home_root: None,
     })
 }
 
@@ -611,8 +660,14 @@ fn quick_inspect_codex_rollout(
     path: &Path,
     origin: SessionOrigin,
     db_row: Option<&(String, String, bool)>,
+    cage_anchor: Option<&Path>,
 ) -> Option<UnifiedSessionRow> {
-    let meta = fs::metadata(path).ok()?;
+    let file = if let Some(anchor) = cage_anchor {
+        crate::sandbox::open_regular_file_under_anchor(anchor, path).ok()?
+    } else {
+        File::open(path).ok()?
+    };
+    let meta = file.metadata().ok()?;
     let size_bytes = meta.len();
     if size_bytes == 0 {
         return None;
@@ -632,7 +687,7 @@ fn quick_inspect_codex_rollout(
     let mut msg_count = 0usize;
 
     if path.to_string_lossy().ends_with(".jsonl") {
-        if let Ok((head, _)) = read_head_and_tail_lines(path, 28, 0) {
+        if let Ok((head, _)) = read_head_and_tail_lines_from_file(file, 28, 0) {
             for line in &head {
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
                     continue;
@@ -707,12 +762,14 @@ fn quick_inspect_codex_rollout(
         vault_id: None,
         source_path: Some(path.to_path_buf()),
         local_store_cache_dir: None,
+        cage_home_root: None,
     })
 }
 
 fn collect_grok_sessions(
     sessions_root: &Path,
     origin: &SessionOrigin,
+    cage_anchor: Option<&Path>,
     cloud_ids: &std::collections::HashMap<(String, String), String>,
     labels: &SessionLabelsStore,
     out: &mut Vec<UnifiedSessionRow>,
@@ -738,9 +795,18 @@ fn collect_grok_sessions(
                 continue;
             }
             let updates = sdir.join("updates.jsonl");
-            let meta = match fs::symlink_metadata(&updates) {
-                Ok(m) if !m.file_type().is_symlink() && m.is_file() => m,
-                _ => continue,
+            let meta = if let Some(anchor) = cage_anchor {
+                match crate::sandbox::open_regular_file_under_anchor(anchor, &updates)
+                    .and_then(|f| Ok(f.metadata()?))
+                {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                }
+            } else {
+                match fs::symlink_metadata(&updates) {
+                    Ok(m) if !m.file_type().is_symlink() && m.is_file() => m,
+                    _ => continue,
+                }
             };
             let Some(sid) = sdir.file_name().and_then(|n| n.to_str()) else {
                 continue;
@@ -748,7 +814,15 @@ fn collect_grok_sessions(
             let mut title = format!("grok/{}", &sid[..sid.len().min(12)]);
             let mut workspace = String::new();
             let mut msg_count = 0usize;
-            if let Ok(raw) = fs::read_to_string(sdir.join("summary.json")) {
+            let summary_path = sdir.join("summary.json");
+            let summary_raw = if let Some(anchor) = cage_anchor {
+                crate::sandbox::read_regular_file_under_anchor(anchor, &summary_path, 512 * 1024)
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+            } else {
+                fs::read_to_string(&summary_path).ok()
+            };
+            if let Some(raw) = summary_raw {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
                     if let Some(t) = v.get("title").and_then(|x| x.as_str()) {
                         if !t.trim().is_empty() {
@@ -781,6 +855,7 @@ fn collect_grok_sessions(
                 vault_id: None,
                 source_path: Some(updates),
                 local_store_cache_dir: None,
+                cage_home_root: None,
             };
             apply_cloud_and_labels(&mut row, cloud_ids, labels);
             out.push(row);
@@ -791,129 +866,155 @@ fn collect_grok_sessions(
 fn collect_agy_sessions(
     agy_dir: &Path,
     origin: &SessionOrigin,
+    cage_anchor: Option<&Path>,
     cloud_ids: &std::collections::HashMap<(String, String), String>,
     labels: &SessionLabelsStore,
     out: &mut Vec<UnifiedSessionRow>,
 ) {
     let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let brain_dir = agy_dir.join("brain");
-    if let Ok(entries) = fs::read_dir(&brain_dir) {
-        for entry in entries.flatten() {
-            if fs::symlink_metadata(entry.path())
-                .map(|m| m.file_type().is_symlink() || !m.is_dir())
-                .unwrap_or(true)
-            {
-                continue;
-            }
-            let Some(sid) = entry.file_name().to_str().map(ToOwned::to_owned) else {
-                continue;
-            };
-            let transcript = entry
-                .path()
-                .join(".system_generated")
-                .join("logs")
-                .join("transcript.jsonl");
-            let Ok(meta) = fs::symlink_metadata(&transcript) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                continue;
-            }
-            let mut title = format!("agy/{}", &sid[..sid.len().min(12)]);
-            if let Ok((head, _)) = read_head_and_tail_lines(&transcript, 12, 0) {
-                for line in head {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
-                        if v.get("source").and_then(|x| x.as_str()) == Some("USER_EXPLICIT") {
-                            if let Some(c) = v.get("content").and_then(|x| x.as_str()) {
-                                let stripped = c
-                                    .replace("<USER_REQUEST>", "")
-                                    .replace("</USER_REQUEST>", "");
-                                let trimmed = stripped.trim();
-                                if !trimmed.is_empty() {
-                                    title = truncate_title(trimmed, 90);
-                                    break;
+    if is_real_dir_no_symlink(&brain_dir) {
+        if let Ok(entries) = fs::read_dir(&brain_dir) {
+            for entry in entries.flatten() {
+                if fs::symlink_metadata(entry.path())
+                    .map(|m| m.file_type().is_symlink() || !m.is_dir())
+                    .unwrap_or(true)
+                {
+                    continue;
+                }
+                let Some(sid) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+                    continue;
+                };
+                let transcript = entry
+                    .path()
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl");
+                let file = if let Some(anchor) = cage_anchor {
+                    match crate::sandbox::open_regular_file_under_anchor(anchor, &transcript) {
+                        Ok(f) => f,
+                        Err(_) => continue,
+                    }
+                } else {
+                    match fs::symlink_metadata(&transcript) {
+                        Ok(m) if !m.file_type().is_symlink() && m.is_file() => {
+                            match File::open(&transcript) {
+                                Ok(f) => f,
+                                Err(_) => continue,
+                            }
+                        }
+                        _ => continue,
+                    }
+                };
+                let Ok(meta) = file.metadata() else {
+                    continue;
+                };
+                let mut title = format!("agy/{}", &sid[..sid.len().min(12)]);
+                if let Ok((head, _)) = read_head_and_tail_lines_from_file(file, 12, 0) {
+                    for line in head {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                            if v.get("source").and_then(|x| x.as_str()) == Some("USER_EXPLICIT") {
+                                if let Some(c) = v.get("content").and_then(|x| x.as_str()) {
+                                    let stripped = c
+                                        .replace("<USER_REQUEST>", "")
+                                        .replace("</USER_REQUEST>", "");
+                                    let trimmed = stripped.trim();
+                                    if !trimmed.is_empty() {
+                                        title = truncate_title(trimmed, 90);
+                                        break;
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                seen_ids.insert(sid.clone());
+                let mut row = UnifiedSessionRow {
+                    session_id: sid,
+                    provider: "antigravity".to_string(),
+                    origin: origin.clone(),
+                    title,
+                    custom_name: None,
+                    workspace: String::new(),
+                    workspace_id: None,
+                    git_branch: String::new(),
+                    message_count: 0,
+                    size_bytes: meta.len(),
+                    updated_at: file_mtime_utc(&meta),
+                    pinned: false,
+                    encrypted: false,
+                    in_cloud: false,
+                    vault_id: None,
+                    source_path: Some(transcript),
+                    local_store_cache_dir: None,
+                    cage_home_root: None,
+                };
+                apply_cloud_and_labels(&mut row, cloud_ids, labels);
+                out.push(row);
             }
-            seen_ids.insert(sid.clone());
-            let mut row = UnifiedSessionRow {
-                session_id: sid,
-                provider: "antigravity".to_string(),
-                origin: origin.clone(),
-                title,
-                custom_name: None,
-                workspace: String::new(),
-                workspace_id: None,
-                git_branch: String::new(),
-                message_count: 0,
-                size_bytes: meta.len(),
-                updated_at: file_mtime_utc(&meta),
-                pinned: false,
-                encrypted: false,
-                in_cloud: false,
-                vault_id: None,
-                source_path: Some(transcript),
-                local_store_cache_dir: None,
-            };
-            apply_cloud_and_labels(&mut row, cloud_ids, labels);
-            out.push(row);
         }
     }
 
     // Also discover DB-only Antigravity conversations (`conversations/<uuid>.db`) that have no transcript yet!
     let conv_dir = agy_dir.join("conversations");
-    if let Ok(entries) = fs::read_dir(&conv_dir) {
-        for entry in entries.flatten() {
-            let db_path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&db_path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                continue;
+    if is_real_dir_no_symlink(&conv_dir) {
+        if let Ok(entries) = fs::read_dir(&conv_dir) {
+            for entry in entries.flatten() {
+                let db_path = entry.path();
+                if db_path.extension().and_then(|e| e.to_str()) != Some("db") {
+                    continue;
+                }
+                let meta = if let Some(anchor) = cage_anchor {
+                    match crate::sandbox::open_regular_file_under_anchor(anchor, &db_path)
+                        .and_then(|f| Ok(f.metadata()?))
+                    {
+                        Ok(m) => m,
+                        Err(_) => continue,
+                    }
+                } else {
+                    match fs::symlink_metadata(&db_path) {
+                        Ok(m) if !m.file_type().is_symlink() && m.is_file() => m,
+                        _ => continue,
+                    }
+                };
+                let Some(sid) = db_path.file_stem().and_then(|s| s.to_str()).map(ToOwned::to_owned) else {
+                    continue;
+                };
+                if sid.is_empty() || seen_ids.contains(&sid) {
+                    continue;
+                }
+                let mut row = UnifiedSessionRow {
+                    session_id: sid.clone(),
+                    provider: "antigravity".to_string(),
+                    origin: origin.clone(),
+                    title: format!("agy/{}", &sid[..sid.len().min(12)]),
+                    custom_name: None,
+                    workspace: String::new(),
+                    workspace_id: None,
+                    git_branch: String::new(),
+                    message_count: 0,
+                    size_bytes: meta.len(),
+                    updated_at: file_mtime_utc(&meta),
+                    pinned: false,
+                    encrypted: false,
+                    in_cloud: false,
+                    vault_id: None,
+                    source_path: Some(db_path),
+                    local_store_cache_dir: None,
+                    cage_home_root: None,
+                };
+                apply_cloud_and_labels(&mut row, cloud_ids, labels);
+                out.push(row);
             }
-            if db_path.extension().and_then(|e| e.to_str()) != Some("db") {
-                continue;
-            }
-            let Some(sid) = db_path.file_stem().and_then(|s| s.to_str()).map(ToOwned::to_owned) else {
-                continue;
-            };
-            if sid.is_empty() || seen_ids.contains(&sid) {
-                continue;
-            }
-            let mut row = UnifiedSessionRow {
-                session_id: sid.clone(),
-                provider: "antigravity".to_string(),
-                origin: origin.clone(),
-                title: format!("agy/{}", &sid[..sid.len().min(12)]),
-                custom_name: None,
-                workspace: String::new(),
-                workspace_id: None,
-                git_branch: String::new(),
-                message_count: 0,
-                size_bytes: meta.len(),
-                updated_at: file_mtime_utc(&meta),
-                pinned: false,
-                encrypted: false,
-                in_cloud: false,
-                vault_id: None,
-                source_path: Some(db_path),
-                local_store_cache_dir: None,
-            };
-            apply_cloud_and_labels(&mut row, cloud_ids, labels);
-            out.push(row);
         }
     }
 }
 
-fn read_head_and_tail_lines(
-    path: &Path,
+fn read_head_and_tail_lines_from_file(
+    mut file: File,
     head_limit: usize,
     tail_bytes: u64,
 ) -> Result<(Vec<String>, Vec<String>)> {
-    let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     let mut head = Vec::new();
     {
@@ -1033,7 +1134,7 @@ pub fn materialize_session_into_cage(
     target_agent: &'static str,
     target_workspace: &Path,
     target_cage_home: &AccountCageHome,
-    visible_home_in_sandbox: &Path,
+    _visible_home_in_sandbox: &Path,
     decryption: &BundleDecryption,
 ) -> Result<PreparedResume> {
     let native_resume_args_for = |agent: &str, sid: &str| -> Vec<String> {
@@ -1047,11 +1148,12 @@ pub fn materialize_session_into_cage(
     };
 
     // Same-agent resume of a session ALREADY residing in THIS exact target cage home:
-    // preserve the original native session ID, tool calls, and sidecars directly!
+    // verify non-symlink containment via kernel-pinned `open_regular_file_under_anchor` first!
     if let Some(ref src) = row.source_path {
-        if src.is_file()
-            && src.starts_with(&target_cage_home.home_dir)
+        if src.starts_with(&target_cage_home.home_dir)
             && canonical_agent_name(&row.provider).ok() == Some(target_agent)
+            && crate::sandbox::open_regular_file_under_anchor(&target_cage_home.home_dir, src)
+                .is_ok()
         {
             return Ok(PreparedResume {
                 target_agent,
@@ -1117,8 +1219,34 @@ pub fn load_canonical_session(
     decryption: &BundleDecryption,
 ) -> Result<CanonicalSession> {
     // Only read live local files when the resolved row actually originates from Host or Cage!
-    // Vault/LocalStore rows MUST always load the immutable snapshot object and verify its SHA-256.
-    if matches!(row.origin, SessionOrigin::Host | SessionOrigin::Cage(_)) {
+    // For writable Cage homes, pin EVERY intermediate directory and the leaf via kernel `dir_fd`
+    // (`O_DIRECTORY|O_NOFOLLOW` + `O_RDONLY|O_NOFOLLOW`) and stage into a host-owned private
+    // tempdir before passing to `provider.read_session` so no cage symlink or TOCTOU swap can
+    // EVER read a foreign account or host file!
+    if matches!(row.origin, SessionOrigin::Cage(_)) {
+        if let Some(ref src) = row.source_path {
+            let anchor = row.cage_home_root.as_deref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "cage session `{}` lacks pinned cage_home_root; refresh session list and retry",
+                    row.session_id
+                )
+            })?;
+            let bytes = crate::sandbox::read_regular_file_under_anchor(
+                anchor,
+                src,
+                crate::bundle::MAX_BUNDLE_UNCOMPRESSED_BYTES,
+            )?;
+            let tmp = tempfile::Builder::new().prefix("berth-cage-src-").tempdir()?;
+            let fname = src
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("session.jsonl");
+            let staged = tmp.path().join(fname);
+            fs::write(&staged, &bytes)?;
+            return read_canonical_file(&row.provider, &staged);
+        }
+    }
+    if matches!(row.origin, SessionOrigin::Host) {
         if let Some(ref src) = row.source_path {
             if src.is_file() {
                 return read_canonical_file(&row.provider, src);
@@ -1722,13 +1850,14 @@ fn run_interactive_tui(
                                 .stores
                                 .get(&reg.active_store)
                                 .is_some_and(|s| s.encrypt_by_default);
-                            match save_session_file_to_store(
+                            match save_session_file_to_store_anchored(
                                 paths,
                                 berth_cfg.as_ref(),
                                 &row.provider,
                                 &row.session_id,
                                 &row.origin.short_tag(),
                                 src,
+                                row.cage_home_root.as_deref(),
                                 &row.display_title(),
                                 "",
                                 &row.workspace,
@@ -1968,6 +2097,7 @@ mod tests {
             vault_id: Some("vlt_123".into()),
             source_path: None,
             local_store_cache_dir: None,
+            cage_home_root: None,
         };
         assert!(row_matches_query(&row, "codex vault"));
         assert!(row_matches_query(&row, "acct-7 quota"));
@@ -2006,6 +2136,7 @@ mod tests {
             vault_id: None,
             source_path: None,
             local_store_cache_dir: None,
+            cage_home_root: None,
         };
 
         let row_a = make_row(&repo_a.display().to_string(), Some(ws_a.clone()));

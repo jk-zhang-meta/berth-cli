@@ -80,27 +80,49 @@ impl ClaudeCode {
     }
 
     /// Lists sessions inside an explicit Claude home directory (e.g. a Berth Sandbox cage home)
-    /// without mutating process environment variables.
+    /// without mutating process environment variables, refusing symlinks at every directory/file level.
     pub fn list_sessions_in_home(claude_home: &Path) -> SessionListing {
-        let projects_dir = claude_home.join("projects");
         let mut listing = SessionListing::default();
-        if !projects_dir.is_dir() {
+        if std::fs::symlink_metadata(claude_home)
+            .map(|m| m.file_type().is_symlink() || !m.is_dir())
+            .unwrap_or(true)
+        {
+            return listing;
+        }
+        let projects_dir = claude_home.join("projects");
+        if std::fs::symlink_metadata(&projects_dir)
+            .map(|m| m.file_type().is_symlink() || !m.is_dir())
+            .unwrap_or(true)
+        {
             return listing;
         }
         for project_entry in read_dir_reporting(&projects_dir, &mut listing.unreadable) {
             let project_path = project_entry.path();
-            if !project_path.is_dir() {
+            if std::fs::symlink_metadata(&project_path)
+                .map(|m| m.file_type().is_symlink() || !m.is_dir())
+                .unwrap_or(true)
+            {
                 continue;
             }
             for session_entry in read_dir_reporting(&project_path, &mut listing.unreadable) {
                 let path = session_entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("jsonl") || !path.is_file() {
+                if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                if std::fs::symlink_metadata(&path)
+                    .map(|m| m.file_type().is_symlink() || !m.is_file())
+                    .unwrap_or(true)
+                {
                     continue;
                 }
                 let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                let session_id = claude_session_id_hint(&path).unwrap_or_else(|| stem.to_string());
+                let Ok(file) = crate::sandbox::open_regular_file_under_anchor(claude_home, &path) else {
+                    continue;
+                };
+                let session_id = claude_session_id_hint_from_file(file)
+                    .unwrap_or_else(|| stem.to_string());
                 if session_id.trim().is_empty() {
                     continue;
                 }
@@ -1068,6 +1090,10 @@ fn build_inner_message(
 
 fn claude_session_id_hint(path: &Path) -> Option<String> {
     let file = std::fs::File::open(path).ok()?;
+    claude_session_id_hint_from_file(file)
+}
+
+fn claude_session_id_hint_from_file(file: std::fs::File) -> Option<String> {
     let reader = BufReader::new(file);
     for line in reader.lines().map_while(Result::ok).take(8) {
         let trimmed = line.trim();

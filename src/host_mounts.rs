@@ -2436,7 +2436,7 @@ mod tests {
 
     #[test]
     fn workspace_plan_ascends_to_git_root_and_preserves_relative_cwd() {
-        let (tmp, home, state, cfg, staging) = make_fixture();
+        let (_tmp, home, state, cfg, staging) = make_fixture();
         let repo = home.join("code/monorepo");
         let sub = repo.join("packages/web");
         fs::create_dir_all(repo.join(".git")).unwrap();
@@ -2455,7 +2455,7 @@ mod tests {
 
     #[test]
     fn workspace_plan_detects_git_worktree_file_without_exporting_external_gitdir() {
-        let (tmp, home, state, cfg, staging) = make_fixture();
+        let (_tmp, home, state, cfg, staging) = make_fixture();
         let wt = home.join("code/wt-feature");
         fs::create_dir_all(&wt).unwrap();
         fs::write(wt.join(".git"), "gitdir: /somewhere/else/.git/worktrees/wt").unwrap();
@@ -2467,7 +2467,7 @@ mod tests {
 
     #[test]
     fn denylist_blocks_home_ssh_state_symlinks_and_sensitive_basenames() {
-        let (tmp, home, state, cfg, staging) = make_fixture();
+        let (_tmp, home, state, cfg, staging) = make_fixture();
         let proj = home.join("code/projA");
         let desktop = home.join("Desktop");
         fs::create_dir_all(&proj).unwrap();
@@ -2509,7 +2509,7 @@ mod tests {
 
     #[test]
     fn live_directory_grant_rejects_ro_to_rw_upgrade_and_rewrites_finder_pastes() {
-        let (tmp, home, state, cfg, staging) = make_fixture();
+        let (_tmp, home, state, cfg, staging) = make_fixture();
         let proj_a = home.join("code/projA");
         let proj_b = home.join("code/My Project B");
         fs::create_dir_all(&proj_a).unwrap();
@@ -2563,7 +2563,7 @@ mod tests {
 
     #[test]
     fn startup_add_dir_rewrites_option_positions_only_before_double_dash() {
-        let (tmp, home, state, cfg, staging) = make_fixture();
+        let (_tmp, home, state, cfg, staging) = make_fixture();
         let proj_a = home.join("code/projA");
         let lib_b = home.join("code/shared-lib");
         fs::create_dir_all(&proj_a).unwrap();

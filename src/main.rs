@@ -3178,13 +3178,14 @@ fn cmd_save_native(
     })?;
     let berth_cfg = berth::berth::load_config(&paths).ok().flatten();
     let final_title = title.unwrap_or(&row.display_title()).to_string();
-    let (saved, quota, built) = berth::vault_sync::save_session_file_to_store(
+    let (saved, quota, built) = berth::vault_sync::save_session_file_to_store_anchored(
         &paths,
         berth_cfg.as_ref(),
         &row.provider,
         &row.session_id,
         &row.origin.short_tag(),
         src,
+        row.cage_home_root.as_deref(),
         &final_title,
         description.unwrap_or(""),
         &row.workspace,
@@ -4840,6 +4841,7 @@ fn cmd_sandbox(command: SandboxCommand, json_mode: bool) -> anyhow::Result<ExitC
     }
 }
 
+#[allow(dead_code)]
 fn build_strict_unshare_command(
     overlay_root: &Path,
     stock_bin: &Path,
@@ -4912,6 +4914,7 @@ struct LaunchRequest {
     /// Optional environment contract applied to the provider child.
     environment_profile: Option<PathBuf>,
     /// Whether the provider adapter may execute commands classified as host-visible.
+    #[allow(dead_code)]
     environment_host_passthrough: bool,
 }
 

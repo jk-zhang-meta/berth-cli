@@ -235,6 +235,7 @@ dependencies = [
  "regex",
  "rich_rust",
  "rusqlite",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "serde",

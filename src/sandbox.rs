@@ -328,6 +328,113 @@ pub fn write_new_file_under_cage_dir(
     }
 }
 
+/// Opens an existing regular file strictly beneath `anchor_dir` without ever following any
+/// symlink on intermediate directories or the final leaf (`openat` + `O_DIRECTORY | O_NOFOLLOW`
+/// + `O_RDONLY | O_NOFOLLOW | O_CLOEXEC` + `fstat` regular-file check on Unix).
+pub fn open_regular_file_under_anchor(anchor_dir: &Path, target_path: &Path) -> anyhow::Result<fs::File> {
+    let rel = target_path.strip_prefix(anchor_dir).map_err(|_| {
+        anyhow::anyhow!(
+            "refusing to read file {} outside pinned anchor {}",
+            target_path.display(),
+            anchor_dir.display()
+        )
+    })?;
+    let mut comps: Vec<String> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_str().ok_or_else(|| {
+                    anyhow::anyhow!("non-UTF-8 path component in {}", target_path.display())
+                })?;
+                validate_rel_segment(s).map_err(|e| anyhow::anyhow!("{e}"))?;
+                comps.push(s.to_string());
+            }
+            _ => {
+                anyhow::bail!(
+                    "refusing non-normal path component while reading {} under {}",
+                    target_path.display(),
+                    anchor_dir.display()
+                );
+            }
+        }
+    }
+    let Some((filename, rel_dirs)) = comps.split_last() else {
+        anyhow::bail!("refusing to open directory anchor {} as file", anchor_dir.display());
+    };
+    let rel_refs: Vec<&str> = rel_dirs.iter().map(String::as_str).collect();
+
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, fstat, openat};
+        let dir_fd = open_dir_fd_no_symlink_under(anchor_dir, &rel_refs, false)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let file_fd = openat(
+            &dir_fd,
+            filename.as_str(),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "refusing symlinked or unreadable cage file `{filename}` under {}: {e}",
+                anchor_dir.display()
+            )
+        })?;
+        let st = fstat(&file_fd).map_err(|e| anyhow::anyhow!("fstat cage file: {e}"))?;
+        const S_IFMT: u32 = 0o170000;
+        const S_IFREG: u32 = 0o100000;
+        if (st.st_mode as u32 & S_IFMT) != S_IFREG {
+            anyhow::bail!(
+                "refusing non-regular cage file `{filename}` under {}",
+                anchor_dir.display()
+            );
+        }
+        Ok(fs::File::from(file_fd))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let mut cur = anchor_dir.to_path_buf();
+        if fs::symlink_metadata(&cur)?.file_type().is_symlink() {
+            anyhow::bail!("refusing symlinked anchor {}", cur.display());
+        }
+        for seg in rel_dirs {
+            cur = cur.join(seg);
+            let meta = fs::symlink_metadata(&cur)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                anyhow::bail!("refusing symlinked directory component {}", cur.display());
+            }
+        }
+        cur = cur.join(filename);
+        let meta = fs::symlink_metadata(&cur)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            anyhow::bail!("refusing symlinked or non-regular file {}", cur.display());
+        }
+        Ok(fs::File::open(&cur)?)
+    }
+}
+
+/// Reads up to `max_bytes` from a regular file pinned strictly beneath `anchor_dir`.
+pub fn read_regular_file_under_anchor(
+    anchor_dir: &Path,
+    target_path: &Path,
+    max_bytes: u64,
+) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let file = open_regular_file_under_anchor(anchor_dir, target_path)?;
+    let mut buf = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        anyhow::bail!(
+            "cage file {} exceeds maximum allowed size of {} bytes",
+            target_path.display(),
+            max_bytes
+        );
+    }
+    Ok(buf)
+}
+
 fn ensure_dir_no_symlink_under(base: &Path, rel_components: &[&str]) -> Result<PathBuf, BerthError> {
     #[cfg(unix)]
     {

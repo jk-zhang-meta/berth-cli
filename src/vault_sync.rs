@@ -428,19 +428,43 @@ pub fn sanitize_url_credentials(raw: &str) -> String {
             let core = &tok[lead_len..];
             let scheme_sep = core.find("://").unwrap_or(core.len());
             let before_scheme = &core[..scheme_sep];
-            if let Some(at_pos) = before_scheme.rfind('@') {
-                let userinfo = &before_scheme[..at_pos];
-                let after_at = &core[at_pos + 1..];
-                if userinfo.contains(':')
-                    && userinfo != "<redacted>"
-                    && !after_at.is_empty()
-                    && after_at.contains(':')
-                {
-                    result.push_str(&tok[..lead_len]);
-                    result.push_str("<redacted>@");
-                    result.push_str(after_at);
+            // Find the LEFTMOST '@' whose userinfo contains ':' and whose immediately
+            // following host segment (before the remote path ':') is non-empty and contains
+            // neither '/' nor '@'. Handles passwords containing '@', remote paths containing
+            // '@' or '://', and bracketed IPv6 hosts `[::1]:path`.
+            let mut matched_after_at: Option<&str> = None;
+            for (at_pos, ch) in before_scheme.char_indices() {
+                if ch != '@' {
                     continue;
                 }
+                let userinfo = &before_scheme[..at_pos];
+                let after_at = &core[at_pos + 1..];
+                if !userinfo.contains(':') || userinfo == "<redacted>" || after_at.is_empty() {
+                    continue;
+                }
+                let host_valid = if let Some(rest) = after_at.strip_prefix('[') {
+                    if let Some(end_bracket) = rest.find("]:") {
+                        let host = &rest[..end_bracket];
+                        !host.is_empty() && !host.contains('/') && !host.contains('@')
+                    } else {
+                        false
+                    }
+                } else if let Some(colon) = after_at.find(':') {
+                    let host = &after_at[..colon];
+                    !host.is_empty() && !host.contains('/') && !host.contains('@')
+                } else {
+                    false
+                };
+                if host_valid {
+                    matched_after_at = Some(after_at);
+                    break;
+                }
+            }
+            if let Some(after_at) = matched_after_at {
+                result.push_str(&tok[..lead_len]);
+                result.push_str("<redacted>@");
+                result.push_str(after_at);
+                continue;
             }
             result.push_str(tok);
         }
@@ -1086,9 +1110,42 @@ pub fn berth_vault_patch(
 }
 
 enum VaultDeleteOutcome {
-    Deleted(BerthQuotaInfo, i64),
+    Deleted(BerthQuotaInfo, i64, Option<String>),
     NotFound,
     Conflict,
+}
+
+fn berth_vault_get_meta_with_auth(
+    central_url: &str,
+    token: &str,
+    vault_id: &str,
+) -> Result<Option<VaultRecordSummary>> {
+    let url_path = format!(
+        "/api/v1/berth/vault/sessions/{}?meta_only=1",
+        urlencoding::encode(vault_id)
+    );
+    let resp = vault_http_request(
+        central_url,
+        token,
+        "GET",
+        &url_path,
+        &[],
+        None,
+        1024 * 1024,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if resp.status == 404 {
+        return Ok(None);
+    }
+    if resp.status != 200 {
+        bail!(
+            "Berth Cloud Vault metadata lookup failed (HTTP {}): {}",
+            resp.status,
+            String::from_utf8_lossy(&resp.body)
+        );
+    }
+    let env: BerthApiEnvelope<VaultRecordSummary> = serde_json::from_slice(&resp.body)?;
+    Ok(env.data)
 }
 
 fn berth_vault_delete_with_auth_outcome(
@@ -1131,38 +1188,51 @@ fn berth_vault_delete_with_auth_outcome(
         quota: BerthQuotaInfo,
         #[serde(default)]
         change_seq: i64,
+        #[serde(default)]
+        sha256: Option<String>,
     }
     let env: BerthApiEnvelope<DeletePayload> = serde_json::from_slice(&resp.body)?;
     let data = env.data.context("missing delete quota payload")?;
-    Ok(VaultDeleteOutcome::Deleted(data.quota, data.change_seq))
+    Ok(VaultDeleteOutcome::Deleted(
+        data.quota,
+        data.change_seq,
+        data.sha256,
+    ))
 }
 
 pub fn berth_vault_delete(paths: &BerthPaths, vault_id: &str) -> Result<BerthQuotaInfo> {
     let (central_url, token, _cache) = berth_resolve_owner_session(paths)?;
     match berth_vault_delete_with_auth_outcome(&central_url, &token, vault_id, None)? {
-        VaultDeleteOutcome::Deleted(q, _) => Ok(q),
+        VaultDeleteOutcome::Deleted(q, _, _) => Ok(q),
         VaultDeleteOutcome::NotFound => bail!("Berth Cloud Vault delete failed (HTTP 404): `{vault_id}` not found"),
         VaultDeleteOutcome::Conflict => bail!("Berth Cloud Vault delete conflict (HTTP 409) for `{vault_id}`"),
     }
 }
 
 /// Authoritatively deletes `vault_id` on Berth Cloud AND purges it from the EXACT authenticated
-/// owner's local cache partition (propagating any cache-purge error!). If the remote record is
-/// already 404 (e.g. retrying after an earlier local cache purge failure), still purges the local
-/// cache idempotently so deleted snapshots cannot remain locally discoverable!
+/// owner's local cache partition (propagating any cache-purge error!).
+/// - On 200: records a propagated tombstone using the server's authoritative `(sha256, change_seq)`
+///   even if the row was not yet cached locally (blocking delayed earlier saves).
+/// - On 404: purges the cached row ONLY if its local `change_seq` has NOT advanced past the
+///   snapshot observed before the DELETE (so a delayed 404 can NEVER erase a newer cached revival!).
 pub fn berth_vault_delete_and_purge(paths: &BerthPaths, vault_id: &str) -> Result<BerthQuotaInfo> {
     let (central_url, token, owner_cache) = berth_resolve_owner_session(paths)?;
+    let pre_local_seq: Option<i64> = local_dir_load_index(&owner_cache)
+        .ok()
+        .and_then(|idx| idx.records.get(vault_id).map(|r| r.change_seq));
     match berth_vault_delete_with_auth_outcome(&central_url, &token, vault_id, None)? {
-        VaultDeleteOutcome::Deleted(quota, deleted_seq) => {
-            local_dir_purge_matching_at_seq(&owner_cache, vault_id, None, deleted_seq)?;
+        VaultDeleteOutcome::Deleted(quota, deleted_seq, deleted_sha) => {
+            local_dir_purge_matching_at_seq(
+                &owner_cache,
+                vault_id,
+                deleted_sha.as_deref(),
+                deleted_seq,
+            )?;
             Ok(quota)
         }
         VaultDeleteOutcome::NotFound => {
-            let had_local = local_dir_load_index(&owner_cache)
-                .ok()
-                .is_some_and(|idx| idx.records.contains_key(vault_id));
-            if had_local {
-                local_dir_purge_matching_at_seq(&owner_cache, vault_id, None, 0)?;
+            if let Some(observed_seq) = pre_local_seq {
+                local_dir_purge_matching_if_seq_at_most(&owner_cache, vault_id, observed_seq)?;
                 return berth_vault_quota_with_auth(&central_url, &token);
             }
             bail!("Berth Cloud Vault delete failed (HTTP 404): `{vault_id}` not found");
@@ -1484,6 +1554,68 @@ pub fn local_dir_purge_matching_at_seq(
         idx.updated_at = Utc::now();
         local_dir_save_index(dir, &idx)?;
     }
+    Ok(())
+}
+
+/// Guarded 404 cache purge: under `StoreDirLock`, removes `vault_id` ONLY if the currently
+/// cached row (and any same-sha256 alias) has `change_seq <= max_allowed_seq`, preventing a
+/// delayed 404 from erasing a newer cached revival!
+pub fn local_dir_purge_matching_if_seq_at_most(
+    dir: &Path,
+    vault_id: &str,
+    max_allowed_seq: i64,
+) -> Result<()> {
+    let _lock = StoreDirLock::acquire(dir)?;
+    let mut idx = local_dir_load_index(dir)?;
+    let Some(cur) = idx.records.get(vault_id) else {
+        return Ok(());
+    };
+    if cur.change_seq > max_allowed_seq {
+        return Ok(());
+    }
+    let sha = cur.sha256.clone();
+    if !is_valid_sha256_hex(&sha) {
+        bail!("invalid sha256 `{sha}` while purging local cache");
+    }
+    if idx
+        .records
+        .values()
+        .any(|r| r.sha256 == sha && r.change_seq > max_allowed_seq)
+    {
+        return Ok(());
+    }
+    let blob_path = dir
+        .join("objects")
+        .join(&sha[..2])
+        .join(format!("{sha}.bhv1"));
+    if let Err(err) = fs::remove_file(&blob_path) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return Err(err)
+                .with_context(|| format!("unlink purged bundle {}", blob_path.display()));
+        }
+    }
+    idx.records.remove(vault_id);
+    idx.records.retain(|_, r| r.sha256 != sha);
+    let keep_newer_ts = idx
+        .tombstones
+        .get(&sha)
+        .is_some_and(|t| max_allowed_seq > 0 && t.change_seq > max_allowed_seq);
+    if !keep_newer_ts {
+        idx.tombstones.insert(
+            sha.clone(),
+            TombstoneEntry {
+                vault_id: vault_id.to_string(),
+                logical_id: String::new(),
+                sha256: sha,
+                deleted_at: Utc::now(),
+                propagated: true,
+                change_seq: max_allowed_seq,
+                source_change_seq: 0,
+            },
+        );
+    }
+    idx.updated_at = Utc::now();
+    local_dir_save_index(dir, &idx)?;
     Ok(())
 }
 
@@ -2319,9 +2451,20 @@ fn sync_berth_cloud(
         std::collections::HashMap::new();
     let mut revived_prior_tombstones: std::collections::HashMap<String, (DateTime<Utc>, i64)> =
         std::collections::HashMap::new();
-    let mut propagated_tombstone_seqs: std::collections::HashMap<String, i64> =
+    // Tracks live server records deferred in Step 1 solely because of an unpropagated local delete;
+    // if Step 2 receives HTTP 409 Conflict (server revived), we immediately pull & install the winner!
+    let mut deferred_live_records: std::collections::HashMap<String, VaultRecordSummary> =
         std::collections::HashMap::new();
-    let mut uploaded_replacements: Vec<(String, VaultRecordSummary)> = Vec::new();
+    // Keyed by sha256 -> (snapshot_deleted_at, snapshot_source_seq, server_delete_seq) so Step 4
+    // ONLY settles the exact intent observed at sync start (never a newer concurrent local delete!).
+    let mut propagated_tombstone_intents: std::collections::HashMap<String, (DateTime<Utc>, i64, i64)> =
+        std::collections::HashMap::new();
+    // Keyed by sha256 -> (snapshot_deleted_at, snapshot_source_seq) for intents defeated by 409 Conflict.
+    let mut conflicted_tombstone_intents: std::collections::HashMap<String, (DateTime<Utc>, i64)> =
+        std::collections::HashMap::new();
+    // `(old_local_id, server_summary, staged_verified_blob_path)` so Step 4 publishes/verifies the
+    // uploaded blob INSIDE StoreDirLock atomically with the winning index row!
+    let mut uploaded_replacements: Vec<(String, VaultRecordSummary, PathBuf)> = Vec::new();
 
     loop {
         let (page, next_seq) = berth_vault_list_changes_with_auth(&central_url, &token, cursor, 200)?;
@@ -2341,17 +2484,15 @@ fn sync_berth_cloud(
                     bail!("invalid tombstone sha256 `{tsha}` from Berth Cloud Vault");
                 }
                 remote_live_shas.remove(&tsha);
+                deferred_live_records.remove(&tsha);
                 remote_tombstone_shas.insert(tsha.clone());
-                // Even in PushOnly mode, if the server ALREADY deleted this record, mark the
-                // matching local unpropagated delete intent satisfied so a future server revival
-                // can NEVER be destroyed by a stale offline delete intent!
-                if local_idx
-                    .tombstones
-                    .get(&tsha)
-                    .is_some_and(|ts| !ts.propagated)
-                {
-                    let entry = propagated_tombstone_seqs.entry(tsha.clone()).or_insert(0);
-                    *entry = (*entry).max(item.change_seq);
+                // Even in PushOnly mode, if the server ALREADY deleted this record, record the exact
+                // snapshot intent as satisfied so a future revival is never destroyed by a stale intent.
+                if let Some(local_ts) = local_idx.tombstones.get(&tsha).filter(|ts| !ts.propagated) {
+                    let entry = propagated_tombstone_intents
+                        .entry(tsha.clone())
+                        .or_insert((local_ts.deleted_at, local_ts.source_change_seq, 0));
+                    entry.2 = entry.2.max(item.change_seq);
                 }
                 if direction != SyncDirection::PushOnly {
                     let had_local = local_idx.records.values().any(|r| r.sha256 == tsha)
@@ -2375,11 +2516,15 @@ fn sync_berth_cloud(
                 remote_tombstone_shas.remove(&item.sha256);
                 remote_live_shas.insert(item.sha256.clone());
                 let local_ts = local_idx.tombstones.get(&item.sha256);
-                // An unpropagated local tombstone represents a pending offline delete that Step 2
-                // must propagate. An already-propagated tombstone observed BEFORE calling `/changes`
-                // whose record now comes back LIVE from `/changes` is causally an explicit
-                // server-side revival (even under client/server clock skew!).
                 let blocked_by_local_delete = local_ts.is_some_and(|ts| !ts.propagated);
+                if blocked_by_local_delete {
+                    let replace = deferred_live_records
+                        .get(&item.sha256)
+                        .is_none_or(|cur| item.change_seq >= cur.change_seq);
+                    if replace {
+                        deferred_live_records.insert(item.sha256.clone(), item.clone());
+                    }
+                }
                 let revived_by_server = local_ts.is_some_and(|ts| {
                     ts.propagated && (ts.change_seq == 0 || item.change_seq > ts.change_seq)
                 });
@@ -2411,10 +2556,6 @@ fn sync_berth_cloud(
                             pulled += 1;
                         }
                         if !dry_run {
-                            // Stage verified bytes into our private sync tempdir BEFORE Step 4 so
-                            // Step 4 installs the blob atomically INSIDE `StoreDirLock` at the same
-                            // instant as the winning row & cursor (a concurrent tombstone unlink in
-                            // between can NEVER leave a committed row pointing to a missing blob!).
                             if !staged_pulled_blobs.contains_key(&item.sha256) {
                                 let staged_path = sync_tmp.path().join(format!("{}.bhv1", item.sha256));
                                 let local_copy_ok = read_regular_file_no_symlink(&blob_path)
@@ -2457,32 +2598,88 @@ fn sync_berth_cloud(
         }
     }
 
-    // 2. Propagate ONLY unpropagated offline `vlt_*` tombstones not already satisfied by Step 1,
-    //    passing `expected_change_seq` so a stale intent can NEVER delete a newer server revival!
+    // 2. Propagate ONLY unpropagated offline `vlt_*` tombstones not already satisfied by Step 1.
+    //    NEVER send an unconditional DELETE:
+    //    - If `source_change_seq > 0`: pass `?expected_change_seq=source_change_seq`.
+    //    - If `source_change_seq == 0` (legacy R5 tombstone): inspect server metadata first;
+    //      if the live row was updated/revived after `ts.deleted_at`, treat as 409 Conflict;
+    //      otherwise pass `?expected_change_seq=<live.change_seq>` so concurrent revivals still 409!
     if direction != SyncDirection::PullOnly {
         for (tsha, ts) in &local_idx.tombstones {
             let needs_delete = ts.vault_id.starts_with("vlt_")
                 && !ts.propagated
                 && !remote_tombstone_shas.contains(tsha)
-                && !propagated_tombstone_seqs.contains_key(tsha);
+                && !propagated_tombstone_intents.contains_key(tsha);
             if needs_delete {
                 tombstones_applied += 1;
                 if !dry_run {
-                    let expected_seq = (ts.source_change_seq > 0).then_some(ts.source_change_seq);
-                    match berth_vault_delete_with_auth_outcome(
-                        &central_url,
-                        &token,
-                        &ts.vault_id,
-                        expected_seq,
-                    ) {
-                        Ok(VaultDeleteOutcome::Deleted(_, new_seq)) => {
-                            let entry = propagated_tombstone_seqs.entry(tsha.clone()).or_insert(0);
-                            *entry = (*entry).max(new_seq);
+                    let outcome = if ts.source_change_seq > 0 {
+                        berth_vault_delete_with_auth_outcome(
+                            &central_url,
+                            &token,
+                            &ts.vault_id,
+                            Some(ts.source_change_seq),
+                        )
+                    } else {
+                        let live_meta = match deferred_live_records.get(tsha).cloned() {
+                            Some(m) => Some(m),
+                            None => berth_vault_get_meta_with_auth(&central_url, &token, &ts.vault_id)?,
+                        };
+                        match live_meta {
+                            None => Ok(VaultDeleteOutcome::NotFound),
+                            Some(meta) if meta.updated_at > ts.deleted_at || meta.change_seq <= 0 => {
+                                deferred_live_records.insert(tsha.clone(), meta);
+                                Ok(VaultDeleteOutcome::Conflict)
+                            }
+                            Some(meta) => berth_vault_delete_with_auth_outcome(
+                                &central_url,
+                                &token,
+                                &ts.vault_id,
+                                Some(meta.change_seq),
+                            ),
                         }
-                        Ok(VaultDeleteOutcome::NotFound) | Ok(VaultDeleteOutcome::Conflict) => {
-                            // 404 = already deleted; 409 = server explicitly revived past
-                            // `source_change_seq`, superseding this stale offline delete intent!
-                            propagated_tombstone_seqs.entry(tsha.clone()).or_insert(0);
+                    };
+                    match outcome {
+                        Ok(VaultDeleteOutcome::Deleted(_, new_seq, _)) => {
+                            let entry = propagated_tombstone_intents
+                                .entry(tsha.clone())
+                                .or_insert((ts.deleted_at, ts.source_change_seq, 0));
+                            entry.2 = entry.2.max(new_seq);
+                        }
+                        Ok(VaultDeleteOutcome::NotFound) => {
+                            propagated_tombstone_intents
+                                .entry(tsha.clone())
+                                .or_insert((ts.deleted_at, ts.source_change_seq, 0));
+                        }
+                        Ok(VaultDeleteOutcome::Conflict) => {
+                            // Server revived/updated past this stale offline delete intent!
+                            // Record exact defeated intent AND (unless PushOnly) immediately pull &
+                            // stage the winning server revision so advancing the cursor NEVER loses it!
+                            conflicted_tombstone_intents
+                                .insert(tsha.clone(), (ts.deleted_at, ts.source_change_seq));
+                            if direction != SyncDirection::PushOnly {
+                                let (winner_summary, raw_bytes) =
+                                    berth_vault_download_raw_with_auth(
+                                        &central_url,
+                                        &token,
+                                        &ts.vault_id,
+                                    )?;
+                                if !is_valid_sha256_hex(&winner_summary.sha256) {
+                                    bail!(
+                                        "invalid sha256 `{}` from Berth Cloud Vault on 409 recovery",
+                                        winner_summary.sha256
+                                    );
+                                }
+                                let staged_path = sync_tmp
+                                    .path()
+                                    .join(format!("{}.bhv1", winner_summary.sha256));
+                                write_private_file_atomic(&staged_path, &raw_bytes)
+                                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                                staged_pulled_blobs
+                                    .insert(winner_summary.sha256.clone(), staged_path);
+                                pending_pulled_records.push(winner_summary);
+                                pulled += 1;
+                            }
                         }
                         Err(err) => {
                             return Err(err.context(format!(
@@ -2497,7 +2694,6 @@ fn sync_berth_cloud(
 
         // 3. Push local cached bundles belonging to THIS Berth store partition that are missing in cloud.
         let mut live_remote_all: std::collections::HashSet<String> = remote_live_shas;
-        // Include any previously pulled records already holding a server `vlt_` ID so we don't re-upload.
         for rec in local_idx.records.values() {
             if rec.vault_id.starts_with("vlt_") {
                 live_remote_all.insert(rec.sha256.clone());
@@ -2549,7 +2745,7 @@ fn sync_berth_cloud(
                         files: vec![],
                         redaction: crate::redact::RedactionReport::new(),
                     },
-                    bytes,
+                    bytes: bytes.clone(),
                     raw_bytes: rec.raw_bytes.max(0) as u64,
                     stored_bytes: rec.stored_bytes.max(0) as u64,
                     sha256: rec.sha256.clone(),
@@ -2564,14 +2760,22 @@ fn sync_berth_cloud(
                     rec.pinned,
                     rec.redacted,
                 )?;
-                uploaded_replacements.push((rec.vault_id.clone(), uploaded));
+                // Stage verified uploaded bytes into private sync_tmp so Step 4 publishes them
+                // INSIDE StoreDirLock atomically with the winning index row (even if a concurrent
+                // tombstone unlinked the local blob while upload was in flight!).
+                let staged_upload_path = sync_tmp
+                    .path()
+                    .join(format!("upload-{}.bhv1", uploaded.sha256));
+                write_private_file_atomic(&staged_upload_path, &bytes)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                uploaded_replacements.push((rec.vault_id.clone(), uploaded, staged_upload_path));
             }
         }
     }
 
     // 4. Commit all deltas under `StoreDirLock` via reload-and-merge ordered strictly by
-    //    `(change_seq, updated_at)` so delayed tombstones or slow upload responses can NEVER
-    //    discard a newer revived record or overwrite newer pulled metadata!
+    //    `(change_seq, updated_at)` and exact per-intent identity so delayed tombstones, 409
+    //    conflicts, or slow upload responses NEVER leave missing blobs or clobber newer state!
     if !dry_run {
         let _lock = StoreDirLock::acquire(&local_cache)?;
         let mut fresh = local_dir_load_index(&local_cache)?;
@@ -2583,7 +2787,6 @@ fn sync_berth_cloud(
             if !is_valid_sha256_hex(&tsha) {
                 bail!("invalid tombstone sha256 `{tsha}` during cache commit");
             }
-            // Do NOT let a delayed remote tombstone discard a newer live record already revived in `fresh`!
             let superseded_by_live = fresh
                 .records
                 .values()
@@ -2610,11 +2813,29 @@ fn sync_berth_cloud(
             }
             fresh.records.retain(|_, r| r.sha256 != tsha);
         }
-        for (tsha, seq) in &propagated_tombstone_seqs {
+        for (tsha, &(snap_del_at, snap_src_seq, server_seq)) in &propagated_tombstone_intents {
             if let Some(ts) = fresh.tombstones.get_mut(tsha) {
-                ts.propagated = true;
-                if *seq > ts.change_seq {
-                    ts.change_seq = *seq;
+                if ts.deleted_at == snap_del_at && ts.source_change_seq == snap_src_seq {
+                    ts.propagated = true;
+                    if server_seq > ts.change_seq {
+                        ts.change_seq = server_seq;
+                    }
+                }
+            }
+        }
+        for (tsha, &(snap_del_at, snap_src_seq)) in &conflicted_tombstone_intents {
+            let matches_defeated = fresh.tombstones.get(tsha).is_some_and(|ts| {
+                !ts.propagated && ts.deleted_at == snap_del_at && ts.source_change_seq == snap_src_seq
+            });
+            if matches_defeated {
+                if direction != SyncDirection::PushOnly {
+                    // Remove defeated intent so the winning 409-pulled revision installs cleanly below.
+                    fresh.tombstones.remove(tsha);
+                } else if let Some(ts) = fresh.tombstones.get_mut(tsha) {
+                    // PushOnly: settle the defeated intent at `source_change_seq` (leaving
+                    // `last_change_seq` unchanged) so the next Pull/Both revives the live row!
+                    ts.propagated = true;
+                    ts.change_seq = ts.source_change_seq;
                 }
             }
         }
@@ -2622,10 +2843,6 @@ fn sync_berth_cloud(
             let blocked = match fresh.tombstones.get(&item.sha256) {
                 Some(ts) if !ts.propagated => true,
                 Some(ts) => {
-                    // Allow revival ONLY if the tombstone in `fresh` is the exact older propagated
-                    // tombstone already observed before `/changes`, OR has a lower known `change_seq`.
-                    // A brand-new concurrent `bh delete` during this sync has a newer `deleted_at`
-                    // (not matching `revived_prior_tombstones`) and stays protected!
                     let same_prior = revived_prior_tombstones
                         .get(&item.sha256)
                         .is_some_and(|&(d, s)| d == ts.deleted_at && s == ts.change_seq);
@@ -2640,15 +2857,11 @@ fn sync_berth_cloud(
                 None => false,
             };
             if !blocked {
-                // Guard against slower concurrent pull regressing newer metadata while cursor advances!
                 let should_apply = fresh.records.get(&item.vault_id).is_none_or(|cur| {
                     item.change_seq > cur.change_seq
                         || (item.change_seq == cur.change_seq && item.updated_at >= cur.updated_at)
                 });
                 if should_apply {
-                    // Atomically publish/verify the staged blob INSIDE `StoreDirLock` right before
-                    // committing the winning row & cursor so an older concurrent tombstone unlink
-                    // can NEVER leave a committed row pointing to a missing blob!
                     if let Some(staged_path) = staged_pulled_blobs.get(&item.sha256) {
                         let staged_bytes = read_regular_file_no_symlink(staged_path)?;
                         store_verified_object_bytes(&local_cache, &item.sha256, &staged_bytes)?;
@@ -2671,7 +2884,7 @@ fn sync_berth_cloud(
                 }
             }
         }
-        for (old_id, uploaded) in uploaded_replacements {
+        for (old_id, uploaded, staged_upload_path) in uploaded_replacements {
             let blocked = match fresh.tombstones.get(&uploaded.sha256) {
                 Some(ts) if !ts.propagated => true,
                 Some(ts) => {
@@ -2693,6 +2906,10 @@ fn sync_berth_cloud(
                             && uploaded.updated_at >= cur.updated_at)
                 });
                 if should_apply {
+                    // Publish/re-verify uploaded blob bytes INSIDE StoreDirLock so a concurrent
+                    // tombstone unlink between Step 3 and Step 4 NEVER leaves an unrestorable row!
+                    let staged_bytes = read_regular_file_no_symlink(&staged_upload_path)?;
+                    store_verified_object_bytes(&local_cache, &uploaded.sha256, &staged_bytes)?;
                     fresh.records.remove(&old_id);
                     fresh
                         .records
@@ -2891,6 +3108,47 @@ pub fn save_session_file_to_store(
     store_override: Option<&str>,
     pinned: bool,
 ) -> Result<(VaultRecordSummary, Option<BerthQuotaInfo>, BuiltBundle)> {
+    save_session_file_to_store_anchored(
+        paths,
+        berth_cfg,
+        provider,
+        session_id,
+        origin,
+        source_file,
+        None,
+        title,
+        description,
+        workspace_hint,
+        git_branch,
+        message_count,
+        encrypt,
+        passphrase,
+        no_redact,
+        store_override,
+        pinned,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn save_session_file_to_store_anchored(
+    paths: &BerthPaths,
+    berth_cfg: Option<&BerthConfig>,
+    provider: &str,
+    session_id: &str,
+    origin: &str,
+    source_file: &Path,
+    cage_home_anchor: Option<&Path>,
+    title: &str,
+    description: &str,
+    workspace_hint: &str,
+    git_branch: &str,
+    message_count: usize,
+    encrypt: bool,
+    passphrase: Option<&str>,
+    no_redact: bool,
+    store_override: Option<&str>,
+    pinned: bool,
+) -> Result<(VaultRecordSummary, Option<BerthQuotaInfo>, BuiltBundle)> {
     // 1. Resolve destination store & effective encryption policy FIRST (fixes CLI ignoring store default!).
     let reg = load_store_registry_checked(paths)?;
     let active_name = store_override.unwrap_or(&reg.active_store).to_string();
@@ -2901,9 +3159,19 @@ pub fn save_session_file_to_store(
         .ok_or_else(|| anyhow::anyhow!("unknown store `{active_name}`"))?;
     let effective_encrypt = encrypt || passphrase.is_some() || store.encrypt_by_default;
 
-    // 2. Read source file safely (refusing symlinks via O_NOFOLLOW).
-    let bytes = read_regular_file_no_symlink(source_file)
-        .with_context(|| format!("read session file {}", source_file.display()))?;
+    // 2. Read source file safely: when saving from a writable cage, pin every directory & leaf
+    //    under `cage_home_anchor` via kernel `dir_fd` (`O_DIRECTORY|O_NOFOLLOW` + `O_NOFOLLOW`)!
+    let bytes = if let Some(anchor) = cage_home_anchor {
+        crate::sandbox::read_regular_file_under_anchor(
+            anchor,
+            source_file,
+            crate::bundle::MAX_BUNDLE_UNCOMPRESSED_BYTES,
+        )
+        .with_context(|| format!("read pinned cage session file {}", source_file.display()))?
+    } else {
+        read_regular_file_no_symlink(source_file)
+            .with_context(|| format!("read session file {}", source_file.display()))?
+    };
     let rel_name = source_file
         .file_name()
         .and_then(|s| s.to_str())
@@ -3271,15 +3539,379 @@ mod tests {
         assert!(clean_custom.contains("ftp://<redacted>@files.example.com/vault"));
         assert!(clean_custom.contains("git+ssh://<redacted>@host/r"));
 
-        // SCP-style user:pass@host:path MUST be redacted (even if remote path contains `://`)
-        // while normal git@host:path stays intact!
-        let scp_raw = "error on 'alice:mysecret@github.com:org/repo.git' and 'bob:pw123@host:http://x' vs git@github.com:org/repo.git";
+        // SCP-style user:pass@host:path MUST be redacted (even if remote path contains `://`,
+        // extra `@`, password contains `@`, or bracketed IPv6 host `[::1]`) while normal git@host:path stays intact!
+        let scp_raw = "error on 'alice:mysecret@github.com:org/repo.git', 'bob:pw123@host:http://x', 'carol:pw456@host:path/foo@bar', 'dave:p@ss789@host:dir/a@b:c', and 'eve:pw999@[::1]:repo/a@b' vs git@github.com:org/repo.git";
         let clean_scp = sanitize_url_credentials(scp_raw);
         assert!(!clean_scp.contains("mysecret"));
         assert!(!clean_scp.contains("pw123"));
+        assert!(!clean_scp.contains("pw456"));
+        assert!(!clean_scp.contains("p@ss789"));
+        assert!(!clean_scp.contains("pw999"));
         assert!(clean_scp.contains("'<redacted>@github.com:org/repo.git'"));
         assert!(clean_scp.contains("'<redacted>@host:http://x'"));
+        assert!(clean_scp.contains("'<redacted>@host:path/foo@bar'"));
+        assert!(clean_scp.contains("'<redacted>@host:dir/a@b:c'"));
+        assert!(clean_scp.contains("'<redacted>@[::1]:repo/a@b'"));
         assert!(clean_scp.contains("git@github.com:org/repo.git"));
+    }
+
+    #[test]
+    fn r7_guarded_404_purge_and_uncached_200_tombstone_preserve_revision_order() {
+        let dir = TempDir::new().unwrap();
+        let built = build_bundle(
+            BundleManifest {
+                schema_version: 1,
+                bundle_id: String::new(),
+                logical_id: "claude-code:r7".into(),
+                created_at: Utc::now(),
+                producer_version: "2.3.0".into(),
+                producer_os: "linux".into(),
+                producer_arch: "x86_64".into(),
+                provider: "claude-code".into(),
+                source_session_id: "r7".into(),
+                origin: "host".into(),
+                title: "Revived".into(),
+                description: String::new(),
+                workspace_hint: "/work".into(),
+                git_repo: String::new(),
+                git_branch: String::new(),
+                tags: vec![],
+                message_count: 1,
+                files: vec![],
+                redaction: crate::redact::RedactionReport::new(),
+            },
+            vec![BundleInputFile {
+                role: "transcript".into(),
+                rel_path: "projects/work/r7.jsonl".into(),
+                bytes: b"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n".to_vec(),
+            }],
+            None,
+            &BundleEncryption::None,
+            3,
+        )
+        .unwrap();
+
+        let make_summary = |seq: i64| VaultRecordSummary {
+            vault_id: "vlt_r7_item".into(),
+            logical_id: "claude-code:r7".into(),
+            revision: 1,
+            provider: "claude-code".into(),
+            source_session_id: "r7".into(),
+            title: format!("rev-{seq}"),
+            description: String::new(),
+            workspace_hint: "/work".into(),
+            git_repo: String::new(),
+            git_branch: String::new(),
+            tags: vec![],
+            message_count: 1,
+            raw_bytes: built.raw_bytes as i64,
+            stored_bytes: built.stored_bytes as i64,
+            sha256: built.sha256.clone(),
+            encoding: built.encoding.clone(),
+            encrypted: false,
+            redacted: false,
+            redacted_count: 0,
+            pinned: false,
+            change_seq: seq,
+            updated_at: Utc::now(),
+            deleted_at: None,
+            tombstone_sha256: None,
+            sealed_meta_b64: None,
+        };
+
+        // 1. Uncached 200 DELETE with authoritative sha256_hint at seq=10 MUST record a tombstone
+        //    so a delayed earlier save (seq=8) cannot install the deleted row!
+        local_dir_purge_matching_at_seq(dir.path(), "vlt_r7_item", Some(&built.sha256), 10).unwrap();
+        local_dir_put_summary_and_bytes(dir.path(), &make_summary(8), &built.bytes).unwrap();
+        let idx1 = local_dir_load_index(dir.path()).unwrap();
+        assert!(!idx1.records.contains_key("vlt_r7_item"), "delayed seq=8 save must be blocked by seq=10 tombstone");
+
+        // 2. Newer revival at seq=12 succeeds and installs blob + row.
+        local_dir_put_summary_and_bytes(dir.path(), &make_summary(12), &built.bytes).unwrap();
+        // 3. Delayed 404 purge observed at pre_local_seq=5 MUST NOT erase seq=12 revival!
+        local_dir_purge_matching_if_seq_at_most(dir.path(), "vlt_r7_item", 5).unwrap();
+        let idx2 = local_dir_load_index(dir.path()).unwrap();
+        assert!(idx2.records.contains_key("vlt_r7_item"), "delayed 404 (max_seq=5) must not erase seq=12 revival");
+        let (rec, _) = local_dir_get_bundle(dir.path(), "vlt_r7_item", &BundleDecryption::None).unwrap();
+        assert_eq!(rec.change_seq, 12);
+
+        // 4. Matching purge (max_seq=12) DOES remove it cleanly.
+        local_dir_purge_matching_if_seq_at_most(dir.path(), "vlt_r7_item", 12).unwrap();
+        let idx3 = local_dir_load_index(dir.path()).unwrap();
+        assert!(!idx3.records.contains_key("vlt_r7_item"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r7_cage_source_discovery_and_anchored_read_reject_symlinks_to_foreign_cage() {
+        let tmp = TempDir::new().unwrap();
+        let foreign_dir = tmp.path().join("acct-victim/home/.claude/projects/p");
+        fs::create_dir_all(&foreign_dir).unwrap();
+        let foreign_file = foreign_dir.join("secret.jsonl");
+        fs::write(&foreign_file, "{\"sessionId\":\"victim-1\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"SECRET\"}}\n").unwrap();
+
+        let attacker_home = tmp.path().join("acct-attacker/home");
+        let attacker_claude = attacker_home.join(".claude");
+        fs::create_dir_all(attacker_claude.join("projects")).unwrap();
+        // Symlinked project directory pointing at victim cage!
+        std::os::unix::fs::symlink(&foreign_dir, attacker_claude.join("projects/stolen")).unwrap();
+        // Also symlinked leaf inside a real project dir!
+        fs::create_dir_all(attacker_claude.join("projects/real")).unwrap();
+        std::os::unix::fs::symlink(&foreign_file, attacker_claude.join("projects/real/link.jsonl")).unwrap();
+
+        let listing = crate::providers::claude_code::ClaudeCode::list_sessions_in_home(&attacker_claude);
+        assert!(listing.sessions.is_empty(), "cage discovery must skip symlinked project dirs and leaves");
+
+        assert!(
+            crate::sandbox::open_regular_file_under_anchor(
+                &attacker_home,
+                &attacker_claude.join("projects/stolen/secret.jsonl"),
+            )
+            .is_err(),
+            "anchored read must refuse symlinked intermediate dir"
+        );
+        assert!(
+            crate::sandbox::open_regular_file_under_anchor(
+                &attacker_home,
+                &attacker_claude.join("projects/real/link.jsonl"),
+            )
+            .is_err(),
+            "anchored read must refuse symlinked leaf file"
+        );
+    }
+
+    #[test]
+    fn r7_sync_409_conflict_recovers_winning_blob_and_legacy_tombstone_never_unconditional() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let built = build_bundle(
+            BundleManifest {
+                schema_version: 1,
+                bundle_id: String::new(),
+                logical_id: "claude-code:r7-sync".into(),
+                created_at: Utc::now(),
+                producer_version: "2.3.0".into(),
+                producer_os: "linux".into(),
+                producer_arch: "x86_64".into(),
+                provider: "claude-code".into(),
+                source_session_id: "r7-sync".into(),
+                origin: "host".into(),
+                title: "Revived Winner".into(),
+                description: String::new(),
+                workspace_hint: "/work".into(),
+                git_repo: String::new(),
+                git_branch: String::new(),
+                tags: vec![],
+                message_count: 1,
+                files: vec![],
+                redaction: crate::redact::RedactionReport::new(),
+            },
+            vec![BundleInputFile {
+                role: "transcript".into(),
+                rel_path: "projects/work/r7-sync.jsonl".into(),
+                bytes: b"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"REVIVED_CANARY\"}}\n".to_vec(),
+            }],
+            None,
+            &BundleEncryption::None,
+            3,
+        )
+        .unwrap();
+
+        let revived_at = Utc::now();
+        let winner = VaultRecordSummary {
+            vault_id: "vlt_r7_sync_winner".into(),
+            logical_id: "claude-code:r7-sync".into(),
+            revision: 2,
+            provider: "claude-code".into(),
+            source_session_id: "r7-sync".into(),
+            title: "Revived Winner".into(),
+            description: String::new(),
+            workspace_hint: "/work".into(),
+            git_repo: String::new(),
+            git_branch: String::new(),
+            tags: vec![],
+            message_count: 1,
+            raw_bytes: built.raw_bytes as i64,
+            stored_bytes: built.stored_bytes as i64,
+            sha256: built.sha256.clone(),
+            encoding: built.encoding.clone(),
+            encrypted: false,
+            redacted: false,
+            redacted_count: 0,
+            pinned: false,
+            change_seq: 12,
+            updated_at: revived_at,
+            deleted_at: None,
+            tombstone_sha256: None,
+            sealed_meta_b64: None,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen_requests);
+        let winner_srv = winner.clone();
+        let bytes_srv = built.bytes.clone();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut req_buf = [0u8; 4096];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("").to_string();
+                seen_srv.lock().unwrap().push(first_line.clone());
+
+                if first_line.starts_with("GET /api/v1/berth/vault/changes") {
+                    let body = if first_line.contains("since=12") {
+                        serde_json::json!({"code":0,"message":"ok","data":{"items":[],"next_seq":12}})
+                    } else {
+                        serde_json::json!({"code":0,"message":"ok","data":{"items":[winner_srv],"next_seq":12}})
+                    }
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if first_line.starts_with("DELETE /api/v1/berth/vault/sessions/") {
+                    let body = r#"{"code":409,"message":"revived"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if first_line.starts_with("GET /api/v1/berth/vault/sessions/")
+                    && !first_line.contains("meta_only=1")
+                {
+                    let meta_b64 = base64::engine::general_purpose::STANDARD
+                        .encode(serde_json::to_vec(&winner_srv).unwrap());
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Berth-Vault-Meta: {meta_b64}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes_srv.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&bytes_srv);
+                } else if first_line.starts_with("GET /api/v1/berth/vault/sessions/")
+                    && first_line.contains("meta_only=1")
+                {
+                    let body = serde_json::json!({"code":0,"message":"ok","data":winner_srv}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let paths = BerthPaths {
+            config_file: tmp.path().join("cfg/berth.json"),
+            state_dir: tmp.path().join("state"),
+        };
+        let central_url = format!("http://{addr}");
+        let cfg = BerthConfig {
+            schema: crate::berth::BERTH_CONFIG_SCHEMA.into(),
+            central_url: central_url.clone(),
+            api_key: "sk_test_r7_sync".into(),
+            platform_keys: BTreeMap::new(),
+            user_session: None,
+            mgmt_entries: Vec::new(),
+            zone_preference: "auto".into(),
+            isolation_mode: crate::berth::IsolationMode::Auto,
+            allow_insecure_http_for_tests: true,
+        };
+        crate::berth::save_config(&paths, &cfg).unwrap();
+
+        let owner_key = format!("key:{}", &sha256_hex(b"sk_test_r7_sync")[..16]);
+        let owner_cache = berth_cache_root_for_owner(&paths, &central_url, &owner_key);
+        fs::create_dir_all(&owner_cache).unwrap();
+
+        // Case 1: unpropagated tombstone with source_change_seq=5 hits 409 Conflict ->
+        // MUST install winning server row + verified blob AND clear defeated tombstone!
+        let mut idx = StoreIndexFile {
+            schema_version: 1,
+            updated_at: Utc::now(),
+            last_change_seq: 5,
+            records: BTreeMap::new(),
+            tombstones: BTreeMap::new(),
+        };
+        idx.tombstones.insert(
+            built.sha256.clone(),
+            TombstoneEntry {
+                vault_id: "vlt_r7_sync_winner".into(),
+                logical_id: "claude-code:r7-sync".into(),
+                sha256: built.sha256.clone(),
+                deleted_at: revived_at - chrono::Duration::seconds(60),
+                propagated: false,
+                change_seq: 0,
+                source_change_seq: 5,
+            },
+        );
+        local_dir_save_index(&owner_cache, &idx).unwrap();
+
+        let report = sync_berth_cloud(&paths, "berth", SyncDirection::Both, false).unwrap();
+        assert_eq!(report.pulled, 1);
+
+        let after = local_dir_load_index(&owner_cache).unwrap();
+        assert_eq!(after.last_change_seq, 12);
+        assert!(after.records.contains_key("vlt_r7_sync_winner"), "winning revived row must be installed locally after 409");
+        assert!(!after.tombstones.contains_key(&built.sha256), "defeated local tombstone must be cleared");
+        let (restored, unpacked) =
+            local_dir_get_bundle(&owner_cache, "vlt_r7_sync_winner", &BundleDecryption::None).unwrap();
+        assert_eq!(restored.change_seq, 12);
+        let raw_transcript = unpacked.files.values().next().unwrap();
+        assert!(String::from_utf8_lossy(raw_transcript).contains("REVIVED_CANARY"));
+
+        // Case 2: legacy R5 tombstone (`source_change_seq == 0`, older than server `updated_at`)
+        // MUST NEVER send an unconditional DELETE!
+        let mut idx2 = StoreIndexFile {
+            schema_version: 1,
+            updated_at: Utc::now(),
+            last_change_seq: 5,
+            records: BTreeMap::new(),
+            tombstones: BTreeMap::new(),
+        };
+        idx2.tombstones.insert(
+            built.sha256.clone(),
+            TombstoneEntry {
+                vault_id: "vlt_r7_sync_winner".into(),
+                logical_id: "claude-code:r7-sync".into(),
+                sha256: built.sha256.clone(),
+                deleted_at: revived_at - chrono::Duration::seconds(120),
+                propagated: false,
+                change_seq: 0,
+                source_change_seq: 0,
+            },
+        );
+        local_dir_save_index(&owner_cache, &idx2).unwrap();
+        let _ = sync_berth_cloud(&paths, "berth", SyncDirection::Both, false).unwrap();
+
+        let reqs = seen_requests.lock().unwrap().clone();
+        for r in &reqs {
+            if r.starts_with("DELETE ") {
+                assert!(
+                    r.contains("expected_change_seq="),
+                    "sync MUST NEVER send unconditional DELETE, saw: {r}"
+                );
+            }
+        }
+        let after2 = local_dir_load_index(&owner_cache).unwrap();
+        assert!(after2.records.contains_key("vlt_r7_sync_winner"));
+        drop(server);
     }
 
     #[test]
