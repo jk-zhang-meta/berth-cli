@@ -309,8 +309,14 @@ async def import_and_verify(turns, save_dir, app_data_dir, port, token):
 
 def main():
   request = json.load(sys.stdin)
-  cli_dir = Path(request["cli_dir"]).resolve()
-  conversations_dir = Path(request["conversations_dir"]).resolve()
+  raw_cli = Path(request["cli_dir"])
+  raw_conv = Path(request["conversations_dir"])
+  if raw_cli.is_symlink() or raw_conv.is_symlink():
+    raise RuntimeError("refusing symlinked Antigravity cli_dir or conversations_dir")
+  cli_dir = raw_cli.resolve()
+  conversations_dir = raw_conv.resolve()
+  if conversations_dir.parent != cli_dir or conversations_dir.name != "conversations":
+    raise RuntimeError("conversations_dir must be a direct non-symlink child of cli_dir")
   turns = request["turns"]
   if not turns:
     raise ValueError("at least one replay turn is required")
@@ -503,16 +509,47 @@ fn ensure_real_dir_under(base: &Path, rel_components: &[&str]) -> anyhow::Result
 }
 
 fn python_with_sdk() -> Option<PathBuf> {
+    let cwd_canon = std::env::current_dir()
+        .ok()
+        .and_then(|p| std::fs::canonicalize(p).ok());
     let configured = std::env::var_os(ANTIGRAVITY_PYTHON_ENV)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
-    let candidates: Vec<PathBuf> = match configured {
+    let mut candidates: Vec<PathBuf> = match configured {
         Some(path) => vec![path],
-        None => ["python3", "python"]
-            .into_iter()
-            .filter_map(|name| which::which(name).ok())
-            .collect(),
+        None => {
+            let mut list = Vec::new();
+            // Prefer trusted system interpreter locations before searching ambient PATH.
+            for sys_py in [
+                "/usr/bin/python3",
+                "/usr/local/bin/python3",
+                "/opt/homebrew/bin/python3",
+            ] {
+                let p = PathBuf::from(sys_py);
+                if p.is_file() {
+                    list.push(p);
+                }
+            }
+            for name in ["python3", "python"] {
+                if let Ok(found) = which::which(name) {
+                    if !list.contains(&found) {
+                        list.push(found);
+                    }
+                }
+            }
+            list
+        }
     };
+    // Never execute a workspace-local Python interpreter discovered via ambient PATH.
+    if std::env::var_os(ANTIGRAVITY_PYTHON_ENV).is_none() {
+        if let Some(ref ws) = cwd_canon {
+            candidates.retain(|p| {
+                std::fs::canonicalize(p)
+                    .map(|cp| !cp.starts_with(ws))
+                    .unwrap_or(false)
+            });
+        }
+    }
 
     candidates.into_iter().find(|python| {
         Command::new(python)
@@ -1020,6 +1057,19 @@ impl Provider for Antigravity {
 }
 
 impl Antigravity {
+    /// Writes a converted session into a Berth Sandbox cage home, walking EVERY component from
+    /// `<cage-home>` through `.gemini/antigravity-cli` without following symlinks so a symlinked
+    /// `.gemini` ancestor can NEVER redirect host-side DB or transcript writes outside the cage!
+    pub fn write_session_to_cage_home(
+        &self,
+        cage_home_dir: &Path,
+        session: &CanonicalSession,
+        opts: &WriteOptions,
+    ) -> anyhow::Result<WrittenSession> {
+        let cli_dir = ensure_real_dir_under(cage_home_dir, &[".gemini", "antigravity-cli"])?;
+        self.write_session_to_home(&cli_dir, session, opts)
+    }
+
     /// Writes a converted session directly into an explicit Antigravity CLI directory
     /// (such as a Berth Sandbox cage's `.gemini/antigravity-cli`), refusing symlinks so
     /// cage conversions never touch the host's ambient `GEMINI_HOME`!
@@ -1030,6 +1080,7 @@ impl Antigravity {
         _opts: &WriteOptions,
     ) -> anyhow::Result<WrittenSession> {
         let conversations_dir = ensure_real_dir_under(cli_dir, &["conversations"])?;
+        let _brain_dir = ensure_real_dir_under(cli_dir, &["brain"])?;
         let python = python_with_sdk().ok_or_else(|| anyhow::anyhow!(ANTIGRAVITY_SDK_REQUIRED))?;
         let projection = project_replay(session)?;
         let response = run_sdk_bridge(&python, cli_dir, &conversations_dir, &projection)?;
@@ -1076,10 +1127,23 @@ impl Antigravity {
             });
         }
 
-        let logs_dir = ensure_real_dir_under(
+        let logs_dir = match ensure_real_dir_under(
             cli_dir,
             &["brain", &response.conversation_id, ".system_generated", "logs"],
-        )?;
+        ) {
+            Ok(d) => d,
+            Err(error) => {
+                let rollback = std::fs::remove_file(&db_path);
+                return Err(match rollback {
+                    Ok(()) => anyhow::anyhow!(
+                        "failed to prepare Antigravity transcript directory after SDK import: {error:#}; rollback succeeded"
+                    ),
+                    Err(rollback_error) => anyhow::anyhow!(
+                        "failed to prepare Antigravity transcript directory after SDK import: {error:#}; rollback failed: {rollback_error}"
+                    ),
+                });
+            }
+        };
         let transcript_path = logs_dir.join("transcript.jsonl");
         if let Ok(meta) = std::fs::symlink_metadata(&transcript_path) {
             if meta.file_type().is_symlink() {
@@ -1106,16 +1170,53 @@ impl Antigravity {
                 });
             }
         };
-        if let Err(error) =
-            crate::pipeline::atomic_write(&transcript_path, &transcript, false, self.slug())
-        {
+        // Re-verify the target directory chain has no symlinks immediately before atomic publication,
+        // and write using O_NOFOLLOW-protected temp file inside `logs_dir`.
+        let write_res: anyhow::Result<()> = (|| {
+            let verified_logs = ensure_real_dir_under(
+                cli_dir,
+                &["brain", &response.conversation_id, ".system_generated", "logs"],
+            )?;
+            let tmp_name = format!(".transcript-{}.tmp", uuid::Uuid::now_v7());
+            let tmp_path = verified_logs.join(&tmp_name);
+            let final_path = verified_logs.join("transcript.jsonl");
+            #[cfg(unix)]
+            {
+                use std::io::Write as _;
+                use std::os::unix::fs::OpenOptionsExt as _;
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .mode(0o600)
+                    .open(&tmp_path)?;
+                f.write_all(&transcript)?;
+                f.sync_all()?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::write(&tmp_path, &transcript)?;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&final_path) {
+                if meta.file_type().is_symlink() {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    anyhow::bail!("refusing to replace symlinked transcript {}", final_path.display());
+                }
+            }
+            if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err.into());
+            }
+            Ok(())
+        })();
+        if let Err(error) = write_res {
             let rollback = std::fs::remove_file(&db_path);
             return Err(match rollback {
                 Ok(()) => anyhow::anyhow!(
-                    "failed to write Antigravity transcript after SDK import: {error}; rollback succeeded"
+                    "failed to write Antigravity transcript after SDK import: {error:#}; rollback succeeded"
                 ),
                 Err(rollback_error) => anyhow::anyhow!(
-                    "failed to write Antigravity transcript after SDK import: {error}; rollback failed: {rollback_error}"
+                    "failed to write Antigravity transcript after SDK import: {error:#}; rollback failed: {rollback_error}"
                 ),
             });
         }

@@ -186,20 +186,46 @@ fn is_sensitive_host_env_key(key: &str) -> bool {
         || upper.contains("CREDENTIAL")
 }
 
-fn ensure_dir_no_symlink(path: &Path) -> Result<(), BerthError> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
+fn ensure_dir_no_symlink_under(base: &Path, rel_components: &[&str]) -> Result<PathBuf, BerthError> {
+    if let Ok(meta) = fs::symlink_metadata(base) {
         if meta.file_type().is_symlink() {
             return Err(BerthError::Io(format!(
-                "refusing to traverse symlink inside cage directory: {}",
-                path.display()
+                "refusing to traverse symlinked cage base directory: {}",
+                base.display()
             )));
         }
-        if meta.is_dir() {
-            return Ok(());
+        if !meta.is_dir() {
+            return Err(BerthError::Io(format!(
+                "cage base path is not a directory: {}",
+                base.display()
+            )));
+        }
+    } else {
+        fs::create_dir_all(base)?;
+    }
+    let mut cur = base.to_path_buf();
+    for seg in rel_components {
+        cur = cur.join(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(BerthError::Io(format!(
+                        "refusing symlinked or non-directory path inside cage directory: {}",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&cur)?;
+            }
+            Err(e) => return Err(e.into()),
         }
     }
-    fs::create_dir_all(path)?;
-    Ok(())
+    Ok(cur)
+}
+
+fn ensure_dir_no_symlink(path: &Path) -> Result<(), BerthError> {
+    ensure_dir_no_symlink_under(path, &[]).map(|_| ())
 }
 
 /// Detected native sandbox backend for the current OS.
@@ -580,22 +606,24 @@ pub fn prepare_account_cage_home_for_workspace_with_host_root(
     };
     let etc_dir = root_dir.join("etc");
 
-    for sub in [
-        &root_dir,
-        &home_dir,
-        &etc_dir,
-        &home_dir.join(".tmp"),
-        &home_dir.join(".run"),
-        &home_dir.join(".config"),
-        &home_dir.join(".cache"),
-        &home_dir.join(".local").join("share"),
-        &home_dir.join(".local").join("state"),
-        &home_dir.join(".claude"),
-        &home_dir.join(".codex"),
-        &home_dir.join(".grok"),
-        &home_dir.join(".gemini").join("antigravity-cli"),
+    ensure_dir_no_symlink_under(&root_dir, &[])?;
+    ensure_dir_no_symlink_under(&root_dir, &["home"])?;
+    ensure_dir_no_symlink_under(&root_dir, &["etc"])?;
+    for rel in [
+        &[".tmp"][..],
+        &[".run"][..],
+        &[".config"][..],
+        &[".cache"][..],
+        &[".local"][..],
+        &[".local", "share"][..],
+        &[".local", "state"][..],
+        &[".claude"][..],
+        &[".codex"][..],
+        &[".grok"][..],
+        &[".gemini"][..],
+        &[".gemini", "antigravity-cli"][..],
     ] {
-        ensure_dir_no_symlink(sub)?;
+        ensure_dir_no_symlink_under(&home_dir, rel)?;
     }
     #[cfg(unix)]
     {
@@ -1330,74 +1358,58 @@ fn build_bwrap_args_with_pinned_sources(
     args.push("--dir".into());
     args.push("/var/tmp".into());
 
-    // Synthetic /etc: inherit host /etc entries read-only EXCEPT identity/network posture files.
+    // Synthetic /etc: mount ONLY a strict allowlist of minimal runtime/TLS/NSS/linker/shell
+    // files read-only so NO unlisted host service config, backup, or credential directory under
+    // /etc can ever be exposed inside the sandbox cage.
     args.push("--tmpfs".into());
     args.push("/etc".into());
-    if let Ok(entries) = fs::read_dir("/etc") {
-        let mut names: Vec<String> = entries
-            .filter_map(|e| e.ok())
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|name| {
-                !matches!(
-                    name.as_str(),
-                    "localtime"
-                        | "timezone"
-                        | "locale.conf"
-                        | "locale.gen"
-                        | "default"
-                        | "passwd"
-                        | "machine-id"
-                        | "resolv.conf"
-                        | "hostname"
-                        | "hosts"
-                        | "hosts.allow"
-                        | "hosts.deny"
-                        | "wsl.conf"
-                        | "fstab"
-                        | "mtab"
-                        | "crypttab"
-                        | "NetworkManager"
-                        | "netplan"
-                        | "systemd"
-                        | "tailscale"
-                        | "wireguard"
-                        | "meshharbor"
-                        | "ssh"
-                        | "shadow"
-                        | "gshadow"
-                        | "sudoers"
-                        | "sudoers.d"
-                        | "berth"
-                        | "berth-edge"
-                        | "docker"
-                        | "kubernetes"
-                        | "postgresql"
-                        | "redis"
-                        | "nginx"
-                        | "caddy"
-                        | "letsencrypt"
-                )
-            })
-            .collect();
-        names.sort();
-        for name in names {
-            let host_entry = Path::new("/etc").join(&name);
-            let dst = OsString::from(format!("/etc/{name}"));
-            match fs::symlink_metadata(&host_entry) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    if let Ok(target) = fs::read_link(&host_entry) {
-                        args.push("--symlink".into());
-                        args.push(target.into_os_string());
-                        args.push(dst);
-                    }
-                }
-                Ok(_) => {
-                    args.push("--ro-bind".into());
-                    args.push(host_entry.into_os_string());
+    const ETC_ALLOWLIST: &[&str] = &[
+        "alternatives",
+        "arch-release",
+        "bash.bashrc",
+        "ca-certificates",
+        "ca-certificates.conf",
+        "debian_version",
+        "gai.conf",
+        "gitconfig",
+        "group",
+        "host.conf",
+        "inputrc",
+        "ld.so.cache",
+        "ld.so.conf",
+        "ld.so.conf.d",
+        "lsb-release",
+        "magic",
+        "magic.mgc",
+        "mime.types",
+        "nsswitch.conf",
+        "os-release",
+        "pki",
+        "profile",
+        "profile.d",
+        "protocols",
+        "redhat-release",
+        "services",
+        "ssl",
+        "terminfo",
+    ];
+    for name in ETC_ALLOWLIST {
+        let host_entry = Path::new("/etc").join(name);
+        let dst = OsString::from(format!("/etc/{name}"));
+        match fs::symlink_metadata(&host_entry) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if let Ok(target) = fs::read_link(&host_entry) {
+                    args.push("--symlink".into());
+                    args.push(target.into_os_string());
                     args.push(dst);
                 }
-                Err(_) => {}
             }
+            Ok(_) => {
+                args.push("--ro-bind".into());
+                args.push(host_entry.into_os_string());
+                args.push(dst);
+            }
+            Err(_) => {}
         }
     }
 

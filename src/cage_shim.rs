@@ -325,6 +325,14 @@ impl LeaseTokenUpdater {
             guard.lease_token = new_token;
         }
     }
+
+    /// Clears the cached lease token when background renewal is permanently rejected
+    /// so the shim fails closed instead of forwarding expired/revoked bearer tokens.
+    pub fn revoke_lease_token(&self) {
+        if let Ok(mut guard) = self.state.secrets.write() {
+            guard.lease_token.clear();
+        }
+    }
 }
 
 fn is_loopback_host(host: &str) -> bool {

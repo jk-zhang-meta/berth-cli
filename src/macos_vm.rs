@@ -3658,6 +3658,18 @@ vmQueue.async {
         if case .failure(let err) = result {
             fputs("berth-vz: failed to start VM: \(err.localizedDescription)\n", stderr)
             finishAndExit(1)
+            return
+        }
+        // Post-attach re-verification narrows the Apple Virtualization.framework URL attachment window:
+        // verify the writable workspace pathname STILL resolves to the exact approved (st_dev, st_ino).
+        for s in shares where s.tag == "workspace" {
+            let expected = shareExpectedIds[s.tag] ?? (0, 0)
+            guard let (checkFd, _) = openAndVerifyExtDir(path: s.path, expectedDev: expected.0, expectedIno: expected.1) else {
+                fputs("berth-vz: FATAL workspace directory identity changed during VM attachment; aborting VM\n", stderr)
+                vm.stop { _ in finishAndExit(1) }
+                return
+            }
+            Darwin.close(checkFd)
         }
     }
 }

@@ -31,7 +31,7 @@ use crate::providers::{Provider, WriteOptions};
 use crate::sandbox::AccountCageHome;
 use crate::vault_sync::{
     BerthQuotaInfo, StoreBackendConfig, VaultRecordSummary, berth_vault_download,
-    berth_vault_list, berth_vault_patch, default_age_identity_path,
+    berth_vault_patch, default_age_identity_path,
     format_bytes_human, load_store_registry, local_cache_root, local_dir_delete,
     local_dir_get_bundle, local_dir_load_index, render_quota_bar, save_session_file_to_store,
 };
@@ -201,12 +201,15 @@ pub fn discover_unified_sessions(
     let mut cloud_online = false;
     let mut cloud_error = None;
 
-    // 1. Fetch Berth Cloud Vault metadata (non-blocking fail-soft if offline or not logged in).
+    // 1. Fetch Berth Cloud Vault metadata (non-blocking fail-soft if offline or not logged in),
+    //    pinning the exact resolved owner cache partition so online & offline listing NEVER mix owners!
+    let mut resolved_berth_cache: Option<PathBuf> = None;
     if include_cloud {
-        match berth_vault_list(paths, provider_filter, None) {
-            Ok((items, q)) => {
+        match crate::vault_sync::berth_vault_list_with_owner_cache(paths, provider_filter, None) {
+            Ok((items, q, owner_cache)) => {
                 cloud_online = true;
                 quota = Some(q);
+                resolved_berth_cache = Some(owner_cache);
                 for item in items {
                     if !item.source_session_id.is_empty() {
                         cloud_ids.insert(
@@ -299,7 +302,10 @@ pub fn discover_unified_sessions(
         .iter()
         .filter_map(|r| r.vault_id.clone())
         .collect();
-    for (store_label, cache_dir) in crate::vault_sync::all_local_cache_roots(paths) {
+    for (store_label, cache_dir) in crate::vault_sync::all_local_cache_roots_with_berth_override(
+        paths,
+        resolved_berth_cache.as_deref(),
+    ) {
         if let Ok(idx) = local_dir_load_index(&cache_dir) {
             for rec in idx.records.values() {
                 if !existing_vids.contains(&rec.vault_id) {
@@ -1073,11 +1079,8 @@ pub fn materialize_session_into_cage(
             &opts,
             "berth",
         )?,
-        "agy" => crate::providers::antigravity::Antigravity.write_session_to_home(
-            &target_cage_home
-                .home_dir
-                .join(".gemini")
-                .join("antigravity-cli"),
+        "agy" => crate::providers::antigravity::Antigravity.write_session_to_cage_home(
+            &target_cage_home.home_dir,
             &canonical,
             &opts,
         )?,
@@ -1919,7 +1922,10 @@ pub fn format_store_backend(backend: &StoreBackendConfig) -> String {
     match backend {
         StoreBackendConfig::Berth => "berth-cloud (1 GiB/user default quota)".to_string(),
         StoreBackendConfig::Local { path } => format!("local: {}", path.display()),
-        StoreBackendConfig::Git { url, branch } => format!("git: {url} (branch={branch})"),
+        StoreBackendConfig::Git { url, branch } => format!(
+            "git: {} (branch={branch})",
+            crate::vault_sync::sanitize_url_credentials(url)
+        ),
         StoreBackendConfig::Sftp {
             target,
             port,

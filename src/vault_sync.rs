@@ -380,6 +380,24 @@ pub fn sanitize_url_credentials(raw: &str) -> String {
     out
 }
 
+/// Returns a copy of `NamedStore` with any embedded remote URL credentials redacted for safe output.
+pub fn sanitize_named_store(store: &NamedStore) -> NamedStore {
+    let mut cloned = store.clone();
+    if let StoreBackendConfig::Git { ref mut url, .. } = cloned.backend {
+        *url = sanitize_url_credentials(url);
+    }
+    cloned
+}
+
+/// Returns a copy of `StoreRegistryConfig` with any embedded remote URL credentials redacted.
+pub fn sanitize_store_registry(reg: &StoreRegistryConfig) -> StoreRegistryConfig {
+    let mut cloned = reg.clone();
+    for store in cloned.stores.values_mut() {
+        *store = sanitize_named_store(store);
+    }
+    cloned
+}
+
 /// Returns the isolated per-store cache root bound strictly to (issuer + active vault owner) for
 /// Berth Cloud and (name + canonical backend destination) for named stores so identity/remote
 /// switches never cross-pollinate cached objects or pending uploads.
@@ -392,9 +410,11 @@ pub fn store_cache_root(paths: &BerthPaths, store_name: &str) -> Result<PathBuf>
             .map(|c| {
                 let now_unix = Utc::now().timestamp();
                 let has_api_key = !c.api_key.trim().is_empty();
+                // Align strictly with `UserAuthSession::is_expiring_within`: a JWT with
+                // `expires_at_unix == None` is treated as live (non-expiring), matching online selection!
                 let session_live = c.user_session.as_ref().is_some_and(|u| {
                     !u.access_token.trim().is_empty()
-                        && (u.expires_at_unix.is_some_and(|exp| exp > now_unix)
+                        && (u.expires_at_unix.is_none_or(|exp| exp > now_unix)
                             || (!has_api_key
                                 && u.refresh_token
                                     .as_deref()
@@ -407,7 +427,7 @@ pub fn store_cache_root(paths: &BerthPaths, store_name: &str) -> Result<PathBuf>
                     } else if u.user_id > 0 {
                         format!("uid:{}", u.user_id)
                     } else {
-                        "anon".to_string()
+                        format!("jwt:{}", &sha256_hex(u.access_token.trim().as_bytes())[..16])
                     }
                 } else if has_api_key {
                     format!("key:{}", &sha256_hex(c.api_key.trim().as_bytes())[..16])
@@ -432,17 +452,36 @@ pub fn store_cache_root(paths: &BerthPaths, store_name: &str) -> Result<PathBuf>
 
 /// Lists all per-store cache roots belonging to the CURRENTLY registered stores / active owner
 /// (never exposing another Berth user's or replaced store destination's cache partition).
-pub fn all_local_cache_roots(paths: &BerthPaths) -> Vec<(String, PathBuf)> {
+/// When `berth_cache_override` is supplied from a live online Berth resolution, that EXACT
+/// authenticated owner partition is used for the `berth` store so online and offline items
+/// can never mix two principals in one listing.
+pub fn all_local_cache_roots_with_berth_override(
+    paths: &BerthPaths,
+    berth_cache_override: Option<&Path>,
+) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     let reg = load_store_registry(paths);
-    for name in reg.stores.keys() {
-        if let Ok(dir) = store_cache_root(paths, name) {
+    for (name, store) in &reg.stores {
+        let dir_res = if name == "berth" {
+            if let Some(ov) = berth_cache_override {
+                Ok(ov.to_path_buf())
+            } else {
+                store_cache_root(paths, name)
+            }
+        } else {
+            store_cache_root_for_backend(paths, name, &store.backend)
+        };
+        if let Ok(dir) = dir_res {
             if dir.is_dir() {
                 out.push((name.clone(), dir));
             }
         }
     }
     out
+}
+
+pub fn all_local_cache_roots(paths: &BerthPaths) -> Vec<(String, PathBuf)> {
+    all_local_cache_roots_with_berth_override(paths, None)
 }
 
 pub fn default_age_identity_path(paths: &BerthPaths) -> PathBuf {
@@ -494,12 +533,13 @@ pub fn validate_git_remote_args(url: &str, branch: &str) -> Result<()> {
         || url.starts_with('-')
         || url.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20)
     {
-        bail!("invalid git remote URL `{url}`");
+        bail!("invalid git remote URL `{}`", sanitize_url_credentials(url));
     }
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("ext:") || lower.starts_with("file:") || url.contains("::") {
         bail!(
-            "unsupported git remote URL `{url}`: only `https://`, `ssh://`, or `git@host:org/repo.git` are permitted (file:// and remote helpers like ext:: are blocked)"
+            "unsupported git remote URL `{}`: only `https://`, `ssh://`, or `git@host:org/repo.git` are permitted (file:// and remote helpers like ext:: are blocked)",
+            sanitize_url_credentials(url)
         );
     }
     let is_scp_style = if let Some((lhs, rhs)) = url.split_once(':') {
@@ -654,13 +694,37 @@ pub fn berth_vault_quota(paths: &BerthPaths) -> Result<BerthQuotaInfo> {
     env.data.context("missing quota data in response")
 }
 
-pub fn berth_vault_list(
-    paths: &BerthPaths,
+fn berth_vault_quota_with_auth(central_url: &str, token: &str) -> Result<BerthQuotaInfo> {
+    let resp = vault_http_request(
+        central_url,
+        token,
+        "GET",
+        "/api/v1/berth/vault/quota",
+        &[],
+        None,
+        1024 * 1024,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if resp.status != 200 {
+        bail!(
+            "Berth Cloud Vault quota failed (HTTP {}): {}",
+            resp.status,
+            String::from_utf8_lossy(&resp.body)
+        );
+    }
+    let env: BerthApiEnvelope<BerthQuotaInfo> = serde_json::from_slice(&resp.body)?;
+    if env.code != 0 {
+        bail!("Berth Cloud Vault error: {}", env.message);
+    }
+    env.data.context("missing quota data in response")
+}
+
+fn berth_vault_list_with_auth(
+    central_url: &str,
+    token: &str,
     provider: Option<&str>,
     query: Option<&str>,
 ) -> Result<(Vec<VaultRecordSummary>, BerthQuotaInfo)> {
-    let mut cfg = load_berth_config(paths).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let (token, _) = resolve_vault_owner_token(&mut cfg, paths).map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut all_items: Vec<VaultRecordSummary> = Vec::new();
     let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut last_quota: Option<BerthQuotaInfo> = None;
@@ -677,8 +741,8 @@ pub fn berth_vault_list(
         }
         let path = format!("/api/v1/berth/vault/sessions?{}", qs.join("&"));
         let resp = vault_http_request(
-            &cfg.central_url,
-            &token,
+            central_url,
+            token,
             "GET",
             &path,
             &[],
@@ -719,6 +783,25 @@ pub fn berth_vault_list(
     }
     let quota = last_quota.context("missing quota payload")?;
     Ok((all_items, quota))
+}
+
+pub fn berth_vault_list_with_owner_cache(
+    paths: &BerthPaths,
+    provider: Option<&str>,
+    query: Option<&str>,
+) -> Result<(Vec<VaultRecordSummary>, BerthQuotaInfo, PathBuf)> {
+    let (central_url, token, owner_cache) = berth_resolve_owner_session(paths)?;
+    let (items, quota) = berth_vault_list_with_auth(&central_url, &token, provider, query)?;
+    Ok((items, quota, owner_cache))
+}
+
+pub fn berth_vault_list(
+    paths: &BerthPaths,
+    provider: Option<&str>,
+    query: Option<&str>,
+) -> Result<(Vec<VaultRecordSummary>, BerthQuotaInfo)> {
+    let (items, quota, _) = berth_vault_list_with_owner_cache(paths, provider, query)?;
+    Ok((items, quota))
 }
 
 fn berth_vault_upload_with_auth(
@@ -890,12 +973,12 @@ pub fn berth_vault_patch(
     description: Option<&str>,
     pinned: Option<bool>,
 ) -> Result<VaultRecordSummary> {
-    let mut cfg = load_berth_config(paths).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let (token, _) = resolve_vault_owner_token(&mut cfg, paths).map_err(|e| anyhow::anyhow!("{e}"))?;
+    // Freeze ONE principal `(central_url, token)` for both the non-E2EE preflight AND the PATCH!
+    let (central_url, token, _cache) = berth_resolve_owner_session(paths)?;
     // Never transmit a plaintext title/description over the wire for an E2EE-encrypted snapshot
     // (or for an unknown/concurrently-deleted ID whose encryption state cannot be positively verified)!
     if title.is_some() || description.is_some() {
-        let (items, _) = berth_vault_list(paths, None, None)?;
+        let (items, _) = berth_vault_list_with_auth(&central_url, &token, None, None)?;
         let Some(existing) = items.iter().find(|it| it.vault_id == vault_id) else {
             bail!(
                 "vault item `{vault_id}` not found in Berth Cloud Vault; refusing to transmit plaintext metadata without positive non-E2EE verification"
@@ -914,7 +997,7 @@ pub fn berth_vault_patch(
     }))?;
     let url_path = format!("/api/v1/berth/vault/sessions/{}", urlencoding::encode(vault_id));
     let resp = vault_http_request(
-        &cfg.central_url,
+        &central_url,
         &token,
         "PATCH",
         &url_path,
@@ -934,11 +1017,16 @@ pub fn berth_vault_patch(
     env.data.context("missing patched session data")
 }
 
-fn berth_vault_delete_with_auth(
+enum VaultDeleteOutcome {
+    Deleted(BerthQuotaInfo),
+    NotFound,
+}
+
+fn berth_vault_delete_with_auth_outcome(
     central_url: &str,
     token: &str,
     vault_id: &str,
-) -> Result<BerthQuotaInfo> {
+) -> Result<VaultDeleteOutcome> {
     let url_path = format!("/api/v1/berth/vault/sessions/{}", urlencoding::encode(vault_id));
     let resp = vault_http_request(
         central_url,
@@ -950,6 +1038,9 @@ fn berth_vault_delete_with_auth(
         1024 * 1024,
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if resp.status == 404 {
+        return Ok(VaultDeleteOutcome::NotFound);
+    }
     if resp.status != 200 {
         bail!(
             "Berth Cloud Vault delete failed (HTTP {}): {}",
@@ -962,21 +1053,41 @@ fn berth_vault_delete_with_auth(
         quota: BerthQuotaInfo,
     }
     let env: BerthApiEnvelope<DeletePayload> = serde_json::from_slice(&resp.body)?;
-    Ok(env.data.context("missing delete quota payload")?.quota)
+    Ok(VaultDeleteOutcome::Deleted(
+        env.data.context("missing delete quota payload")?.quota,
+    ))
 }
 
 pub fn berth_vault_delete(paths: &BerthPaths, vault_id: &str) -> Result<BerthQuotaInfo> {
     let (central_url, token, _cache) = berth_resolve_owner_session(paths)?;
-    berth_vault_delete_with_auth(&central_url, &token, vault_id)
+    match berth_vault_delete_with_auth_outcome(&central_url, &token, vault_id)? {
+        VaultDeleteOutcome::Deleted(q) => Ok(q),
+        VaultDeleteOutcome::NotFound => bail!("Berth Cloud Vault delete failed (HTTP 404): `{vault_id}` not found"),
+    }
 }
 
 /// Authoritatively deletes `vault_id` on Berth Cloud AND purges it from the EXACT authenticated
-/// owner's local cache partition (propagating any cache-purge error!).
+/// owner's local cache partition (propagating any cache-purge error!). If the remote record is
+/// already 404 (e.g. retrying after an earlier local cache purge failure), still purges the local
+/// cache idempotently so deleted snapshots cannot remain locally discoverable!
 pub fn berth_vault_delete_and_purge(paths: &BerthPaths, vault_id: &str) -> Result<BerthQuotaInfo> {
     let (central_url, token, owner_cache) = berth_resolve_owner_session(paths)?;
-    let quota = berth_vault_delete_with_auth(&central_url, &token, vault_id)?;
-    local_dir_purge_matching(&owner_cache, vault_id, None)?;
-    Ok(quota)
+    match berth_vault_delete_with_auth_outcome(&central_url, &token, vault_id)? {
+        VaultDeleteOutcome::Deleted(quota) => {
+            local_dir_purge_matching(&owner_cache, vault_id, None)?;
+            Ok(quota)
+        }
+        VaultDeleteOutcome::NotFound => {
+            let had_local = local_dir_load_index(&owner_cache)
+                .ok()
+                .is_some_and(|idx| idx.records.contains_key(vault_id));
+            if had_local {
+                local_dir_purge_matching(&owner_cache, vault_id, None)?;
+                return berth_vault_quota_with_auth(&central_url, &token);
+            }
+            bail!("Berth Cloud Vault delete failed (HTTP 404): `{vault_id}` not found");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1023,19 +1134,39 @@ struct StoreDirLock {
 }
 
 fn lock_holder_is_dead(raw: &str, age: std::time::Duration) -> bool {
-    let pid_str = raw.trim().split(':').next().unwrap_or("");
-    #[cfg(target_os = "linux")]
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        // An empty lock can only come from an older binary crashing mid-create; reclaim only after 30s.
+        return age > std::time::Duration::from_secs(30);
+    }
+    let pid_str = trimmed.split(':').next().unwrap_or("");
     if let Ok(pid) = pid_str.parse::<u32>() {
         if pid > 0 {
-            if !Path::new(&format!("/proc/{pid}")).exists() {
-                return true;
+            #[cfg(target_os = "linux")]
+            {
+                return !Path::new(&format!("/proc/{pid}")).exists();
             }
-            // Live process on Linux: never steal its lock!
-            return false;
+            #[cfg(all(unix, not(target_os = "linux")))]
+            {
+                // Safe zero-unsafe PID liveness probe on macOS/BSD via `kill -0 <pid>` (EPERM still exits 0 or prints perm).
+                if let Ok(out) = Command::new("/bin/kill")
+                    .args(["-0", &pid.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .output()
+                {
+                    if out.status.success() {
+                        return false;
+                    }
+                    let err_s = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+                    if err_s.contains("not permitted") || err_s.contains("eperm") {
+                        return false;
+                    }
+                    return true;
+                }
+            }
         }
     }
-    // Fallback on non-Linux hosts: only treat very old abandoned locks (> 5 min) as stale.
-    let _ = pid_str;
     age > std::time::Duration::from_secs(300)
 }
 
@@ -1043,16 +1174,24 @@ impl StoreDirLock {
     fn acquire(dir: &Path) -> Result<Self> {
         fs::create_dir_all(dir)?;
         let lock_path = dir.join(".berth-store.lock");
-        let owner_token = format!("{}:{}", std::process::id(), uuid::Uuid::now_v7());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            match fs::OpenOptions::new()
+        let nonce = uuid::Uuid::now_v7();
+        let owner_token = format!("{}:{nonce}", std::process::id());
+        // Write full owner token into a private temp file FIRST, then publish atomically via
+        // `hard_link` so a crash can NEVER leave an empty `.berth-store.lock` file behind!
+        let tmp_path = dir.join(format!(".berth-store.lock.tmp.{nonce}"));
+        {
+            let mut f = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(mut f) => {
-                    let _ = std::io::Write::write_all(&mut f, owner_token.as_bytes());
+                .open(&tmp_path)?;
+            f.write_all(owner_token.as_bytes())?;
+            let _ = f.sync_all();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match fs::hard_link(&tmp_path, &lock_path) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&tmp_path);
                     return Ok(Self {
                         path: lock_path,
                         owner_token,
@@ -1066,7 +1205,7 @@ impl StoreDirLock {
                             .and_then(|m| m.elapsed().ok())
                             .unwrap_or_default();
                         let raw = fs::read_to_string(&lock_path).unwrap_or_default();
-                        if !raw.is_empty() && lock_holder_is_dead(&raw, age) {
+                        if lock_holder_is_dead(&raw, age) {
                             // Re-verify contents did not change before removing stale lock.
                             if fs::read_to_string(&lock_path).ok().as_deref() == Some(raw.as_str()) {
                                 let _ = fs::remove_file(&lock_path);
@@ -1075,11 +1214,15 @@ impl StoreDirLock {
                         }
                     }
                     if std::time::Instant::now() >= deadline {
+                        let _ = fs::remove_file(&tmp_path);
                         bail!("timed out acquiring store index lock {}", lock_path.display());
                     }
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(e.into());
+                }
             }
         }
     }
@@ -1220,7 +1363,11 @@ pub fn local_dir_delete(dir: &Path, vault_id: &str) -> Result<()> {
             .join("objects")
             .join(&rec.sha256[..2])
             .join(format!("{}.bhv1", rec.sha256));
-        let _ = fs::remove_file(blob_path);
+        if let Err(err) = fs::remove_file(&blob_path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(err).with_context(|| format!("unlink deleted bundle {}", blob_path.display()));
+            }
+        }
     }
     Ok(())
 }
@@ -1235,6 +1382,9 @@ pub fn local_dir_purge_matching(dir: &Path, vault_id: &str, sha256_hint: Option<
         .map(|r| r.sha256)
         .or_else(|| sha256_hint.map(ToOwned::to_owned));
     if let Some(sha) = removed_sha {
+        if !is_valid_sha256_hex(&sha) {
+            bail!("invalid sha256 `{sha}` while purging local cache");
+        }
         idx.records.retain(|_, r| r.sha256 != sha);
         idx.tombstones.insert(
             sha.clone(),
@@ -1252,7 +1402,11 @@ pub fn local_dir_purge_matching(dir: &Path, vault_id: &str, sha256_hint: Option<
             .join("objects")
             .join(&sha[..2])
             .join(format!("{sha}.bhv1"));
-        let _ = fs::remove_file(blob_path);
+        if let Err(err) = fs::remove_file(&blob_path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(err).with_context(|| format!("unlink purged bundle {}", blob_path.display()));
+            }
+        }
     }
     Ok(())
 }
@@ -1562,14 +1716,99 @@ pub fn sync_sftp_store(
     let remote_idx_tmp = tmp.path().join(LOCAL_INDEX_FILE);
     let rdir = remote_dir.trim_end_matches('/');
 
-    // Ensure remote root & objects directory exist (ignore mkdir errors with `-mkdir`).
-    let init_batch = format!(
-        "-mkdir \"{rdir}\"\n-mkdir \"{rdir}/objects\"\n-get \"{rdir}/{LOCAL_INDEX_FILE}\" \"{}\"\n",
-        remote_idx_tmp.display()
-    );
-    let _ = run_sftp_batch(&sftp_bin, target, port, identity_file, &kh, &init_batch)?;
+    // 0. Verify remote connectivity & directory existence (fail closed on transport/auth errors!).
+    let prep_batch = format!("-mkdir \"{rdir}\"\n-mkdir \"{rdir}/objects\"\nls \"{rdir}\"\n");
+    run_sftp_batch(&sftp_bin, target, port, identity_file, &kh, &prep_batch)?;
 
-    let mut remote_idx: StoreIndexFile = if remote_idx_tmp.is_file() {
+    // Acquire an atomic remote SFTP lock (`rename` fails if destination exists on OpenSSH SFTPv3)
+    // whenever mutating the remote store so concurrent publishers can NEVER lose updates or
+    // resurrect a concurrent tombstone!
+    struct SftpRemoteLockGuard<'a> {
+        sftp_bin: &'a Path,
+        target: &'a str,
+        port: Option<u16>,
+        identity_file: Option<&'a Path>,
+        kh: &'a Path,
+        lock_remote: String,
+        active: bool,
+    }
+    impl Drop for SftpRemoteLockGuard<'_> {
+        fn drop(&mut self) {
+            if self.active {
+                let batch = format!("-rm \"{}\"\n", self.lock_remote);
+                let _ = run_sftp_batch(
+                    self.sftp_bin,
+                    self.target,
+                    self.port,
+                    self.identity_file,
+                    self.kh,
+                    &batch,
+                );
+            }
+        }
+    }
+    let mut remote_lock_guard = SftpRemoteLockGuard {
+        sftp_bin: &sftp_bin,
+        target,
+        port,
+        identity_file,
+        kh: &kh,
+        lock_remote: format!("{rdir}/.berth-sftp.lock"),
+        active: false,
+    };
+    if !dry_run && direction != SyncDirection::PullOnly {
+        let lock_nonce = uuid::Uuid::now_v7();
+        let local_lock_tmp = tmp.path().join("remote-lock.txt");
+        fs::write(&local_lock_tmp, format!("{}:{lock_nonce}\n", std::process::id()))?;
+        let remote_lock_stage = format!("{rdir}/.tmp-lock-{lock_nonce}");
+        let mut acquired = false;
+        for attempt in 0..8 {
+            let lock_batch = format!(
+                "put \"{}\" \"{remote_lock_stage}\"\nrename \"{remote_lock_stage}\" \"{}\"\n",
+                local_lock_tmp.display(),
+                remote_lock_guard.lock_remote
+            );
+            if run_sftp_batch(&sftp_bin, target, port, identity_file, &kh, &lock_batch).is_ok() {
+                acquired = true;
+                remote_lock_guard.active = true;
+                break;
+            }
+            let _ = run_sftp_batch(
+                &sftp_bin,
+                target,
+                port,
+                identity_file,
+                &kh,
+                &format!("-rm \"{remote_lock_stage}\"\n"),
+            );
+            if attempt < 7 {
+                std::thread::sleep(std::time::Duration::from_millis(250 * (attempt as u64 + 1)));
+            }
+        }
+        if !acquired {
+            bail!(
+                "timed out acquiring remote SFTP store lock `{}` (another writer may be active)",
+                remote_lock_guard.lock_remote
+            );
+        }
+    }
+
+    // Explicitly distinguish genuinely absent remote index from transport/read failure (fail closed!).
+    let remote_idx_exists = run_sftp_batch(
+        &sftp_bin,
+        target,
+        port,
+        identity_file,
+        &kh,
+        &format!("ls \"{rdir}/{LOCAL_INDEX_FILE}\"\n"),
+    )
+    .is_ok();
+    let mut remote_idx: StoreIndexFile = if remote_idx_exists {
+        let get_batch = format!(
+            "get \"{rdir}/{LOCAL_INDEX_FILE}\" \"{}\"\n",
+            remote_idx_tmp.display()
+        );
+        run_sftp_batch(&sftp_bin, target, port, identity_file, &kh, &get_batch)?;
         let parsed: StoreIndexFile = serde_json::from_str(&fs::read_to_string(&remote_idx_tmp)?)?;
         // P0 SECURITY GATE: validate EVERY remote sha256/vault_id strictly before ANY path or SFTP batch line!
         validate_store_index(&parsed)?;
@@ -1667,7 +1906,8 @@ pub fn sync_sftp_store(
             pulled_records.push(rec.clone());
         }
 
-        // 3. Push missing objects via verified upload + strict rename (verifying remote target exists!).
+        // 3. Push missing objects from a private temp file written directly from verified bytes
+        //    (zero pathname TOCTOU!) and verify remote object digest if target already existed!
         let mut pushed_actual = 0usize;
         for rec in &to_push {
             if !is_valid_sha256_hex(&rec.sha256) {
@@ -1687,16 +1927,42 @@ pub fn sync_sftp_store(
             if sha256_hex(&local_bytes) != rec.sha256 {
                 bail!("local object SHA-256 corrupted for {}", rec.vault_id);
             }
+            let push_stage = tmp.path().join(format!("push-{}.bhv1", rec.sha256));
+            write_private_file_atomic(&push_stage, &local_bytes)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             let prefix = &rec.sha256[..2];
             let remote_tmp = format!("{rdir}/objects/{prefix}/.tmp-{}.bhv1", uuid::Uuid::now_v7());
             let remote_final = format!("{rdir}/objects/{prefix}/{}.bhv1", rec.sha256);
-            // Upload temp, attempt rename (fails if destination already exists on SFTPv3),
-            // then assert final object exists via `ls` so we never acknowledge an unrestorable backup!
-            let batch = format!(
-                "-mkdir \"{rdir}/objects/{prefix}\"\nput \"{}\" \"{remote_tmp}\"\n-rename \"{remote_tmp}\" \"{remote_final}\"\n-rm \"{remote_tmp}\"\nls \"{remote_final}\"\n",
-                local_src.display()
+            let strict_batch = format!(
+                "-mkdir \"{rdir}/objects/{prefix}\"\nput \"{}\" \"{remote_tmp}\"\nrename \"{remote_tmp}\" \"{remote_final}\"\n",
+                push_stage.display()
             );
-            run_sftp_batch(&sftp_bin, target, port, identity_file, &kh, &batch)?;
+            if run_sftp_batch(&sftp_bin, target, port, identity_file, &kh, &strict_batch).is_err() {
+                // Cleanup temp upload and verify existing remote object matches exact SHA-256!
+                let _ = run_sftp_batch(
+                    &sftp_bin,
+                    target,
+                    port,
+                    identity_file,
+                    &kh,
+                    &format!("-rm \"{remote_tmp}\"\n"),
+                );
+                let verify_dl = tmp.path().join(format!("verify-{}.bhv1", rec.sha256));
+                run_sftp_batch(
+                    &sftp_bin,
+                    target,
+                    port,
+                    identity_file,
+                    &kh,
+                    &format!("get \"{remote_final}\" \"{}\"\n", verify_dl.display()),
+                )?;
+                let existing_remote = fs::read(&verify_dl)?;
+                if sha256_hex(&existing_remote) != rec.sha256 {
+                    bail!(
+                        "existing remote SFTP object `{remote_final}` failed SHA-256 integrity check"
+                    );
+                }
+            }
             remote_idx.records.insert(rec.vault_id.clone(), rec.clone());
             pushed_actual += 1;
         }
@@ -1725,7 +1991,7 @@ pub fn sync_sftp_store(
             let push_idx_tmp = tmp.path().join("push-index.json");
             fs::write(&push_idx_tmp, serde_json::to_vec_pretty(&remote_idx)?)?;
             let remote_idx_stage = format!("{rdir}/.tmp-index-{}.json", uuid::Uuid::now_v7());
-            // First try POSIX atomic `rename` (OpenSSH posix-rename@openssh.com); fall back to backup-swap if SFTPv3 refuses overwrite.
+            // Protected by remote `.berth-sftp.lock`: publish index atomically or via backup-swap on SFTPv3.
             let atomic_batch = format!(
                 "put \"{}\" \"{remote_idx_stage}\"\nrename \"{remote_idx_stage}\" \"{rdir}/{LOCAL_INDEX_FILE}\"\n",
                 push_idx_tmp.display()
@@ -1739,6 +2005,7 @@ pub fn sync_sftp_store(
             }
         }
     }
+    drop(remote_lock_guard);
 
     Ok(SyncReport {
         store_name: store_name.to_string(),
@@ -1881,6 +2148,9 @@ fn sync_berth_cloud(
                     .tombstone_sha256
                     .clone()
                     .unwrap_or_else(|| item.sha256.clone());
+                if !is_valid_sha256_hex(&tsha) {
+                    bail!("invalid tombstone sha256 `{tsha}` from Berth Cloud Vault");
+                }
                 remote_tombstone_shas.insert(tsha.clone());
                 if direction != SyncDirection::PushOnly {
                     let had_local = local_idx.records.values().any(|r| r.sha256 == tsha)
@@ -1919,9 +2189,17 @@ fn sync_berth_cloud(
                         }
                         if !dry_run {
                             if needs_blob {
-                                // Download & digest-verify the ciphertext blob BEFORE committing cursor!
+                                // Download & digest-verify the ciphertext blob AND assert feed digest matches!
                                 let (dl_summary, raw_bytes) =
                                     berth_vault_download_raw_with_auth(&central_url, &token, &item.vault_id)?;
+                                if dl_summary.sha256 != item.sha256 {
+                                    bail!(
+                                        "Berth Cloud Vault feed/download sha256 mismatch for `{}` (feed={}, download={})",
+                                        item.vault_id,
+                                        item.sha256,
+                                        dl_summary.sha256
+                                    );
+                                }
                                 store_verified_object_bytes(&local_cache, &dl_summary.sha256, &raw_bytes)?;
                             }
                             pending_pulled_records.push(item.clone());
@@ -1949,20 +2227,15 @@ fn sync_berth_cloud(
             if needs_delete {
                 tombstones_applied += 1;
                 if !dry_run {
-                    match berth_vault_delete_with_auth(&central_url, &token, &ts.vault_id) {
-                        Ok(_) => {
+                    match berth_vault_delete_with_auth_outcome(&central_url, &token, &ts.vault_id) {
+                        Ok(VaultDeleteOutcome::Deleted(_)) | Ok(VaultDeleteOutcome::NotFound) => {
                             propagated_tombstone_shas.insert(tsha.clone());
                         }
                         Err(err) => {
-                            let msg = err.to_string();
-                            if msg.contains("HTTP 404") {
-                                propagated_tombstone_shas.insert(tsha.clone());
-                            } else {
-                                return Err(err.context(format!(
-                                    "failed to propagate local tombstone `{}` to Berth Cloud Vault",
-                                    ts.vault_id
-                                )));
-                            }
+                            return Err(err.context(format!(
+                                "failed to propagate local tombstone `{}` to Berth Cloud Vault",
+                                ts.vault_id
+                            )));
                         }
                     }
                 }
@@ -2053,13 +2326,20 @@ fn sync_berth_cloud(
         }
         for ts in pending_remote_tombstones {
             let tsha = ts.sha256.clone();
+            if !is_valid_sha256_hex(&tsha) {
+                bail!("invalid tombstone sha256 `{tsha}` during cache commit");
+            }
             fresh.tombstones.insert(tsha.clone(), ts);
             fresh.records.retain(|_, r| r.sha256 != tsha);
             let blob = local_cache
                 .join("objects")
                 .join(&tsha[..2])
                 .join(format!("{tsha}.bhv1"));
-            let _ = fs::remove_file(&blob);
+            if let Err(err) = fs::remove_file(&blob) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return Err(err).with_context(|| format!("unlink tombstoned blob {}", blob.display()));
+                }
+            }
         }
         for tsha in &propagated_tombstone_shas {
             if let Some(ts) = fresh.tombstones.get_mut(tsha) {
@@ -2068,10 +2348,17 @@ fn sync_berth_cloud(
         }
         for item in pending_pulled_records {
             if !fresh.tombstones.contains_key(&item.sha256) {
-                fresh
-                    .records
-                    .retain(|k, r| !(r.sha256 == item.sha256 && k != &item.vault_id));
-                fresh.records.insert(item.vault_id.clone(), item);
+                // Guard against slower concurrent pull regressing newer metadata while cursor advances!
+                let should_apply = fresh.records.get(&item.vault_id).is_none_or(|cur| {
+                    item.change_seq > cur.change_seq
+                        || (item.change_seq == cur.change_seq && item.updated_at >= cur.updated_at)
+                });
+                if should_apply {
+                    fresh
+                        .records
+                        .retain(|k, r| !(r.sha256 == item.sha256 && k != &item.vault_id));
+                    fresh.records.insert(item.vault_id.clone(), item);
+                }
             }
         }
         for (old_id, uploaded) in uploaded_replacements {

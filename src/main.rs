@@ -3306,7 +3306,7 @@ impl LeaseRenewalHandle {
         lease_id: String,
         initial_expires_at: String,
         updater: berth::cage_shim::LeaseTokenUpdater,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
         let stop = std::sync::Arc::new((
             std::sync::Mutex::new(false),
             std::sync::Condvar::new(),
@@ -3355,8 +3355,9 @@ impl LeaseRenewalHandle {
                         Err(berth::berth::BerthError::ApiStatus { status, body, .. })
                             if matches!(status, 401 | 403 | 404 | 409) =>
                         {
+                            updater.revoke_lease_token();
                             eprintln!(
-                                "[berth] warning: background lease renewal rejected permanently (HTTP {status}: {body}); active session will expire unless re-launched"
+                                "[berth] error: background lease renewal rejected permanently (HTTP {status}: {body}); lease token revoked — re-launch session"
                             );
                             return;
                         }
@@ -3366,17 +3367,12 @@ impl LeaseRenewalHandle {
                         }
                     }
                 }
-            });
-        let thread = match thread {
-            Ok(h) => Some(h),
-            Err(err) => {
-                eprintln!(
-                    "[berth] warning: failed to spawn background lease renewal thread: {err}"
-                );
-                None
-            }
-        };
-        Self { stop, thread }
+            })
+            .map_err(|err| anyhow::anyhow!("failed to spawn background lease renewal thread: {err}"))?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
     }
 
     fn stop(&mut self) {
@@ -3641,16 +3637,40 @@ fn cmd_delete_native(
         }
         berth::vault_sync::StoreBackendConfig::Local { path } => {
             berth::vault_sync::local_dir_delete(path, vault_id)?;
-            let cache = berth::vault_sync::store_cache_root(&paths, active)?;
+            let cache = berth::vault_sync::store_cache_root_for_backend(&paths, active, &named.backend)?;
             let _ = berth::vault_sync::local_dir_delete(&cache, vault_id);
             None
         }
-        _ => {
-            let cache = berth::vault_sync::store_cache_root(&paths, active)?;
+        berth::vault_sync::StoreBackendConfig::Git { url, branch } => {
+            let cache = berth::vault_sync::store_cache_root_for_backend(&paths, active, &named.backend)?;
             berth::vault_sync::local_dir_delete(&cache, vault_id)?;
-            let _ = berth::vault_sync::sync_store(
+            let _ = berth::vault_sync::sync_git_store(
                 &paths,
-                Some(active),
+                active,
+                url,
+                branch,
+                berth::vault_sync::SyncDirection::PushOnly,
+                false,
+            )?;
+            None
+        }
+        berth::vault_sync::StoreBackendConfig::Sftp {
+            target,
+            port,
+            remote_dir,
+            identity_file,
+            known_hosts_file,
+        } => {
+            let cache = berth::vault_sync::store_cache_root_for_backend(&paths, active, &named.backend)?;
+            berth::vault_sync::local_dir_delete(&cache, vault_id)?;
+            let _ = berth::vault_sync::sync_sftp_store(
+                &paths,
+                active,
+                target,
+                *port,
+                remote_dir,
+                identity_file.as_deref(),
+                known_hosts_file.as_deref(),
                 berth::vault_sync::SyncDirection::PushOnly,
                 false,
             )?;
@@ -3686,7 +3706,8 @@ fn cmd_store_native(command: Option<StoreCommand>, json_mode: bool) -> anyhow::R
     match command.unwrap_or(StoreCommand::List) {
         StoreCommand::List => {
             if json_mode {
-                println!("{}", serde_json::to_string_pretty(&reg)?);
+                let sanitized = berth::vault_sync::sanitize_store_registry(&reg);
+                println!("{}", serde_json::to_string_pretty(&sanitized)?);
             } else {
                 for (name, s) in &reg.stores {
                     let mark = if reg.active_store == *name { "*" } else { " " };
@@ -3777,7 +3798,8 @@ fn cmd_store_native(command: Option<StoreCommand>, json_mode: bool) -> anyhow::R
                 .get(target)
                 .ok_or_else(|| anyhow::anyhow!("unknown store `{target}`"))?;
             if json_mode {
-                println!("{}", serde_json::to_string_pretty(s)?);
+                let sanitized = berth::vault_sync::sanitize_named_store(s);
+                println!("{}", serde_json::to_string_pretty(&sanitized)?);
             } else {
                 println!("name:    {}", s.name);
                 println!("active:  {}", reg.active_store == s.name);
@@ -4611,13 +4633,20 @@ fn cmd_berth_launch_inner(
             ext_staging_dir,
             ext_dirs,
         };
-        let mut lease_renewer = LeaseRenewalHandle::start(
+        let mut lease_renewer = match LeaseRenewalHandle::start(
             config.clone(),
             resolved_auth.bearer_token.clone(),
             lease.lease_id.clone(),
             lease.expires_at.clone(),
             shim.lease_token_updater(),
-        );
+        ) {
+            Ok(h) => h,
+            Err(err) => {
+                shim.shutdown();
+                lease_guard.release_now();
+                return Err(err);
+            }
+        };
         let status = berth::sandbox::launch_in_sandbox(&spec, &mut shim)
             .map_err(|e| std::io::Error::other(e.to_string()));
         lease_renewer.stop();
