@@ -1886,12 +1886,9 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
     seed(&codex_dir.join("goals_1.sqlite"), "thread-orig");
     seed(&victim_dir.join("goals_1.sqlite"), "thread-victim");
 
-    // Pin `.codex` directory descriptor BEFORE the attacker replaces `$HOME/.codex` with a symlink!
+    // Pin `.codex` directory descriptor BEFORE the attacker races renaming `$HOME/.codex`
+    // to `.codex.moved` and replacing `$HOME/.codex` with a symlink to `victim_dir`!
     let dir_fd = berth::sandbox::open_dir_fd_pinned(&home, &[".codex"], false).unwrap();
-    let moved_dir = home.join(".codex.moved");
-    std::fs::rename(&codex_dir, &moved_dir).unwrap();
-    std::os::unix::fs::symlink(&victim_dir, &codex_dir).unwrap();
-
     let payload = berth::rebind_continue::PinnedCodexGoalMergePayload {
         thread_id: "thread-migrated".into(),
         goal_id: "g-mig".into(),
@@ -1904,33 +1901,134 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
         updated_ms: 200,
         activate: true,
     };
-    let payload_path = dir.path().join("payload.json");
-    berth::sandbox::write_private_file_0600(&payload_path, &serde_json::to_vec(&payload).unwrap())
+
+    #[cfg(target_os = "linux")]
+    {
+        // Phase 1: Attacker renames `.codex` -> `.codex.moved` and symlinks `.codex -> victim_dir`
+        // BEFORE `bwrap --bind-fd 0 /db` launches -> bwrap bind-mounts the pinned inode at `/db`
+        // inside an isolated `--tmpfs /` namespace and commits strictly to the original inode!
+        let moved_dir = home.join(".codex.moved");
+        std::fs::rename(&codex_dir, &moved_dir).unwrap();
+        std::os::unix::fs::symlink(&victim_dir, &codex_dir).unwrap();
+        berth::rebind_continue::spawn_bwrap_pinned_codex_goal_merge(&ags_bin(), dir_fd, &payload)
+            .expect("bwrap --bind-fd 0 /db pinned merge must follow pinned inode despite parent dir symlink swap");
+
+        // Restore `.codex` and run Phase 2 under continuous concurrent rename+symlink swaps:
+        // EVERY attempt MUST either commit strictly to the pinned inode OR fail closed
+        // (`bwrap: Race condition binding dirfd`), and NEVER touch `victim_dir`!
+        std::fs::remove_file(&codex_dir).unwrap();
+        std::fs::rename(&moved_dir, &codex_dir).unwrap();
+
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let codex_bg = codex_dir.clone();
+        let moved_bg = home.join(".codex.moved");
+        let victim_bg = victim_dir.clone();
+        let racer = std::thread::spawn(move || {
+            let mut swapped = false;
+            while !stop_bg.load(Ordering::Relaxed) {
+                if !swapped {
+                    if std::fs::rename(&codex_bg, &moved_bg).is_ok() {
+                        let _ = std::os::unix::fs::symlink(&victim_bg, &codex_bg);
+                        swapped = true;
+                    }
+                } else {
+                    let _ = std::fs::remove_file(&codex_bg);
+                    if std::fs::rename(&moved_bg, &codex_bg).is_ok() {
+                        swapped = false;
+                    }
+                }
+                std::thread::yield_now();
+            }
+            if swapped {
+                let _ = std::fs::remove_file(&codex_bg);
+                let _ = std::fs::rename(&moved_bg, &codex_bg);
+            }
+        });
+
+        let payload2 = berth::rebind_continue::PinnedCodexGoalMergePayload {
+            thread_id: "thread-migrated-race".into(),
+            goal_id: "g-mig-race".into(),
+            ..payload.clone()
+        };
+        for _ in 0..4 {
+            if let Ok(fd2) = berth::sandbox::open_dir_fd_pinned(&home, &[".codex"], false) {
+                let _ = berth::rebind_continue::spawn_bwrap_pinned_codex_goal_merge(
+                    &ags_bin(),
+                    fd2,
+                    &payload2,
+                );
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        racer.join().unwrap();
+
+        let verify_orig = rusqlite::Connection::open(codex_dir.join("goals_1.sqlite")).unwrap();
+        let mut orig_ids: Vec<String> = verify_orig
+            .prepare("SELECT thread_id FROM thread_goals ORDER BY thread_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        orig_ids.sort();
+        assert!(orig_ids.contains(&"thread-orig".to_string()));
+        assert!(orig_ids.contains(&"thread-migrated".to_string()));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        // On macOS, verify BOTH:
+        // 1) An active shared `.cage-host-access.lock` (held by a running Micro-VM) causes
+        //    `try_acquire_cage_host_exclusive_lock` to fail closed cleanly, AND
+        // 2) Once zero Micro-VMs hold the shared lock, the exclusive lock succeeds and the
+        //    `fchdir(stdin)` helper commits strictly to the pinned inode!
+        let shared = berth::sandbox::acquire_cage_host_shared_lock(dir.path()).unwrap();
+        assert!(
+            berth::sandbox::try_acquire_cage_host_exclusive_lock(dir.path()).is_err(),
+            "exclusive cage host lock must fail closed while a Micro-VM holds shared lock"
+        );
+        drop(shared);
+        let _excl = berth::sandbox::try_acquire_cage_host_exclusive_lock(dir.path()).unwrap();
+
+        let moved_dir = home.join(".codex.moved");
+        std::fs::rename(&codex_dir, &moved_dir).unwrap();
+        std::os::unix::fs::symlink(&victim_dir, &codex_dir).unwrap();
+
+        let payload_path = dir.path().join("payload.json");
+        berth::sandbox::write_private_file_0600(
+            &payload_path,
+            &serde_json::to_vec(&payload).unwrap(),
+        )
         .unwrap();
 
-    let out = Command::new(ags_bin())
-        .arg("__internal-merge-codex-goal")
-        .arg(&payload_path)
-        .stdin(std::process::Stdio::from(dir_fd))
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "pinned helper must succeed via fchdir(stdin) despite parent dir replacement: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+        let out = Command::new(ags_bin())
+            .arg("__internal-merge-codex-goal")
+            .arg(&payload_path)
+            .stdin(std::process::Stdio::from(dir_fd))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "pinned helper must succeed via fchdir(stdin) despite parent dir replacement: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
 
-    // Original pinned DB (now at `.codex.moved/goals_1.sqlite`) MUST have BOTH rows!
-    let verify_orig = rusqlite::Connection::open(moved_dir.join("goals_1.sqlite")).unwrap();
-    let mut orig_ids: Vec<String> = verify_orig
-        .prepare("SELECT thread_id FROM thread_goals ORDER BY thread_id")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .flatten()
-        .collect();
-    orig_ids.sort();
-    assert_eq!(orig_ids, vec!["thread-migrated", "thread-orig"]);
+        let verify_orig = rusqlite::Connection::open(moved_dir.join("goals_1.sqlite")).unwrap();
+        let mut orig_ids: Vec<String> = verify_orig
+            .prepare("SELECT thread_id FROM thread_goals ORDER BY thread_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        orig_ids.sort();
+        assert_eq!(orig_ids, vec!["thread-migrated", "thread-orig"]);
+    }
 
     // Victim DB behind the swapped `.codex` symlink MUST remain 100% untouched!
     let verify_victim = rusqlite::Connection::open(victim_dir.join("goals_1.sqlite")).unwrap();

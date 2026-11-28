@@ -1288,7 +1288,8 @@ fn read_local_row_canonical(row: &UnifiedSessionRow) -> Result<Option<CanonicalS
             )?;
             let mut sess = read_canonical_file(&row.provider, &staged)?;
             if !row.session_id.is_empty()
-                && (sess.session_id.is_empty()
+                && (row.provider == "antigravity"
+                    || sess.session_id.is_empty()
                     || sess.session_id.starts_with("berth-")
                     || matches!(sess.session_id.as_str(), "transcript" | "unknown" | "session"))
             {
@@ -2294,7 +2295,7 @@ mod tests {
         )
         .unwrap();
         let tr_row = UnifiedSessionRow {
-            session_id: "agy-real-id-42".into(),
+            session_id: "team+one".into(),
             provider: "antigravity".into(),
             origin: SessionOrigin::Cage("acct-1".into()),
             title: "agy".into(),
@@ -2315,8 +2316,8 @@ mod tests {
         };
         let loaded = read_local_row_canonical(&tr_row).unwrap().unwrap();
         assert_eq!(
-            loaded.session_id, "agy-real-id-42",
-            "staged Antigravity transcript.jsonl must retain authoritative session ID"
+            loaded.session_id, "team+one",
+            "staged Antigravity transcript.jsonl must retain exact authoritative session ID even when staging sanitizes special chars"
         );
     }
 }

@@ -617,6 +617,15 @@ pub fn sanitize_remote_url_value(raw: &str) -> String {
         let authority = &rest[..auth_end];
         let suffix = &rest[auth_end..];
         let has_ws_or_ctrl = trimmed.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20);
+        // Strip any query string (`?token=...`) or fragment (`#...`) from displayed URI remotes
+        // so query/fragment credentials can NEVER leak in JSON or text store listings!
+        let sanitized_suffix = if let Some(qpos) = suffix.find('?') {
+            format!("{}?<redacted>", &suffix[..qpos])
+        } else if let Some(fpos) = suffix.find('#') {
+            format!("{}#<redacted>", &suffix[..fpos])
+        } else {
+            suffix.to_string()
+        };
         if let Some(at_pos) = authority.rfind('@') {
             let hostport = &authority[at_pos + 1..];
             if hostport.is_empty()
@@ -630,7 +639,7 @@ pub fn sanitize_remote_url_value(raw: &str) -> String {
                 "{}<redacted>@{}{}",
                 &trimmed[..auth_start],
                 hostport,
-                suffix
+                sanitized_suffix
             );
         }
         if suffix.contains('@') || suffix.contains("://") || has_ws_or_ctrl {
@@ -638,7 +647,7 @@ pub fn sanitize_remote_url_value(raw: &str) -> String {
                 return "<redacted-remote>".to_string();
             }
         }
-        return trimmed.to_string();
+        return format!("{}{}{}", &trimmed[..auth_start], authority, sanitized_suffix);
     }
 
     // Not starting with an explicit URI scheme: fail closed on any nested `://` or whitespace
@@ -882,22 +891,38 @@ pub fn validate_git_remote_args(url: &str, branch: &str) -> Result<()> {
     };
     if lower.starts_with("https://") {
         let after_scheme = &url["https://".len()..];
-        let authority = after_scheme.split('/').next().unwrap_or("");
+        let authority = after_scheme
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("");
         if authority.contains('@') {
             bail!(
                 "plaintext credentials/userinfo in HTTPS git remote URL are forbidden; configure a git credential helper instead"
             );
         }
+        if after_scheme.contains('?') || after_scheme.contains('#') {
+            bail!(
+                "query parameters and fragments in HTTPS git remote URL are forbidden (may carry embedded tokens); use a clean repository URL and credential helper"
+            );
+        }
     }
     if lower.starts_with("ssh://") {
         let after_scheme = &url["ssh://".len()..];
-        let authority = after_scheme.split('/').next().unwrap_or("");
+        let authority = after_scheme
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("");
         if let Some((userinfo, _)) = authority.split_once('@') {
             if userinfo.contains(':') {
                 bail!(
                     "plaintext passwords in SSH git remote URL are forbidden; use SSH keys or ssh-agent instead"
                 );
             }
+        }
+        if after_scheme.contains('?') || after_scheme.contains('#') {
+            bail!(
+                "query parameters and fragments in SSH git remote URL are forbidden; use a clean repository URL"
+            );
         }
     }
     let allowed = lower.starts_with("https://") || lower.starts_with("ssh://") || is_scp_style;
@@ -2541,7 +2566,10 @@ pub fn sync_sftp_store(
         if direction != SyncDirection::PullOnly && (pushed_actual > 0 || tombstones_applied > 0) {
             remote_idx.updated_at = Utc::now();
             let push_idx_tmp = tmp.path().join("push-index.json");
-            fs::write(&push_idx_tmp, serde_json::to_vec_pretty(&remote_idx)?)?;
+            crate::sandbox::write_private_file_0600(
+                &push_idx_tmp,
+                &serde_json::to_vec_pretty(&remote_idx)?,
+            )?;
             let remote_idx_stage = format!("{rdir}/.tmp-index-{}.json", uuid::Uuid::now_v7());
             // Step A: Upload staged index FIRST and verify upload succeeded BEFORE touching the
             // live remote index — a failed `put` must NEVER enter backup-swap!
@@ -3281,15 +3309,14 @@ fn sync_berth_cloud(
                         remove_matching_tombstone(&mut fresh.tombstones, vid, sha);
                     } else if let Some(ts) = fresh.tombstones.get_mut(&tkey) {
                         // PushOnly: settle the defeated intent at `source_change_seq` while
-                        // raising `pending_reconcile_min_seq[vid]` to at least
-                        // `max(existing_min, fresh.last_change_seq, source_change_seq + 1)`
-                        // and bumping `pending_reconcile_gen[vid]` so NO older concurrent pull
-                        // can install a stale revision or erase the pending reconciliation!
+                        // raising `pending_reconcile_min_seq[vid]` strictly by per-ID evidence
+                        // (`source_change_seq + 1`, NEVER the feed-wide `fresh.last_change_seq`
+                        // which may have advanced past `vid`'s winner due to unrelated records!)
+                        // and bumping `pending_reconcile_gen[vid]` so pre-conflict pull snapshots
+                        // cannot erase the pending reconciliation!
                         ts.propagated = true;
                         ts.change_seq = ts.source_change_seq;
-                        let floor = fresh
-                            .last_change_seq
-                            .max(ts.source_change_seq.saturating_add(1));
+                        let floor = ts.source_change_seq.saturating_add(1);
                         let min_entry = fresh
                             .pending_reconcile_min_seq
                             .entry(vid.clone())
@@ -3363,17 +3390,40 @@ fn sync_berth_cloud(
                             && r.sha256 == item.sha256
                             && r.logical_id == item.logical_id)
                     });
-                    fresh.pending_reconcile_vault_ids.remove(&item.vault_id);
-                    fresh.pending_reconcile_min_seq.remove(&item.vault_id);
+                    // Clear pending reconciliation ONLY if no newer conflict/deferral bumped
+                    // `pending_reconcile_gen` after this pull took its snapshot!
+                    let fresh_gen = fresh
+                        .pending_reconcile_gen
+                        .get(&item.vault_id)
+                        .copied()
+                        .unwrap_or(0);
+                    let snap_gen = snap_reconcile_gen
+                        .get(&item.vault_id)
+                        .copied()
+                        .unwrap_or(0);
+                    if fresh_gen == snap_gen {
+                        fresh.pending_reconcile_vault_ids.remove(&item.vault_id);
+                        fresh.pending_reconcile_min_seq.remove(&item.vault_id);
+                    }
                     fresh.records.insert(item.vault_id.clone(), item);
                 } else if let Some(cur) = fresh.records.get(&item.vault_id) {
                     // Already up-to-date in `fresh.records`; clear pending reconciliation ONLY if
-                    // its revision satisfies `required_min` AND its physical `.bhv1` blob exists!
+                    // its revision satisfies `required_min`, no newer conflict/deferral bumped
+                    // `pending_reconcile_gen`, AND its physical `.bhv1` blob exists!
+                    let fresh_gen = fresh
+                        .pending_reconcile_gen
+                        .get(&item.vault_id)
+                        .copied()
+                        .unwrap_or(0);
+                    let snap_gen = snap_reconcile_gen
+                        .get(&item.vault_id)
+                        .copied()
+                        .unwrap_or(0);
                     let cur_blob = local_cache
                         .join("objects")
                         .join(&cur.sha256[..2])
                         .join(format!("{}.bhv1", cur.sha256));
-                    if cur.change_seq >= required_min && cur_blob.is_file() {
+                    if fresh_gen == snap_gen && cur.change_seq >= required_min && cur_blob.is_file() {
                         fresh.pending_reconcile_vault_ids.remove(&item.vault_id);
                         fresh.pending_reconcile_min_seq.remove(&item.vault_id);
                     }
@@ -4636,6 +4686,31 @@ mod tests {
         assert!(!sanitized_json.contains("my secret"), "sanitized store registry JSON must redact whitespace password: {sanitized_json}");
         assert!(sanitized_json.contains("https://<redacted>@github.com/org/repo.git"));
 
+        // 2b-i. HTTPS remote carrying a query token MUST fail validation without echoing the token
+        //       AND be redacted in BOTH JSON registry output and text listings!
+        let query_tok = "https://git.example.com/org/repo.git?private_token=supersecret99";
+        let q_err = validate_git_remote_args(query_tok, "main").unwrap_err().to_string();
+        assert!(!q_err.contains("supersecret99"), "query token must never appear in validation error: {q_err}");
+        let q_backend = StoreBackendConfig::Git {
+            url: query_tok.into(),
+            branch: "main".into(),
+        };
+        let mut q_reg = StoreRegistryConfig::default();
+        q_reg.stores.insert(
+            "qtok".into(),
+            NamedStore {
+                name: "qtok".into(),
+                backend: q_backend.clone(),
+                encrypt_by_default: false,
+            },
+        );
+        let q_json = serde_json::to_string(&sanitize_store_registry(&q_reg)).unwrap();
+        let q_text = crate::session_hub::format_store_backend(&q_backend);
+        assert!(!q_json.contains("supersecret99"), "JSON listing must redact query token: {q_json}");
+        assert!(!q_text.contains("supersecret99"), "text listing must redact query token: {q_text}");
+        assert!(q_json.contains("?<redacted>"));
+        assert!(q_text.contains("?<redacted>"));
+
         // 2b-ii. Ambiguous saved remote (credential-bearing SCP prefix whose path contains an
         //        inner URI with userinfo) MUST NEVER leak EITHER outer or inner secret in
         //        EITHER JSON store registry output OR human-readable store listing!
@@ -4806,6 +4881,114 @@ mod tests {
             let after_winner = local_dir_load_index(&owner_cache).unwrap();
             assert_eq!(after_winner.records.get("vlt_r9_race").map(|r| r.change_seq), Some(11));
             assert!(!after_winner.pending_reconcile_vault_ids.contains("vlt_r9_race"));
+            drop(srv);
+        }
+
+        // 2d. R11 P1 #5: PushOnly 409 when unrelated records advanced feed cursor (`last_change_seq=50`)
+        //     past this record's real server winner (`rev=11`, local losing delete `source_change_seq=5`):
+        //     PushOnly 409 MUST NOT use feed-wide `last_change_seq=50` as per-ID floor, so the real
+        //     server winner `rev=11` cleanly installs and clears `pending_reconcile_vault_ids`!
+        {
+            use std::io::{Read as _, Write as _};
+            use std::net::TcpListener;
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let tmp_home = TempDir::new().unwrap();
+            let paths = BerthPaths {
+                config_file: tmp_home.path().join("cfg/berth.json"),
+                state_dir: tmp_home.path().join("state"),
+            };
+            let central_url = format!("http://{addr}");
+            let cfg = BerthConfig {
+                schema: crate::berth::BERTH_CONFIG_SCHEMA.into(),
+                central_url: central_url.clone(),
+                api_key: "sk-test-r11-vault-cursor-50".into(),
+                platform_keys: BTreeMap::new(),
+                user_session: None,
+                mgmt_entries: Vec::new(),
+                zone_preference: "auto".into(),
+                isolation_mode: crate::berth::IsolationMode::Auto,
+                allow_insecure_http_for_tests: true,
+            };
+            crate::berth::save_config(&paths, &cfg).unwrap();
+            let owner_key = format!("key:{}", &sha256_hex(b"sk-test-r11-vault-cursor-50")[..16]);
+            let owner_cache = berth_cache_root_for_owner(&paths, &central_url, &owner_key);
+            fs::create_dir_all(&owner_cache).unwrap();
+            let winner_item = make_sib("vlt_cursor_50", "claude-code:cursor-50", 11);
+            let bytes_srv = built.bytes.clone();
+            let mut init_idx = local_dir_load_index(&owner_cache).unwrap();
+            // Unrelated records already pushed the feed cursor to 50!
+            init_idx.last_change_seq = 50;
+            // Local unpropagated delete targeting cached rev=5!
+            init_idx.tombstones.insert(
+                "vlt_cursor_50".into(),
+                TombstoneEntry {
+                    vault_id: "vlt_cursor_50".into(),
+                    logical_id: "claude-code:cursor-50".into(),
+                    sha256: built.sha256.clone(),
+                    deleted_at: Utc::now(),
+                    propagated: false,
+                    change_seq: 0,
+                    source_change_seq: 5,
+                },
+            );
+            local_dir_save_index(&owner_cache, &init_idx).unwrap();
+
+            let srv = std::thread::spawn(move || {
+                for _ in 0..8 {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        continue;
+                    }
+                    let first = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string();
+                    if first.starts_with("DELETE /api/v1/berth/vault/sessions/vlt_cursor_50") {
+                        let body = r#"{"code":409,"message":"conflict"}"#;
+                        let resp = format!("HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if first.starts_with("GET /api/v1/berth/vault/changes") {
+                        let body = r#"{"code":0,"message":"ok","data":{"items":[],"next_seq":50}}"#;
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if first.contains("meta_only=1") {
+                        let body = serde_json::json!({"code":0,"message":"ok","data":&winner_item}).to_string();
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if first.starts_with("GET /api/v1/berth/vault/sessions/vlt_cursor_50") {
+                        let meta_b64 = base64::engine::general_purpose::STANDARD
+                            .encode(serde_json::to_vec(&winner_item).unwrap());
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Berth-Vault-Meta: {meta_b64}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes_srv.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(&bytes_srv);
+                    }
+                }
+            });
+
+            // 1) PushOnly gets HTTP 409: floor MUST be 6 (`source_change_seq + 1`), NOT 50!
+            let _ = sync_berth_cloud(&paths, "berth", SyncDirection::PushOnly, false).unwrap();
+            let after_push = local_dir_load_index(&owner_cache).unwrap();
+            assert!(after_push.pending_reconcile_vault_ids.contains("vlt_cursor_50"));
+            assert_eq!(
+                after_push.pending_reconcile_min_seq.get("vlt_cursor_50").copied(),
+                Some(6),
+                "PushOnly 409 must NOT clamp per-ID floor to unrelated feed-wide last_change_seq=50"
+            );
+
+            // 2) PullOnly reconciles real winner rev=11 cleanly even though cursor is 50!
+            let _ = sync_berth_cloud(&paths, "berth", SyncDirection::PullOnly, false).unwrap();
+            let after_pull = local_dir_load_index(&owner_cache).unwrap();
+            assert_eq!(
+                after_pull.records.get("vlt_cursor_50").map(|r| r.change_seq),
+                Some(11),
+                "real winner rev=11 must converge even when feed cursor is 50"
+            );
+            assert!(!after_pull.pending_reconcile_vault_ids.contains("vlt_cursor_50"));
             drop(srv);
         }
 

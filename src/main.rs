@@ -1132,6 +1132,19 @@ fn main() -> ExitCode {
             }
         }
     }
+    #[cfg(unix)]
+    if raw.len() == 5 && raw[1] == "__internal-merge-codex-goal" && raw[2] == "--pinned-mount" {
+        match berth::rebind_continue::run_bwrap_mounted_codex_goal_merge_helper(
+            Path::new(&raw[3]),
+            Path::new(&raw[4]),
+        ) {
+            Ok(()) => return ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("[berth] internal bwrap-mounted codex goal merge failed: {err:#}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let (prefix_raw, passthrough_os) = split_at_double_dash(raw);
 
     let selector = prefix_raw
@@ -4587,7 +4600,7 @@ fn cmd_berth_launch_inner(
                 &inspect_home_for_attempt.join(".codex"),
             )
         } else {
-            std::collections::BTreeSet::new()
+            berth::rebind_continue::PreLaunchCodexGoals::known_empty()
         };
         let pre_launch_grok_sessions = if canonical_agent == "grok" {
             berth::rebind_continue::snapshot_grok_session_ids(&inspect_home_for_attempt)
@@ -4705,9 +4718,11 @@ fn cmd_berth_launch_inner(
                     explicit_resume_id: grok_explicit_resume_id,
                     expected_prompt: grok_expected_prompt,
                     pre_launch_session_ids: pre_launch_grok_sessions,
+                    // Fail CLOSED if active_launch_guard failed to acquire: never treat an
+                    // unverified launch window as free of concurrent sibling Grok sessions!
                     sibling_launch_overlapped: active_launch_guard
                         .as_ref()
-                        .is_some_and(|g| g.sibling_overlapped()),
+                        .map_or(true, |g| g.sibling_overlapped()),
                 };
                 drop(active_launch_guard);
                 let detected = berth::rebind_continue::inspect_cage_session_with_evidence(

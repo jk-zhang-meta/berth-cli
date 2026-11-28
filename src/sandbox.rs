@@ -320,12 +320,16 @@ pub fn write_private_file_0600(path: &Path, bytes: &[u8]) -> anyhow::Result<()> 
     Ok(())
 }
 
-/// Publishes a complete, fsynced file strictly inside `anchor_dir / rel_dirs... / filename`
-/// atomically WITHOUT replacing any existing file or symlink (`openat` hidden temp + `sync_all`
-/// + `linkat` + `unlinkat`). Returns:
-/// - `Ok(true)` if the complete file was published atomically,
-/// - `Ok(false)` if `filename` already existed (`EEXIST` — never leaves partial bytes or clobbers),
-/// - `Err(_)` on any symlink/I/O/platform error.
+/// Atomically publishes a complete regular file strictly inside `anchor_dir / rel_dirs... / filename`
+/// WITHOUT replacing an existing file (`Ok(false)` on `EEXIST`) and WITHOUT exposing any empty,
+/// partial, or attacker-swappable temporary filename inside the writable cage directory!
+///
+/// - On Linux, creates an **unnamed** `O_TMPFILE` inode inside `dir_fd`, writes + fsyncs it while
+///   holding the descriptor open, and links it directly via `linkat("/proc/self/fd/<fd>", dir_fd,
+///   filename, AT_SYMLINK_FOLLOW)` (zero temporary directory entry inside the cage!).
+/// - On macOS (or filesystems without `O_TMPFILE`), stages inside a host-only `0700` directory
+///   strictly OUTSIDE `anchor_dir` (`<cage_root>/.berth-host-publish`, never mounted in any guest
+///   sandbox) on the same filesystem, then atomically `linkat(&stage_dir_fd, tmp, &dir_fd, filename)`.
 pub fn publish_new_file_atomically_under_cage_dir(
     anchor_dir: &Path,
     rel_dirs: &[&str],
@@ -339,34 +343,109 @@ pub fn publish_new_file_atomically_under_cage_dir(
 
     #[cfg(unix)]
     {
-        use rustix::fs::{AtFlags, Mode, OFlags, fsync, linkat, openat, unlinkat};
+        use rustix::fs::{AtFlags, CWD, Mode, OFlags, fsync, linkat, openat, unlinkat};
         use std::io::Write as _;
 
         let dir_fd = open_dir_fd_no_symlink_under(anchor_dir, rel_dirs, true)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd as _;
+            match openat(
+                &dir_fd,
+                ".",
+                OFlags::WRONLY | OFlags::TMPFILE | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            ) {
+                Ok(tmp_fd) => {
+                    let mut file = fs::File::from(tmp_fd);
+                    file.write_all(content)?;
+                    file.sync_all()?;
+                    let proc_fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
+                    let link_res = linkat(
+                        CWD,
+                        &proc_fd_path,
+                        &dir_fd,
+                        filename,
+                        AtFlags::SYMLINK_FOLLOW,
+                    );
+                    drop(file);
+                    return match link_res {
+                        Ok(()) => {
+                            let _ = fsync(&dir_fd);
+                            Ok(true)
+                        }
+                        Err(rustix::io::Errno::EXIST) => Ok(false),
+                        Err(e) => Err(anyhow::anyhow!(
+                            "atomically publish `{filename}` via O_TMPFILE linkat under {}: {e}",
+                            anchor_dir.display()
+                        )),
+                    };
+                }
+                Err(rustix::io::Errno::OPNOTSUPP)
+                | Err(rustix::io::Errno::ISDIR)
+                | Err(rustix::io::Errno::INVAL)
+                | Err(rustix::io::Errno::ACCESS) => {
+                    // Filesystem does not support O_TMPFILE: fall through to host-only stage dir!
+                }
+                Err(e) => {
+                    return Err(anyhow::anyhow!(
+                        "create O_TMPFILE under {}: {e}",
+                        anchor_dir.display()
+                    ));
+                }
+            }
+        }
+
+        // Host-only `0700` staging directory strictly OUTSIDE `anchor_dir` (e.g. `<cage_root>/.berth-host-publish`,
+        // on the same filesystem as `<cage_root>/home` yet unmounted and completely invisible to any guest sandbox!).
+        let stage_parent = anchor_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "cannot derive host-only staging parent outside cage anchor {}",
+                    anchor_dir.display()
+                )
+            })?;
+        let stage_dir = stage_parent.join(".berth-host-publish");
+        create_private_dir_all_0700(&stage_dir)?;
+        let stage_dir_fd = openat(
+            CWD,
+            &stage_dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "open host-only staging dir {} without symlinks: {e}",
+                stage_dir.display()
+            )
+        })?;
         let tmp_name = format!(".{filename}.pub-{}", uuid::Uuid::new_v4().simple());
         let file_fd = openat(
-            &dir_fd,
+            &stage_dir_fd,
             &tmp_name,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
         )
         .map_err(|e| {
             anyhow::anyhow!(
-                "create staging file `{tmp_name}` under {}: {e}",
-                anchor_dir.display()
+                "create host-staged file `{tmp_name}` under {}: {e}",
+                stage_dir.display()
             )
         })?;
         let mut file = fs::File::from(file_fd);
         if let Err(err) = file.write_all(content).and_then(|()| file.sync_all()) {
             drop(file);
-            let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
+            let _ = unlinkat(&stage_dir_fd, &tmp_name, AtFlags::empty());
             return Err(err.into());
         }
         drop(file);
 
-        let link_res = linkat(&dir_fd, &tmp_name, &dir_fd, filename, AtFlags::empty());
-        let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
+        let link_res = linkat(&stage_dir_fd, &tmp_name, &dir_fd, filename, AtFlags::empty());
+        let _ = unlinkat(&stage_dir_fd, &tmp_name, AtFlags::empty());
         match link_res {
             Ok(()) => {
                 let _ = fsync(&dir_fd);
@@ -374,7 +453,7 @@ pub fn publish_new_file_atomically_under_cage_dir(
             }
             Err(rustix::io::Errno::EXIST) => Ok(false),
             Err(e) => Err(anyhow::anyhow!(
-                "atomically publish `{filename}` under {} via linkat: {e}",
+                "atomically publish `{filename}` under {} via host-staged linkat: {e}",
                 anchor_dir.display()
             )),
         }
@@ -458,6 +537,90 @@ pub fn open_dir_fd_pinned(
 ) -> anyhow::Result<rustix::fd::OwnedFd> {
     open_dir_fd_no_symlink_under(anchor_dir, rel_dirs, create_missing)
         .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// Opens `anchor_dir / rel_dirs...` strictly without following symlinks (`O_DIRECTORY | O_NOFOLLOW`).
+/// Returns `Ok(None)` ONLY on genuine `ENOENT` (absent directory); returns `Err` for symlinks
+/// (`ELOOP`), non-directories (`ENOTDIR`), permission errors (`EACCES`), or any other fault so
+/// callers NEVER mistake an unreadable or symlinked directory for genuine absence!
+#[cfg(unix)]
+pub fn open_dir_fd_pinned_optional(
+    anchor_dir: &Path,
+    rel_dirs: &[&str],
+) -> anyhow::Result<Option<rustix::fd::OwnedFd>> {
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+    use rustix::io::Errno;
+
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut cur_fd = match openat(CWD, anchor_dir, dir_flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(e) => {
+            anyhow::bail!(
+                "open cage base directory {} without symlinks: {e}",
+                anchor_dir.display()
+            );
+        }
+    };
+    for seg in rel_dirs {
+        validate_rel_segment(seg).map_err(|e| anyhow::anyhow!("{e}"))?;
+        cur_fd = match openat(&cur_fd, *seg, dir_flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(e) => {
+                anyhow::bail!(
+                    "refusing symlinked or unreadable cage directory component `{seg}` under {}: {e}",
+                    anchor_dir.display()
+                );
+            }
+        };
+    }
+    Ok(Some(cur_fd))
+}
+
+/// Host-only shared lock acquired by every live sandboxed guest (e.g. macOS Micro-VM) on
+/// `<cage_root>/.cage-host-access.lock` (outside `home/`, invisible to the guest) so host-side
+/// SQLite merges on macOS can prove via exclusive `flock` that zero guest VMs are mounted on
+/// the destination cage.
+#[cfg(unix)]
+pub fn acquire_cage_host_shared_lock(cage_root: &Path) -> Result<fs::File, BerthError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    create_private_dir_all_0700(cage_root).map_err(|e| BerthError::Io(e.to_string()))?;
+    let lock_path = cage_root.join(".cage-host-access.lock");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)?;
+    file.lock_shared()?;
+    Ok(file)
+}
+
+/// Non-blocking host-only exclusive lock on `<cage_root>/.cage-host-access.lock`. Succeeds ONLY
+/// when zero guest Micro-VMs are currently mounted on `cage_root`, preventing any guest from
+/// starting or mutating `<cage_root>/home` while the lock is held.
+#[cfg(unix)]
+pub fn try_acquire_cage_host_exclusive_lock(cage_root: &Path) -> anyhow::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    create_private_dir_all_0700(cage_root)?;
+    let lock_path = cage_root.join(".cage-host-access.lock");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
+            "destination cage {} has an active guest sandbox holding .cage-host-access.lock; refusing concurrent host SQLite open",
+            cage_root.display()
+        ),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
 }
 
 /// Checks via `fstatat(AT_SYMLINK_NOFOLLOW)` on a pinned `dir_fd` whether `filename` is absent

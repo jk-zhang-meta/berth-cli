@@ -1320,6 +1320,10 @@ pub fn launch_macos_vm(
             ));
         }
         validate_sandbox_workspace(ws_root, &spec.real_home, &spec.state_dir)?;
+        // Hold a shared host-only cage lock for the ENTIRE Micro-VM lifetime so host-side
+        // Codex SQLite migrations cannot race an active guest VM mounted on the same cage!
+        let _cage_host_lock =
+            crate::sandbox::acquire_cage_host_shared_lock(&spec.account_home.root_dir)?;
         let vm_dir = vm_dir_for_state(&spec.state_dir);
         let status = probe_macos_vm(&spec.state_dir);
         if !status.initialized {
@@ -1370,9 +1374,8 @@ pub fn launch_macos_vm(
             gid,
         );
 
-        let etc_tmp = tempfile::Builder::new()
-            .prefix("berth-vm-etc-")
-            .tempdir()?;
+        let etc_tmp = crate::sandbox::create_private_tempdir("berth-vm-etc-")
+            .map_err(|e| BerthError::Io(format!("create private VM etc tempdir: {e}")))?;
         let cfg_bytes = serde_json::to_vec_pretty(&launch_cfg)?;
         write_private_file_atomic(&etc_tmp.path().join("launch.json"), &cfg_bytes)?;
         write_private_file_atomic(
