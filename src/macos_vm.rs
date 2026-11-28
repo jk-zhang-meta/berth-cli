@@ -3683,7 +3683,6 @@ mod tests {
             overlay_unset_env: vec![],
             overlay_set_env,
             overlay_fs_etc: None,
-            allow_env_fallback: false,
             auto_rebind: true,
             use_vm: true,
             mount_session: None,

@@ -114,7 +114,7 @@ enum BerthCommand {
         /// Logical zone preference (auto|cn_mainland|overseas|home_direct).
         #[arg(long, default_value = "auto")]
         zone: String,
-        /// Client isolation mode (auto|vm|sandbox|tz-overlay|strict; macOS enforces `vm` exclusively).
+        /// Client isolation mode (auto|vm|sandbox|strict; macOS enforces `vm`, Linux/WSL enforces `bwrap` `sandbox`).
         #[arg(long, default_value = "auto")]
         isolation: String,
         /// Allow plaintext http:// central URL for local tests only.
@@ -178,7 +178,7 @@ enum BerthCommand {
         /// Optional comma-separated account preference queue.
         #[arg(long)]
         account: Option<String>,
-        /// Override isolation mode (auto|vm|sandbox|tz-overlay|strict; macOS enforces `vm` exclusively).
+        /// Override isolation mode (auto|vm|sandbox|strict; macOS enforces `vm`, Linux/WSL enforces `bwrap` `sandbox`).
         #[arg(long)]
         isolation: Option<String>,
         /// Mount an additional host directory read-write at `/mnt/ext/<alias>` (VM & Linux bwrap). Repeatable.
@@ -292,7 +292,7 @@ struct AgentLaunchArgs {
     /// Override logical zone preference (auto|cn_mainland|overseas|home_direct).
     #[arg(long)]
     zone: Option<String>,
-    /// Override isolation mode (auto|vm|sandbox|tz-overlay|strict; macOS enforces `vm` exclusively).
+    /// Override isolation mode (auto|vm|sandbox|strict; macOS enforces `vm`, Linux/WSL enforces `bwrap` `sandbox`).
     #[arg(long)]
     isolation: Option<String>,
     /// Mount an additional host directory read-write at `/mnt/ext/<alias>` (VM & Linux bwrap). Repeatable.
@@ -338,7 +338,7 @@ enum Command {
         /// Logical zone preference (auto|cn_mainland|overseas|home_direct).
         #[arg(long)]
         zone: Option<String>,
-        /// Client isolation mode (sandbox|vm|tz-overlay|strict).
+        /// Client isolation mode (auto|sandbox|vm|strict).
         #[arg(long)]
         isolation: Option<String>,
         /// Allow plaintext http:// central URL for local tests only.
@@ -369,7 +369,7 @@ enum Command {
         /// Logical zone preference (auto|cn_mainland|overseas|home_direct).
         #[arg(long, default_value = "auto")]
         zone: String,
-        /// Client isolation mode (auto|vm|sandbox|tz-overlay|strict; macOS enforces `vm` exclusively).
+        /// Client isolation mode (auto|vm|sandbox|strict; macOS enforces `vm`, Linux/WSL enforces `bwrap` `sandbox`).
         #[arg(long, default_value = "auto")]
         isolation: String,
         /// Allow plaintext http:// central URL for local tests only.
@@ -500,7 +500,7 @@ enum Command {
         /// Override logical zone preference.
         #[arg(long)]
         zone: Option<String>,
-        /// Override isolation mode (`sandbox`|`tz-overlay`|`strict`).
+        /// Override isolation mode (`auto`|`sandbox`|`vm`|`strict`).
         #[arg(long)]
         isolation: Option<String>,
         /// Print the resume/conversion plan without launching the agent.
@@ -2053,14 +2053,13 @@ fn cmd_berth_login(
                 .as_ref()
                 .map(|c| c.isolation_mode)
                 .unwrap_or(berth::berth::IsolationMode::Auto);
-            if cfg!(target_os = "macos")
-                && berth::berth::resolve_effective_isolation(
-                    Some(prev),
-                    None,
-                    &paths.state_dir,
-                    false,
-                )
-                .is_err()
+            if berth::berth::resolve_effective_isolation(
+                Some(prev),
+                None,
+                &paths.state_dir,
+                false,
+            )
+            .is_err()
             {
                 berth::berth::IsolationMode::Auto
             } else {
@@ -4291,77 +4290,52 @@ fn cmd_berth_launch(
             }
         }
 
-        // `sandbox`, `vm`, and `strict` modes MUST execute inside a kernel/hypervisor-enforced
-        // network-isolated boundary (`bwrap --unshare-net` on Linux, Apple Silicon ARM64 Linux Micro-VM
-        // exclusively on macOS, AppContainer on Windows) with fail-closed `allow_env_fallback: false`.
-        let status = if uses_isolated_cage_home {
-            let spec = berth::sandbox::SandboxLaunchSpec {
-                agent: canonical_agent.to_string(),
-                workspace_dir: workspace_dir.clone(),
-                workspace_root: ws_plan
-                    .as_ref()
-                    .map(|p| p.host_root.clone())
-                    .unwrap_or_else(|| workspace_dir.clone()),
-                guest_cwd: ws_plan
-                    .as_ref()
-                    .map(|p| p.guest_cwd.clone())
-                    .unwrap_or_else(|| workspace_dir.clone()),
-                real_home: real_home.clone(),
-                state_dir: paths.state_dir.clone(),
-                account_home: account_home.clone(),
-                cage: lease.cage.clone(),
-                stock_bin,
-                agent_args: current_args.clone(),
-                launch_env,
-                overlay_unset_env: overlay_plan
-                    .as_ref()
-                    .map(|p| p.unset_env.clone())
-                    .unwrap_or_default(),
-                overlay_set_env: overlay_plan
-                    .as_ref()
-                    .map(|p| p.set_env.iter().cloned().collect())
-                    .unwrap_or_default(),
-                overlay_fs_etc: overlay_plan
-                    .as_ref()
-                    .map(|p| p.overlay_root.join("fs").join("etc")),
-                // Fail closed when sandbox/vm/strict isolation is selected.
-                allow_env_fallback: false,
-                auto_rebind,
-                use_vm: isolation_mode == berth::berth::IsolationMode::Vm,
-                mount_session: mount_session_arc.clone(),
-                ext_staging_dir,
-                ext_dirs,
-            };
-            berth::sandbox::launch_in_sandbox(&spec, &mut shim)
-                .map_err(|e| std::io::Error::other(e.to_string()))
-        } else {
-            #[cfg(target_os = "macos")]
-            {
-                return Err(anyhow::anyhow!(
-                    "macOS enforces Apple Silicon Micro-VM (`vm`) isolation exclusively; unisolated host launch is disabled"
-                ));
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let mut cmd = std::process::Command::new(&stock_bin);
-                cmd.args(&current_args);
-
-                if let Some(plan) = &overlay_plan {
-                    for key in &plan.unset_env {
-                        cmd.env_remove(key);
-                    }
-                    for (key, value) in &plan.set_env {
-                        cmd.env(key, value);
-                    }
-                    cmd.env("AGS_FS_OVERLAY", plan.overlay_root.join("fs").join("etc"));
-                }
-                // Authoritative Berth Cage env & loopback shim URLs override overlay defaults.
-                launch_env.apply_to_command(&mut cmd);
-                cmd.spawn().and_then(|child| {
-                    berth::sandbox::wait_child_or_rebind(child, &shim, auto_rebind)
-                })
-            }
+        // Every platform MUST execute inside a kernel/hypervisor-enforced network-isolated
+        // boundary (`bwrap --unshare-net` on Linux/WSL, Apple Silicon ARM64 Linux Micro-VM
+        // exclusively on macOS, AppContainer on Windows). Zero unisolated host launch path exists.
+        if !uses_isolated_cage_home {
+            return Err(anyhow::anyhow!(
+                "isolation mode `{}` is not permitted; kernel/VM sandbox isolation is mandatory",
+                isolation_mode
+            ));
+        }
+        let spec = berth::sandbox::SandboxLaunchSpec {
+            agent: canonical_agent.to_string(),
+            workspace_dir: workspace_dir.clone(),
+            workspace_root: ws_plan
+                .as_ref()
+                .map(|p| p.host_root.clone())
+                .unwrap_or_else(|| workspace_dir.clone()),
+            guest_cwd: ws_plan
+                .as_ref()
+                .map(|p| p.guest_cwd.clone())
+                .unwrap_or_else(|| workspace_dir.clone()),
+            real_home: real_home.clone(),
+            state_dir: paths.state_dir.clone(),
+            account_home: account_home.clone(),
+            cage: lease.cage.clone(),
+            stock_bin,
+            agent_args: current_args.clone(),
+            launch_env,
+            overlay_unset_env: overlay_plan
+                .as_ref()
+                .map(|p| p.unset_env.clone())
+                .unwrap_or_default(),
+            overlay_set_env: overlay_plan
+                .as_ref()
+                .map(|p| p.set_env.iter().cloned().collect())
+                .unwrap_or_default(),
+            overlay_fs_etc: overlay_plan
+                .as_ref()
+                .map(|p| p.overlay_root.join("fs").join("etc")),
+            auto_rebind,
+            use_vm: isolation_mode == berth::berth::IsolationMode::Vm,
+            mount_session: mount_session_arc.clone(),
+            ext_staging_dir,
+            ext_dirs,
         };
+        let status = berth::sandbox::launch_in_sandbox(&spec, &mut shim)
+            .map_err(|e| std::io::Error::other(e.to_string()));
         let rebind_signal: Option<berth::berth::RebindSignal> = if rebind_file.is_file() {
             std::fs::read_to_string(&rebind_file)
                 .ok()

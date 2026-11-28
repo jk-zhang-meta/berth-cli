@@ -255,7 +255,6 @@ pub struct SandboxLaunchSpec {
     pub overlay_unset_env: Vec<String>,
     pub overlay_set_env: BTreeMap<String, String>,
     pub overlay_fs_etc: Option<PathBuf>,
-    pub allow_env_fallback: bool,
     pub auto_rebind: bool,
     pub use_vm: bool,
     /// Host-only per-launch mount grant registry (used by Apple Silicon VM live host attach
@@ -1163,16 +1162,10 @@ pub fn launch_in_sandbox(
         if probe.available {
             return launch_linux_bwrap(spec, shim);
         }
-        if !spec.allow_env_fallback {
-            return Err(BerthError::StrictIsolationUnavailable(
-                probe.notes.join("; "),
-            ));
-        }
-        eprintln!(
-            "[berth] warning: {} — falling back to isolated-HOME + full-proxy mode",
+        return Err(BerthError::StrictIsolationUnavailable(format!(
+            "Linux/WSL bwrap sandbox unavailable ({}); no unisolated fallback is permitted",
             probe.notes.join("; ")
-        );
-        return launch_env_with_proxy(spec, shim);
+        )));
     }
 
     #[cfg(target_os = "macos")]
@@ -1188,61 +1181,19 @@ pub fn launch_in_sandbox(
         if probe.available {
             return launch_windows_appcontainer(spec, shim);
         }
-        if !spec.allow_env_fallback {
-            return Err(BerthError::StrictIsolationUnavailable(
-                probe.notes.join("; "),
-            ));
-        }
-        eprintln!(
-            "[berth] notice: {} — running with isolated USERPROFILE + full-proxy mode",
+        return Err(BerthError::StrictIsolationUnavailable(format!(
+            "Windows AppContainer sandbox unavailable ({}); no unisolated fallback is permitted",
             probe.notes.join("; ")
-        );
-        return launch_env_with_proxy(spec, shim);
+        )));
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        launch_env_with_proxy(spec, shim)
+        let _ = (spec, shim, probe);
+        Err(BerthError::StrictIsolationUnavailable(
+            "unsupported host OS: kernel/VM sandbox isolation is required".into(),
+        ))
     }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn launch_env_with_proxy(
-    spec: &SandboxLaunchSpec,
-    shim: &CageShimHandle,
-) -> Result<ExitStatus, BerthError> {
-    if spec.agent == "codex" {
-        write_codex_sandbox_config(
-            &spec.account_home,
-            &spec.cage,
-            &shim.listen_url(),
-            &shim.proxy_http_url(),
-            &shim.proxy_socks5_url(),
-            Some(&spec.workspace_dir),
-        )?;
-    }
-    let mut cmd = Command::new(&spec.stock_bin);
-    cmd.args(&spec.agent_args);
-    cmd.current_dir(&spec.workspace_dir);
-    scrub_sensitive_host_env(&mut cmd);
-    for key in &spec.overlay_unset_env {
-        cmd.env_remove(key);
-    }
-    for (key, value) in &spec.overlay_set_env {
-        cmd.env(key, value);
-    }
-    if let Some(etc) = &spec.overlay_fs_etc {
-        cmd.env("AGS_FS_OVERLAY", etc);
-    }
-    spec.launch_env.apply_to_command(&mut cmd);
-    apply_proxy_and_home_env(
-        &mut cmd,
-        &spec.account_home,
-        &shim.proxy_http_url(),
-        &shim.proxy_socks5_url(),
-    );
-    let child = cmd.spawn()?;
-    Ok(wait_child_or_rebind(child, shim, spec.auto_rebind)?)
 }
 
 // ---------------------------------------------------------------------------

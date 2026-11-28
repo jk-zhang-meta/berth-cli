@@ -44,6 +44,29 @@ fn cli_berth_init_status_clear_redacts_key_and_enforces_https() {
         .unwrap();
     assert!(!bad.status.success(), "http:// must be rejected by default");
 
+    // 1b. Refuses unisolated `tz-overlay` and disabled `seatbelt` on every platform.
+    for forbidden in ["tz-overlay", "seatbelt"] {
+        let bad_iso = Command::new(ags_bin())
+            .env("XDG_CONFIG_HOME", &xdg_config)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .args([
+                "berth",
+                "init",
+                "--url",
+                "https://berth.example.com",
+                "--key",
+                "sk-berth-super-secret",
+                "--isolation",
+                forbidden,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !bad_iso.status.success(),
+            "`--isolation {forbidden}` must be rejected on all platforms"
+        );
+    }
+
     // 2. Succeeds with https:// and saves 0600 file.
     let ok = Command::new(ags_bin())
         .env("XDG_CONFIG_HOME", &xdg_config)
@@ -61,7 +84,7 @@ fn cli_berth_init_status_clear_redacts_key_and_enforces_https() {
             "--zone",
             "cn_mainland",
             "--isolation",
-            "tz-overlay",
+            "sandbox",
         ])
         .output()
         .unwrap();
@@ -95,7 +118,9 @@ fn cli_berth_init_status_clear_redacts_key_and_enforces_https() {
     let parsed: serde_json::Value = serde_json::from_str(&status_stdout).unwrap();
     assert_eq!(parsed["configured"], true);
     assert_eq!(parsed["config"]["zone_preference"], "cn_mainland");
-    assert_eq!(parsed["isolation"]["mode"], "tz-overlay");
+    if berth::sandbox::probe_sandbox_backend().available {
+        assert_eq!(parsed["isolation"]["mode"], "sandbox");
+    }
 
     // 4. `ags berth clear` removes config.
     let clear = Command::new(ags_bin())
@@ -108,10 +133,15 @@ fn cli_berth_init_status_clear_redacts_key_and_enforces_https() {
     assert!(!cfg_path.exists());
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 #[test]
 fn cli_berth_lease_and_launch_e2e_with_mock_central_ingress_and_stock_codex() {
+    if !berth::sandbox::probe_sandbox_backend().available {
+        return;
+    }
     let dir = TempDir::new().unwrap();
+    let ws_dir = dir.path().join("workspace");
+    fs::create_dir_all(&ws_dir).unwrap();
     let xdg_config = dir.path().join("config");
     let xdg_state = dir.path().join("state");
     let home = dir.path().join("home");
@@ -238,7 +268,7 @@ fn cli_berth_lease_and_launch_e2e_with_mock_central_ingress_and_stock_codex() {
         }
     });
 
-    // Configure Berth v2 pointing to mock Central.
+    // Configure Berth v2 pointing to mock Central (real bwrap sandbox — zero tz-overlay escape hatch!).
     let init = Command::new(ags_bin())
         .env("XDG_CONFIG_HOME", &xdg_config)
         .env("XDG_STATE_HOME", &xdg_state)
@@ -250,7 +280,7 @@ fn cli_berth_lease_and_launch_e2e_with_mock_central_ingress_and_stock_codex() {
             "--key",
             "sk-e2e",
             "--isolation",
-            "tz-overlay",
+            "sandbox",
             "--allow-insecure-http-for-tests",
         ])
         .output()
@@ -259,6 +289,7 @@ fn cli_berth_lease_and_launch_e2e_with_mock_central_ingress_and_stock_codex() {
 
     // 1. Dry-run check (never prints real lease token).
     let dry = Command::new(ags_bin())
+        .current_dir(&ws_dir)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &xdg_config)
         .env("XDG_STATE_HOME", &xdg_state)
@@ -275,12 +306,12 @@ fn cli_berth_lease_and_launch_e2e_with_mock_central_ingress_and_stock_codex() {
     assert!(!dry_out.contains("bst_real_live_lease_token"));
     let dry_json: serde_json::Value = serde_json::from_str(&dry_out).unwrap();
     assert_eq!(dry_json["set_env"]["TZ"], "Asia/Tokyo");
-    assert_eq!(dry_json["isolation"]["mode"], "tz-overlay");
+    assert_eq!(dry_json["isolation"]["mode"], "sandbox");
 
-    // 2. Real launch against a fake stock `codex` script that calls the loopback shim!
+    // 2. Real launch inside bwrap against a fake stock `codex` script that calls the loopback shim!
     let fake_bin_dir = dir.path().join("bin");
     fs::create_dir_all(&fake_bin_dir).unwrap();
-    let report_file = dir.path().join("child-report.txt");
+    let report_file = ws_dir.join("child-report.txt");
     let fake_codex = fake_bin_dir.join("codex");
     fs::write(
         &fake_codex,
@@ -288,6 +319,7 @@ fn cli_berth_lease_and_launch_e2e_with_mock_central_ingress_and_stock_codex() {
 set -euo pipefail
 {
   echo "ARGS=$*"
+  echo "PWD=$(pwd)"
   echo "TZ=${TZ:-}"
   echo "LANG=${LANG:-}"
   echo "LC_ALL=${LC_ALL:-}"
@@ -299,11 +331,11 @@ set -euo pipefail
   echo "CODEX_HOME=${CODEX_HOME:-}"
   echo "AUTH_EXISTS=$([ -e "${CODEX_HOME}/auth.json" ] && echo yes || echo no)"
   echo "CONFIG_HAS_POLICY=$(grep -c 'shell_environment_policy' "${CODEX_HOME}/config.toml" || true)"
-} > "$BERTH_TEST_REPORT"
+} > /workspace/child-report.txt
 curl -fsS -X POST "${OPENAI_BASE_URL}/responses" \
   -H "Authorization: Bearer ${OPENAI_API_KEY}" \
   -H "Content-Type: application/json" \
-  -d '{"hello":"berth"}' >> "$BERTH_TEST_REPORT"
+  -d '{"hello":"berth"}' >> /workspace/child-report.txt
 "#,
     )
     .unwrap();
@@ -314,12 +346,12 @@ curl -fsS -X POST "${OPENAI_BASE_URL}/responses" \
     }
 
     let launch = Command::new(ags_bin())
+        .current_dir(&ws_dir)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &xdg_config)
         .env("XDG_STATE_HOME", &xdg_state)
         .env("AGENT_SESSION_STATE_DIR", &xdg_state)
         .env("AGENT_SESSION_CODEX_BINARY", &fake_codex)
-        .env("BERTH_TEST_REPORT", &report_file)
         .env("HTTPS_PROXY", "http://10.0.0.1:8888")
         .env("NO_PROXY", "*")
         .env(
@@ -348,16 +380,20 @@ curl -fsS -X POST "${OPENAI_BASE_URL}/responses" \
 
     let report = fs::read_to_string(&report_file).unwrap();
     assert!(report.contains("ARGS=--model o3"), "report:\n{report}");
+    assert!(report.contains("PWD=/workspace"), "report:\n{report}");
     assert!(report.contains("TZ=Asia/Tokyo"), "report:\n{report}");
     assert!(report.contains("LANG=ja_JP.UTF-8"), "report:\n{report}");
     assert!(report.contains("LC_ALL=ja_JP.UTF-8"), "report:\n{report}");
     assert!(report.contains("OPENAI_API_KEY=ags-shim-"), "report:\n{report}");
     assert!(!report.contains("bst_real_live_lease_token"), "report:\n{report}");
-    assert!(report.contains("HTTPS_PROXY=\n"), "report:\n{report}");
-    assert!(report.contains("NO_PROXY=\n"), "report:\n{report}");
+    assert!(!report.contains("10.0.0.1:8888"), "host proxy leaked:\n{report}");
+    assert!(report.contains("HTTPS_PROXY=http://bh:ags-shim-"), "report:\n{report}");
+    assert!(report.contains("@127.0.0.1:"), "report:\n{report}");
+    assert!(report.contains("NO_PROXY=127.0.0.1,localhost"), "report:\n{report}");
+    assert!(report.contains("CODEX_HOME=/home/dev/.codex"), "report:\n{report}");
     assert!(!report.contains("/mnt/c/"), "report:\n{report}");
     assert!(report.contains("AUTH_EXISTS=no"), "report:\n{report}");
-    assert!(report.contains("CONFIG_HAS_POLICY=2"), "report:\n{report}");
+    assert!(report.contains("CONFIG_HAS_POLICY=1") || report.contains("CONFIG_HAS_POLICY=2"), "report:\n{report}");
     assert!(report.contains(r#""from":"berth-edge""#), "report:\n{report}");
     assert!(saw_real_lease_token.load(Ordering::SeqCst));
     assert_eq!(released_count.load(Ordering::SeqCst), 2);

@@ -127,8 +127,8 @@ pub enum IsolationMode {
     /// - Windows -> AppContainer (`sandbox`)
     #[default]
     Auto,
-    /// Aligns TZ/LANG/LC_ALL, overlay hooks, and scrubs Windows interop PATH.
-    /// Does NOT claim OS-level network egress isolation. Disabled on macOS.
+    /// Legacy unisolated mode kept only for config deserialization so old configs fail closed
+    /// with an actionable upgrade error; disabled on all platforms for account safety.
     TzOverlay,
     /// Cross-platform native zero-VM kernel sandbox (Linux/WSL2 bwrap --unshare-net,
     /// Windows AppContainer; on Apple Silicon macOS legacy persisted `"sandbox"` auto-promotes
@@ -167,7 +167,7 @@ impl IsolationMode {
             "vm" | "microvm" | "macos-vm" => Ok(Self::Vm),
             "strict" => Ok(Self::Strict),
             other => Err(BerthError::InvalidArgument(format!(
-                "isolation mode must be `auto`, `vm`, `sandbox`, `tz-overlay`, or `strict`; got `{other}`"
+                "isolation mode must be `auto`, `vm`, `sandbox`, or `strict`; got `{other}`"
             ))),
         }
     }
@@ -243,7 +243,9 @@ fn resolve_isolation_backend(
         match chosen {
             IsolationMode::Auto | IsolationMode::Sandbox => Ok(IsolationMode::Sandbox),
             IsolationMode::Strict => Ok(IsolationMode::Strict),
-            IsolationMode::TzOverlay => Ok(IsolationMode::TzOverlay),
+            IsolationMode::TzOverlay => Err(BerthError::StrictIsolationUnavailable(
+                "unisolated `tz-overlay` mode is disabled for account safety; Linux/WSL enforces `bwrap` (`sandbox`) isolation exclusively".into(),
+            )),
             IsolationMode::Vm => Err(BerthError::StrictIsolationUnavailable(
                 "`vm` isolation mode is only supported on Apple Silicon macOS; use `--isolation sandbox` (bwrap) on Linux/WSL".into(),
             )),
@@ -255,7 +257,9 @@ fn resolve_isolation_backend(
         // Windows / other targets.
         match chosen {
             IsolationMode::Auto | IsolationMode::Sandbox => Ok(IsolationMode::Sandbox),
-            IsolationMode::TzOverlay => Ok(IsolationMode::TzOverlay),
+            IsolationMode::TzOverlay => Err(BerthError::StrictIsolationUnavailable(
+                "unisolated `tz-overlay` mode is disabled for account safety; kernel/VM sandbox isolation is required".into(),
+            )),
             IsolationMode::Vm => Err(BerthError::StrictIsolationUnavailable(
                 "`vm` isolation mode is only supported on Apple Silicon macOS".into(),
             )),
@@ -270,7 +274,7 @@ fn resolve_isolation_backend(
 }
 
 /// Authoritative single resolver from persisted preference + optional CLI override to the
-/// concrete runtime backend, invoked ONCE before lease acquisition across launch, resume,
+/// concrete runtime backend, invoked ONCE before auth/lease acquisition across launch, resume,
 /// dry-run, env planning, and execution-OS reporting.
 pub fn resolve_effective_isolation(
     config_pref: Option<IsolationMode>,
@@ -299,9 +303,27 @@ pub fn resolve_effective_isolation(
                     )));
                 }
             }
+            IsolationMode::Sandbox => {
+                let probe = crate::sandbox::probe_sandbox_backend();
+                if !probe.available {
+                    return Err(BerthError::StrictIsolationUnavailable(format!(
+                        "{} sandbox is unavailable ({}); no unisolated fallback is permitted",
+                        probe.backend,
+                        probe.notes.join("; ")
+                    )));
+                }
+            }
             IsolationMode::Strict => {
                 let caps = probe_host_isolation_capabilities(None);
                 evaluate_isolation(IsolationMode::Strict, "UTC", &caps)?;
+                let probe = crate::sandbox::probe_sandbox_backend();
+                if !probe.available {
+                    return Err(BerthError::StrictIsolationUnavailable(format!(
+                        "{} sandbox is unavailable ({}); no unisolated fallback is permitted",
+                        probe.backend,
+                        probe.notes.join("; ")
+                    )));
+                }
             }
             _ => {}
         }
@@ -2477,7 +2499,7 @@ pub fn evaluate_isolation(
         IsolationMode::Strict => {
             if !strict_eligible {
                 return Err(BerthError::StrictIsolationUnavailable(format!(
-                    "{}; re-run with `--isolation tz-overlay` when OS-level strict controls are unavailable",
+                    "{}; use `--isolation sandbox` (`bwrap`) on Linux/WSL when strict native Linux controls are unavailable",
                     blockers.join("; ")
                 )));
             }
@@ -2532,25 +2554,9 @@ pub fn evaluate_isolation(
                 ],
             })
         }
-        IsolationMode::TzOverlay => {
-            if caps.os == "macos" {
-                return Err(BerthError::StrictIsolationUnavailable(
-                    "macOS enforces Apple Silicon Micro-VM (`vm`) isolation exclusively; `tz-overlay` is disabled for account safety".into(),
-                ));
-            }
-            Ok(IsolationReport {
-                mode: "tz-overlay".to_string(),
-                os_egress_isolation: false,
-                mount_namespace_localtime: false,
-                windows_interop_path_scrubbed: true,
-                strict_eligible,
-                strict_blockers: blockers,
-                host_visible_notes: vec![
-                    "tz-overlay aligns TZ/LANG/LC_ALL, overlay hooks, and scrubbed PATH only; it does NOT enforce OS-level network egress isolation".into(),
-                    "raw /etc/localtime reads and direct non-proxy syscalls remain host-visible unless running in strict Linux mode".into(),
-                ],
-            })
-        }
+        IsolationMode::TzOverlay => Err(BerthError::StrictIsolationUnavailable(
+            "unisolated `tz-overlay` mode is disabled for account safety; use kernel sandbox (`bwrap`) on Linux/WSL or Micro-VM (`vm`) on Apple Silicon macOS".into(),
+        )),
     }
 }
 
@@ -3114,7 +3120,7 @@ mod tests {
             user_session: None,
             mgmt_entries: vec![],
             zone_preference: "auto".into(),
-            isolation_mode: IsolationMode::TzOverlay,
+            isolation_mode: IsolationMode::Sandbox,
             allow_insecure_http_for_tests: false,
         };
         assert!(save_config(&paths, &insecure).is_err());
@@ -3177,13 +3183,13 @@ mod tests {
             shim_url,
             shim_token,
             &cage,
-            IsolationMode::TzOverlay,
+            IsolationMode::Sandbox,
             &caps,
             Some(dirty_path),
         )
         .unwrap();
-        assert_eq!(codex.isolation.mode, "tz-overlay");
-        assert!(!codex.isolation.os_egress_isolation);
+        assert_eq!(codex.isolation.mode, "sandbox");
+        assert!(codex.isolation.os_egress_isolation);
         assert_eq!(codex.scrubbed_path, "/usr/local/bin:/usr/bin:/bin");
         assert_eq!(codex.set_env["TZ"], "Asia/Tokyo");
         assert_eq!(codex.set_env["LANG"], "ja_JP.UTF-8");
@@ -3207,7 +3213,7 @@ mod tests {
             shim_url,
             shim_token,
             &cage,
-            IsolationMode::TzOverlay,
+            IsolationMode::Sandbox,
             &caps,
             Some(dirty_path),
         )
@@ -3225,7 +3231,7 @@ mod tests {
             shim_url,
             shim_token,
             &cage,
-            IsolationMode::TzOverlay,
+            IsolationMode::Sandbox,
             &caps,
             Some(dirty_path),
         )
@@ -3242,7 +3248,7 @@ mod tests {
             shim_url,
             shim_token,
             &cage,
-            IsolationMode::TzOverlay,
+            IsolationMode::Sandbox,
             &caps,
             Some(dirty_path),
         )
@@ -3384,7 +3390,7 @@ mod tests {
             );
         }
 
-        // Linux / WSL behavior stays intact (bwrap sandbox, strict, tz-overlay; rejects vm & seatbelt).
+        // Linux / WSL enforces bwrap (`sandbox` / `strict`) exclusively; `tz-overlay`, `vm`, and `seatbelt` all fail closed.
         assert_eq!(
             resolve_isolation_backend(IsolationMode::Auto, "linux", "x86_64", false).unwrap(),
             IsolationMode::Sandbox
@@ -3397,14 +3403,60 @@ mod tests {
             resolve_isolation_backend(IsolationMode::Strict, "linux", "x86_64", false).unwrap(),
             IsolationMode::Strict
         );
+        for forbidden in [
+            IsolationMode::TzOverlay,
+            IsolationMode::Vm,
+            IsolationMode::Seatbelt,
+        ] {
+            assert!(
+                matches!(
+                    resolve_isolation_backend(forbidden, "linux", "x86_64", false),
+                    Err(BerthError::StrictIsolationUnavailable(_))
+                ),
+                "Linux must reject {forbidden}"
+            );
+        }
+
+        // Windows enforces AppContainer (`sandbox`) exclusively; `tz-overlay`, `vm`, `seatbelt`, `strict` all fail closed.
         assert_eq!(
-            resolve_isolation_backend(IsolationMode::TzOverlay, "linux", "x86_64", false).unwrap(),
-            IsolationMode::TzOverlay
+            resolve_isolation_backend(IsolationMode::Auto, "windows", "x86_64", false).unwrap(),
+            IsolationMode::Sandbox
         );
-        assert!(resolve_isolation_backend(IsolationMode::Vm, "linux", "x86_64", false).is_err());
-        assert!(
-            resolve_isolation_backend(IsolationMode::Seatbelt, "linux", "x86_64", false).is_err()
+        assert_eq!(
+            resolve_isolation_backend(IsolationMode::Sandbox, "windows", "x86_64", false).unwrap(),
+            IsolationMode::Sandbox
         );
+        for forbidden in [
+            IsolationMode::TzOverlay,
+            IsolationMode::Vm,
+            IsolationMode::Seatbelt,
+            IsolationMode::Strict,
+        ] {
+            assert!(
+                matches!(
+                    resolve_isolation_backend(forbidden, "windows", "x86_64", false),
+                    Err(BerthError::StrictIsolationUnavailable(_))
+                ),
+                "Windows must reject {forbidden}"
+            );
+        }
+
+        // Defense-in-depth: evaluate_isolation rejects `tz-overlay` & `seatbelt` on Linux too.
+        let linux_caps = HostIsolationCapabilities {
+            os: "linux".into(),
+            is_wsl: true,
+            wsl_interop_active: false,
+            zoneinfo_exists: true,
+            unshare_user_mount_works: true,
+        };
+        assert!(matches!(
+            evaluate_isolation(IsolationMode::TzOverlay, "Asia/Tokyo", &linux_caps),
+            Err(BerthError::StrictIsolationUnavailable(_))
+        ));
+        assert!(matches!(
+            evaluate_isolation(IsolationMode::Seatbelt, "Asia/Tokyo", &linux_caps),
+            Err(BerthError::StrictIsolationUnavailable(_))
+        ));
     }
 
     #[test]
@@ -3533,7 +3585,7 @@ mod tests {
             user_session: None,
             mgmt_entries: vec![],
             zone_preference: "auto".into(),
-            isolation_mode: IsolationMode::TzOverlay,
+            isolation_mode: IsolationMode::Sandbox,
             allow_insecure_http_for_tests: true,
         };
 
@@ -3544,7 +3596,7 @@ mod tests {
                 work_session_id: Some("ws_42".into()),
                 account_preference: vec!["a@example.com".into()],
                 zone_preference: "auto".into(),
-                isolation_mode: IsolationMode::TzOverlay,
+                isolation_mode: IsolationMode::Sandbox,
                 cohort_hint: None,
                 rebind_ref: None,
                 ags_version: "2".into(),
@@ -3690,7 +3742,7 @@ mod tests {
             user_session: None,
             mgmt_entries: vec![entry_addr.to_string()],
             zone_preference: "cn_mainland".into(),
-            isolation_mode: IsolationMode::TzOverlay,
+            isolation_mode: IsolationMode::Sandbox,
             allow_insecure_http_for_tests: true,
         };
         release_lease(&config, "lease_via_bhe1").unwrap();
@@ -3941,7 +3993,7 @@ mod tests {
             user_session: None,
             mgmt_entries: vec![],
             zone_preference: "auto".into(),
-            isolation_mode: IsolationMode::TzOverlay,
+            isolation_mode: IsolationMode::Sandbox,
             allow_insecure_http_for_tests: true,
         };
 
