@@ -328,10 +328,179 @@ pub fn write_new_file_under_cage_dir(
     }
 }
 
+/// Atomically creates or replaces a regular file strictly inside `anchor_dir / rel_dirs... / filename`
+/// using kernel-pinned `dir_fd` (`openat`/`mkdirat`/`O_DIRECTORY | O_NOFOLLOW` + temp file with
+/// `O_CREAT | O_EXCL | O_NOFOLLOW` + `renameat` + `fsync`) on Unix so a concurrent writer inside a
+/// writable cage home can NEVER redirect host writes outside the cage or replace a symlink/dir.
+pub fn write_or_replace_file_under_cage_dir(
+    anchor_dir: &Path,
+    rel_dirs: &[&str],
+    filename: &str,
+    content: &[u8],
+) -> anyhow::Result<PathBuf> {
+    validate_rel_segment(filename).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut logical_path = anchor_dir.to_path_buf();
+    for seg in rel_dirs {
+        validate_rel_segment(seg).map_err(|e| anyhow::anyhow!("{e}"))?;
+        logical_path = logical_path.join(seg);
+    }
+    logical_path = logical_path.join(filename);
+
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, Mode, OFlags, fsync, openat, renameat, statat, unlinkat};
+        use std::io::Write as _;
+
+        const S_IFMT: u32 = 0o170000;
+        const S_IFREG: u32 = 0o100000;
+
+        let dir_fd = open_dir_fd_no_symlink_under(anchor_dir, rel_dirs, true)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if let Ok(st) = statat(&dir_fd, filename, AtFlags::SYMLINK_NOFOLLOW) {
+            if (st.st_mode as u32 & S_IFMT) != S_IFREG {
+                anyhow::bail!(
+                    "refusing to replace non-regular or symlinked cage path `{filename}` under {}",
+                    anchor_dir.display()
+                );
+            }
+        }
+        let tmp_name = format!(".berth-tmp-{}", uuid::Uuid::new_v4().simple());
+        let file_fd = openat(
+            &dir_fd,
+            tmp_name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "create staged cage file `{tmp_name}` under {} with O_CREAT|O_EXCL|O_NOFOLLOW: {e}",
+                anchor_dir.display()
+            )
+        })?;
+        let mut file = fs::File::from(file_fd);
+        if let Err(err) = file.write_all(content).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = unlinkat(&dir_fd, tmp_name.as_str(), AtFlags::empty());
+            return Err(err.into());
+        }
+        drop(file);
+        if let Err(err) = renameat(&dir_fd, tmp_name.as_str(), &dir_fd, filename) {
+            let _ = unlinkat(&dir_fd, tmp_name.as_str(), AtFlags::empty());
+            return Err(anyhow::anyhow!(
+                "renameat staged cage file `{filename}` under {}: {err}",
+                anchor_dir.display()
+            ));
+        }
+        let _ = fsync(&dir_fd);
+        Ok(logical_path)
+    }
+
+    #[cfg(not(unix))]
+    {
+        use std::io::Write as _;
+        let mut cur = anchor_dir.to_path_buf();
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                anyhow::bail!("refusing symlinked cage anchor {}", cur.display());
+            }
+        } else {
+            fs::create_dir_all(&cur)?;
+        }
+        for seg in rel_dirs {
+            cur = cur.join(seg);
+            if let Ok(meta) = fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    anyhow::bail!("refusing symlinked cage directory {}", cur.display());
+                }
+            } else {
+                fs::create_dir(&cur)?;
+            }
+        }
+        if let Ok(meta) = fs::symlink_metadata(&logical_path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                anyhow::bail!("refusing to replace symlink or non-regular file {}", logical_path.display());
+            }
+        }
+        let tmp = cur.join(format!(".berth-tmp-{}", uuid::Uuid::new_v4().simple()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        if let Err(err) = file.write_all(content).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        drop(file);
+        fs::rename(&tmp, &logical_path)?;
+        Ok(logical_path)
+    }
+}
+
+/// Unlinks an optional regular file strictly inside `anchor_dir / rel_dirs... / filename` via
+/// pinned `dir_fd` (`unlinkat`), ignoring missing intermediate dirs or missing leaves.
+pub fn remove_optional_file_under_cage_dir(
+    anchor_dir: &Path,
+    rel_dirs: &[&str],
+    filename: &str,
+) -> anyhow::Result<()> {
+    validate_rel_segment(filename).map_err(|e| anyhow::anyhow!("{e}"))?;
+    for seg in rel_dirs {
+        validate_rel_segment(seg).map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, unlinkat};
+        use rustix::io::Errno;
+        let Ok(dir_fd) = open_dir_fd_no_symlink_under(anchor_dir, rel_dirs, false) else {
+            return Ok(());
+        };
+        match unlinkat(&dir_fd, filename, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(e) => Err(anyhow::anyhow!(
+                "unlinkat optional cage file `{filename}` under {}: {e}",
+                anchor_dir.display()
+            )),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let mut p = anchor_dir.to_path_buf();
+        for seg in rel_dirs {
+            p = p.join(seg);
+        }
+        p = p.join(filename);
+        if let Err(e) = fs::remove_file(&p) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e.into());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Opens an existing regular file strictly beneath `anchor_dir` without ever following any
 /// symlink on intermediate directories or the final leaf (`openat` + `O_DIRECTORY | O_NOFOLLOW`
-/// + `O_RDONLY | O_NOFOLLOW | O_CLOEXEC` + `fstat` regular-file check on Unix).
+/// + `O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK` + `fstat` regular-file check on Unix so
+/// hostile FIFOs never stall discovery or reads).
 pub fn open_regular_file_under_anchor(anchor_dir: &Path, target_path: &Path) -> anyhow::Result<fs::File> {
+    match open_optional_regular_file_under_anchor(anchor_dir, target_path)? {
+        Some(f) => Ok(f),
+        None => anyhow::bail!(
+            "cage file {} not found under pinned anchor {}",
+            target_path.display(),
+            anchor_dir.display()
+        ),
+    }
+}
+
+/// Opens an existing regular file strictly beneath `anchor_dir`, returning `Ok(None)` ONLY when
+/// an intermediate directory or final leaf genuinely does not exist (`ENOENT`). Symlinks, FIFOs,
+/// devices, directories, and path-escape attempts ALWAYS fail closed with `Err`.
+pub fn open_optional_regular_file_under_anchor(
+    anchor_dir: &Path,
+    target_path: &Path,
+) -> anyhow::Result<Option<fs::File>> {
     let rel = target_path.strip_prefix(anchor_dir).map_err(|_| {
         anyhow::anyhow!(
             "refusing to read file {} outside pinned anchor {}",
@@ -361,25 +530,50 @@ pub fn open_regular_file_under_anchor(anchor_dir: &Path, target_path: &Path) -> 
     let Some((filename, rel_dirs)) = comps.split_last() else {
         anyhow::bail!("refusing to open directory anchor {} as file", anchor_dir.display());
     };
-    let rel_refs: Vec<&str> = rel_dirs.iter().map(String::as_str).collect();
 
     #[cfg(unix)]
     {
-        use rustix::fs::{Mode, OFlags, fstat, openat};
-        let dir_fd = open_dir_fd_no_symlink_under(anchor_dir, &rel_refs, false)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let file_fd = openat(
+        use rustix::fs::{CWD, Mode, OFlags, fcntl_setfl, fstat, openat};
+        use rustix::io::Errno;
+
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut dir_fd = match openat(CWD, anchor_dir, dir_flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(e) => {
+                anyhow::bail!(
+                    "open cage anchor directory {} without symlinks: {e}",
+                    anchor_dir.display()
+                );
+            }
+        };
+        for seg in rel_dirs {
+            dir_fd = match openat(&dir_fd, seg.as_str(), dir_flags, Mode::empty()) {
+                Ok(fd) => fd,
+                Err(Errno::NOENT) => return Ok(None),
+                Err(e) => {
+                    anyhow::bail!(
+                        "refusing symlinked or non-directory cage component `{seg}` under {}: {e}",
+                        anchor_dir.display()
+                    );
+                }
+            };
+        }
+        let file_fd = match openat(
             &dir_fd,
             filename.as_str(),
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
             Mode::empty(),
-        )
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "refusing symlinked or unreadable cage file `{filename}` under {}: {e}",
-                anchor_dir.display()
-            )
-        })?;
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(e) => {
+                anyhow::bail!(
+                    "refusing symlinked or unreadable cage file `{filename}` under {}: {e}",
+                    anchor_dir.display()
+                );
+            }
+        };
         let st = fstat(&file_fd).map_err(|e| anyhow::anyhow!("fstat cage file: {e}"))?;
         const S_IFMT: u32 = 0o170000;
         const S_IFREG: u32 = 0o100000;
@@ -389,39 +583,56 @@ pub fn open_regular_file_under_anchor(anchor_dir: &Path, target_path: &Path) -> 
                 anchor_dir.display()
             );
         }
-        Ok(fs::File::from(file_fd))
+        let _ = fcntl_setfl(&file_fd, OFlags::empty());
+        Ok(Some(fs::File::from(file_fd)))
     }
 
     #[cfg(not(unix))]
     {
         let mut cur = anchor_dir.to_path_buf();
-        if fs::symlink_metadata(&cur)?.file_type().is_symlink() {
+        let meta = match fs::symlink_metadata(&cur) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
             anyhow::bail!("refusing symlinked anchor {}", cur.display());
         }
         for seg in rel_dirs {
             cur = cur.join(seg);
-            let meta = fs::symlink_metadata(&cur)?;
+            let meta = match fs::symlink_metadata(&cur) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 anyhow::bail!("refusing symlinked directory component {}", cur.display());
             }
         }
         cur = cur.join(filename);
-        let meta = fs::symlink_metadata(&cur)?;
+        let meta = match fs::symlink_metadata(&cur) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
         if meta.file_type().is_symlink() || !meta.is_file() {
             anyhow::bail!("refusing symlinked or non-regular file {}", cur.display());
         }
-        Ok(fs::File::open(&cur)?)
+        Ok(Some(fs::File::open(&cur)?))
     }
 }
 
-/// Reads up to `max_bytes` from a regular file pinned strictly beneath `anchor_dir`.
-pub fn read_regular_file_under_anchor(
+/// Reads up to `max_bytes` from an optional regular file pinned strictly beneath `anchor_dir`.
+/// Returns `Ok(None)` ONLY when the file (or an intermediate directory) does not exist.
+pub fn read_optional_regular_file_under_anchor(
     anchor_dir: &Path,
     target_path: &Path,
     max_bytes: u64,
-) -> anyhow::Result<Vec<u8>> {
+) -> anyhow::Result<Option<Vec<u8>>> {
     use std::io::Read as _;
-    let file = open_regular_file_under_anchor(anchor_dir, target_path)?;
+    let Some(file) = open_optional_regular_file_under_anchor(anchor_dir, target_path)? else {
+        return Ok(None);
+    };
     let mut buf = Vec::new();
     let limit = max_bytes.saturating_add(1);
     file.take(limit).read_to_end(&mut buf)?;
@@ -432,7 +643,23 @@ pub fn read_regular_file_under_anchor(
             max_bytes
         );
     }
-    Ok(buf)
+    Ok(Some(buf))
+}
+
+/// Reads up to `max_bytes` from a regular file pinned strictly beneath `anchor_dir`.
+pub fn read_regular_file_under_anchor(
+    anchor_dir: &Path,
+    target_path: &Path,
+    max_bytes: u64,
+) -> anyhow::Result<Vec<u8>> {
+    match read_optional_regular_file_under_anchor(anchor_dir, target_path, max_bytes)? {
+        Some(bytes) => Ok(bytes),
+        None => anyhow::bail!(
+            "cage file {} not found under pinned anchor {}",
+            target_path.display(),
+            anchor_dir.display()
+        ),
+    }
 }
 
 fn ensure_dir_no_symlink_under(base: &Path, rel_components: &[&str]) -> Result<PathBuf, BerthError> {

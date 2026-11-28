@@ -12,7 +12,7 @@
 //!    Windows), Berth-owned `UserKnownHostsFile`, `StrictHostKeyChecking=yes`, zero remote POSIX
 //!    shell / `rclone` / `sshpass` requirement!
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -165,6 +165,12 @@ pub struct StoreIndexFile {
     pub last_change_seq: i64,
     pub records: BTreeMap<String, VaultRecordSummary>,
     pub tombstones: BTreeMap<String, TombstoneEntry>,
+    /// Berth Cloud `vault_id`s whose live server revision was deferred behind a pending local
+    /// delete or defeated a `PushOnly` delete with HTTP 409 after `last_change_seq` advanced.
+    /// Any subsequent `PullOnly`/`Both` sync explicitly reconciles these IDs until installed or
+    /// confirmed deleted on the server.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pending_reconcile_vault_ids: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,11 +221,90 @@ pub fn validate_store_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+fn is_safe_vault_id(vid: &str) -> bool {
+    !vid.is_empty() && !vid.bytes().any(|b| b < 0x20 || b == b'/' || b == b'\\')
+}
+
+fn tombstone_key_for(vault_id: &str, sha256: &str) -> String {
+    if vault_id.starts_with("vlt_") {
+        vault_id.to_string()
+    } else {
+        sha256.to_string()
+    }
+}
+
+fn find_tombstone_key(
+    tombstones: &BTreeMap<String, TombstoneEntry>,
+    vault_id: &str,
+    sha256: &str,
+) -> Option<String> {
+    if vault_id.starts_with("vlt_") {
+        if tombstones.contains_key(vault_id) {
+            return Some(vault_id.to_string());
+        }
+        // Backward compatibility with pre-R8 sha256-keyed tombstones ONLY when they belong to this
+        // exact `vault_id` (or carry an empty `vault_id`).
+        if let Some(ts) = tombstones.get(sha256) {
+            if ts.vault_id == vault_id || ts.vault_id.is_empty() {
+                return Some(sha256.to_string());
+            }
+        }
+        None
+    } else if tombstones.contains_key(sha256) {
+        Some(sha256.to_string())
+    } else {
+        None
+    }
+}
+
+fn remove_matching_tombstone(
+    tombstones: &mut BTreeMap<String, TombstoneEntry>,
+    vault_id: &str,
+    sha256: &str,
+) {
+    if vault_id.starts_with("vlt_") {
+        tombstones.remove(vault_id);
+        let remove_legacy = tombstones
+            .get(sha256)
+            .is_some_and(|ts| ts.vault_id == vault_id || ts.vault_id.is_empty());
+        if remove_legacy {
+            tombstones.remove(sha256);
+        }
+    } else {
+        tombstones.remove(sha256);
+    }
+}
+
+fn unlink_blob_if_unreferenced(
+    dir: &Path,
+    records: &BTreeMap<String, VaultRecordSummary>,
+    sha256: &str,
+    excluding_vault_id: Option<&str>,
+) -> Result<()> {
+    let still_referenced = records
+        .iter()
+        .any(|(k, r)| r.sha256 == sha256 && excluding_vault_id.is_none_or(|ex| k != ex));
+    if still_referenced {
+        return Ok(());
+    }
+    let blob_path = dir
+        .join("objects")
+        .join(&sha256[..2])
+        .join(format!("{sha256}.bhv1"));
+    if let Err(err) = fs::remove_file(&blob_path) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return Err(err)
+                .with_context(|| format!("unlink unreferenced bundle {}", blob_path.display()));
+        }
+    }
+    Ok(())
+}
+
 /// Validates EVERY digest in a deserialized remote or local `StoreIndexFile` BEFORE
 /// any path or SFTP batch command is constructed (fail-closed defense against P0 batch injection).
 pub fn validate_store_index(idx: &StoreIndexFile) -> Result<()> {
     for (vid, rec) in &idx.records {
-        if vid.is_empty() || vid.bytes().any(|b| b < 0x20 || b == b'/' || b == b'\\') {
+        if !is_safe_vault_id(vid) {
             bail!("invalid vault_id `{vid}` in store index");
         }
         if !is_valid_sha256_hex(&rec.sha256) {
@@ -229,9 +314,19 @@ pub fn validate_store_index(idx: &StoreIndexFile) -> Result<()> {
             );
         }
     }
-    for (sha, ts) in &idx.tombstones {
-        if !is_valid_sha256_hex(sha) || !is_valid_sha256_hex(&ts.sha256) {
-            bail!("invalid SHA-256 digest in store index tombstone `{sha}`");
+    for (key, ts) in &idx.tombstones {
+        if !is_valid_sha256_hex(&ts.sha256) {
+            bail!("invalid SHA-256 digest in store index tombstone `{key}`");
+        }
+        let key_ok = is_valid_sha256_hex(key)
+            || (key.starts_with("vlt_") && is_safe_vault_id(key) && key == &ts.vault_id);
+        if !key_ok {
+            bail!("invalid tombstone key `{key}` in store index");
+        }
+    }
+    for vid in &idx.pending_reconcile_vault_ids {
+        if !is_safe_vault_id(vid) {
+            bail!("invalid pending_reconcile_vault_id `{vid}` in store index");
         }
     }
     Ok(())
@@ -405,6 +500,9 @@ pub fn sanitize_url_credentials(raw: &str) -> String {
 
     // Pass 2: Redact SCP-style `user:pass@host:path` tokens even if the remote path itself
     // contains `://` (only ignore `://` when it appears BEFORE the `@`, i.e., as a URI scheme!).
+    // Whenever an SCP credential boundary is ambiguous (e.g. passwords containing `@` followed by
+    // another `:` before the real host delimiter, or missing host `:`), redact the ENTIRE remote
+    // token to `<redacted-remote>` instead of guessing and risking a password-suffix leak!
     let mut result = String::with_capacity(out.len());
     let mut idx = 0usize;
     let bytes = out.as_bytes();
@@ -425,46 +523,49 @@ pub fn sanitize_url_credentials(raw: &str) -> String {
                 .bytes()
                 .take_while(|b| matches!(b, b'\'' | b'"' | b'`' | b'(' | b'<' | b'['))
                 .count();
-            let core = &tok[lead_len..];
+            let trail_len = tok[lead_len..]
+                .bytes()
+                .rev()
+                .take_while(|b| matches!(b, b'\'' | b'"' | b'`' | b')' | b'>' | b']' | b',' | b';' | b'.'))
+                .count();
+            let core_end = tok.len() - trail_len;
+            let core = &tok[lead_len..core_end];
             let scheme_sep = core.find("://").unwrap_or(core.len());
             let before_scheme = &core[..scheme_sep];
-            // Find the LEFTMOST '@' whose userinfo contains ':' and whose immediately
-            // following host segment (before the remote path ':') is non-empty and contains
-            // neither '/' nor '@'. Handles passwords containing '@', remote paths containing
-            // '@' or '://', and bracketed IPv6 hosts `[::1]:path`.
-            let mut matched_after_at: Option<&str> = None;
-            for (at_pos, ch) in before_scheme.char_indices() {
-                if ch != '@' {
-                    continue;
-                }
-                let userinfo = &before_scheme[..at_pos];
-                let after_at = &core[at_pos + 1..];
-                if !userinfo.contains(':') || userinfo == "<redacted>" || after_at.is_empty() {
-                    continue;
-                }
-                let host_valid = if let Some(rest) = after_at.strip_prefix('[') {
-                    if let Some(end_bracket) = rest.find("]:") {
-                        let host = &rest[..end_bracket];
+            if let Some(first_at) = before_scheme.find('@') {
+                let first_userinfo = &before_scheme[..first_at];
+                if first_userinfo.contains(':') && first_userinfo != "<redacted>" {
+                    let pre_slash = before_scheme.split('/').next().unwrap_or(before_scheme);
+                    let last_at_pre_slash = pre_slash.rfind('@').unwrap_or(first_at);
+                    let between_ats = if last_at_pre_slash > first_at {
+                        &pre_slash[first_at + 1..last_at_pre_slash]
+                    } else {
+                        ""
+                    };
+                    let after_last_at = &core[last_at_pre_slash + 1..];
+                    let host_valid = if let Some(rest) = after_last_at.strip_prefix('[') {
+                        if let Some(end_bracket) = rest.find("]:") {
+                            let host = &rest[..end_bracket];
+                            !host.is_empty() && !host.contains('/') && !host.contains('@')
+                        } else {
+                            false
+                        }
+                    } else if let Some(colon) = after_last_at.find(':') {
+                        let host = &after_last_at[..colon];
                         !host.is_empty() && !host.contains('/') && !host.contains('@')
                     } else {
                         false
+                    };
+                    result.push_str(&tok[..lead_len]);
+                    if !between_ats.contains(':') && host_valid {
+                        result.push_str("<redacted>@");
+                        result.push_str(after_last_at);
+                    } else {
+                        result.push_str("<redacted-remote>");
                     }
-                } else if let Some(colon) = after_at.find(':') {
-                    let host = &after_at[..colon];
-                    !host.is_empty() && !host.contains('/') && !host.contains('@')
-                } else {
-                    false
-                };
-                if host_valid {
-                    matched_after_at = Some(after_at);
-                    break;
+                    result.push_str(&tok[core_end..]);
+                    continue;
                 }
-            }
-            if let Some(after_at) = matched_after_at {
-                result.push_str(&tok[..lead_len]);
-                result.push_str("<redacted>@");
-                result.push_str(after_at);
-                continue;
             }
             result.push_str(tok);
         }
@@ -616,19 +717,40 @@ pub fn render_quota_bar(used: i64, quota: i64, width: usize) -> String {
     )
 }
 
+fn remote_contains_embedded_credentials(url: &str) -> bool {
+    if let Some(sep) = url.find("://") {
+        let rest = &url[sep + 3..];
+        let end = rest
+            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '?' | '#'))
+            .unwrap_or(rest.len());
+        return rest[..end].contains('@');
+    }
+    url.find('@')
+        .is_some_and(|at| url[..at].contains(':'))
+}
+
 /// Validates Git URLs and branch names against option injection (`-`), remote-helper
 /// syntax (`helper::...`), whitespace, and unsafe schemes (`file://`, `ext::`).
 pub fn validate_git_remote_args(url: &str, branch: &str) -> Result<()> {
     let url = url.trim();
     let branch = branch.trim();
+    let has_creds = remote_contains_embedded_credentials(url);
     if url.is_empty()
         || url.starts_with('-')
         || url.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20)
     {
+        if has_creds {
+            bail!("invalid git remote URL (omitted because it contains embedded credentials)");
+        }
         bail!("invalid git remote URL `{}`", sanitize_url_credentials(url));
     }
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("ext:") || lower.starts_with("file:") || url.contains("::") {
+        if has_creds {
+            bail!(
+                "unsupported git remote URL (omitted because it contains embedded credentials): only `https://`, `ssh://`, or `git@host:org/repo.git` are permitted (file:// and remote helpers like ext:: are blocked)"
+            );
+        }
         bail!(
             "unsupported git remote URL `{}`: only `https://`, `ssh://`, or `git@host:org/repo.git` are permitted (file:// and remote helpers like ext:: are blocked)",
             sanitize_url_credentials(url)
@@ -677,6 +799,11 @@ pub fn validate_git_remote_args(url: &str, branch: &str) -> Result<()> {
     }
     let allowed = lower.starts_with("https://") || lower.starts_with("ssh://") || is_scp_style;
     if !allowed {
+        if has_creds {
+            bail!(
+                "unsupported git remote URL (omitted because it contains embedded credentials): only `https://`, `ssh://`, or `git@host:org/repo.git` are permitted (file:// and ext:: are blocked)"
+            );
+        }
         bail!(
             "unsupported git remote URL `{}`: only `https://`, `ssh://`, or `git@host:org/repo.git` are permitted (file:// and ext:: are blocked)",
             sanitize_url_credentials(url)
@@ -1256,6 +1383,7 @@ pub fn local_dir_load_index(dir: &Path) -> Result<StoreIndexFile> {
             last_change_seq: 0,
             records: BTreeMap::new(),
             tombstones: BTreeMap::new(),
+            pending_reconcile_vault_ids: BTreeSet::new(),
         });
     }
     let raw = String::from_utf8(read_regular_file_no_symlink(&idx_path)?)?;
@@ -1356,15 +1484,17 @@ pub fn local_dir_put_summary_and_bytes(
     let mut idx = local_dir_load_index(dir)?;
     // Apply the exact same revision/tombstone guards as Cloud sync Step 4 so a delayed direct
     // save response can NEVER resurrect a newer delete or regress a newer pulled revision!
-    if let Some(ts) = idx.tombstones.get(&summary.sha256) {
-        if !ts.propagated {
-            return Ok(());
-        }
-        if ts.change_seq > 0 && summary.change_seq <= ts.change_seq {
-            return Ok(());
-        }
-        if ts.change_seq == 0 && summary.change_seq > 0 && summary.updated_at < ts.deleted_at {
-            return Ok(());
+    if let Some(tkey) = find_tombstone_key(&idx.tombstones, &summary.vault_id, &summary.sha256) {
+        if let Some(ts) = idx.tombstones.get(&tkey) {
+            if !ts.propagated {
+                return Ok(());
+            }
+            if ts.change_seq > 0 && summary.change_seq <= ts.change_seq {
+                return Ok(());
+            }
+            if ts.change_seq == 0 && summary.change_seq > 0 && summary.updated_at < ts.deleted_at {
+                return Ok(());
+            }
         }
     }
     if let Some(cur) = idx.records.get(&summary.vault_id) {
@@ -1376,11 +1506,18 @@ pub fn local_dir_put_summary_and_bytes(
     }
     // Publish verified blob strictly under the lock AFTER passing the revision check!
     store_verified_object_bytes(dir, &summary.sha256, bytes)?;
-    idx.tombstones.remove(&summary.sha256);
-    // Remove any temporary `loc_*` alias pointing to the exact same digest when storing server `vlt_*`.
+    remove_matching_tombstone(&mut idx.tombstones, &summary.vault_id, &summary.sha256);
+    // Remove ONLY a temporary non-`vlt_*` placeholder for the same logical session & digest;
+    // NEVER delete distinct sibling `vlt_*` records that happen to share identical bundle bytes!
     if summary.vault_id.starts_with("vlt_") {
-        idx.records.retain(|k, r| !(r.sha256 == summary.sha256 && k != &summary.vault_id));
+        idx.records.retain(|k, r| {
+            !(k != &summary.vault_id
+                && !k.starts_with("vlt_")
+                && r.sha256 == summary.sha256
+                && r.logical_id == summary.logical_id)
+        });
     }
+    idx.pending_reconcile_vault_ids.remove(&summary.vault_id);
     idx.records.insert(summary.vault_id.clone(), summary.clone());
     idx.updated_at = Utc::now();
     local_dir_save_index(dir, &idx)?;
@@ -1447,25 +1584,18 @@ pub fn local_dir_delete_if_present(dir: &Path, vault_id: &str) -> Result<bool> {
     let Some(rec) = idx.records.remove(vault_id) else {
         return Ok(false);
     };
-    // Also remove any alias records sharing the exact same digest.
-    idx.records.retain(|_, r| r.sha256 != rec.sha256);
-    // Physically unlink the blob FIRST before committing index removal so a failed unlink
-    // keeps the row discoverable and retryable instead of stranding bytes on disk!
-    let still_referenced = idx.records.values().any(|r| r.sha256 == rec.sha256);
-    if !still_referenced {
-        let blob_path = dir
-            .join("objects")
-            .join(&rec.sha256[..2])
-            .join(format!("{}.bhv1", rec.sha256));
-        if let Err(err) = fs::remove_file(&blob_path) {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                return Err(err)
-                    .with_context(|| format!("unlink deleted bundle {}", blob_path.display()));
-            }
-        }
+    // For local/Git/SFTP digest-addressed records, remove any same-digest alias; for Berth Cloud
+    // `vlt_*` records, NEVER remove sibling `vlt_*` records sharing identical bytes!
+    if !vault_id.starts_with("vlt_") {
+        idx.records.retain(|k, r| k.starts_with("vlt_") || r.sha256 != rec.sha256);
     }
+    // Physically unlink the blob FIRST (only if no remaining live record still references it!)
+    // before committing index removal so a failed unlink keeps the row discoverable & retryable!
+    unlink_blob_if_unreferenced(dir, &idx.records, &rec.sha256, None)?;
+    remove_matching_tombstone(&mut idx.tombstones, &rec.vault_id, &rec.sha256);
+    let tkey = tombstone_key_for(&rec.vault_id, &rec.sha256);
     idx.tombstones.insert(
-        rec.sha256.clone(),
+        tkey,
         TombstoneEntry {
             vault_id: rec.vault_id.clone(),
             logical_id: rec.logical_id.clone(),
@@ -1476,6 +1606,7 @@ pub fn local_dir_delete_if_present(dir: &Path, vault_id: &str) -> Result<bool> {
             source_change_seq: rec.change_seq,
         },
     );
+    idx.pending_reconcile_vault_ids.remove(vault_id);
     idx.updated_at = Utc::now();
     local_dir_save_index(dir, &idx)?;
     Ok(true)
@@ -1488,9 +1619,10 @@ pub fn local_dir_delete(dir: &Path, vault_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Cache purge after an authoritative Berth Cloud delete (removes by vault_id OR digest).
-/// Physically unlinks the cached blob BEFORE committing index removal so retries after a
-/// transient unlink failure still see the row and complete physical deletion!
+/// Cache purge after an authoritative Berth Cloud delete (scoped strictly by `vault_id` for
+/// `vlt_*` records so sibling cloud records sharing a digest remain intact!).
+/// Physically unlinks an unreferenced cached blob BEFORE committing index removal so retries
+/// after a transient unlink failure still see the row and complete physical deletion!
 pub fn local_dir_purge_matching(dir: &Path, vault_id: &str, sha256_hint: Option<&str>) -> Result<()> {
     local_dir_purge_matching_at_seq(dir, vault_id, sha256_hint, 0)
 }
@@ -1513,37 +1645,50 @@ pub fn local_dir_purge_matching_at_seq(
             bail!("invalid sha256 `{sha}` while purging local cache");
         }
         // Revision guard: a delayed direct-delete purge MUST NOT erase a newer revived record/blob!
-        if deleted_change_seq > 0
-            && idx
-                .records
-                .values()
-                .any(|r| r.sha256 == sha && r.change_seq > deleted_change_seq)
-        {
+        let superseded_by_live = if vault_id.starts_with("vlt_") {
+            deleted_change_seq > 0
+                && idx
+                    .records
+                    .get(vault_id)
+                    .is_some_and(|r| r.change_seq > deleted_change_seq)
+        } else {
+            deleted_change_seq > 0
+                && idx
+                    .records
+                    .values()
+                    .any(|r| r.sha256 == sha && r.change_seq > deleted_change_seq)
+        };
+        if superseded_by_live {
             return Ok(());
         }
-        let blob_path = dir
-            .join("objects")
-            .join(&sha[..2])
-            .join(format!("{sha}.bhv1"));
-        if let Err(err) = fs::remove_file(&blob_path) {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                return Err(err)
-                    .with_context(|| format!("unlink purged bundle {}", blob_path.display()));
-            }
+        let mut remaining_after = idx.records.clone();
+        remaining_after.remove(vault_id);
+        if !vault_id.starts_with("vlt_") {
+            remaining_after.retain(|k, r| k.starts_with("vlt_") || r.sha256 != sha);
         }
-        idx.records.remove(vault_id);
-        idx.records.retain(|_, r| r.sha256 != sha);
-        let keep_newer_ts = idx
-            .tombstones
-            .get(&sha)
-            .is_some_and(|cur| deleted_change_seq > 0 && cur.change_seq > deleted_change_seq);
-        if !keep_newer_ts {
+        unlink_blob_if_unreferenced(dir, &remaining_after, &sha, None)?;
+        idx.records = remaining_after;
+
+        let keep_existing_ts = find_tombstone_key(&idx.tombstones, vault_id, &sha)
+            .and_then(|k| idx.tombstones.get(&k))
+            .is_some_and(|cur| {
+                if !cur.propagated {
+                    // Never allow an older (or same-source) server tombstone to erase a newer
+                    // local unpropagated delete intent!
+                    deleted_change_seq <= cur.source_change_seq
+                } else {
+                    deleted_change_seq > 0 && cur.change_seq > deleted_change_seq
+                }
+            });
+        if !keep_existing_ts {
+            remove_matching_tombstone(&mut idx.tombstones, vault_id, &sha);
+            let tkey = tombstone_key_for(vault_id, &sha);
             idx.tombstones.insert(
-                sha.clone(),
+                tkey,
                 TombstoneEntry {
                     vault_id: vault_id.to_string(),
                     logical_id: String::new(),
-                    sha256: sha.clone(),
+                    sha256: sha,
                     deleted_at: Utc::now(),
                     propagated: true,
                     change_seq: deleted_change_seq,
@@ -1551,6 +1696,7 @@ pub fn local_dir_purge_matching_at_seq(
                 },
             );
         }
+        idx.pending_reconcile_vault_ids.remove(vault_id);
         idx.updated_at = Utc::now();
         local_dir_save_index(dir, &idx)?;
     }
@@ -1558,8 +1704,8 @@ pub fn local_dir_purge_matching_at_seq(
 }
 
 /// Guarded 404 cache purge: under `StoreDirLock`, removes `vault_id` ONLY if the currently
-/// cached row (and any same-sha256 alias) has `change_seq <= max_allowed_seq`, preventing a
-/// delayed 404 from erasing a newer cached revival!
+/// cached row has `change_seq <= max_allowed_seq`, preventing a delayed 404 from erasing a newer
+/// cached revival or disturbing sibling `vlt_*` rows sharing identical digest bytes!
 pub fn local_dir_purge_matching_if_seq_at_most(
     dir: &Path,
     vault_id: &str,
@@ -1577,32 +1723,36 @@ pub fn local_dir_purge_matching_if_seq_at_most(
     if !is_valid_sha256_hex(&sha) {
         bail!("invalid sha256 `{sha}` while purging local cache");
     }
-    if idx
-        .records
-        .values()
-        .any(|r| r.sha256 == sha && r.change_seq > max_allowed_seq)
+    if !vault_id.starts_with("vlt_")
+        && idx
+            .records
+            .values()
+            .any(|r| r.sha256 == sha && r.change_seq > max_allowed_seq)
     {
         return Ok(());
     }
-    let blob_path = dir
-        .join("objects")
-        .join(&sha[..2])
-        .join(format!("{sha}.bhv1"));
-    if let Err(err) = fs::remove_file(&blob_path) {
-        if err.kind() != std::io::ErrorKind::NotFound {
-            return Err(err)
-                .with_context(|| format!("unlink purged bundle {}", blob_path.display()));
-        }
+    let mut remaining_after = idx.records.clone();
+    remaining_after.remove(vault_id);
+    if !vault_id.starts_with("vlt_") {
+        remaining_after.retain(|k, r| k.starts_with("vlt_") || r.sha256 != sha);
     }
-    idx.records.remove(vault_id);
-    idx.records.retain(|_, r| r.sha256 != sha);
-    let keep_newer_ts = idx
-        .tombstones
-        .get(&sha)
-        .is_some_and(|t| max_allowed_seq > 0 && t.change_seq > max_allowed_seq);
-    if !keep_newer_ts {
+    unlink_blob_if_unreferenced(dir, &remaining_after, &sha, None)?;
+    idx.records = remaining_after;
+
+    let keep_existing_ts = find_tombstone_key(&idx.tombstones, vault_id, &sha)
+        .and_then(|k| idx.tombstones.get(&k))
+        .is_some_and(|t| {
+            if !t.propagated {
+                max_allowed_seq <= t.source_change_seq
+            } else {
+                max_allowed_seq > 0 && t.change_seq > max_allowed_seq
+            }
+        });
+    if !keep_existing_ts {
+        remove_matching_tombstone(&mut idx.tombstones, vault_id, &sha);
+        let tkey = tombstone_key_for(vault_id, &sha);
         idx.tombstones.insert(
-            sha.clone(),
+            tkey,
             TombstoneEntry {
                 vault_id: vault_id.to_string(),
                 logical_id: String::new(),
@@ -1614,6 +1764,7 @@ pub fn local_dir_purge_matching_if_seq_at_most(
             },
         );
     }
+    idx.pending_reconcile_vault_ids.remove(vault_id);
     idx.updated_at = Utc::now();
     local_dir_save_index(dir, &idx)?;
     Ok(())
@@ -2113,6 +2264,7 @@ pub fn sync_sftp_store(
             last_change_seq: 0,
             records: BTreeMap::new(),
             tombstones: BTreeMap::new(),
+            pending_reconcile_vault_ids: BTreeSet::new(),
         }
     };
     let local_idx = local_dir_load_index(&local_cache)?;
@@ -2441,27 +2593,46 @@ fn sync_berth_cloud(
     let mut tombstones_applied = 0usize;
 
     // 1. Paginate `/api/v1/berth/vault/changes?since=<cursor>` to full convergence (live + tombstones).
+    //    All Berth Cloud identity tracking is keyed strictly by `vault_id` (while physical `.bhv1`
+    //    blob storage remains content-addressed & ref-counted by `sha256`) so distinct logical
+    //    records sharing identical bytes NEVER clobber or unlink each other!
     let sync_tmp = tempfile::Builder::new().prefix("berth-cloud-sync-").tempdir()?;
     let mut cursor = local_idx.last_change_seq;
-    let mut remote_live_shas = std::collections::HashSet::new();
-    let mut remote_tombstone_shas = std::collections::HashSet::new();
+    // `(logical_id, sha256)` pairs already live on the server, used solely to avoid duplicating
+    // offline `loc_*` uploads in Step 3.
+    let mut remote_live_logical_shas: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    // Keyed by `vault_id` -> max remote tombstone `change_seq` observed in Step 1.
+    let mut remote_tombstone_seqs: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::new();
     let mut pending_remote_tombstones: Vec<TombstoneEntry> = Vec::new();
     let mut pending_pulled_records: Vec<VaultRecordSummary> = Vec::new();
     let mut staged_pulled_blobs: std::collections::HashMap<String, PathBuf> =
         std::collections::HashMap::new();
+    // Keyed by `vault_id` -> prior propagated tombstone `(deleted_at, change_seq)` revived by server.
     let mut revived_prior_tombstones: std::collections::HashMap<String, (DateTime<Utc>, i64)> =
         std::collections::HashMap::new();
-    // Tracks live server records deferred in Step 1 solely because of an unpropagated local delete;
-    // if Step 2 receives HTTP 409 Conflict (server revived), we immediately pull & install the winner!
+    // Keyed by `vault_id` -> live server record deferred in Step 1 solely because of an
+    // unpropagated local delete; if Step 2 hits 409 Conflict (or a later Pull runs after PushOnly),
+    // we reconcile & install the winning revision!
     let mut deferred_live_records: std::collections::HashMap<String, VaultRecordSummary> =
         std::collections::HashMap::new();
-    // Keyed by sha256 -> (snapshot_deleted_at, snapshot_source_seq, server_delete_seq) so Step 4
-    // ONLY settles the exact intent observed at sync start (never a newer concurrent local delete!).
-    let mut propagated_tombstone_intents: std::collections::HashMap<String, (DateTime<Utc>, i64, i64)> =
-        std::collections::HashMap::new();
-    // Keyed by sha256 -> (snapshot_deleted_at, snapshot_source_seq) for intents defeated by 409 Conflict.
-    let mut conflicted_tombstone_intents: std::collections::HashMap<String, (DateTime<Utc>, i64)> =
-        std::collections::HashMap::new();
+    // Vault IDs that MUST be persisted in `fresh.pending_reconcile_vault_ids` if not installed or
+    // deleted during this sync (closing PullOnly -> PushOnly -> PullOnly missed-winner gaps).
+    let mut deferred_reconcile_ids: BTreeSet<String> = BTreeSet::new();
+    let mut reconciled_clear_ids: BTreeSet<String> = BTreeSet::new();
+    // Keyed by `vault_id` -> `(sha256, snapshot_deleted_at, snapshot_source_seq, server_delete_seq)`
+    // so Step 4 ONLY settles the exact intent observed at sync start!
+    let mut propagated_tombstone_intents: std::collections::HashMap<
+        String,
+        (String, DateTime<Utc>, i64, i64),
+    > = std::collections::HashMap::new();
+    // Keyed by `vault_id` -> `(sha256, snapshot_deleted_at, snapshot_source_seq)` for intents
+    // defeated by HTTP 409 Conflict (or legacy `source_change_seq == 0` live-winner preservation).
+    let mut conflicted_tombstone_intents: std::collections::HashMap<
+        String,
+        (String, DateTime<Utc>, i64),
+    > = std::collections::HashMap::new();
     // `(old_local_id, server_summary, staged_verified_blob_path)` so Step 4 publishes/verifies the
     // uploaded blob INSIDE StoreDirLock atomically with the winning index row!
     let mut uploaded_replacements: Vec<(String, VaultRecordSummary, PathBuf)> = Vec::new();
@@ -2472,6 +2643,9 @@ fn sync_berth_cloud(
             break;
         }
         for item in &page {
+            if !is_safe_vault_id(&item.vault_id) {
+                bail!("invalid vault_id `{}` from Berth Cloud Vault", item.vault_id);
+            }
             if !is_valid_sha256_hex(&item.sha256) {
                 bail!("invalid sha256 `{}` from Berth Cloud Vault", item.sha256);
             }
@@ -2483,20 +2657,33 @@ fn sync_berth_cloud(
                 if !is_valid_sha256_hex(&tsha) {
                     bail!("invalid tombstone sha256 `{tsha}` from Berth Cloud Vault");
                 }
-                remote_live_shas.remove(&tsha);
-                deferred_live_records.remove(&tsha);
-                remote_tombstone_shas.insert(tsha.clone());
-                // Even in PushOnly mode, if the server ALREADY deleted this record, record the exact
-                // snapshot intent as satisfied so a future revival is never destroyed by a stale intent.
-                if let Some(local_ts) = local_idx.tombstones.get(&tsha).filter(|ts| !ts.propagated) {
-                    let entry = propagated_tombstone_intents
-                        .entry(tsha.clone())
-                        .or_insert((local_ts.deleted_at, local_ts.source_change_seq, 0));
-                    entry.2 = entry.2.max(item.change_seq);
+                deferred_live_records.remove(&item.vault_id);
+                deferred_reconcile_ids.remove(&item.vault_id);
+                let prev_seq = remote_tombstone_seqs
+                    .entry(item.vault_id.clone())
+                    .or_insert(0);
+                *prev_seq = (*prev_seq).max(item.change_seq);
+
+                let local_ts = find_tombstone_key(&local_idx.tombstones, &item.vault_id, &tsha)
+                    .and_then(|k| local_idx.tombstones.get(&k));
+                // Only an authoritative server tombstone strictly newer than the revision targeted
+                // by a local unpropagated delete intent may satisfy that intent!
+                if let Some(local_ts) = local_ts.filter(|ts| !ts.propagated) {
+                    if item.change_seq > local_ts.source_change_seq {
+                        let entry = propagated_tombstone_intents
+                            .entry(item.vault_id.clone())
+                            .or_insert((
+                                local_ts.sha256.clone(),
+                                local_ts.deleted_at,
+                                local_ts.source_change_seq,
+                                0,
+                            ));
+                        entry.3 = entry.3.max(item.change_seq);
+                    }
                 }
                 if direction != SyncDirection::PushOnly {
-                    let had_local = local_idx.records.values().any(|r| r.sha256 == tsha)
-                        || !local_idx.tombstones.contains_key(&tsha);
+                    let had_local = local_idx.records.contains_key(&item.vault_id)
+                        || local_ts.is_none();
                     if had_local {
                         tombstones_applied += 1;
                     }
@@ -2504,7 +2691,7 @@ fn sync_berth_cloud(
                         pending_remote_tombstones.push(TombstoneEntry {
                             vault_id: item.vault_id.clone(),
                             logical_id: item.logical_id.clone(),
-                            sha256: tsha.clone(),
+                            sha256: tsha,
                             deleted_at: del_at,
                             propagated: true,
                             change_seq: item.change_seq,
@@ -2513,17 +2700,20 @@ fn sync_berth_cloud(
                     }
                 }
             } else {
-                remote_tombstone_shas.remove(&item.sha256);
-                remote_live_shas.insert(item.sha256.clone());
-                let local_ts = local_idx.tombstones.get(&item.sha256);
+                remote_tombstone_seqs.remove(&item.vault_id);
+                remote_live_logical_shas.insert((item.logical_id.clone(), item.sha256.clone()));
+                let local_ts =
+                    find_tombstone_key(&local_idx.tombstones, &item.vault_id, &item.sha256)
+                        .and_then(|k| local_idx.tombstones.get(&k));
                 let blocked_by_local_delete = local_ts.is_some_and(|ts| !ts.propagated);
                 if blocked_by_local_delete {
                     let replace = deferred_live_records
-                        .get(&item.sha256)
+                        .get(&item.vault_id)
                         .is_none_or(|cur| item.change_seq >= cur.change_seq);
                     if replace {
-                        deferred_live_records.insert(item.sha256.clone(), item.clone());
+                        deferred_live_records.insert(item.vault_id.clone(), item.clone());
                     }
+                    deferred_reconcile_ids.insert(item.vault_id.clone());
                 }
                 let revived_by_server = local_ts.is_some_and(|ts| {
                     ts.propagated && (ts.change_seq == 0 || item.change_seq > ts.change_seq)
@@ -2531,7 +2721,7 @@ fn sync_berth_cloud(
                 if revived_by_server {
                     if let Some(ts) = local_ts {
                         revived_prior_tombstones
-                            .insert(item.sha256.clone(), (ts.deleted_at, ts.change_seq));
+                            .insert(item.vault_id.clone(), (ts.deleted_at, ts.change_seq));
                     }
                 }
                 if direction != SyncDirection::PushOnly
@@ -2552,7 +2742,7 @@ fn sync_berth_cloud(
                             || cur.change_seq != item.change_seq
                     });
                     if !had_local_blob || meta_changed || revived_by_server {
-                        if !had_local_blob {
+                        if !had_local_blob || existing_same.is_none() {
                             pulled += 1;
                         }
                         if !dry_run {
@@ -2598,18 +2788,20 @@ fn sync_berth_cloud(
         }
     }
 
-    // 2. Propagate ONLY unpropagated offline `vlt_*` tombstones not already satisfied by Step 1.
-    //    NEVER send an unconditional DELETE:
+    // 2. Propagate ONLY unpropagated offline `vlt_*` tombstones not already satisfied by a newer
+    //    server tombstone in Step 1. NEVER send an unconditional DELETE:
     //    - If `source_change_seq > 0`: pass `?expected_change_seq=source_change_seq`.
-    //    - If `source_change_seq == 0` (legacy R5 tombstone): inspect server metadata first;
-    //      if the live row was updated/revived after `ts.deleted_at`, treat as 409 Conflict;
-    //      otherwise pass `?expected_change_seq=<live.change_seq>` so concurrent revivals still 409!
+    //    - If `source_change_seq == 0` (legacy tombstone with no observed revision): check server
+    //      metadata; if already absent -> `NotFound`, if live -> ALWAYS preserve the live server
+    //      winner as `Conflict` (NEVER adopt the live revival's `change_seq` to delete it!).
     if direction != SyncDirection::PullOnly {
-        for (tsha, ts) in &local_idx.tombstones {
-            let needs_delete = ts.vault_id.starts_with("vlt_")
-                && !ts.propagated
-                && !remote_tombstone_shas.contains(tsha)
-                && !propagated_tombstone_intents.contains_key(tsha);
+        for ts in local_idx.tombstones.values() {
+            let already_satisfied = propagated_tombstone_intents.contains_key(&ts.vault_id)
+                || remote_tombstone_seqs
+                    .get(&ts.vault_id)
+                    .is_some_and(|&seq| seq > ts.source_change_seq);
+            let needs_delete =
+                ts.vault_id.starts_with("vlt_") && !ts.propagated && !already_satisfied;
             if needs_delete {
                 tombstones_applied += 1;
                 if !dry_run {
@@ -2621,42 +2813,50 @@ fn sync_berth_cloud(
                             Some(ts.source_change_seq),
                         )
                     } else {
-                        let live_meta = match deferred_live_records.get(tsha).cloned() {
+                        let live_meta = match deferred_live_records.get(&ts.vault_id).cloned() {
                             Some(m) => Some(m),
                             None => berth_vault_get_meta_with_auth(&central_url, &token, &ts.vault_id)?,
                         };
                         match live_meta {
                             None => Ok(VaultDeleteOutcome::NotFound),
-                            Some(meta) if meta.updated_at > ts.deleted_at || meta.change_seq <= 0 => {
-                                deferred_live_records.insert(tsha.clone(), meta);
+                            Some(meta) => {
+                                deferred_live_records.insert(ts.vault_id.clone(), meta);
                                 Ok(VaultDeleteOutcome::Conflict)
                             }
-                            Some(meta) => berth_vault_delete_with_auth_outcome(
-                                &central_url,
-                                &token,
-                                &ts.vault_id,
-                                Some(meta.change_seq),
-                            ),
                         }
                     };
                     match outcome {
                         Ok(VaultDeleteOutcome::Deleted(_, new_seq, _)) => {
                             let entry = propagated_tombstone_intents
-                                .entry(tsha.clone())
-                                .or_insert((ts.deleted_at, ts.source_change_seq, 0));
-                            entry.2 = entry.2.max(new_seq);
+                                .entry(ts.vault_id.clone())
+                                .or_insert((
+                                    ts.sha256.clone(),
+                                    ts.deleted_at,
+                                    ts.source_change_seq,
+                                    0,
+                                ));
+                            entry.3 = entry.3.max(new_seq);
+                            deferred_reconcile_ids.remove(&ts.vault_id);
+                            reconciled_clear_ids.insert(ts.vault_id.clone());
                         }
                         Ok(VaultDeleteOutcome::NotFound) => {
                             propagated_tombstone_intents
-                                .entry(tsha.clone())
-                                .or_insert((ts.deleted_at, ts.source_change_seq, 0));
+                                .entry(ts.vault_id.clone())
+                                .or_insert((
+                                    ts.sha256.clone(),
+                                    ts.deleted_at,
+                                    ts.source_change_seq,
+                                    0,
+                                ));
+                            deferred_reconcile_ids.remove(&ts.vault_id);
+                            reconciled_clear_ids.insert(ts.vault_id.clone());
                         }
                         Ok(VaultDeleteOutcome::Conflict) => {
                             // Server revived/updated past this stale offline delete intent!
-                            // Record exact defeated intent AND (unless PushOnly) immediately pull &
-                            // stage the winning server revision so advancing the cursor NEVER loses it!
-                            conflicted_tombstone_intents
-                                .insert(tsha.clone(), (ts.deleted_at, ts.source_change_seq));
+                            conflicted_tombstone_intents.insert(
+                                ts.vault_id.clone(),
+                                (ts.sha256.clone(), ts.deleted_at, ts.source_change_seq),
+                            );
                             if direction != SyncDirection::PushOnly {
                                 let (winner_summary, raw_bytes) =
                                     berth_vault_download_raw_with_auth(
@@ -2678,7 +2878,14 @@ fn sync_berth_cloud(
                                 staged_pulled_blobs
                                     .insert(winner_summary.sha256.clone(), staged_path);
                                 pending_pulled_records.push(winner_summary);
+                                deferred_reconcile_ids.remove(&ts.vault_id);
+                                reconciled_clear_ids.insert(ts.vault_id.clone());
                                 pulled += 1;
+                            } else {
+                                // PushOnly: persist durable reconciliation state so a future
+                                // PullOnly/Both downloads the winning revision even though
+                                // `last_change_seq` may already have passed it!
+                                deferred_reconcile_ids.insert(ts.vault_id.clone());
                             }
                         }
                         Err(err) => {
@@ -2691,18 +2898,116 @@ fn sync_berth_cloud(
                 }
             }
         }
+    }
 
-        // 3. Push local cached bundles belonging to THIS Berth store partition that are missing in cloud.
-        let mut live_remote_all: std::collections::HashSet<String> = remote_live_shas;
+    // 2b. Reconcile any durably deferred `pending_reconcile_vault_ids` (from an earlier PullOnly
+    //     deferral or PushOnly 409 conflict) whenever pulling is permitted!
+    if direction != SyncDirection::PushOnly {
+        for vid in &local_idx.pending_reconcile_vault_ids {
+            if !vid.starts_with("vlt_") {
+                reconciled_clear_ids.insert(vid.clone());
+                continue;
+            }
+            // If STILL blocked by an unpropagated local delete intent that wasn't settled in Step 2,
+            // keep it pending until a push settles or defeats the intent.
+            let still_blocked = local_idx
+                .tombstones
+                .values()
+                .any(|ts| {
+                    ts.vault_id == *vid
+                        && !ts.propagated
+                        && !propagated_tombstone_intents.contains_key(vid)
+                        && !conflicted_tombstone_intents.contains_key(vid)
+                });
+            if still_blocked {
+                continue;
+            }
+            if pending_pulled_records.iter().any(|r| r.vault_id == *vid)
+                || pending_remote_tombstones.iter().any(|t| t.vault_id == *vid)
+            {
+                reconciled_clear_ids.insert(vid.clone());
+                continue;
+            }
+            match berth_vault_get_meta_with_auth(&central_url, &token, vid)? {
+                None => {
+                    reconciled_clear_ids.insert(vid.clone());
+                }
+                Some(meta) if meta.deleted_at.is_some() => {
+                    let tsha = meta
+                        .tombstone_sha256
+                        .clone()
+                        .unwrap_or_else(|| meta.sha256.clone());
+                    if !is_valid_sha256_hex(&tsha) {
+                        bail!("invalid tombstone sha256 `{tsha}` during pending reconcile");
+                    }
+                    tombstones_applied += 1;
+                    if !dry_run {
+                        pending_remote_tombstones.push(TombstoneEntry {
+                            vault_id: meta.vault_id.clone(),
+                            logical_id: meta.logical_id.clone(),
+                            sha256: tsha,
+                            deleted_at: meta.deleted_at.unwrap_or_else(Utc::now),
+                            propagated: true,
+                            change_seq: meta.change_seq,
+                            source_change_seq: 0,
+                        });
+                        reconciled_clear_ids.insert(vid.clone());
+                    }
+                }
+                Some(meta) => {
+                    if !is_valid_sha256_hex(&meta.sha256) {
+                        bail!("invalid sha256 `{}` during pending reconcile", meta.sha256);
+                    }
+                    let existing_up_to_date = local_idx
+                        .records
+                        .get(vid)
+                        .is_some_and(|cur| cur.change_seq >= meta.change_seq && cur.sha256 == meta.sha256);
+                    let blob_path = local_cache
+                        .join("objects")
+                        .join(&meta.sha256[..2])
+                        .join(format!("{}.bhv1", meta.sha256));
+                    if existing_up_to_date && blob_path.is_file() {
+                        reconciled_clear_ids.insert(vid.clone());
+                    } else {
+                        pulled += 1;
+                        if !dry_run {
+                            let (winner_summary, raw_bytes) =
+                                berth_vault_download_raw_with_auth(&central_url, &token, vid)?;
+                            if !is_valid_sha256_hex(&winner_summary.sha256) {
+                                bail!(
+                                    "invalid sha256 `{}` from Berth Cloud Vault on pending reconcile",
+                                    winner_summary.sha256
+                                );
+                            }
+                            let staged_path = sync_tmp
+                                .path()
+                                .join(format!("{}.bhv1", winner_summary.sha256));
+                            write_private_file_atomic(&staged_path, &raw_bytes)
+                                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                            staged_pulled_blobs
+                                .insert(winner_summary.sha256.clone(), staged_path);
+                            pending_pulled_records.push(winner_summary);
+                            reconciled_clear_ids.insert(vid.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Push local unsynced (`loc_*`) cached bundles belonging to THIS Berth store partition
+    //    that are missing in cloud.
+    if direction != SyncDirection::PullOnly {
+        let mut live_remote_pairs = remote_live_logical_shas;
         for rec in local_idx.records.values() {
             if rec.vault_id.starts_with("vlt_") {
-                live_remote_all.insert(rec.sha256.clone());
+                live_remote_pairs.insert((rec.logical_id.clone(), rec.sha256.clone()));
             }
         }
         for rec in local_idx.records.values() {
-            if live_remote_all.contains(&rec.sha256)
-                || remote_tombstone_shas.contains(&rec.sha256)
-                || local_idx.tombstones.contains_key(&rec.sha256)
+            if rec.vault_id.starts_with("vlt_")
+                || live_remote_pairs.contains(&(rec.logical_id.clone(), rec.sha256.clone()))
+                || find_tombstone_key(&local_idx.tombstones, &rec.vault_id, &rec.sha256).is_some()
             {
                 continue;
             }
@@ -2760,9 +3065,6 @@ fn sync_berth_cloud(
                     rec.pinned,
                     rec.redacted,
                 )?;
-                // Stage verified uploaded bytes into private sync_tmp so Step 4 publishes them
-                // INSIDE StoreDirLock atomically with the winning index row (even if a concurrent
-                // tombstone unlinked the local blob while upload was in flight!).
                 let staged_upload_path = sync_tmp
                     .path()
                     .join(format!("upload-{}.bhv1", uploaded.sha256));
@@ -2774,8 +3076,9 @@ fn sync_berth_cloud(
     }
 
     // 4. Commit all deltas under `StoreDirLock` via reload-and-merge ordered strictly by
-    //    `(change_seq, updated_at)` and exact per-intent identity so delayed tombstones, 409
-    //    conflicts, or slow upload responses NEVER leave missing blobs or clobber newer state!
+    //    `vault_id`, `(change_seq, updated_at)`, and exact per-intent identity so delayed
+    //    tombstones, 409 conflicts, sibling shared-digest records, or directional syncs NEVER
+    //    lose a live winner, drop a newer local delete, or leave missing blobs!
     if !dry_run {
         let _lock = StoreDirLock::acquire(&local_cache)?;
         let mut fresh = local_dir_load_index(&local_cache)?;
@@ -2789,66 +3092,76 @@ fn sync_berth_cloud(
             }
             let superseded_by_live = fresh
                 .records
-                .values()
-                .any(|r| r.sha256 == tsha && r.change_seq > ts.change_seq);
+                .get(&ts.vault_id)
+                .is_some_and(|r| r.change_seq > ts.change_seq);
             if superseded_by_live {
                 continue;
             }
-            let blob = local_cache
-                .join("objects")
-                .join(&tsha[..2])
-                .join(format!("{tsha}.bhv1"));
-            if let Err(err) = fs::remove_file(&blob) {
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    return Err(err)
-                        .with_context(|| format!("unlink tombstoned blob {}", blob.display()));
-                }
+            let keep_existing_ts = find_tombstone_key(&fresh.tombstones, &ts.vault_id, &tsha)
+                .and_then(|k| fresh.tombstones.get(&k))
+                .is_some_and(|cur| {
+                    if !cur.propagated {
+                        // NEVER let an older (or same-source) server tombstone overwrite a newer
+                        // unpropagated local delete intent!
+                        ts.change_seq <= cur.source_change_seq
+                    } else {
+                        cur.change_seq > ts.change_seq
+                    }
+                });
+            let mut remaining_after = fresh.records.clone();
+            remaining_after.remove(&ts.vault_id);
+            unlink_blob_if_unreferenced(&local_cache, &remaining_after, &tsha, None)?;
+            fresh.records = remaining_after;
+            if !keep_existing_ts {
+                remove_matching_tombstone(&mut fresh.tombstones, &ts.vault_id, &tsha);
+                let tkey = tombstone_key_for(&ts.vault_id, &tsha);
+                fresh.tombstones.insert(tkey, ts.clone());
             }
-            let keep_newer_ts = fresh
-                .tombstones
-                .get(&tsha)
-                .is_some_and(|cur| cur.change_seq > ts.change_seq);
-            if !keep_newer_ts {
-                fresh.tombstones.insert(tsha.clone(), ts);
-            }
-            fresh.records.retain(|_, r| r.sha256 != tsha);
+            fresh.pending_reconcile_vault_ids.remove(&ts.vault_id);
         }
-        for (tsha, &(snap_del_at, snap_src_seq, server_seq)) in &propagated_tombstone_intents {
-            if let Some(ts) = fresh.tombstones.get_mut(tsha) {
-                if ts.deleted_at == snap_del_at && ts.source_change_seq == snap_src_seq {
-                    ts.propagated = true;
-                    if server_seq > ts.change_seq {
-                        ts.change_seq = server_seq;
+        for (vid, (sha, snap_del_at, snap_src_seq, server_seq)) in &propagated_tombstone_intents {
+            if let Some(tkey) = find_tombstone_key(&fresh.tombstones, vid, sha) {
+                if let Some(ts) = fresh.tombstones.get_mut(&tkey) {
+                    if ts.deleted_at == *snap_del_at && ts.source_change_seq == *snap_src_seq {
+                        ts.propagated = true;
+                        if *server_seq > ts.change_seq {
+                            ts.change_seq = *server_seq;
+                        }
                     }
                 }
             }
         }
-        for (tsha, &(snap_del_at, snap_src_seq)) in &conflicted_tombstone_intents {
-            let matches_defeated = fresh.tombstones.get(tsha).is_some_and(|ts| {
-                !ts.propagated && ts.deleted_at == snap_del_at && ts.source_change_seq == snap_src_seq
-            });
-            if matches_defeated {
-                if direction != SyncDirection::PushOnly {
-                    // Remove defeated intent so the winning 409-pulled revision installs cleanly below.
-                    fresh.tombstones.remove(tsha);
-                } else if let Some(ts) = fresh.tombstones.get_mut(tsha) {
-                    // PushOnly: settle the defeated intent at `source_change_seq` (leaving
-                    // `last_change_seq` unchanged) so the next Pull/Both revives the live row!
-                    ts.propagated = true;
-                    ts.change_seq = ts.source_change_seq;
+        for (vid, (sha, snap_del_at, snap_src_seq)) in &conflicted_tombstone_intents {
+            if let Some(tkey) = find_tombstone_key(&fresh.tombstones, vid, sha) {
+                let matches_defeated = fresh.tombstones.get(&tkey).is_some_and(|ts| {
+                    !ts.propagated
+                        && ts.deleted_at == *snap_del_at
+                        && ts.source_change_seq == *snap_src_seq
+                });
+                if matches_defeated {
+                    if direction != SyncDirection::PushOnly {
+                        remove_matching_tombstone(&mut fresh.tombstones, vid, sha);
+                    } else if let Some(ts) = fresh.tombstones.get_mut(&tkey) {
+                        // PushOnly: settle the defeated intent at `source_change_seq` while
+                        // persisting `vid` in `pending_reconcile_vault_ids` so the next Pull/Both
+                        // restores the winning server revision even past `last_change_seq`!
+                        ts.propagated = true;
+                        ts.change_seq = ts.source_change_seq;
+                    }
                 }
             }
         }
         for item in pending_pulled_records {
-            let blocked = match fresh.tombstones.get(&item.sha256) {
+            let tkey_opt = find_tombstone_key(&fresh.tombstones, &item.vault_id, &item.sha256);
+            let blocked = match tkey_opt.as_deref().and_then(|k| fresh.tombstones.get(k)) {
                 Some(ts) if !ts.propagated => true,
                 Some(ts) => {
                     let same_prior = revived_prior_tombstones
-                        .get(&item.sha256)
+                        .get(&item.vault_id)
                         .is_some_and(|&(d, s)| d == ts.deleted_at && s == ts.change_seq);
-                    let newer_seq = ts.change_seq > 0 && item.change_seq > ts.change_seq;
+                    let newer_seq = item.change_seq > 0 && item.change_seq > ts.change_seq;
                     if same_prior || newer_seq {
-                        fresh.tombstones.remove(&item.sha256);
+                        remove_matching_tombstone(&mut fresh.tombstones, &item.vault_id, &item.sha256);
                         false
                     } else {
                         true
@@ -2877,21 +3190,32 @@ fn sync_berth_cloud(
                             );
                         }
                     }
-                    fresh
-                        .records
-                        .retain(|k, r| !(r.sha256 == item.sha256 && k != &item.vault_id));
+                    // NEVER delete sibling `vlt_*` rows sharing `item.sha256`; only remove a
+                    // temporary non-`vlt_*` placeholder for the same logical session & digest.
+                    fresh.records.retain(|k, r| {
+                        !(k != &item.vault_id
+                            && !k.starts_with("vlt_")
+                            && r.sha256 == item.sha256
+                            && r.logical_id == item.logical_id)
+                    });
+                    fresh.pending_reconcile_vault_ids.remove(&item.vault_id);
                     fresh.records.insert(item.vault_id.clone(), item);
                 }
             }
         }
         for (old_id, uploaded, staged_upload_path) in uploaded_replacements {
-            let blocked = match fresh.tombstones.get(&uploaded.sha256) {
+            let tkey_opt = find_tombstone_key(&fresh.tombstones, &uploaded.vault_id, &uploaded.sha256);
+            let blocked = match tkey_opt.as_deref().and_then(|k| fresh.tombstones.get(k)) {
                 Some(ts) if !ts.propagated => true,
                 Some(ts) => {
                     let revived = uploaded.change_seq > ts.change_seq
                         && (ts.change_seq > 0 || uploaded.updated_at >= ts.deleted_at);
                     if revived {
-                        fresh.tombstones.remove(&uploaded.sha256);
+                        remove_matching_tombstone(
+                            &mut fresh.tombstones,
+                            &uploaded.vault_id,
+                            &uploaded.sha256,
+                        );
                         false
                     } else {
                         true
@@ -2906,19 +3230,27 @@ fn sync_berth_cloud(
                             && uploaded.updated_at >= cur.updated_at)
                 });
                 if should_apply {
-                    // Publish/re-verify uploaded blob bytes INSIDE StoreDirLock so a concurrent
-                    // tombstone unlink between Step 3 and Step 4 NEVER leaves an unrestorable row!
                     let staged_bytes = read_regular_file_no_symlink(&staged_upload_path)?;
                     store_verified_object_bytes(&local_cache, &uploaded.sha256, &staged_bytes)?;
                     fresh.records.remove(&old_id);
-                    fresh
-                        .records
-                        .retain(|k, r| !(r.sha256 == uploaded.sha256 && k != &uploaded.vault_id));
+                    fresh.pending_reconcile_vault_ids.remove(&uploaded.vault_id);
                     fresh.records.insert(uploaded.vault_id.clone(), uploaded);
                 } else if old_id != uploaded.vault_id {
                     fresh.records.remove(&old_id);
                 }
             }
+        }
+        for vid in reconciled_clear_ids {
+            let blocked_by_new_local_delete = fresh
+                .tombstones
+                .values()
+                .any(|ts| ts.vault_id == vid && !ts.propagated);
+            if !blocked_by_new_local_delete {
+                fresh.pending_reconcile_vault_ids.remove(&vid);
+            }
+        }
+        for vid in deferred_reconcile_ids {
+            fresh.pending_reconcile_vault_ids.insert(vid);
         }
         fresh.updated_at = Utc::now();
         local_dir_save_index(&local_cache, &fresh)?;
@@ -3757,7 +4089,7 @@ mod tests {
         let bytes_srv = built.bytes.clone();
 
         let server = std::thread::spawn(move || {
-            for _ in 0..8 {
+            for _ in 0..32 {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
@@ -3848,9 +4180,10 @@ mod tests {
             last_change_seq: 5,
             records: BTreeMap::new(),
             tombstones: BTreeMap::new(),
+            pending_reconcile_vault_ids: BTreeSet::new(),
         };
         idx.tombstones.insert(
-            built.sha256.clone(),
+            "vlt_r7_sync_winner".into(),
             TombstoneEntry {
                 vault_id: "vlt_r7_sync_winner".into(),
                 logical_id: "claude-code:r7-sync".into(),
@@ -3869,21 +4202,24 @@ mod tests {
         let after = local_dir_load_index(&owner_cache).unwrap();
         assert_eq!(after.last_change_seq, 12);
         assert!(after.records.contains_key("vlt_r7_sync_winner"), "winning revived row must be installed locally after 409");
-        assert!(!after.tombstones.contains_key(&built.sha256), "defeated local tombstone must be cleared");
+        assert!(!after.tombstones.contains_key("vlt_r7_sync_winner"), "defeated local tombstone must be cleared");
+        assert!(after.pending_reconcile_vault_ids.is_empty());
         let (restored, unpacked) =
             local_dir_get_bundle(&owner_cache, "vlt_r7_sync_winner", &BundleDecryption::None).unwrap();
         assert_eq!(restored.change_seq, 12);
         let raw_transcript = unpacked.files.values().next().unwrap();
         assert!(String::from_utf8_lossy(raw_transcript).contains("REVIVED_CANARY"));
 
-        // Case 2: legacy R5 tombstone (`source_change_seq == 0`, older than server `updated_at`)
-        // MUST NEVER send an unconditional DELETE!
+        // Case 2: legacy R5 tombstone (`source_change_seq == 0`, even when `deleted_at > updated_at`
+        // because the client deleted a stale cache AFTER the server revived while offline!)
+        // MUST NEVER send DELETE and MUST preserve & install the live server winner!
         let mut idx2 = StoreIndexFile {
             schema_version: 1,
             updated_at: Utc::now(),
             last_change_seq: 5,
             records: BTreeMap::new(),
             tombstones: BTreeMap::new(),
+            pending_reconcile_vault_ids: BTreeSet::new(),
         };
         idx2.tombstones.insert(
             built.sha256.clone(),
@@ -3891,27 +4227,194 @@ mod tests {
                 vault_id: "vlt_r7_sync_winner".into(),
                 logical_id: "claude-code:r7-sync".into(),
                 sha256: built.sha256.clone(),
-                deleted_at: revived_at - chrono::Duration::seconds(120),
+                deleted_at: revived_at + chrono::Duration::seconds(120),
                 propagated: false,
                 change_seq: 0,
                 source_change_seq: 0,
             },
         );
         local_dir_save_index(&owner_cache, &idx2).unwrap();
+        let reqs_before_case2 = seen_requests.lock().unwrap().len();
         let _ = sync_berth_cloud(&paths, "berth", SyncDirection::Both, false).unwrap();
 
         let reqs = seen_requests.lock().unwrap().clone();
-        for r in &reqs {
-            if r.starts_with("DELETE ") {
-                assert!(
-                    r.contains("expected_change_seq="),
-                    "sync MUST NEVER send unconditional DELETE, saw: {r}"
-                );
-            }
+        for r in &reqs[reqs_before_case2..] {
+            assert!(
+                !r.starts_with("DELETE "),
+                "legacy source_change_seq=0 tombstone MUST NEVER delete a live server winner, saw: {r}"
+            );
         }
         let after2 = local_dir_load_index(&owner_cache).unwrap();
         assert!(after2.records.contains_key("vlt_r7_sync_winner"));
+
+        // Case 3: Directional sync (`PullOnly` -> `PushOnly` -> `PullOnly`) MUST durably record
+        // `pending_reconcile_vault_ids` and restore the seq=12 winner on the final `PullOnly`
+        // even though `last_change_seq` already advanced to 12!
+        let mut idx3 = StoreIndexFile {
+            schema_version: 1,
+            updated_at: Utc::now(),
+            last_change_seq: 5,
+            records: BTreeMap::new(),
+            tombstones: BTreeMap::new(),
+            pending_reconcile_vault_ids: BTreeSet::new(),
+        };
+        idx3.tombstones.insert(
+            "vlt_r7_sync_winner".into(),
+            TombstoneEntry {
+                vault_id: "vlt_r7_sync_winner".into(),
+                logical_id: "claude-code:r7-sync".into(),
+                sha256: built.sha256.clone(),
+                deleted_at: revived_at - chrono::Duration::seconds(60),
+                propagated: false,
+                change_seq: 0,
+                source_change_seq: 5,
+            },
+        );
+        local_dir_save_index(&owner_cache, &idx3).unwrap();
+        let _ = sync_berth_cloud(&paths, "berth", SyncDirection::PullOnly, false).unwrap();
+        let mid1 = local_dir_load_index(&owner_cache).unwrap();
+        assert_eq!(mid1.last_change_seq, 12);
+        assert!(mid1.pending_reconcile_vault_ids.contains("vlt_r7_sync_winner"));
+
+        let _ = sync_berth_cloud(&paths, "berth", SyncDirection::PushOnly, false).unwrap();
+        let mid2 = local_dir_load_index(&owner_cache).unwrap();
+        assert!(mid2.tombstones.get("vlt_r7_sync_winner").is_some_and(|t| t.propagated));
+        assert!(mid2.pending_reconcile_vault_ids.contains("vlt_r7_sync_winner"));
+
+        let rep3 = sync_berth_cloud(&paths, "berth", SyncDirection::PullOnly, false).unwrap();
+        assert_eq!(rep3.pulled, 1);
+        let final3 = local_dir_load_index(&owner_cache).unwrap();
+        assert!(final3.records.contains_key("vlt_r7_sync_winner"));
+        assert!(final3.pending_reconcile_vault_ids.is_empty());
+        assert!(local_dir_get_bundle(&owner_cache, "vlt_r7_sync_winner", &BundleDecryption::None).is_ok());
+
         drop(server);
+    }
+
+    #[test]
+    fn r8_sibling_shared_digest_and_older_tombstone_and_scp_redaction_and_fifo() {
+        // 1. Sibling `vlt_*` records sharing identical sha256 bytes: deleting one MUST preserve
+        //    the sibling row and its `.bhv1` blob, AND an older server tombstone MUST NOT consume
+        //    a newer unpropagated local delete intent!
+        let dir = TempDir::new().unwrap();
+        let built = build_bundle(
+            BundleManifest {
+                schema_version: 1,
+                bundle_id: String::new(),
+                logical_id: "claude-code:sib-a".into(),
+                created_at: Utc::now(),
+                producer_version: "2.3.0".into(),
+                producer_os: "linux".into(),
+                producer_arch: "x86_64".into(),
+                provider: "claude-code".into(),
+                source_session_id: "sib-a".into(),
+                origin: "host".into(),
+                title: "Sibling A".into(),
+                description: String::new(),
+                workspace_hint: "/work".into(),
+                git_repo: String::new(),
+                git_branch: String::new(),
+                tags: vec![],
+                message_count: 1,
+                files: vec![],
+                redaction: crate::redact::RedactionReport::new(),
+            },
+            vec![BundleInputFile {
+                role: "transcript".into(),
+                rel_path: "projects/work/sib.jsonl".into(),
+                bytes: b"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"shared\"}}\n".to_vec(),
+            }],
+            None,
+            &BundleEncryption::None,
+            3,
+        )
+        .unwrap();
+
+        let make_sib = |vid: &str, lid: &str, seq: i64| VaultRecordSummary {
+            vault_id: vid.into(),
+            logical_id: lid.into(),
+            revision: 1,
+            provider: "claude-code".into(),
+            source_session_id: lid.into(),
+            title: vid.into(),
+            description: String::new(),
+            workspace_hint: "/work".into(),
+            git_repo: String::new(),
+            git_branch: String::new(),
+            tags: vec![],
+            message_count: 1,
+            raw_bytes: built.raw_bytes as i64,
+            stored_bytes: built.stored_bytes as i64,
+            sha256: built.sha256.clone(),
+            encoding: built.encoding.clone(),
+            encrypted: false,
+            redacted: true,
+            redacted_count: 0,
+            pinned: false,
+            updated_at: Utc::now(),
+            deleted_at: None,
+            tombstone_sha256: None,
+            change_seq: seq,
+            sealed_meta_b64: None,
+        };
+
+        local_dir_put_summary_and_bytes(dir.path(), &make_sib("vlt_sib_a", "claude-code:sib-a", 10), &built.bytes).unwrap();
+        local_dir_put_summary_and_bytes(dir.path(), &make_sib("vlt_sib_b", "claude-code:sib-b", 11), &built.bytes).unwrap();
+        let idx_both = local_dir_load_index(dir.path()).unwrap();
+        assert!(idx_both.records.contains_key("vlt_sib_a"));
+        assert!(idx_both.records.contains_key("vlt_sib_b"));
+
+        // Offline delete of sibling A (source_change_seq=10) MUST preserve sibling B and its blob!
+        assert!(local_dir_delete_if_present(dir.path(), "vlt_sib_a").unwrap());
+        let idx_after_del = local_dir_load_index(dir.path()).unwrap();
+        assert!(!idx_after_del.records.contains_key("vlt_sib_a"));
+        assert!(idx_after_del.records.contains_key("vlt_sib_b"));
+        let blob_path = dir.path().join("objects").join(&built.sha256[..2]).join(format!("{}.bhv1", built.sha256));
+        assert!(blob_path.is_file(), "shared blob must stay on disk while sibling vlt_sib_b is live");
+
+        // An older server tombstone at seq=5 MUST NOT consume the newer local unpropagated delete
+        // intent for vlt_sib_a (source_change_seq=10)!
+        local_dir_purge_matching_at_seq(dir.path(), "vlt_sib_a", Some(&built.sha256), 5).unwrap();
+        let idx_after_old_purge = local_dir_load_index(dir.path()).unwrap();
+        let ts_a = idx_after_old_purge.tombstones.get("vlt_sib_a").expect("local delete intent for vlt_sib_a must remain");
+        assert!(!ts_a.propagated, "older server tombstone seq=5 must NOT mark newer source_change_seq=10 intent propagated");
+        assert_eq!(ts_a.source_change_seq, 10);
+        assert!(idx_after_old_purge.records.contains_key("vlt_sib_b"));
+        assert!(blob_path.is_file());
+
+        // 2. Ambiguous SCP credentials (password containing `@` followed by `:` before real host)
+        //    MUST NEVER leak any password suffix in either sanitizer or validation diagnostics!
+        let ambig = "rejected 'frank:p@ss:word@host:org/repo' and 'grace:p@ss:word@10.0.0.1/repo'";
+        let clean_ambig = sanitize_url_credentials(ambig);
+        assert!(!clean_ambig.contains("p@ss"));
+        assert!(!clean_ambig.contains("ss:word"));
+        assert!(!clean_ambig.contains("word@"));
+        assert!(clean_ambig.contains("'<redacted-remote>'"));
+
+        let err_msg = validate_git_remote_args("frank:p@ss:word@host:org/repo", "main")
+            .unwrap_err()
+            .to_string();
+        assert!(!err_msg.contains("ss:word"));
+        assert!(!err_msg.contains("p@ss"));
+
+        // 3. Unix FIFO inside a cage anchor MUST fail closed immediately without blocking!
+        #[cfg(unix)]
+        {
+            let fifo_dir = TempDir::new().unwrap();
+            let fifo_path = fifo_dir.path().join("trap.jsonl");
+            let status = Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .expect("spawn mkfifo");
+            assert!(status.success(), "mkfifo failed");
+            let started = std::time::Instant::now();
+            let res = crate::sandbox::open_regular_file_under_anchor(fifo_dir.path(), &fifo_path);
+            assert!(res.is_err(), "FIFO under cage anchor must be rejected");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "FIFO rejection must be immediate and non-blocking"
+            );
+        }
     }
 
     #[test]

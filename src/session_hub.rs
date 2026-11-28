@@ -1213,16 +1213,12 @@ pub fn materialize_session_into_cage(
     })
 }
 
-pub fn load_canonical_session(
-    paths: &BerthPaths,
-    row: &UnifiedSessionRow,
-    decryption: &BundleDecryption,
-) -> Result<CanonicalSession> {
+fn read_local_row_canonical(row: &UnifiedSessionRow) -> Result<Option<CanonicalSession>> {
     // Only read live local files when the resolved row actually originates from Host or Cage!
     // For writable Cage homes, pin EVERY intermediate directory and the leaf via kernel `dir_fd`
-    // (`O_DIRECTORY|O_NOFOLLOW` + `O_RDONLY|O_NOFOLLOW`) and stage into a host-owned private
-    // tempdir before passing to `provider.read_session` so no cage symlink or TOCTOU swap can
-    // EVER read a foreign account or host file!
+    // (`O_DIRECTORY|O_NOFOLLOW` + `O_RDONLY|O_NOFOLLOW|O_NONBLOCK`) and stage into a host-owned
+    // private tempdir before passing to `provider.read_session` so no cage symlink, FIFO, or
+    // TOCTOU swap can EVER read a foreign account/host file or stall the host!
     if matches!(row.origin, SessionOrigin::Cage(_)) {
         if let Some(ref src) = row.source_path {
             let anchor = row.cage_home_root.as_deref().ok_or_else(|| {
@@ -1243,15 +1239,26 @@ pub fn load_canonical_session(
                 .unwrap_or("session.jsonl");
             let staged = tmp.path().join(fname);
             fs::write(&staged, &bytes)?;
-            return read_canonical_file(&row.provider, &staged);
+            return Ok(Some(read_canonical_file(&row.provider, &staged)?));
         }
     }
     if matches!(row.origin, SessionOrigin::Host) {
         if let Some(ref src) = row.source_path {
             if src.is_file() {
-                return read_canonical_file(&row.provider, src);
+                return Ok(Some(read_canonical_file(&row.provider, src)?));
             }
         }
+    }
+    Ok(None)
+}
+
+pub fn load_canonical_session(
+    paths: &BerthPaths,
+    row: &UnifiedSessionRow,
+    decryption: &BundleDecryption,
+) -> Result<CanonicalSession> {
+    if let Some(sess) = read_local_row_canonical(row)? {
+        return Ok(sess);
     }
     // Download from Berth Cloud Vault or read strictly from the matching local store partition.
     let vid = row
@@ -1358,8 +1365,8 @@ pub fn preview_session_tail(row: &UnifiedSessionRow, max_turns: usize) -> Vec<St
         ));
     }
     out.push(String::new());
-    if let Some(ref p) = row.source_path {
-        if let Ok(sess) = read_canonical_file(&row.provider, p) {
+    if row.source_path.is_some() {
+        if let Ok(Some(sess)) = read_local_row_canonical(row) {
             let start = sess.messages.len().saturating_sub(max_turns);
             for msg in &sess.messages[start..] {
                 out.push(format_preview_turn(msg));

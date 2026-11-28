@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 
 use crate::providers::claude_code::project_dir_key;
 use crate::sandbox::AccountCageHome;
@@ -74,13 +74,13 @@ pub struct ContinuationDecision {
 /// Snapshots `thread_id`s whose Codex goal was ALREADY `paused` or `blocked`
 /// BEFORE this launch started, so we never auto-resume a user-paused or
 /// pre-existing human-blocked goal during rebind.
+///
+/// Security: NEVER calls `rusqlite::Connection::open` on a writable cage pathname.
+/// Copies `goals_1.sqlite` (and optional `-wal`) strictly through kernel-pinned `dir_fd`
+/// reads into a private host `TempDir` before opening SQLite in read-only query mode.
 pub fn snapshot_codex_paused_goals(codex_home: &Path) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    let db_path = codex_home.join("goals_1.sqlite");
-    if !db_path.is_file() || is_symlink(&db_path) {
-        return out;
-    }
-    let Ok(conn) = open_sqlite_for_read(&db_path) else {
+    let Ok(Some((_staged_tmp, conn))) = stage_codex_sqlite_readonly(codex_home) else {
         return out;
     };
     let Ok(mut stmt) = conn.prepare(
@@ -288,8 +288,7 @@ pub fn migrate_session_for_rebind(
                     old_home.home_dir.display()
                 )
             })?;
-            let dst = new_home.home_dir.join(rel);
-            copy_regular_file_safe(src_path, &dst)?;
+            copy_cage_file_anchored(&old_home.home_dir, src_path, &new_home.home_dir, rel)?;
             Ok(Some(sid))
         }
         "codex" => {
@@ -300,8 +299,7 @@ pub fn migrate_session_for_rebind(
                     old_home.home_dir.display()
                 )
             })?;
-            let dst = new_home.home_dir.join(rel);
-            copy_regular_file_safe(src_path, &dst)?;
+            copy_cage_file_anchored(&old_home.home_dir, src_path, &new_home.home_dir, rel)?;
             let activate_goal =
                 matches!(detected.state, SessionInterruptState::ActiveGoal { .. });
             migrate_codex_goal_row(
@@ -322,7 +320,6 @@ pub fn migrate_session_for_rebind(
                     old_home.home_dir.display()
                 )
             })?;
-            let dst_dir = new_home.home_dir.join(rel_dir);
             // Allowlist ONLY non-credential session & goal/plan files.
             for rel_file in [
                 "updates.jsonl",
@@ -333,22 +330,33 @@ pub fn migrate_session_for_rebind(
                 "goal/state.json",
             ] {
                 let s = src_dir.join(rel_file);
-                if s.is_file() && !is_symlink(&s) {
-                    copy_regular_file_safe(&s, &dst_dir.join(rel_file))?;
+                if let Some(bytes) = crate::sandbox::read_optional_regular_file_under_anchor(
+                    &old_home.home_dir,
+                    &s,
+                    crate::bundle::MAX_BUNDLE_UNCOMPRESSED_BYTES,
+                )? {
+                    write_cage_rel_bytes(&new_home.home_dir, &rel_dir.join(rel_file), &bytes)?;
                 }
             }
             Ok(Some(sid))
         }
         "agy" => {
             let old_agy = old_home.home_dir.join(".gemini").join("antigravity-cli");
-            let new_agy = new_home.home_dir.join(".gemini").join("antigravity-cli");
-            let src_db = old_agy.join("conversations").join(format!("{sid}.db"));
-            if src_db.is_file() && !is_symlink(&src_db) {
-                copy_regular_file_safe(&src_db, &new_agy.join("conversations").join(format!("{sid}.db")))?;
+            let rel_db = Path::new(".gemini")
+                .join("antigravity-cli")
+                .join("conversations")
+                .join(format!("{sid}.db"));
+            let src_db = old_home.home_dir.join(&rel_db);
+            if let Some(bytes) = crate::sandbox::read_optional_regular_file_under_anchor(
+                &old_home.home_dir,
+                &src_db,
+                crate::bundle::MAX_BUNDLE_UNCOMPRESSED_BYTES,
+            )? {
+                write_cage_rel_bytes(&new_home.home_dir, &rel_db, &bytes)?;
             }
             let src_brain = old_agy.join("brain").join(&sid);
             if src_brain.is_dir() && !is_symlink(&src_brain) {
-                copy_dir_tree_no_symlinks(&src_brain, &new_agy.join("brain").join(&sid))?;
+                copy_dir_tree_anchored(&old_home.home_dir, &src_brain, &new_home.home_dir)?;
             }
             Ok(Some(sid))
         }
@@ -434,7 +442,11 @@ fn inspect_claude_cage(
         .and_then(|s| s.to_str())
         .map(String::from);
 
-    let Ok(raw) = fs::read_to_string(&path) else {
+    let Ok(raw_bytes) = crate::sandbox::read_regular_file_under_anchor(
+        old_home,
+        &path,
+        crate::bundle::MAX_BUNDLE_UNCOMPRESSED_BYTES,
+    ) else {
         return DetectedCageSession {
             agent: "claude".into(),
             session_id: sid,
@@ -442,6 +454,7 @@ fn inspect_claude_cage(
             state: SessionInterruptState::MidTaskInterrupted,
         };
     };
+    let raw = String::from_utf8_lossy(&raw_bytes);
 
     let mut active_goal: Option<String> = None;
     let mut pending_human_tools: HashMap<String, String> = HashMap::new();
@@ -633,7 +646,7 @@ fn inspect_codex_cage(
         }
         // Fail closed when `session_meta.payload.cwd` is missing/unreadable, and require
         // exact workspace cwd match so concurrent sessions under one Git root never cross-migrate.
-        let Some(rollout_cwd) = extract_codex_rollout_cwd(p) else {
+        let Some(rollout_cwd) = extract_codex_rollout_cwd(old_home, p) else {
             return false;
         };
         let norm = rollout_cwd.trim_end_matches('/');
@@ -661,7 +674,11 @@ fn inspect_codex_cage(
         };
     };
 
-    let Ok(raw) = fs::read_to_string(&path) else {
+    let Ok(raw_bytes) = crate::sandbox::read_regular_file_under_anchor(
+        old_home,
+        &path,
+        crate::bundle::MAX_BUNDLE_UNCOMPRESSED_BYTES,
+    ) else {
         return DetectedCageSession {
             agent: "codex".into(),
             session_id: None,
@@ -669,6 +686,7 @@ fn inspect_codex_cage(
             state: SessionInterruptState::MidTaskInterrupted,
         };
     };
+    let raw = String::from_utf8_lossy(&raw_bytes);
 
     let mut thread_id: Option<String> = None;
     let mut pending_human_calls: HashMap<String, String> = HashMap::new();
@@ -891,81 +909,83 @@ fn inspect_grok_cage(old_home: &Path, min_mtime: Option<SystemTime>) -> Detected
 
     // 1. Check `plan_mode.json` for pending user plan approval.
     let plan_mode_path = session_dir.join("plan_mode.json");
-    if plan_mode_path.is_file() && !is_symlink(&plan_mode_path) {
-        if let Ok(raw) = fs::read_to_string(&plan_mode_path)
-            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
-        {
-            let awaiting = v
-                .get("awaiting_approval")
-                .or_else(|| v.get("pending_approval"))
-                .and_then(|x| x.as_bool())
-                .unwrap_or(false)
-                || v.get("status")
-                    .or_else(|| v.get("state"))
-                    .and_then(|x| x.as_str())
-                    .is_some_and(|s| {
-                        let l = s.to_ascii_lowercase();
-                        l.contains("awaiting") || l.contains("pending_approval")
-                    });
-            if awaiting {
-                return DetectedCageSession {
-                    agent: "grok".into(),
-                    session_id: sid,
-                    session_path: Some(updates_path),
-                    state: SessionInterruptState::HumanBlockedOrPaused {
-                        reason: "Grok plan mode is awaiting explicit user approval".into(),
-                    },
-                };
-            }
+    if let Ok(Some(raw_bytes)) = crate::sandbox::read_optional_regular_file_under_anchor(
+        old_home,
+        &plan_mode_path,
+        4 * 1024 * 1024,
+    ) && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw_bytes)
+    {
+        let awaiting = v
+            .get("awaiting_approval")
+            .or_else(|| v.get("pending_approval"))
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false)
+            || v.get("status")
+                .or_else(|| v.get("state"))
+                .and_then(|x| x.as_str())
+                .is_some_and(|s| {
+                    let l = s.to_ascii_lowercase();
+                    l.contains("awaiting") || l.contains("pending_approval")
+                });
+        if awaiting {
+            return DetectedCageSession {
+                agent: "grok".into(),
+                session_id: sid,
+                session_path: Some(updates_path),
+                state: SessionInterruptState::HumanBlockedOrPaused {
+                    reason: "Grok plan mode is awaiting explicit user approval".into(),
+                },
+            };
         }
     }
 
     // 2. Check `goal/state.json` (native Grok `/goal` state machine).
     let goal_state_path = session_dir.join("goal").join("state.json");
-    if goal_state_path.is_file() && !is_symlink(&goal_state_path) {
-        if let Ok(raw) = fs::read_to_string(&goal_state_path)
-            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
-        {
-            let st = v
-                .get("status")
-                .or_else(|| v.get("state"))
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let obj = v
-                .get("objective")
-                .and_then(|x| x.as_str())
-                .map(String::from);
-            match st.as_str() {
-                "user_paused" | "blocked" | "budget_limited" => {
-                    return DetectedCageSession {
-                        agent: "grok".into(),
-                        session_id: sid,
-                        session_path: Some(updates_path),
-                        state: SessionInterruptState::HumanBlockedOrPaused {
-                            reason: format!("Grok `/goal` status is `{st}`"),
-                        },
-                    };
-                }
-                "active"
-                | "executing"
-                | "interrupted"
-                | "infra_paused"
-                | "back_off_paused"
-                | "no_progress_paused"
-                | "paused" => {
-                    return DetectedCageSession {
-                        agent: "grok".into(),
-                        session_id: sid,
-                        session_path: Some(updates_path),
-                        state: SessionInterruptState::ActiveGoal {
-                            objective: obj,
-                            source: "grok:goal/state.json",
-                        },
-                    };
-                }
-                _ => {}
+    if let Ok(Some(raw_bytes)) = crate::sandbox::read_optional_regular_file_under_anchor(
+        old_home,
+        &goal_state_path,
+        4 * 1024 * 1024,
+    ) && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw_bytes)
+    {
+        let st = v
+            .get("status")
+            .or_else(|| v.get("state"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let obj = v
+            .get("objective")
+            .and_then(|x| x.as_str())
+            .map(String::from);
+        match st.as_str() {
+            "user_paused" | "blocked" | "budget_limited" => {
+                return DetectedCageSession {
+                    agent: "grok".into(),
+                    session_id: sid,
+                    session_path: Some(updates_path),
+                    state: SessionInterruptState::HumanBlockedOrPaused {
+                        reason: format!("Grok `/goal` status is `{st}`"),
+                    },
+                };
             }
+            "active"
+            | "executing"
+            | "interrupted"
+            | "infra_paused"
+            | "back_off_paused"
+            | "no_progress_paused"
+            | "paused" => {
+                return DetectedCageSession {
+                    agent: "grok".into(),
+                    session_id: sid,
+                    session_path: Some(updates_path),
+                    state: SessionInterruptState::ActiveGoal {
+                        objective: obj,
+                        source: "grok:goal/state.json",
+                    },
+                };
+            }
+            _ => {}
         }
     }
 
@@ -973,7 +993,12 @@ fn inspect_grok_cage(old_home: &Path, min_mtime: Option<SystemTime>) -> Detected
     let mut last_turn = LastTurnKind::None;
     let mut last_tool_name: Option<String> = None;
     let mut pending_human_tools: HashMap<String, String> = HashMap::new();
-    if let Ok(raw) = fs::read_to_string(&updates_path) {
+    if let Ok(raw_bytes) = crate::sandbox::read_regular_file_under_anchor(
+        old_home,
+        &updates_path,
+        crate::bundle::MAX_BUNDLE_UNCOMPRESSED_BYTES,
+    ) {
+        let raw = String::from_utf8_lossy(&raw_bytes);
         for line in raw.lines() {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue;
@@ -1138,8 +1163,13 @@ fn inspect_agy_cage(old_home: &Path, min_mtime: Option<SystemTime>) -> DetectedC
     let mut last_turn = LastTurnKind::None;
 
     if let Some(tr_path) = transcript_path.as_deref()
-        && let Ok(raw) = fs::read_to_string(tr_path)
+        && let Ok(raw_bytes) = crate::sandbox::read_regular_file_under_anchor(
+            old_home,
+            tr_path,
+            crate::bundle::MAX_BUNDLE_UNCOMPRESSED_BYTES,
+        )
     {
+        let raw = String::from_utf8_lossy(&raw_bytes);
         for line in raw.lines() {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue;
@@ -1525,30 +1555,55 @@ fn strip_prompt_and_resume_flags(
 }
 
 // ---------------------------------------------------------------------------
-// Codex goals_1.sqlite Single-Thread Migration & Safe File Helpers
+// Codex goals_1.sqlite Single-Thread Migration & Anchored Cage File Helpers
 // ---------------------------------------------------------------------------
 
-fn open_sqlite_for_read(db_path: &Path) -> Result<Connection> {
-    // Prefer normal open + `PRAGMA query_only = ON` so SQLite can cleanly read
-    // uncheckpointed WAL pages (`*-wal`) even after `SIGTERM`/`SIGKILL` without
-    // modifying logical tables; fall back to strictly read-only open if the
-    // directory itself is read-only.
-    if let Ok(conn) = Connection::open(db_path) {
-        let _ = conn.execute_batch("PRAGMA query_only = ON;");
-        return Ok(conn);
+const MAX_CAGE_SQLITE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn codex_home_anchor_and_rel(codex_home: &Path) -> (&Path, &'static [&'static str]) {
+    if codex_home.file_name() == Some(std::ffi::OsStr::new(".codex")) {
+        if let Some(parent) = codex_home.parent() {
+            return (parent, &[".codex"]);
+        }
     }
-    Ok(Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?)
+    (codex_home, &[])
+}
+
+/// Stages `goals_1.sqlite` (plus optional uncheckpointed `goals_1.sqlite-wal`) out of a
+/// writable cage strictly through kernel-pinned `dir_fd` reads into a host-owned private
+/// `TempDir` BEFORE calling `rusqlite::Connection::open`. Host SQLite NEVER opens any path
+/// inside a writable cage home!
+fn stage_codex_sqlite_readonly(
+    codex_home: &Path,
+) -> Result<Option<(tempfile::TempDir, Connection)>> {
+    let (anchor, _) = codex_home_anchor_and_rel(codex_home);
+    let Some(db_bytes) = crate::sandbox::read_optional_regular_file_under_anchor(
+        anchor,
+        &codex_home.join("goals_1.sqlite"),
+        MAX_CAGE_SQLITE_BYTES,
+    )?
+    else {
+        return Ok(None);
+    };
+    let tmp = tempfile::Builder::new()
+        .prefix("berth-codex-goals-")
+        .tempdir()?;
+    let staged_db = tmp.path().join("goals_1.sqlite");
+    fs::write(&staged_db, &db_bytes)?;
+    if let Some(wal_bytes) = crate::sandbox::read_optional_regular_file_under_anchor(
+        anchor,
+        &codex_home.join("goals_1.sqlite-wal"),
+        MAX_CAGE_SQLITE_BYTES,
+    )? {
+        fs::write(tmp.path().join("goals_1.sqlite-wal"), &wal_bytes)?;
+    }
+    let conn = Connection::open(&staged_db)?;
+    let _ = conn.execute_batch("PRAGMA query_only = ON;");
+    Ok(Some((tmp, conn)))
 }
 
 fn read_codex_goal_row(codex_home: &Path, thread_id: &str) -> Option<(String, String)> {
-    let db_path = codex_home.join("goals_1.sqlite");
-    if !db_path.is_file() || is_symlink(&db_path) {
-        return None;
-    }
-    let conn = open_sqlite_for_read(&db_path).ok()?;
+    let (_tmp, conn) = stage_codex_sqlite_readonly(codex_home).ok()??;
     conn.query_row(
         "SELECT status, objective FROM thread_goals WHERE thread_id = ?1",
         [thread_id],
@@ -1582,13 +1637,12 @@ fn migrate_codex_goal_row(
     thread_id: &str,
     activate: bool,
 ) -> Result<()> {
-    let old_db = old_codex_home.join("goals_1.sqlite");
-    if !old_db.is_file() || is_symlink(&old_db) {
+    // Stage source strictly via pinned `dir_fd` reads into a private host `TempDir` so host
+    // SQLite NEVER touches `old_codex_home` directly (reading any uncheckpointed `-wal` pages
+    // safely from the staged copy).
+    let Some((_src_tmp, src)) = stage_codex_sqlite_readonly(old_codex_home)? else {
         return Ok(());
-    }
-    // Open via SQLite (reading any uncheckpointed WAL pages!) to extract the
-    // exact authoritative row for `thread_id`.
-    let src = open_sqlite_for_read(&old_db)?;
+    };
     let row: Option<(String, String, String, Option<i64>, i64, i64, i64, i64)> = src
         .query_row(
             "SELECT goal_id, objective, status, token_budget, tokens_used, time_used_seconds, created_at_ms, updated_at_ms
@@ -1612,38 +1666,39 @@ fn migrate_codex_goal_row(
         return Ok(());
     };
 
-    let new_db = new_codex_home.join("goals_1.sqlite");
-    if is_symlink(&new_db) {
-        anyhow::bail!("refusing to write symlinked {}", new_db.display());
-    }
-    fs::create_dir_all(new_codex_home)?;
+    // Perform ALL destination SQLite mutations inside a host-owned private `TempDir`, then
+    // publish the resulting self-contained single-file DB into `new_codex_home` strictly via
+    // kernel-pinned `dir_fd` (`write_or_replace_file_under_cage_dir`).
+    let (new_anchor, new_rel) = codex_home_anchor_and_rel(new_codex_home);
+    let dst_tmp = tempfile::Builder::new()
+        .prefix("berth-codex-goals-dst-")
+        .tempdir()?;
+    let staged_dst = dst_tmp.path().join("goals_1.sqlite");
 
-    // When creating `new_db` for the first time, materialize a self-contained
-    // WAL-free snapshot via `VACUUM INTO` so Codex's `_sqlx_migrations` table
-    // and schema constraints are preserved intact even when `old_db` is in WAL
-    // mode, then strip every sibling thread's goal rows so ZERO cross-account
-    // history leaks.
-    if !new_db.exists() {
-        let tmp_db = new_db.with_extension(format!(
-            "rebind-tmp-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let vacuum_ok = Connection::open(&old_db)
-            .and_then(|c| c.execute("VACUUM INTO ?1", [tmp_db.to_string_lossy().as_ref()]))
+    let existing_new_db = crate::sandbox::read_optional_regular_file_under_anchor(
+        new_anchor,
+        &new_codex_home.join("goals_1.sqlite"),
+        MAX_CAGE_SQLITE_BYTES,
+    )?;
+    if let Some(existing_bytes) = existing_new_db {
+        fs::write(&staged_dst, &existing_bytes)?;
+        if let Some(wal_bytes) = crate::sandbox::read_optional_regular_file_under_anchor(
+            new_anchor,
+            &new_codex_home.join("goals_1.sqlite-wal"),
+            MAX_CAGE_SQLITE_BYTES,
+        )? {
+            fs::write(dst_tmp.path().join("goals_1.sqlite-wal"), &wal_bytes)?;
+        }
+    } else {
+        // Materialize a clean schema snapshot (including `_sqlx_migrations`) strictly from our
+        // already-staged source DB, then strip every sibling thread's rows so ZERO cross-account
+        // history leaks.
+        let vacuum_ok = src
+            .execute("VACUUM INTO ?1", [staged_dst.to_string_lossy().as_ref()])
             .is_ok()
-            && tmp_db.is_file();
+            && staged_dst.is_file();
         if vacuum_ok {
-            let mut dst = Connection::open(&tmp_db)?;
-            let tx = dst.transaction()?;
-            let _ = tx.execute("DELETE FROM thread_goal_continuation_deferrals", []);
-            tx.execute("DELETE FROM thread_goals", [])?;
-            tx.commit()?;
-            drop(dst);
-            fs::rename(&tmp_db, &new_db)?;
-        } else {
-            let _ = fs::remove_file(&tmp_db);
-            copy_regular_file_safe(&old_db, &new_db)?;
-            let mut dst = Connection::open(&new_db)?;
+            let mut dst = Connection::open(&staged_dst)?;
             let tx = dst.transaction()?;
             let _ = tx.execute("DELETE FROM thread_goal_continuation_deferrals", []);
             tx.execute("DELETE FROM thread_goals", [])?;
@@ -1651,57 +1706,81 @@ fn migrate_codex_goal_row(
         }
     }
 
-    let dst = Connection::open(&new_db)?;
-    dst.execute_batch(
-        "CREATE TABLE IF NOT EXISTS thread_goals (
-            thread_id TEXT PRIMARY KEY NOT NULL,
-            goal_id TEXT NOT NULL,
-            objective TEXT NOT NULL,
-            status TEXT NOT NULL CHECK(status IN ('active','paused','blocked','usage_limited','budget_limited','complete')),
-            token_budget INTEGER,
-            tokens_used INTEGER NOT NULL DEFAULT 0,
-            time_used_seconds INTEGER NOT NULL DEFAULT 0,
-            created_at_ms INTEGER NOT NULL,
-            updated_at_ms INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS thread_goal_continuation_deferrals (
-            thread_id TEXT PRIMARY KEY NOT NULL REFERENCES thread_goals(thread_id) ON DELETE CASCADE
-        );",
-    )?;
-    let target_status = if activate {
-        "active".to_string()
-    } else {
-        old_status
-    };
-    dst.execute(
-        "INSERT INTO thread_goals (thread_id, goal_id, objective, status, token_budget, tokens_used, time_used_seconds, created_at_ms, updated_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-         ON CONFLICT(thread_id) DO UPDATE SET
-           goal_id = excluded.goal_id,
-           objective = excluded.objective,
-           status = excluded.status,
-           token_budget = excluded.token_budget,
-           tokens_used = excluded.tokens_used,
-           time_used_seconds = excluded.time_used_seconds,
-           updated_at_ms = excluded.updated_at_ms",
-        rusqlite::params![
-            thread_id,
-            goal_id,
-            objective,
-            target_status,
-            token_budget,
-            tokens_used,
-            time_used,
-            created_ms,
-            updated_ms
-        ],
-    )?;
-    if activate {
-        let _ = dst.execute(
-            "DELETE FROM thread_goal_continuation_deferrals WHERE thread_id = ?1",
-            [thread_id],
-        );
+    {
+        let dst = Connection::open(&staged_dst)?;
+        dst.execute_batch(
+            "CREATE TABLE IF NOT EXISTS thread_goals (
+                thread_id TEXT PRIMARY KEY NOT NULL,
+                goal_id TEXT NOT NULL,
+                objective TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('active','paused','blocked','usage_limited','budget_limited','complete')),
+                token_budget INTEGER,
+                tokens_used INTEGER NOT NULL DEFAULT 0,
+                time_used_seconds INTEGER NOT NULL DEFAULT 0,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS thread_goal_continuation_deferrals (
+                thread_id TEXT PRIMARY KEY NOT NULL REFERENCES thread_goals(thread_id) ON DELETE CASCADE
+            );",
+        )?;
+        let target_status = if activate {
+            "active".to_string()
+        } else {
+            old_status
+        };
+        dst.execute(
+            "INSERT INTO thread_goals (thread_id, goal_id, objective, status, token_budget, tokens_used, time_used_seconds, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(thread_id) DO UPDATE SET
+               goal_id = excluded.goal_id,
+               objective = excluded.objective,
+               status = excluded.status,
+               token_budget = excluded.token_budget,
+               tokens_used = excluded.tokens_used,
+               time_used_seconds = excluded.time_used_seconds,
+               updated_at_ms = excluded.updated_at_ms",
+            rusqlite::params![
+                thread_id,
+                goal_id,
+                objective,
+                target_status,
+                token_budget,
+                tokens_used,
+                time_used,
+                created_ms,
+                updated_ms
+            ],
+        )?;
+        if activate {
+            let _ = dst.execute(
+                "DELETE FROM thread_goal_continuation_deferrals WHERE thread_id = ?1",
+                [thread_id],
+            );
+        }
+        // Compact into a self-contained WAL-free SQLite image before atomic publication.
+        let _ = dst.execute_batch("PRAGMA journal_mode = DELETE; VACUUM;");
     }
+
+    let final_bytes = fs::read(&staged_dst)?;
+    crate::sandbox::write_or_replace_file_under_cage_dir(
+        new_anchor,
+        new_rel,
+        "goals_1.sqlite",
+        &final_bytes,
+    )?;
+    // Remove any stale sidecar files in the destination cage via pinned `dir_fd` so SQLite in
+    // the new cage never replays old WAL frames over our fresh single-file database.
+    let _ = crate::sandbox::remove_optional_file_under_cage_dir(
+        new_anchor,
+        new_rel,
+        "goals_1.sqlite-wal",
+    );
+    let _ = crate::sandbox::remove_optional_file_under_cage_dir(
+        new_anchor,
+        new_rel,
+        "goals_1.sqlite-shm",
+    );
     Ok(())
 }
 
@@ -1861,9 +1940,9 @@ where
     matching_files(root, min_mtime, pred).into_iter().next()
 }
 
-fn extract_codex_rollout_cwd(path: &Path) -> Option<String> {
+fn extract_codex_rollout_cwd(anchor_home: &Path, path: &Path) -> Option<String> {
     use std::io::{BufRead, BufReader};
-    let f = fs::File::open(path).ok()?;
+    let f = crate::sandbox::open_regular_file_under_anchor(anchor_home, path).ok()?;
     let reader = BufReader::new(f);
     for line in reader.lines().take(16).flatten() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
@@ -1884,87 +1963,47 @@ fn extract_codex_rollout_cwd(path: &Path) -> Option<String> {
     None
 }
 
-fn ensure_no_symlink_in_path(root_boundary: Option<&Path>, target: &Path) -> Result<()> {
-    let mut cur = match root_boundary {
-        Some(r) => r.to_path_buf(),
-        None => PathBuf::new(),
-    };
-    let tail = match root_boundary {
-        Some(r) => target.strip_prefix(r).unwrap_or(target),
-        None => target,
-    };
-    for comp in tail.components() {
-        cur.push(comp);
-        if let Ok(meta) = fs::symlink_metadata(&cur) {
-            if meta.file_type().is_symlink() {
-                // On macOS, `/var` (-> `private/var`) and `/tmp` (-> `private/tmp`) are immutable
-                // OS root symlinks; allow them when no tighter `root_boundary` was provided.
-                #[cfg(target_os = "macos")]
-                if root_boundary.is_none()
-                    && (cur == Path::new("/var") || cur == Path::new("/tmp"))
-                {
-                    continue;
-                }
+fn write_cage_rel_bytes(dst_anchor: &Path, rel_path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut comps: Vec<String> = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_str().ok_or_else(|| {
+                    anyhow::anyhow!("non-UTF-8 path component in {}", rel_path.display())
+                })?;
+                comps.push(s.to_string());
+            }
+            _ => {
                 anyhow::bail!(
-                    "refusing to traverse symlink component {} while writing {}",
-                    cur.display(),
-                    target.display()
+                    "refusing non-normal destination relative path {}",
+                    rel_path.display()
                 );
             }
         }
     }
-    Ok(())
-}
-
-fn copy_regular_file_safe(src: &Path, dst: &Path) -> Result<()> {
-    if is_symlink(src) {
-        anyhow::bail!("refusing to copy symlink {}", src.display());
-    }
-    if let Some(parent) = dst.parent() {
-        ensure_no_symlink_in_path(None, parent)?;
-        fs::create_dir_all(parent)?;
-    }
-    ensure_no_symlink_in_path(None, dst)?;
-    if is_symlink(dst) {
-        anyhow::bail!("refusing to overwrite symlink {}", dst.display());
-    }
-    #[cfg(unix)]
-    let bytes = {
-        use std::io::Read as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let mut f = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(src)?;
-        let meta = f.metadata()?;
-        if !meta.is_file() {
-            anyhow::bail!("refusing to copy non-regular file {}", src.display());
-        }
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf)?;
-        buf
+    let Some((filename, rel_dirs)) = comps.split_last() else {
+        anyhow::bail!("empty relative path while writing into cage");
     };
-    #[cfg(not(unix))]
-    let bytes = fs::read(src)?;
-
-    let tmp = dst.with_extension(format!(
-        "rebind-tmp-{}",
-        uuid::Uuid::new_v4().simple()
-    ));
-    {
-        use std::io::Write as _;
-        let mut out = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        out.write_all(&bytes)?;
-        out.sync_all()?;
-    }
-    fs::rename(&tmp, dst)?;
+    let dir_refs: Vec<&str> = rel_dirs.iter().map(String::as_str).collect();
+    crate::sandbox::write_or_replace_file_under_cage_dir(dst_anchor, &dir_refs, filename, bytes)?;
     Ok(())
 }
 
-fn copy_dir_tree_no_symlinks(src_root: &Path, dst_root: &Path) -> Result<()> {
+fn copy_cage_file_anchored(
+    src_anchor: &Path,
+    src_path: &Path,
+    dst_anchor: &Path,
+    dst_rel: &Path,
+) -> Result<()> {
+    let bytes = crate::sandbox::read_regular_file_under_anchor(
+        src_anchor,
+        src_path,
+        crate::bundle::MAX_BUNDLE_UNCOMPRESSED_BYTES,
+    )?;
+    write_cage_rel_bytes(dst_anchor, dst_rel, &bytes)
+}
+
+fn copy_dir_tree_anchored(src_anchor: &Path, src_root: &Path, dst_anchor: &Path) -> Result<()> {
     for entry in walkdir::WalkDir::new(src_root)
         .follow_links(false)
         .into_iter()
@@ -1974,12 +2013,9 @@ fn copy_dir_tree_no_symlinks(src_root: &Path, dst_root: &Path) -> Result<()> {
         if entry.file_type().is_symlink() {
             continue;
         }
-        let rel = p.strip_prefix(src_root)?;
-        let dst = dst_root.join(rel);
-        if entry.file_type().is_dir() {
-            fs::create_dir_all(&dst)?;
-        } else if entry.file_type().is_file() {
-            copy_regular_file_safe(p, &dst)?;
+        if entry.file_type().is_file() {
+            let rel = p.strip_prefix(src_anchor)?;
+            copy_cage_file_anchored(src_anchor, p, dst_anchor, rel)?;
         }
     }
     Ok(())
