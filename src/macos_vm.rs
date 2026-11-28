@@ -1323,10 +1323,13 @@ pub fn launch_macos_vm(
             ));
         }
         validate_sandbox_workspace(ws_root, &spec.real_home, &spec.state_dir)?;
-        // Hold a shared host-only cage lock for the ENTIRE Micro-VM lifetime so host-side
-        // Codex SQLite migrations cannot race an active guest VM mounted on the same cage!
-        let _cage_host_lock =
-            crate::sandbox::acquire_cage_host_shared_lock(&spec.account_home.root_dir)?;
+        // Hold a shared host-only cage lock on the EXACT parent directory of `home_dir`
+        // (`<acct>/ws-<id>` for workspace-scoped cages, `<acct>` otherwise) for the ENTIRE
+        // Micro-VM lifetime (both pre-spawn in `bh` and inside VM-owning `berth-vz`) so host-side
+        // Codex SQLite migrations ALWAYS lock the identical file and can never race an active VM!
+        let cage_lock_dir =
+            crate::sandbox::cage_host_lock_dir_for_home(&spec.account_home.home_dir)?;
+        let _cage_host_lock = crate::sandbox::acquire_cage_host_shared_lock(&cage_lock_dir)?;
         let vm_dir = vm_dir_for_state(&spec.state_dir);
         let status = probe_macos_vm(&spec.state_dir);
         if !status.initialized {
@@ -1424,7 +1427,7 @@ pub fn launch_macos_vm(
         };
 
         let console_log = etc_tmp.path().join("console.log");
-        let cage_lock_file = spec.account_home.root_dir.join(".cage-host-access.lock");
+        let cage_lock_file = cage_lock_dir.join(".cage-host-access.lock");
         let vz_args = build_vz_runtime_args(
             &vm_dir,
             &meta,

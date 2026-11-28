@@ -3387,6 +3387,21 @@ fn sync_berth_cloud(
             }
         }
         for item in pending_pulled_records {
+            // Never let a pull from an earlier reconciliation generation (e.g. an overlapping
+            // pull started before an R11->R12 index migration or a concurrent 409/deferral)
+            // install a locally stale record, remove a tombstone, or clear pending reconciliation!
+            let fresh_gen = fresh
+                .pending_reconcile_gen
+                .get(&item.vault_id)
+                .copied()
+                .unwrap_or(0);
+            let snap_gen = snap_reconcile_gen
+                .get(&item.vault_id)
+                .copied()
+                .unwrap_or(0);
+            if fresh_gen != snap_gen {
+                continue;
+            }
             // Require the staged item to satisfy any pending minimum observed winner revision!
             // If an older pull staged rev 10 while a newer pull/conflict already required rev >= 11,
             // refuse to install rev 10 AND preserve `pending_reconcile_*`!
@@ -5186,6 +5201,154 @@ mod tests {
             );
             assert!(!after_upgrade_pull.pending_reconcile_vault_ids.contains("vlt_r10_upgrade"));
             assert!(!after_upgrade_pull.tombstones.contains_key("vlt_r10_upgrade"));
+            drop(srv);
+        }
+
+        // 2f. R13 P2 regression: Overlapping unmarked R11->R12 upgrade MUST NOT let a stale
+        //     pre-upgrade pull (`snap_gen = 1`, staged `rev = 10`) insert `rev = 10` even after
+        //     migration lowers an unmarked floor and bumps `pending_reconcile_gen`!
+        {
+            use base64::Engine as _;
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            use std::sync::{Arc, Mutex};
+
+            let tmp_ov = TempDir::new().unwrap();
+            let paths = BerthPaths {
+                config_file: tmp_ov.path().join("cfg/berth.json"),
+                state_dir: tmp_ov.path().join("state"),
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let central_url = format!("http://{addr}");
+            let cfg = BerthConfig {
+                schema: crate::berth::BERTH_CONFIG_SCHEMA.into(),
+                central_url: central_url.clone(),
+                api_key: "sk_test_r13_overlap_upgrade".into(),
+                platform_keys: BTreeMap::new(),
+                user_session: None,
+                mgmt_entries: Vec::new(),
+                zone_preference: "auto".into(),
+                isolation_mode: crate::berth::IsolationMode::Auto,
+                allow_insecure_http_for_tests: true,
+            };
+            crate::berth::save_config(&paths, &cfg).unwrap();
+            let owner_key = format!("key:{}", &sha256_hex(b"sk_test_r13_overlap_upgrade")[..16]);
+            let owner_cache = berth_cache_root_for_owner(&paths, &central_url, &owner_key);
+            fs::create_dir_all(&owner_cache).unwrap();
+
+            // Start with clean v2 index (`gen = 1`, `min_seq = 6`), then DURING Pull 1's GET
+            // (which returns stale rev=10), replace on-disk index with an unmarked R11 index
+            // (`min_seq = 11`, `gen = 1`, `reconcile_min_seq_per_id_v2` omitted) simulating an
+            // overlapping R11->R12 upgrade -> loader bumps `fresh_gen = 2 != snap_gen (1)` and
+            // MUST refuse to insert stale rev=10!
+            let del_at = Utc::now() - chrono::Duration::seconds(30);
+            let mut init_idx = local_dir_load_index(&owner_cache).unwrap();
+            init_idx.last_change_seq = 50;
+            init_idx.tombstones.insert(
+                "vlt_r13_ov".into(),
+                TombstoneEntry {
+                    vault_id: "vlt_r13_ov".into(),
+                    logical_id: "claude-code:r13-ov".into(),
+                    sha256: built.sha256.clone(),
+                    deleted_at: del_at,
+                    propagated: true,
+                    change_seq: 5,
+                    source_change_seq: 5,
+                },
+            );
+            init_idx.pending_reconcile_vault_ids.insert("vlt_r13_ov".into());
+            init_idx.pending_reconcile_min_seq.insert("vlt_r13_ov".into(), 6);
+            init_idx.pending_reconcile_gen.insert("vlt_r13_ov".into(), 1);
+            local_dir_save_index(&owner_cache, &init_idx).unwrap();
+
+            let stale_item = make_sib("vlt_r13_ov", "claude-code:r13-ov", 10);
+            let winner_item = make_sib("vlt_r13_ov", "claude-code:r13-ov", 11);
+            let bytes_srv = built.bytes.clone();
+            let cache_for_srv = owner_cache.clone();
+            let sha_for_srv = built.sha256.clone();
+            let phase = Arc::new(Mutex::new(0usize));
+            let phase_srv = Arc::clone(&phase);
+            let srv = std::thread::spawn(move || {
+                for _ in 0..10 {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        continue;
+                    }
+                    let first = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string();
+                    let cur_phase = *phase_srv.lock().unwrap();
+                    if first.starts_with("GET /api/v1/berth/vault/changes") {
+                        let body = r#"{"code":0,"message":"ok","data":{"items":[],"next_seq":50}}"#;
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if first.contains("meta_only=1") {
+                        let item = if cur_phase == 0 { &stale_item } else { &winner_item };
+                        let body = serde_json::json!({"code":0,"message":"ok","data":item}).to_string();
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if first.starts_with("GET /api/v1/berth/vault/sessions/vlt_r13_ov") {
+                        let item = if cur_phase == 0 {
+                            // Inject raw unmarked R11 index (`min_seq=11`, `gen=1`) while Pull 1 holds `snap_gen=1`!
+                            let raw_r11 = serde_json::json!({
+                                "schema_version": 1,
+                                "updated_at": Utc::now().to_rfc3339(),
+                                "last_change_seq": 50,
+                                "records": {},
+                                "tombstones": {
+                                    "vlt_r13_ov": {
+                                        "vault_id": "vlt_r13_ov",
+                                        "logical_id": "claude-code:r13-ov",
+                                        "sha256": sha_for_srv,
+                                        "deleted_at": del_at.to_rfc3339(),
+                                        "propagated": true,
+                                        "change_seq": 5,
+                                        "source_change_seq": 5
+                                    }
+                                },
+                                "pending_reconcile_vault_ids": ["vlt_r13_ov"],
+                                "pending_reconcile_min_seq": { "vlt_r13_ov": 11 },
+                                "pending_reconcile_gen": { "vlt_r13_ov": 1 }
+                            });
+                            fs::write(
+                                cache_for_srv.join(LOCAL_INDEX_FILE),
+                                serde_json::to_vec_pretty(&raw_r11).unwrap(),
+                            )
+                            .unwrap();
+                            *phase_srv.lock().unwrap() = 1;
+                            &stale_item
+                        } else {
+                            &winner_item
+                        };
+                        let meta_b64 = base64::engine::general_purpose::STANDARD
+                            .encode(serde_json::to_vec(item).unwrap());
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Berth-Vault-Meta: {meta_b64}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes_srv.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(&bytes_srv);
+                    }
+                }
+            });
+
+            // Stale Pull 1 MUST NOT insert rev=10 during overlapping R11->R12 upgrade!
+            let _ = sync_berth_cloud(&paths, "berth", SyncDirection::PullOnly, false).unwrap();
+            let mid = local_dir_load_index(&owner_cache).unwrap();
+            assert!(
+                !mid.records.contains_key("vlt_r13_ov"),
+                "stale rev=10 pull MUST NOT insert during overlapping R11->R12 upgrade"
+            );
+            assert!(mid.pending_reconcile_vault_ids.contains("vlt_r13_ov"));
+
+            // Next Pull 2 starts with fresh generation and installs authoritative rev=11!
+            let _ = sync_berth_cloud(&paths, "berth", SyncDirection::PullOnly, false).unwrap();
+            let done_idx = local_dir_load_index(&owner_cache).unwrap();
+            assert_eq!(done_idx.records.get("vlt_r13_ov").map(|r| r.change_seq), Some(11));
+            assert!(!done_idx.pending_reconcile_vault_ids.contains("vlt_r13_ov"));
             drop(srv);
         }
 

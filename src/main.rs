@@ -4597,12 +4597,25 @@ fn cmd_berth_launch_inner(
         };
         let launch_started_at = std::time::SystemTime::now();
         // Acquire active launch guard BEFORE snapshotting pre-existing Grok sessions so NO
-        // uncovered window exists between snapshot and guard acquisition!
+        // uncovered window exists between snapshot and guard acquisition! For Grok, registration
+        // failure MUST fail closed before launching so no unregistered Grok process can race a
+        // healthy sibling's rebind detection!
         let active_launch_guard = if uses_isolated_cage_home {
-            berth::rebind_continue::CageActiveLaunchGuard::acquire(
+            match berth::rebind_continue::CageActiveLaunchGuard::acquire(
                 &account_home.root_dir,
                 canonical_agent,
-            )
+            ) {
+                Some(g) => Some(g),
+                None if canonical_agent == "grok" => {
+                    shim.shutdown();
+                    lease_guard.release_now();
+                    return Err(anyhow::anyhow!(
+                        "failed to register Grok cage launch guard under {}; refusing unregistered launch that could race sibling rebinds",
+                        account_home.root_dir.display()
+                    ));
+                }
+                None => None,
+            }
         } else {
             None
         };

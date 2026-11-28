@@ -578,15 +578,32 @@ pub fn open_dir_fd_pinned_optional(
     Ok(Some(cur_fd))
 }
 
+/// Canonical host-only directory directly enclosing `home_dir` (`<acct>/ws-<id>` for
+/// workspace-scoped cages, `<acct>` otherwise — ALWAYS outside guest-mounted `home/`).
+/// Both macOS Micro-VM (`berth-vz --cage-lock`) and host-side Codex SQLite migrations MUST
+/// derive `.cage-host-access.lock` via this exact helper so they ALWAYS lock the identical file!
+pub fn cage_host_lock_dir_for_home(home_dir: &Path) -> Result<PathBuf, BerthError> {
+    home_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .ok_or_else(|| {
+            BerthError::Io(format!(
+                "cannot derive host-only cage lock directory from home_dir {}",
+                home_dir.display()
+            ))
+        })
+}
+
 /// Host-only shared lock acquired by every live sandboxed guest (e.g. macOS Micro-VM) on
-/// `<cage_root>/.cage-host-access.lock` (outside `home/`, invisible to the guest) so host-side
+/// `<cage_lock_dir>/.cage-host-access.lock` (outside `home/`, invisible to the guest) so host-side
 /// SQLite merges on macOS can prove via exclusive `flock` that zero guest VMs are mounted on
 /// the destination cage.
 #[cfg(unix)]
-pub fn acquire_cage_host_shared_lock(cage_root: &Path) -> Result<fs::File, BerthError> {
+pub fn acquire_cage_host_shared_lock(cage_lock_dir: &Path) -> Result<fs::File, BerthError> {
     use std::os::unix::fs::OpenOptionsExt as _;
-    create_private_dir_all_0700(cage_root).map_err(|e| BerthError::Io(e.to_string()))?;
-    let lock_path = cage_root.join(".cage-host-access.lock");
+    create_private_dir_all_0700(cage_lock_dir).map_err(|e| BerthError::Io(e.to_string()))?;
+    let lock_path = cage_lock_dir.join(".cage-host-access.lock");
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)

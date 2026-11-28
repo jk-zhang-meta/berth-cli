@@ -1900,6 +1900,9 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
         created_ms: 100,
         updated_ms: 200,
         activate: true,
+        expected_goal_id: None,
+        expected_status: None,
+        expected_updated_at_ms: None,
     };
 
     #[cfg(target_os = "linux")]
@@ -1956,7 +1959,7 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
             ..payload.clone()
         };
         let mut race_attempts = 0usize;
-        for _ in 0..4 {
+        for _ in 0..40 {
             if let Ok(fd2) = berth::sandbox::open_dir_fd_pinned(&home, &[".codex"], false) {
                 race_attempts += 1;
                 // Under active rename/symlink swap, bwrap --bind-fd MUST either merge strictly
@@ -1966,10 +1969,18 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
                     fd2,
                     &payload2,
                 );
+                if race_attempts >= 4 {
+                    break;
+                }
             }
+            std::thread::yield_now();
         }
         stop.store(true, Ordering::Relaxed);
         racer.join().unwrap();
+        assert!(
+            race_attempts >= 1,
+            "Linux concurrent swap phase must execute at least one live bwrap merge attempt"
+        );
 
         // Post-race deterministic merge MUST succeed cleanly, proving zero DB corruption!
         let payload3 = berth::rebind_continue::PinnedCodexGoalMergePayload {
@@ -1980,7 +1991,6 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
         let fd3 = berth::sandbox::open_dir_fd_pinned(&home, &[".codex"], false).unwrap();
         berth::rebind_continue::spawn_bwrap_pinned_codex_goal_merge(&ags_bin(), fd3, &payload3)
             .expect("post-race deterministic bwrap merge must succeed cleanly");
-        let _ = race_attempts;
 
         let verify_orig = rusqlite::Connection::open(codex_dir.join("goals_1.sqlite")).unwrap();
         let mut orig_ids: Vec<String> = verify_orig
@@ -1998,14 +2008,66 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
 
     #[cfg(not(target_os = "linux"))]
     {
-        // On macOS, verify BOTH:
-        // 1) A SEPARATE OS child process holding `flock(LOCK_SH)` on `.cage-host-access.lock`
-        //    (simulating `berth-vz` surviving launcher exit!) causes
+        // On macOS, verify ALL THREE invariants across real OS processes:
+        // 1) For a genuine workspace-scoped cage (`<state>/cages/acct-77/ws-proj/home`),
+        //    `berth-vz --cage-lock` (via `cage_host_lock_dir_for_home(&ws_cage.home_dir)`) and
+        //    the host exclusive merge lock derive the IDENTICAL `.cage-host-access.lock` path!
+        // 2) A SEPARATE OS child process holding `flock(LOCK_SH)` on that exact `--cage-lock`
+        //    file (simulating `berth-vz` surviving launcher exit!) causes
         //    `try_acquire_cage_host_exclusive_lock` to fail closed cleanly across processes, AND
-        // 2) Once that separate VM-owning process exits, the exclusive lock succeeds and the
-        //    `fchdir(stdin)` helper commits strictly to the pinned inode!
+        // 3) Once that separate VM-owning process exits, the exclusive lock succeeds, a
+        //    destination rollback journal carrying a SQLite super-journal trailer is rejected
+        //    WITHOUT touching the host canary, and the clean `fchdir(stdin)` helper commits
+        //    strictly to the pinned inode!
         use std::io::{BufRead, BufReader};
-        let lock_file = dir.path().join(".cage-host-access.lock");
+        let ws_cage_profile = berth::berth::LeaseCageProfile {
+            cage_id: "cage-77".into(),
+            gate_epoch: 1,
+            timezone: "America/Chicago".into(),
+            country_code: "US".into(),
+            locale: "en_US.UTF-8".into(),
+            accept_language: "en-US,en;q=0.9".into(),
+            asn_class: "residential_isp".into(),
+            strict_mode: true,
+        };
+        let ws_cage = berth::sandbox::prepare_account_cage_home_for_workspace_with_host_root(
+            dir.path(),
+            Some(77),
+            &ws_cage_profile,
+            Some("proj-r13"),
+            Some(dir.path()),
+        )
+        .unwrap();
+        let vm_lock_dir = berth::sandbox::cage_host_lock_dir_for_home(&ws_cage.home_dir).unwrap();
+        assert_ne!(
+            vm_lock_dir, ws_cage.root_dir,
+            "workspace-scoped cage lock dir must be <acct>/ws-<id>, distinct from <acct> root_dir"
+        );
+        let vm_lock_file = vm_lock_dir.join(".cage-host-access.lock");
+        let vz_args = berth::macos_vm::build_vz_runtime_args(
+            dir.path(),
+            &berth::macos_vm::MacosVmMeta::default(),
+            dir.path(),
+            berth::host_mounts::FileIdentity { dev: 1, ino: 2 },
+            &ws_cage.home_dir,
+            &vm_lock_file,
+            dir.path(),
+            41001,
+            41002,
+            &dir.path().join("console.log"),
+            None,
+            &[],
+            None,
+            None,
+            0,
+        );
+        let lock_arg_pos = vz_args
+            .iter()
+            .position(|a| a == "--cage-lock")
+            .expect("build_vz_runtime_args must pass --cage-lock");
+        let lock_file = std::path::PathBuf::from(&vz_args[lock_arg_pos + 1]);
+        assert_eq!(lock_file, vm_lock_file);
+
         let mut holder = Command::new("/usr/bin/python3")
             .arg("-c")
             .arg("import fcntl, os, sys; fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600); fcntl.flock(fd, fcntl.LOCK_SH); print('LOCKED', flush=True); sys.stdin.read()")
@@ -2020,20 +2082,34 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
         reader.read_line(&mut line).expect("read LOCKED handshake");
         assert_eq!(line.trim(), "LOCKED", "child holder must confirm LOCK_SH acquired");
 
+        let merge_lock_dir =
+            berth::sandbox::cage_host_lock_dir_for_home(&ws_cage.home_dir).unwrap();
         assert!(
-            berth::sandbox::try_acquire_cage_host_exclusive_lock(dir.path()).is_err(),
-            "exclusive cage host lock must fail closed while separate VM-owning process holds shared flock"
+            berth::sandbox::try_acquire_cage_host_exclusive_lock(&merge_lock_dir).is_err(),
+            "exclusive cage host lock on workspace-scoped cage must fail closed while separate VM-owning process holds --cage-lock"
         );
         // Release child process (closing stdin lets it exit and kernel drops its flock).
         drop(holder.stdin.take());
         let holder_status = holder.wait().expect("wait for flock holder exit");
         assert!(holder_status.success());
 
-        let _excl = berth::sandbox::try_acquire_cage_host_exclusive_lock(dir.path()).unwrap();
+        let _excl = berth::sandbox::try_acquire_cage_host_exclusive_lock(&merge_lock_dir).unwrap();
 
-        let moved_dir = home.join(".codex.moved");
-        std::fs::rename(&codex_dir, &moved_dir).unwrap();
-        std::os::unix::fs::symlink(&victim_dir, &codex_dir).unwrap();
+        // Destination rollback journal carrying a SQLite super-journal trailer MUST be rejected
+        // by `__internal-merge-codex-goal` BEFORE opening SQLite read-write!
+        let host_canary = dir.path().join("mac-dst-canary.txt");
+        std::fs::write(&host_canary, b"\0\0\0\0").unwrap();
+        let canary_bytes = host_canary.to_string_lossy().as_bytes().to_vec();
+        let cksum: u32 = canary_bytes.iter().map(|&b| u32::from(b)).sum();
+        let magic: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+        let mut evil_journal = vec![0u8; 512];
+        evil_journal[..8].copy_from_slice(&magic);
+        evil_journal.extend_from_slice(&canary_bytes);
+        evil_journal.extend_from_slice(&(canary_bytes.len() as u32).to_be_bytes());
+        evil_journal.extend_from_slice(&cksum.to_be_bytes());
+        evil_journal.extend_from_slice(&magic);
+        let evil_jpath = codex_dir.join("goals_1.sqlite-journal");
+        std::fs::write(&evil_jpath, &evil_journal).unwrap();
 
         let payload_path = dir.path().join("payload.json");
         berth::sandbox::write_private_file_0600(
@@ -2041,6 +2117,28 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
             &serde_json::to_vec(&payload).unwrap(),
         )
         .unwrap();
+
+        let evil_fd = berth::sandbox::open_dir_fd_pinned(&home, &[".codex"], false).unwrap();
+        let evil_out = Command::new(ags_bin())
+            .arg("__internal-merge-codex-goal")
+            .arg(&payload_path)
+            .stdin(std::process::Stdio::from(evil_fd))
+            .output()
+            .unwrap();
+        assert!(
+            !evil_out.status.success(),
+            "pinned helper MUST reject destination rollback journal carrying SQLite super-journal trailer"
+        );
+        assert_eq!(
+            std::fs::read(&host_canary).unwrap(),
+            b"\0\0\0\0",
+            "host canary file must survive destination super-journal rejection byte-for-byte"
+        );
+        std::fs::remove_file(&evil_jpath).unwrap();
+
+        let moved_dir = home.join(".codex.moved");
+        std::fs::rename(&codex_dir, &moved_dir).unwrap();
+        std::os::unix::fs::symlink(&victim_dir, &codex_dir).unwrap();
 
         let out = Command::new(ags_bin())
             .arg("__internal-merge-codex-goal")
