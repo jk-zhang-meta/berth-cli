@@ -3323,6 +3323,16 @@ fn sync_berth_cloud(
                     .is_some_and(|cur| cur.change_seq >= ts.change_seq);
                 if ts.change_seq > 0 && !already_newer_live && !already_newer_ts {
                     fresh.pending_reconcile_vault_ids.insert(ts.vault_id.clone());
+                    let min_entry = fresh
+                        .pending_reconcile_min_seq
+                        .entry(ts.vault_id.clone())
+                        .or_insert(0);
+                    *min_entry = (*min_entry).max(ts.change_seq);
+                    let gen_entry = fresh
+                        .pending_reconcile_gen
+                        .entry(ts.vault_id.clone())
+                        .or_insert(0);
+                    *gen_entry = gen_entry.saturating_add(1);
                 }
                 continue;
             }
@@ -3440,6 +3450,19 @@ fn sync_berth_cloud(
                     fresh
                         .pending_reconcile_vault_ids
                         .insert(item.vault_id.clone());
+                    // Also raise `pending_reconcile_min_seq` to the observed newer revision
+                    // AND bump `pending_reconcile_gen` so a concurrent by-ID confirmation of
+                    // an older revision (e.g. rev 11) can NEVER clear our retry for rev 12!
+                    let min_entry = fresh
+                        .pending_reconcile_min_seq
+                        .entry(item.vault_id.clone())
+                        .or_insert(0);
+                    *min_entry = (*min_entry).max(item.change_seq);
+                    let gen_entry = fresh
+                        .pending_reconcile_gen
+                        .entry(item.vault_id.clone())
+                        .or_insert(0);
+                    *gen_entry = gen_entry.saturating_add(1);
                 }
                 continue;
             }
@@ -5622,6 +5645,11 @@ mod tests {
             assert!(
                 mid.pending_reconcile_vault_ids.contains("vlt_r14_rev12"),
                 "generation skip past unsatisfied rev=12 must preserve pending_reconcile_vault_ids retry"
+            );
+            assert_eq!(
+                mid.pending_reconcile_min_seq.get("vlt_r14_rev12").copied(),
+                Some(12),
+                "generation skip past unsatisfied rev=12 must record per-ID floor=12 so concurrent rev=11 confirmation cannot clear retry"
             );
 
             // Pull 2 reconciles by ID at the new generation and converges cleanly to rev=12!
