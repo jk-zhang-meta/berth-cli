@@ -1133,10 +1133,19 @@ fn main() -> ExitCode {
         }
     }
     #[cfg(unix)]
-    if raw.len() == 5 && raw[1] == "__internal-merge-codex-goal" && raw[2] == "--pinned-mount" {
+    if (raw.len() == 5 || (raw.len() == 7 && raw[5] == "--source-mount"))
+        && raw[1] == "__internal-merge-codex-goal"
+        && raw[2] == "--pinned-mount"
+    {
+        let src_mount = if raw.len() == 7 {
+            Some(Path::new(&raw[6]))
+        } else {
+            None
+        };
         match berth::rebind_continue::run_bwrap_mounted_codex_goal_merge_helper(
             Path::new(&raw[3]),
             Path::new(&raw[4]),
+            src_mount,
         ) {
             Ok(()) => return ExitCode::SUCCESS,
             Err(err) => {

@@ -1905,6 +1905,11 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
         expected_updated_at_ms: None,
         require_existing_row: false,
         macos_lock_dirs: Vec::new(),
+        verify_source_goal_id: None,
+        verify_source_status: None,
+        verify_source_updated_at_ms: None,
+        output_path: None,
+        macos_source_codex_dir: None,
     };
 
     #[cfg(target_os = "linux")]
@@ -2006,6 +2011,102 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
         assert!(orig_ids.contains(&"thread-orig".to_string()));
         assert!(orig_ids.contains(&"thread-migrated".to_string()));
         assert!(orig_ids.contains(&"thread-migrated-post-race".to_string()));
+
+        // R16 Linux dual-mount `bwrap --bind-fd 0 /db --bind-fd 1 /srcdb` atomic source verification:
+        // 1) When source row was paused before promotion, helper withholds and leaves dst `paused`!
+        // 2) When source row matches verbatim, helper holds `BEGIN IMMEDIATE` on `/srcdb/goals_1.sqlite`
+        //    across verification and `/db` COMMIT and promotes dst to `active`!
+        let src_home = dir.path().join("src-cage-home");
+        let src_codex = src_home.join(".codex");
+        std::fs::create_dir_all(&src_codex).unwrap();
+        seed(&src_codex.join("goals_1.sqlite"), "thread-promote-r16");
+        {
+            let sc = rusqlite::Connection::open(src_codex.join("goals_1.sqlite")).unwrap();
+            sc.execute(
+                "UPDATE thread_goals SET goal_id = 'g-r16', status = 'paused', updated_at_ms = 99 WHERE thread_id = 'thread-promote-r16'",
+                [],
+            )
+            .unwrap();
+            let dc = rusqlite::Connection::open(codex_dir.join("goals_1.sqlite")).unwrap();
+            dc.execute(
+                "INSERT INTO thread_goals VALUES ('thread-promote-r16', 'g-r16', 'Seed', 'paused', NULL, 0, 0, 1, 2)",
+                [],
+            )
+            .unwrap();
+        }
+        let promote_payload = berth::rebind_continue::PinnedCodexGoalMergePayload {
+            thread_id: "thread-promote-r16".into(),
+            goal_id: "g-r16".into(),
+            objective: "Seed".into(),
+            target_status: "active".into(),
+            token_budget: None,
+            tokens_used: 0,
+            time_used: 0,
+            created_ms: 1,
+            updated_ms: 2,
+            activate: true,
+            expected_goal_id: Some("g-r16".into()),
+            expected_status: Some("paused".into()),
+            expected_updated_at_ms: Some(2),
+            require_existing_row: true,
+            macos_lock_dirs: Vec::new(),
+            verify_source_goal_id: Some("g-r16".into()),
+            verify_source_status: Some("usage_limited".into()),
+            verify_source_updated_at_ms: Some(2),
+            output_path: None,
+            macos_source_codex_dir: None,
+        };
+        let d_fd = berth::sandbox::open_dir_fd_pinned(&home, &[".codex"], false).unwrap();
+        let s_fd = berth::sandbox::open_dir_fd_pinned(&src_home, &[".codex"], false).unwrap();
+        let withheld_src = berth::rebind_continue::spawn_bwrap_pinned_codex_goal_merge_with_source(
+            &ags_bin(),
+            d_fd,
+            Some(s_fd),
+            &promote_payload,
+        )
+        .unwrap();
+        assert!(
+            withheld_src.is_some(),
+            "dual-mount bwrap helper MUST withhold promotion when locked source was paused"
+        );
+        let dst_st_after_withheld: String = rusqlite::Connection::open(codex_dir.join("goals_1.sqlite"))
+            .unwrap()
+            .query_row(
+                "SELECT status FROM thread_goals WHERE thread_id = 'thread-promote-r16'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dst_st_after_withheld, "paused", "destination MUST remain paused after source mismatch");
+
+        // Now set source back to matching `(g-r16, usage_limited, 2)` -> dual-mount promotes cleanly!
+        {
+            let sc = rusqlite::Connection::open(src_codex.join("goals_1.sqlite")).unwrap();
+            sc.execute(
+                "UPDATE thread_goals SET status = 'usage_limited', updated_at_ms = 2 WHERE thread_id = 'thread-promote-r16'",
+                [],
+            )
+            .unwrap();
+        }
+        let d_fd2 = berth::sandbox::open_dir_fd_pinned(&home, &[".codex"], false).unwrap();
+        let s_fd2 = berth::sandbox::open_dir_fd_pinned(&src_home, &[".codex"], false).unwrap();
+        let ok_res = berth::rebind_continue::spawn_bwrap_pinned_codex_goal_merge_with_source(
+            &ags_bin(),
+            d_fd2,
+            Some(s_fd2),
+            &promote_payload,
+        )
+        .unwrap();
+        assert!(ok_res.is_none(), "dual-mount bwrap helper must promote when locked source matches verbatim");
+        let dst_st_after_ok: String = rusqlite::Connection::open(codex_dir.join("goals_1.sqlite"))
+            .unwrap()
+            .query_row(
+                "SELECT status FROM thread_goals WHERE thread_id = 'thread-promote-r16'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dst_st_after_ok, "active");
     }
 
     #[cfg(not(target_os = "linux"))]
