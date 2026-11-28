@@ -372,6 +372,7 @@ pub fn build_vz_runtime_args(
     workspace_root: &Path,
     workspace_id: crate::host_mounts::FileIdentity,
     cage_home_dir: &Path,
+    cage_lock_file: &Path,
     etc_dir: &Path,
     shim_port: u16,
     proxy_port: u16,
@@ -400,6 +401,8 @@ pub fn build_vz_runtime_args(
         "--disk".into(),
         vm_dir.join(VM_ROOTFS_NAME).to_string_lossy().into_owned(),
         "--disk-ro".into(),
+        "--cage-lock".into(),
+        cage_lock_file.to_string_lossy().into_owned(),
         "--share-rw".into(),
         format!("workspace={}", workspace_root.display()),
         "--share-rw".into(),
@@ -1421,12 +1424,14 @@ pub fn launch_macos_vm(
         };
 
         let console_log = etc_tmp.path().join("console.log");
+        let cage_lock_file = spec.account_home.root_dir.join(".cage-host-access.lock");
         let vz_args = build_vz_runtime_args(
             &vm_dir,
             &meta,
             ws_root,
             workspace_id,
             &spec.account_home.home_dir,
+            &cage_lock_file,
             etc_tmp.path(),
             shim.listen_addr().port(),
             shim.proxy_addr().port(),
@@ -2113,6 +2118,7 @@ var initrdPath: String? = nil
 var cmdline = "console=hvc0 root=/dev/vda1 ro rootflags=noload quiet init=/usr/local/bin/berth-vm-init"
 var diskPath: String? = nil
 var diskReadOnly = false
+var cageLockPath: String? = nil
 var shares: [ShareSpec] = []
 var shareExpectedIds: [String: (UInt64, UInt64)] = [:]
 var extStagingPath: String? = nil
@@ -2148,6 +2154,7 @@ while i < argv.count {
     case "--cmdline": cmdline = nextVal()
     case "--disk": diskPath = nextVal()
     case "--disk-ro": diskReadOnly = true
+    case "--cage-lock": cageLockPath = nextVal()
     case "--console-log": consoleLogPath = nextVal()
     case "--cpus": cpuCount = max(1, Int(nextVal()) ?? cpuCount)
     case "--memory-mb": memoryMB = max(512, UInt64(nextVal()) ?? memoryMB)
@@ -2238,6 +2245,40 @@ guard VZVirtualMachine.isSupported else {
 guard let disk = diskPath else {
     fputs("berth-vz: --disk is required\n", stderr)
     exit(2)
+}
+
+// Acquire and hold a kernel-enforced shared flock on `<cage_root>/.cage-host-access.lock`
+// DIRECTLY in the VM-owning `berth-vz` process BEFORE attaching any VirtioFS shares or
+// starting VZVirtualMachine! Even if the parent `bh` launcher dies abruptly (`SIGKILL`),
+// the OS kernel keeps this shared lock held until `berth-vz` and its VM actually terminate.
+@_silgen_name("flock")
+func posixFlock(_ fd: Int32, _ operation: Int32) -> Int32
+
+var cageLockFd: Int32 = -1
+if !linuxSetup {
+    guard let lockPath = cageLockPath, !lockPath.isEmpty else {
+        fputs("berth-vz: FATAL --cage-lock is required in runtime mode\n", stderr)
+        exit(2)
+    }
+    let fd = Darwin.open(lockPath, O_RDWR | O_CREAT | O_NOFOLLOW, mode_t(0o600))
+    guard fd >= 0 else {
+        fputs("berth-vz: FATAL failed to open cage host lock \(lockPath): errno=\(errno)\n", stderr)
+        exit(1)
+    }
+    var st = Darwin.stat()
+    guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+        Darwin.close(fd)
+        fputs("berth-vz: FATAL cage host lock is not a regular file: \(lockPath)\n", stderr)
+        exit(1)
+    }
+    while posixFlock(fd, LOCK_SH) != 0 {
+        if errno == EINTR { continue }
+        let err = errno
+        Darwin.close(fd)
+        fputs("berth-vz: FATAL failed to acquire shared cage host lock \(lockPath): errno=\(err)\n", stderr)
+        exit(1)
+    }
+    cageLockFd = fd
 }
 
 // ---------------- POSIX Low-Level Helpers ----------------
@@ -3800,6 +3841,7 @@ mod tests {
             Path::new("/Users/alice/code/demo"),
             crate::host_mounts::FileIdentity { dev: 42, ino: 9999 },
             Path::new("/Users/alice/.local/state/berth/cages/acct-25/ws-a1b2c3d4e5f6/home"),
+            Path::new("/Users/alice/.local/state/berth/cages/acct-25/ws-a1b2c3d4e5f6/.cage-host-access.lock"),
             Path::new("/tmp/berth-vm-etc-1"),
             41001,
             41002,
@@ -3814,6 +3856,10 @@ mod tests {
         assert!(args.contains(&"--disk-ro".to_string()));
         assert!(!args.contains(&"--linux-setup".to_string()));
         assert!(args.iter().any(|a| a.contains("rootflags=noload")));
+        assert!(args.windows(2).any(|w| w == [
+            "--cage-lock",
+            "/Users/alice/.local/state/berth/cages/acct-25/ws-a1b2c3d4e5f6/.cage-host-access.lock"
+        ]));
         assert!(args.windows(2).any(|w| w == ["--share-rw", "workspace=/Users/alice/code/demo"]));
         assert!(args.windows(2).any(|w| w == ["--share-id", "workspace=42:9999"]));
         assert!(args.windows(2).any(|w| w == ["--share-rw", "cagehome=/Users/alice/.local/state/berth/cages/acct-25/ws-a1b2c3d4e5f6/home"]));

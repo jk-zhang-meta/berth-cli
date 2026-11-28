@@ -4553,12 +4553,13 @@ fn cmd_berth_launch_inner(
                     return Ok(ExitCode::from(75));
                 }
             }
+            let mut detected = detected;
             let migrated_sid = if uses_isolated_cage_home {
-                match berth::rebind_continue::migrate_session_for_rebind(
+                match berth::rebind_continue::migrate_session_for_rebind_checked(
                     canonical_agent,
                     &old_home,
                     &account_home,
-                    &detected,
+                    &mut detected,
                 ) {
                     Ok(sid) => sid,
                     Err(err) => {
@@ -4595,6 +4596,16 @@ fn cmd_berth_launch_inner(
             real_home.clone()
         };
         let launch_started_at = std::time::SystemTime::now();
+        // Acquire active launch guard BEFORE snapshotting pre-existing Grok sessions so NO
+        // uncovered window exists between snapshot and guard acquisition!
+        let active_launch_guard = if uses_isolated_cage_home {
+            berth::rebind_continue::CageActiveLaunchGuard::acquire(
+                &account_home.root_dir,
+                canonical_agent,
+            )
+        } else {
+            None
+        };
         let pre_launch_codex_paused = if canonical_agent == "codex" {
             berth::rebind_continue::snapshot_codex_paused_goals(
                 &inspect_home_for_attempt.join(".codex"),
@@ -4611,14 +4622,6 @@ fn cmd_berth_launch_inner(
             berth::rebind_continue::extract_grok_launch_evidence_from_args(&current_args)
         } else {
             (None, None)
-        };
-        let active_launch_guard = if uses_isolated_cage_home {
-            berth::rebind_continue::CageActiveLaunchGuard::acquire(
-                &account_home.root_dir,
-                canonical_agent,
-            )
-        } else {
-            None
         };
 
         if isolation_mode == berth::berth::IsolationMode::Vm
@@ -4724,8 +4727,9 @@ fn cmd_berth_launch_inner(
                         .as_ref()
                         .map_or(true, |g| g.sibling_overlapped()),
                 };
-                drop(active_launch_guard);
-                let detected = berth::rebind_continue::inspect_cage_session_with_evidence(
+                // Keep `active_launch_guard` alive THROUGH inspection and re-check overlap AFTER
+                // candidate enumeration so a sibling starting during inspection CANNOT slip through!
+                let mut detected = berth::rebind_continue::inspect_cage_session_with_evidence(
                     canonical_agent,
                     &inspect_home_for_attempt,
                     rebind_visible_ws,
@@ -4733,6 +4737,16 @@ fn cmd_berth_launch_inner(
                     &pre_launch_codex_paused,
                     &grok_evidence,
                 );
+                let post_inspect_overlapped = active_launch_guard
+                    .as_ref()
+                    .map_or(true, |g| g.sibling_overlapped());
+                berth::rebind_continue::enforce_grok_post_inspect_guard(
+                    canonical_agent,
+                    &mut detected,
+                    &grok_evidence,
+                    post_inspect_overlapped,
+                );
+                drop(active_launch_guard);
                 eprintln!(
                     "[berth] cage rebind required ({} -> {}, ref={}); state={:?}; rebinding and relaunching...",
                     signal.current_cohort_tz,

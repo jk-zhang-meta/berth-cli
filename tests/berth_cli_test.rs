@@ -1955,8 +1955,12 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
             goal_id: "g-mig-race".into(),
             ..payload.clone()
         };
+        let mut race_attempts = 0usize;
         for _ in 0..4 {
             if let Ok(fd2) = berth::sandbox::open_dir_fd_pinned(&home, &[".codex"], false) {
+                race_attempts += 1;
+                // Under active rename/symlink swap, bwrap --bind-fd MUST either merge strictly
+                // into the original pinned inode OR fail closed without touching victim_dir!
                 let _ = berth::rebind_continue::spawn_bwrap_pinned_codex_goal_merge(
                     &ags_bin(),
                     fd2,
@@ -1966,6 +1970,17 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
         }
         stop.store(true, Ordering::Relaxed);
         racer.join().unwrap();
+
+        // Post-race deterministic merge MUST succeed cleanly, proving zero DB corruption!
+        let payload3 = berth::rebind_continue::PinnedCodexGoalMergePayload {
+            thread_id: "thread-migrated-post-race".into(),
+            goal_id: "g-mig-post".into(),
+            ..payload.clone()
+        };
+        let fd3 = berth::sandbox::open_dir_fd_pinned(&home, &[".codex"], false).unwrap();
+        berth::rebind_continue::spawn_bwrap_pinned_codex_goal_merge(&ags_bin(), fd3, &payload3)
+            .expect("post-race deterministic bwrap merge must succeed cleanly");
+        let _ = race_attempts;
 
         let verify_orig = rusqlite::Connection::open(codex_dir.join("goals_1.sqlite")).unwrap();
         let mut orig_ids: Vec<String> = verify_orig
@@ -1978,21 +1993,42 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
         orig_ids.sort();
         assert!(orig_ids.contains(&"thread-orig".to_string()));
         assert!(orig_ids.contains(&"thread-migrated".to_string()));
+        assert!(orig_ids.contains(&"thread-migrated-post-race".to_string()));
     }
 
     #[cfg(not(target_os = "linux"))]
     {
         // On macOS, verify BOTH:
-        // 1) An active shared `.cage-host-access.lock` (held by a running Micro-VM) causes
-        //    `try_acquire_cage_host_exclusive_lock` to fail closed cleanly, AND
-        // 2) Once zero Micro-VMs hold the shared lock, the exclusive lock succeeds and the
+        // 1) A SEPARATE OS child process holding `flock(LOCK_SH)` on `.cage-host-access.lock`
+        //    (simulating `berth-vz` surviving launcher exit!) causes
+        //    `try_acquire_cage_host_exclusive_lock` to fail closed cleanly across processes, AND
+        // 2) Once that separate VM-owning process exits, the exclusive lock succeeds and the
         //    `fchdir(stdin)` helper commits strictly to the pinned inode!
-        let shared = berth::sandbox::acquire_cage_host_shared_lock(dir.path()).unwrap();
+        use std::io::{BufRead, BufReader};
+        let lock_file = dir.path().join(".cage-host-access.lock");
+        let mut holder = Command::new("/usr/bin/python3")
+            .arg("-c")
+            .arg("import fcntl, os, sys; fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600); fcntl.flock(fd, fcntl.LOCK_SH); print('LOCKED', flush=True); sys.stdin.read()")
+            .arg(&lock_file)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .expect("spawn cross-process flock holder");
+        let mut line = String::new();
+        let mut reader = BufReader::new(holder.stdout.take().unwrap());
+        reader.read_line(&mut line).expect("read LOCKED handshake");
+        assert_eq!(line.trim(), "LOCKED", "child holder must confirm LOCK_SH acquired");
+
         assert!(
             berth::sandbox::try_acquire_cage_host_exclusive_lock(dir.path()).is_err(),
-            "exclusive cage host lock must fail closed while a Micro-VM holds shared lock"
+            "exclusive cage host lock must fail closed while separate VM-owning process holds shared flock"
         );
-        drop(shared);
+        // Release child process (closing stdin lets it exit and kernel drops its flock).
+        drop(holder.stdin.take());
+        let holder_status = holder.wait().expect("wait for flock holder exit");
+        assert!(holder_status.success());
+
         let _excl = berth::sandbox::try_acquire_cage_host_exclusive_lock(dir.path()).unwrap();
 
         let moved_dir = home.join(".codex.moved");

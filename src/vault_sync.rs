@@ -181,6 +181,11 @@ pub struct StoreIndexFile {
     /// reconciliation request!
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending_reconcile_gen: BTreeMap<String, u64>,
+    /// True once `pending_reconcile_min_seq` uses strictly per-ID evidence (never feed-wide
+    /// `last_change_seq` written by legacy R10 PushOnly 409). Legacy indexes without this marker
+    /// automatically heal inflated per-ID floors on load so real server winners always converge!
+    #[serde(default)]
+    pub reconcile_min_seq_per_id_v2: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -617,12 +622,11 @@ pub fn sanitize_remote_url_value(raw: &str) -> String {
         let authority = &rest[..auth_end];
         let suffix = &rest[auth_end..];
         let has_ws_or_ctrl = trimmed.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20);
-        // Strip any query string (`?token=...`) or fragment (`#...`) from displayed URI remotes
-        // so query/fragment credentials can NEVER leak in JSON or text store listings!
-        let sanitized_suffix = if let Some(qpos) = suffix.find('?') {
-            format!("{}?<redacted>", &suffix[..qpos])
-        } else if let Some(fpos) = suffix.find('#') {
-            format!("{}#<redacted>", &suffix[..fpos])
+        // Strip from the EARLIEST of `?` or `#` so fragment-before-query credentials
+        // (`#secret?foo`) can NEVER leak before `?` in JSON or text store listings!
+        let sanitized_suffix = if let Some(pos) = suffix.find(['?', '#']) {
+            let delim = &suffix[pos..pos + 1];
+            format!("{}{delim}<redacted>", &suffix[..pos])
         } else {
             suffix.to_string()
         };
@@ -1514,18 +1518,67 @@ pub fn local_dir_load_index(dir: &Path) -> Result<StoreIndexFile> {
             pending_reconcile_vault_ids: BTreeSet::new(),
             pending_reconcile_min_seq: BTreeMap::new(),
             pending_reconcile_gen: BTreeMap::new(),
+            reconcile_min_seq_per_id_v2: true,
         });
     }
     let raw = String::from_utf8(read_regular_file_no_symlink(&idx_path)?)?;
-    let idx: StoreIndexFile = serde_json::from_str(&raw)?;
+    let mut idx: StoreIndexFile = serde_json::from_str(&raw)?;
     validate_store_index(&idx)?;
+    // Upgrade migration for pre-R12 (R10) indexes: R10 PushOnly 409 could inflate
+    // `pending_reconcile_min_seq[vid]` to the feed-wide `last_change_seq`, causing every
+    // subsequent pull to reject a valid server winner whose `change_seq < last_change_seq`.
+    // Deterministically clamp any legacy floor on a settled (or absent) tombstone down to
+    // per-ID evidence (`source_change_seq + 1`), keep `vid` queued, and bump generation!
+    if !idx.reconcile_min_seq_per_id_v2 {
+        let legacy_entries: Vec<(String, i64)> = idx
+            .pending_reconcile_min_seq
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        for (vid, old_min) in legacy_entries {
+            let matching_ts = idx
+                .tombstones
+                .get(&vid)
+                .or_else(|| idx.tombstones.values().find(|ts| ts.vault_id == vid))
+                .cloned();
+            match matching_ts {
+                Some(ts) if ts.propagated => {
+                    let per_id_floor = if ts.source_change_seq > 0 {
+                        ts.source_change_seq.saturating_add(1)
+                    } else {
+                        0
+                    };
+                    if old_min > per_id_floor {
+                        if per_id_floor > 0 {
+                            idx.pending_reconcile_min_seq.insert(vid.clone(), per_id_floor);
+                        } else {
+                            idx.pending_reconcile_min_seq.remove(&vid);
+                        }
+                        idx.pending_reconcile_vault_ids.insert(vid.clone());
+                        let g = idx.pending_reconcile_gen.entry(vid).or_insert(0);
+                        *g = g.saturating_add(1);
+                    }
+                }
+                None => {
+                    idx.pending_reconcile_min_seq.remove(&vid);
+                    idx.pending_reconcile_vault_ids.insert(vid.clone());
+                    let g = idx.pending_reconcile_gen.entry(vid).or_insert(0);
+                    *g = g.saturating_add(1);
+                }
+                Some(_) => {}
+            }
+        }
+        idx.reconcile_min_seq_per_id_v2 = true;
+    }
     Ok(idx)
 }
 
 pub fn local_dir_save_index(dir: &Path, idx: &StoreIndexFile) -> Result<()> {
     validate_store_index(idx)?;
     fs::create_dir_all(dir)?;
-    let bytes = serde_json::to_vec_pretty(idx)?;
+    let mut to_save = idx.clone();
+    to_save.reconcile_min_seq_per_id_v2 = true;
+    let bytes = serde_json::to_vec_pretty(&to_save)?;
     write_private_file_atomic(&dir.join(LOCAL_INDEX_FILE), &bytes)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(())
@@ -2397,6 +2450,7 @@ pub fn sync_sftp_store(
             pending_reconcile_vault_ids: BTreeSet::new(),
             pending_reconcile_min_seq: BTreeMap::new(),
             pending_reconcile_gen: BTreeMap::new(),
+            reconcile_min_seq_per_id_v2: true,
         }
     };
     let local_idx = local_dir_load_index(&local_cache)?;
@@ -4445,6 +4499,7 @@ mod tests {
             pending_reconcile_vault_ids: BTreeSet::new(),
             pending_reconcile_min_seq: BTreeMap::new(),
             pending_reconcile_gen: BTreeMap::new(),
+            reconcile_min_seq_per_id_v2: true,
         };
         idx.tombstones.insert(
             "vlt_r7_sync_winner".into(),
@@ -4486,6 +4541,7 @@ mod tests {
             pending_reconcile_vault_ids: BTreeSet::new(),
             pending_reconcile_min_seq: BTreeMap::new(),
             pending_reconcile_gen: BTreeMap::new(),
+            reconcile_min_seq_per_id_v2: true,
         };
         idx2.tombstones.insert(
             built.sha256.clone(),
@@ -4525,6 +4581,7 @@ mod tests {
             pending_reconcile_vault_ids: BTreeSet::new(),
             pending_reconcile_min_seq: BTreeMap::new(),
             pending_reconcile_gen: BTreeMap::new(),
+            reconcile_min_seq_per_id_v2: true,
         };
         idx3.tombstones.insert(
             "vlt_r7_sync_winner".into(),
@@ -4711,6 +4768,29 @@ mod tests {
         assert!(q_json.contains("?<redacted>"));
         assert!(q_text.contains("?<redacted>"));
 
+        // Fragment BEFORE `?` (`#secret_frag_99?foo=bar`) MUST redact starting at `#`, NEVER leaving
+        // the fragment text visible before `?`!
+        let frag_tok = "https://git.example.com/org/repo.git#secret_frag_99?foo=bar";
+        let frag_backend = StoreBackendConfig::Git {
+            url: frag_tok.into(),
+            branch: "main".into(),
+        };
+        let mut f_reg = StoreRegistryConfig::default();
+        f_reg.stores.insert(
+            "ftok".into(),
+            NamedStore {
+                name: "ftok".into(),
+                backend: frag_backend.clone(),
+                encrypt_by_default: false,
+            },
+        );
+        let f_json = serde_json::to_string(&sanitize_store_registry(&f_reg)).unwrap();
+        let f_text = crate::session_hub::format_store_backend(&frag_backend);
+        assert!(!f_json.contains("secret_frag_99"), "JSON listing leaked fragment secret before ?: {f_json}");
+        assert!(!f_text.contains("secret_frag_99"), "text listing leaked fragment secret before ?: {f_text}");
+        assert!(f_json.contains("#<redacted>"));
+        assert!(f_text.contains("#<redacted>"));
+
         // 2b-ii. Ambiguous saved remote (credential-bearing SCP prefix whose path contains an
         //        inner URI with userinfo) MUST NEVER leak EITHER outer or inner secret in
         //        EITHER JSON store registry output OR human-readable store listing!
@@ -4787,6 +4867,7 @@ mod tests {
                 pending_reconcile_vault_ids: BTreeSet::from(["vlt_r9_race".to_string()]),
                 pending_reconcile_min_seq: BTreeMap::new(),
                 pending_reconcile_gen: BTreeMap::new(),
+                reconcile_min_seq_per_id_v2: true,
             };
             init_idx.tombstones.insert(
                 "vlt_r9_race".into(),
@@ -4989,6 +5070,122 @@ mod tests {
                 "real winner rev=11 must converge even when feed cursor is 50"
             );
             assert!(!after_pull.pending_reconcile_vault_ids.contains("vlt_cursor_50"));
+            drop(srv);
+        }
+
+        // 2e. Exact R10-written index upgrade regression: an existing on-disk `index.json` written
+        //     by R10 (WITHOUT `reconcile_min_seq_per_id_v2`) containing feed-inflated floor `50`
+        //     for a settled tombstone (`source_change_seq = 5`) MUST heal automatically on load
+        //     and install server winner `rev = 11` on `PullOnly`!
+        {
+            use base64::Engine as _;
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+
+            let tmp_up = TempDir::new().unwrap();
+            let paths = BerthPaths {
+                config_file: tmp_up.path().join("cfg/berth.json"),
+                state_dir: tmp_up.path().join("state"),
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let central_url = format!("http://{addr}");
+            let cfg = BerthConfig {
+                schema: crate::berth::BERTH_CONFIG_SCHEMA.into(),
+                central_url: central_url.clone(),
+                api_key: "sk_test_r10_upgrade".into(),
+                platform_keys: BTreeMap::new(),
+                user_session: None,
+                mgmt_entries: Vec::new(),
+                zone_preference: "auto".into(),
+                isolation_mode: crate::berth::IsolationMode::Auto,
+                allow_insecure_http_for_tests: true,
+            };
+            crate::berth::save_config(&paths, &cfg).unwrap();
+            let owner_key = format!("key:{}", &sha256_hex(b"sk_test_r10_upgrade")[..16]);
+            let owner_cache = berth_cache_root_for_owner(&paths, &central_url, &owner_key);
+            fs::create_dir_all(&owner_cache).unwrap();
+
+            // Write raw R10-format index.json directly to disk (no `reconcile_min_seq_per_id_v2` field!).
+            let del_at = (Utc::now() - chrono::Duration::seconds(30)).to_rfc3339();
+            let raw_r10_json = serde_json::json!({
+                "schema_version": 1,
+                "updated_at": Utc::now().to_rfc3339(),
+                "last_change_seq": 50,
+                "records": {},
+                "tombstones": {
+                    "vlt_r10_upgrade": {
+                        "vault_id": "vlt_r10_upgrade",
+                        "logical_id": "claude-code:r10-upgrade-winner",
+                        "sha256": built.sha256,
+                        "deleted_at": del_at,
+                        "propagated": true,
+                        "change_seq": 5,
+                        "source_change_seq": 5
+                    }
+                },
+                "pending_reconcile_vault_ids": ["vlt_r10_upgrade"],
+                "pending_reconcile_min_seq": { "vlt_r10_upgrade": 50 },
+                "pending_reconcile_gen": { "vlt_r10_upgrade": 1 }
+            });
+            fs::write(
+                owner_cache.join(LOCAL_INDEX_FILE),
+                serde_json::to_vec_pretty(&raw_r10_json).unwrap(),
+            )
+            .unwrap();
+
+            let healed = local_dir_load_index(&owner_cache).unwrap();
+            assert_eq!(
+                healed.pending_reconcile_min_seq.get("vlt_r10_upgrade").copied(),
+                Some(6),
+                "legacy R10 floor=50 must heal on load to per-ID floor source_change_seq+1=6"
+            );
+            assert_eq!(healed.pending_reconcile_gen.get("vlt_r10_upgrade").copied(), Some(2));
+            assert!(healed.reconcile_min_seq_per_id_v2);
+
+            let winner_item = make_sib("vlt_r10_upgrade", "claude-code:r10-upgrade-winner", 11);
+            let bytes_srv = built.bytes.clone();
+            let srv = std::thread::spawn(move || {
+                for _ in 0..8 {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        continue;
+                    }
+                    let first = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string();
+                    if first.starts_with("GET /api/v1/berth/vault/changes") {
+                        let body = r#"{"code":0,"message":"ok","data":{"items":[],"next_seq":50}}"#;
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if first.contains("meta_only=1") {
+                        let body = serde_json::json!({"code":0,"message":"ok","data":&winner_item}).to_string();
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if first.starts_with("GET /api/v1/berth/vault/sessions/vlt_r10_upgrade") {
+                        let meta_b64 = base64::engine::general_purpose::STANDARD
+                            .encode(serde_json::to_vec(&winner_item).unwrap());
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Berth-Vault-Meta: {meta_b64}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes_srv.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(&bytes_srv);
+                    }
+                }
+            });
+
+            let _ = sync_berth_cloud(&paths, "berth", SyncDirection::PullOnly, false).unwrap();
+            let after_upgrade_pull = local_dir_load_index(&owner_cache).unwrap();
+            assert_eq!(
+                after_upgrade_pull.records.get("vlt_r10_upgrade").map(|r| r.change_seq),
+                Some(11),
+                "R10 upgraded index MUST converge and install server winner rev=11"
+            );
+            assert!(!after_upgrade_pull.pending_reconcile_vault_ids.contains("vlt_r10_upgrade"));
+            assert!(!after_upgrade_pull.tombstones.contains_key("vlt_r10_upgrade"));
             drop(srv);
         }
 
