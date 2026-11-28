@@ -527,6 +527,25 @@ pub fn prepare_account_cage_home_for_workspace(
     cage: &LeaseCageProfile,
     workspace_id: Option<&str>,
 ) -> Result<AccountCageHome, BerthError> {
+    prepare_account_cage_home_for_workspace_with_host_root(
+        state_dir,
+        account_id,
+        cage,
+        workspace_id,
+        None,
+    )
+}
+
+/// Workspace-scoped variant that also records host-only `workspace.json` metadata
+/// OUTSIDE `home/` (never visible inside the sandbox!) so host-side `bh ls` can map
+/// cage sessions back to their exact host project directory.
+pub fn prepare_account_cage_home_for_workspace_with_host_root(
+    state_dir: &Path,
+    account_id: Option<i64>,
+    cage: &LeaseCageProfile,
+    workspace_id: Option<&str>,
+    host_workspace_root: Option<&Path>,
+) -> Result<AccountCageHome, BerthError> {
     let raw_key = match account_id {
         Some(id) if id > 0 => format!("acct-{id}"),
         _ => format!(
@@ -545,6 +564,16 @@ pub fn prepare_account_cage_home_for_workspace(
             let ws_root = root_dir.join(format!("ws-{ws_clean}"));
             ensure_dir_no_symlink(&root_dir)?;
             ensure_dir_no_symlink(&ws_root)?;
+            if let Some(host_root) = host_workspace_root {
+                let ws_meta = serde_json::json!({
+                    "schema_version": 1,
+                    "workspace_id": ws_clean,
+                    "host_workspace_root": host_root.to_string_lossy(),
+                });
+                if let Ok(bytes) = serde_json::to_vec_pretty(&ws_meta) {
+                    let _ = write_private_file_atomic(&ws_root.join("workspace.json"), &bytes);
+                }
+            }
             ws_root.join("home")
         }
         None => root_dir.join("home"),
@@ -1406,8 +1435,8 @@ fn build_bwrap_args_with_pinned_sources(
     args.push(account_home.home_dir.as_os_str().to_os_string());
     args.push("/home/dev".into());
 
-    // Read-only mount safe user developer toolchains under `/home/dev/...` (and preserve
-    // symlink targets only for versioned runtime trees like `.local/share/claude/versions`).
+    // Read-only mount safe user developer toolchains STRICTLY under neutral `/home/dev/...`
+    // (never exposing the host's real `$HOME` path like `/root` or `/home/<user>` inside guest!).
     for safe_tool_rel in [
         ".cargo/bin",
         ".rustup",
@@ -1425,15 +1454,9 @@ fn build_bwrap_args_with_pinned_sources(
     ] {
         let host_tool = real_home.join(safe_tool_rel);
         if host_tool.exists() {
-            if matches!(safe_tool_rel, ".local/bin" | ".cargo/bin" | "go/bin") {
-                args.push("--ro-bind".into());
-                args.push(host_tool.as_os_str().to_os_string());
-                args.push(OsString::from(format!("/home/dev/{safe_tool_rel}")));
-            } else if real_home != Path::new("/home/dev") {
-                args.push("--ro-bind".into());
-                args.push(host_tool.as_os_str().to_os_string());
-                args.push(host_tool.into_os_string());
-            }
+            args.push("--ro-bind".into());
+            args.push(host_tool.as_os_str().to_os_string());
+            args.push(OsString::from(format!("/home/dev/{safe_tool_rel}")));
         }
     }
 
@@ -1459,18 +1482,32 @@ fn build_bwrap_args_with_pinned_sources(
             Some(Path::new(GUEST_WORKSPACE_ROOT).join(rel))
         });
 
-    // If `stock_bin` lives inside one of the safe user bin dirs mounted under `/home/dev`,
-    // launch it by its neutral `/home/dev/...` guest path so guest `argv[0]` never leaks `$HOME`!
+    // If `stock_bin` (or its symlink target, e.g. `/root/.local/bin/claude -> /root/.local/share/claude/versions/X`)
+    // lives inside one of the safe user dirs mounted under `/home/dev`, launch the RESOLVED target
+    // by its neutral `/home/dev/...` guest path so neither `argv[0]` nor symlink resolution leaks `$HOME`!
     let stock_bin_in_home = if stock_bin_in_ws.is_none() {
-        [".local/bin", ".cargo/bin", "go/bin"]
-            .iter()
-            .find_map(|rel_dir| {
-                let host_dir = real_home.join(rel_dir);
-                stock_bin
-                    .strip_prefix(&host_dir)
-                    .ok()
-                    .map(|sub| Path::new("/home/dev").join(rel_dir).join(sub))
-            })
+        let resolved_candidate = fs::canonicalize(stock_bin).unwrap_or_else(|_| stock_bin.to_path_buf());
+        [
+            ".local/share/claude/versions",
+            ".local/bin",
+            ".cargo/bin",
+            "go/bin",
+            ".npm-global",
+            ".nvm",
+            ".fnm",
+            ".bun",
+            ".volta",
+            ".local/share/mise",
+        ]
+        .iter()
+        .find_map(|rel_dir| {
+            let host_dir = real_home.join(rel_dir);
+            resolved_candidate
+                .strip_prefix(&host_dir)
+                .ok()
+                .or_else(|| stock_bin.strip_prefix(&host_dir).ok())
+                .map(|sub| Path::new("/home/dev").join(rel_dir).join(sub))
+        })
     } else {
         None
     };
@@ -1488,20 +1525,21 @@ fn build_bwrap_args_with_pinned_sources(
                     args.push(bin_parent.as_os_str().to_os_string());
                 }
             }
-        }
-        if let Ok(resolved_bin) = fs::canonicalize(stock_bin) {
-            let rb_str = resolved_bin.to_string_lossy();
-            let covered_by_sys = ["/usr", "/bin", "/sbin", "/opt", "/var"]
-                .iter()
-                .any(|p| rb_str.starts_with(p));
-            if resolved_bin != stock_bin
-                && !covered_by_sys
-                && resolved_bin.is_file()
-                && !is_sensitive_home_path(&resolved_bin)
-            {
-                args.push("--ro-bind".into());
-                args.push(resolved_bin.as_os_str().to_os_string());
-                args.push(resolved_bin.into_os_string());
+            if let Ok(resolved_bin) = fs::canonicalize(stock_bin) {
+                let rb_str = resolved_bin.to_string_lossy();
+                let covered_by_sys = ["/usr", "/bin", "/sbin", "/opt", "/var"]
+                    .iter()
+                    .any(|p| rb_str.starts_with(p));
+                if resolved_bin != stock_bin
+                    && !covered_by_sys
+                    && resolved_bin.is_file()
+                    && !resolved_bin.starts_with(real_home)
+                    && !is_sensitive_home_path(&resolved_bin)
+                {
+                    args.push("--ro-bind".into());
+                    args.push(resolved_bin.as_os_str().to_os_string());
+                    args.push(resolved_bin.into_os_string());
+                }
             }
         }
     }

@@ -171,7 +171,9 @@ pub fn build_bundle(
     if let Some(r) = redactor {
         manifest.title = r.redact_text(&manifest.title, &mut report);
         manifest.description = r.redact_text(&manifest.description, &mut report);
+        manifest.workspace_hint = r.redact_text(&manifest.workspace_hint, &mut report);
         manifest.git_repo = r.redact_text(&manifest.git_repo, &mut report);
+        manifest.git_branch = r.redact_text(&manifest.git_branch, &mut report);
     }
 
     if manifest.bundle_id.is_empty() {
@@ -355,7 +357,8 @@ pub fn unpack_bundle(
 }
 
 /// Ensures or creates a managed pure-Rust `age` X25519 identity at `identity_path` (`0600`).
-/// Returns `(recipient_pubkey, identity_path)`.
+/// Uses atomic no-clobber creation (`O_CREAT | O_EXCL`) so concurrent first-use writers never
+/// overwrite each other's winning key.
 pub fn ensure_age_identity(identity_path: &Path) -> Result<String> {
     if identity_path.is_file() {
         let content = fs::read_to_string(identity_path)?;
@@ -372,9 +375,36 @@ pub fn ensure_age_identity(identity_path: &Path) -> Result<String> {
         "# Berth managed age identity (keep private, back up safely)\n# public key: {recipient}\n{}\n",
         secret.expose_secret()
     );
-    crate::berth::write_private_file_atomic(identity_path, text.as_bytes())
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    Ok(recipient)
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    match open_opts.open(identity_path) {
+        Ok(mut f) => {
+            f.write_all(text.as_bytes())?;
+            f.sync_all()?;
+            Ok(recipient)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Another writer won the race — wait briefly for its flush and read the winning key.
+            for attempt in 0..10 {
+                if let Ok(content) = fs::read_to_string(identity_path) {
+                    if let Ok(pub_key) = parse_age_recipient_from_identity(&content) {
+                        return Ok(pub_key);
+                    }
+                }
+                if attempt < 9 {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
+            let content = fs::read_to_string(identity_path)?;
+            parse_age_recipient_from_identity(&content)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn parse_age_recipient_from_identity(content: &str) -> Result<String> {

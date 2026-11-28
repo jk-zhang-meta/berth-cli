@@ -221,6 +221,16 @@ impl CageShim {
             ));
         }
         let ingress = ParsedUrl::parse(&config.ingress_url)?;
+        if !ingress.is_https && !is_loopback_host(&ingress.host) {
+            let require_tls = std::env::var("BERTH_REQUIRE_TLS_INGRESS")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+            if require_tls {
+                return Err(BerthError::InvalidArgument(format!(
+                    "cage shim refuses non-TLS remote ingress `{}` because BERTH_REQUIRE_TLS_INGRESS is enabled",
+                    config.ingress_url
+                )));
+            }
+        }
 
         let listener = TcpListener::bind(bind_socket)?;
         let listen_addr = listener.local_addr()?;
@@ -304,7 +314,32 @@ impl CageShim {
     }
 }
 
+#[derive(Clone)]
+pub struct LeaseTokenUpdater {
+    state: Arc<ShimSharedState>,
+}
+
+impl LeaseTokenUpdater {
+    pub fn update_lease_token(&self, new_token: String) {
+        if let Ok(mut guard) = self.state.secrets.write() {
+            guard.lease_token = new_token;
+        }
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_matches(['[', ']']);
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 impl CageShimHandle {
+    pub fn lease_token_updater(&self) -> LeaseTokenUpdater {
+        LeaseTokenUpdater {
+            state: Arc::clone(&self.state),
+        }
+    }
+
     pub fn listen_addr(&self) -> SocketAddr {
         self.listen_addr
     }
@@ -1080,8 +1115,9 @@ fn forward_to_upstream(
     }
 
     // Branch 3: Zero-buffered streaming HTTP/1.1 & SSE forwarding.
-    let _ = upstream.set_read_timeout(None);
-    let _ = client.set_write_timeout(None);
+    // Bound idle streaming reads (180s) so blackholed WAN sockets fail promptly instead of hanging indefinitely.
+    let _ = upstream.set_read_timeout(Some(Duration::from_secs(180)));
+    let _ = client.set_write_timeout(Some(Duration::from_secs(60)));
 
     let mut resp_content_len: Option<usize> = None;
     let mut resp_chunked = false;

@@ -2040,6 +2040,9 @@ fn cmd_berth_login(
     let paths = berth::berth::BerthPaths::from_env();
     let existing = berth::berth::load_config(&paths).ok().flatten();
     let trimmed_url = url.trim_end_matches('/').to_string();
+    let same_origin = existing.as_ref().is_some_and(|c| {
+        c.central_url.trim().trim_end_matches('/').eq_ignore_ascii_case(&trimmed_url)
+    });
 
     let isolation_mode = match isolation.as_deref() {
         Some(raw) => {
@@ -2072,32 +2075,49 @@ fn cmd_berth_login(
         .unwrap_or_else(|| "auto".to_string());
     let mgmt_entries = if !mgmt_entry.is_empty() {
         mgmt_entry
-    } else {
+    } else if same_origin {
         existing
             .as_ref()
             .map(|c| c.mgmt_entries.clone())
             .unwrap_or_default()
+    } else {
+        Vec::new()
     };
 
+    // Never carry credentials, session tokens, mgmt entries, or insecure-HTTP test exceptions
+    // across a Central origin change!
     let mut config = berth::berth::BerthConfig {
         schema: berth::berth::BERTH_CONFIG_SCHEMA.to_string(),
         central_url: trimmed_url,
-        api_key: existing
-            .as_ref()
-            .map(|c| c.api_key.clone())
-            .unwrap_or_default(),
-        platform_keys: existing
-            .as_ref()
-            .map(|c| c.platform_keys.clone())
-            .unwrap_or_default(),
-        user_session: existing.as_ref().and_then(|c| c.user_session.clone()),
+        api_key: if same_origin {
+            existing
+                .as_ref()
+                .map(|c| c.api_key.clone())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        },
+        platform_keys: if same_origin {
+            existing
+                .as_ref()
+                .map(|c| c.platform_keys.clone())
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        },
+        user_session: if same_origin {
+            existing.as_ref().and_then(|c| c.user_session.clone())
+        } else {
+            None
+        },
         mgmt_entries,
         zone_preference,
         isolation_mode,
         allow_insecure_http_for_tests: allow_insecure_http_for_tests
-            || existing
-                .as_ref()
-                .is_some_and(|c| c.allow_insecure_http_for_tests),
+            || (same_origin
+                && existing
+                    .as_ref()
+                    .is_some_and(|c| c.allow_insecure_http_for_tests)),
     };
     config.validate_transport()?;
 
@@ -2575,15 +2595,27 @@ fn cmd_berth(command: BerthCommand, json_mode: bool) -> anyhow::Result<ExitCode>
                 false,
             )?;
             let existing = berth::berth::load_config(&paths).ok().flatten();
+            let trimmed_url = url.trim_end_matches('/').to_string();
+            let same_origin = existing.as_ref().is_some_and(|c| {
+                c.central_url.trim().trim_end_matches('/').eq_ignore_ascii_case(&trimmed_url)
+            });
             let config = berth::berth::BerthConfig {
                 schema: berth::berth::BERTH_CONFIG_SCHEMA.to_string(),
-                central_url: url.trim_end_matches('/').to_string(),
+                central_url: trimmed_url,
                 api_key: key,
-                platform_keys: existing
-                    .as_ref()
-                    .map(|c| c.platform_keys.clone())
-                    .unwrap_or_default(),
-                user_session: existing.as_ref().and_then(|c| c.user_session.clone()),
+                platform_keys: if same_origin {
+                    existing
+                        .as_ref()
+                        .map(|c| c.platform_keys.clone())
+                        .unwrap_or_default()
+                } else {
+                    Default::default()
+                },
+                user_session: if same_origin {
+                    existing.as_ref().and_then(|c| c.user_session.clone())
+                } else {
+                    None
+                },
                 mgmt_entries: mgmt_entry,
                 zone_preference: zone,
                 isolation_mode,
@@ -3000,17 +3032,59 @@ fn resolve_unified_session(
         matches.retain(|r| r.source_path.is_some());
     }
 
+    // When the caller explicitly requested an immutable vault ID (`vlt_*` or `loc_*`) and did NOT
+    // require a live local source (e.g. `bh restore vlt_...` or `bh resume vlt_...`), ALWAYS prefer
+    // the immutable CloudVault / LocalStore object over any live Host/Cage session row that inherited
+    // the vault_id badge during discovery!
+    if !require_local_source {
+        let vault_exact: Vec<_> = matches
+            .iter()
+            .filter(|r| {
+                r.vault_id.as_deref() == Some(raw_id)
+                    && matches!(
+                        r.origin,
+                        berth::session_hub::SessionOrigin::CloudVault(_)
+                            | berth::session_hub::SessionOrigin::LocalStore(_)
+                    )
+            })
+            .cloned()
+            .collect();
+        if vault_exact.len() == 1 {
+            return Ok(vault_exact.into_iter().next().unwrap());
+        }
+        if raw_id.starts_with("vlt_") || raw_id.starts_with("loc_") {
+            let vault_only: Vec<_> = matches
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r.origin,
+                        berth::session_hub::SessionOrigin::CloudVault(_)
+                            | berth::session_hub::SessionOrigin::LocalStore(_)
+                    )
+                })
+                .cloned()
+                .collect();
+            if !vault_only.is_empty() {
+                matches = vault_only;
+            }
+        }
+    }
+
     match matches.len() {
         0 => anyhow::bail!(
             "session `{selector}` not found across host, Berth cages, or Cloud Vault (run `bh ls -a`)"
         ),
         1 => Ok(matches.into_iter().next().unwrap()),
         _ => {
-            // 1. Exact vault_id match always wins unambiguously.
-            if let Some(exact_vault) = matches
-                .iter()
-                .find(|r| r.vault_id.as_deref() == Some(raw_id))
-            {
+            // 1. Exact vault_id match on an immutable vault record always wins unambiguously.
+            if let Some(exact_vault) = matches.iter().find(|r| {
+                r.vault_id.as_deref() == Some(raw_id)
+                    && matches!(
+                        r.origin,
+                        berth::session_hub::SessionOrigin::CloudVault(_)
+                            | berth::session_hub::SessionOrigin::LocalStore(_)
+                    )
+            }) {
                 return Ok(exact_vault.clone());
             }
             // 2. If only one local host/cage source has exact session_id (and others are vault copies), prefer the live local session.
@@ -3141,6 +3215,168 @@ fn cmd_save_native(
     Ok(ExitCode::SUCCESS)
 }
 
+struct PendingSessionMaterialization {
+    row: berth::session_hub::UnifiedSessionRow,
+    target_agent: &'static str,
+    decryption: berth::bundle::BundleDecryption,
+    passthrough_args: Vec<String>,
+}
+
+/// Combines native resume flags with passthrough CLI args.
+/// For Codex, when the caller passes `exec ...` after `--`, emits `codex exec resume <sid> ...`
+/// so non-interactive resumed runs work natively!
+fn build_resumed_agent_args(
+    target_agent: &str,
+    native_resume_args: &[String],
+    passthrough_args: &[String],
+) -> Vec<String> {
+    if target_agent == "codex"
+        && native_resume_args.first().map(String::as_str) == Some("resume")
+        && passthrough_args.first().map(String::as_str) == Some("exec")
+    {
+        let mut out = Vec::with_capacity(native_resume_args.len() + passthrough_args.len());
+        out.push("exec".to_string());
+        out.extend(native_resume_args.iter().cloned());
+        out.extend(passthrough_args.iter().skip(1).cloned());
+        return out;
+    }
+    let mut out = native_resume_args.to_vec();
+    out.extend(passthrough_args.iter().cloned());
+    out
+}
+
+/// RAII guard ensuring an acquired Berth lease is ALWAYS released on any early error or return.
+struct OwnedLeaseGuard {
+    config: berth::berth::BerthConfig,
+    bearer_token: String,
+    lease_id: String,
+    released: bool,
+}
+
+impl OwnedLeaseGuard {
+    fn new(config: berth::berth::BerthConfig, bearer_token: String, lease_id: String) -> Self {
+        Self {
+            config,
+            bearer_token,
+            lease_id,
+            released: false,
+        }
+    }
+
+    fn release_now(&mut self) {
+        if !self.released {
+            self.released = true;
+            let _ = berth::berth::release_lease_with_token(
+                &self.config,
+                &self.bearer_token,
+                &self.lease_id,
+            );
+        }
+    }
+}
+
+impl Drop for OwnedLeaseGuard {
+    fn drop(&mut self) {
+        self.release_now();
+    }
+}
+
+/// Background lease-renewal loop that keeps long-running interactive agent sessions alive
+/// across Berth Central's 15-minute (or shorter) lease expiry by renewing before expiry and
+/// updating CageShim's live bearer token atomically.
+struct LeaseRenewalHandle {
+    stop: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LeaseRenewalHandle {
+    fn start(
+        config: berth::berth::BerthConfig,
+        bearer_token: String,
+        lease_id: String,
+        initial_expires_at: String,
+        updater: berth::cage_shim::LeaseTokenUpdater,
+    ) -> Self {
+        let stop = std::sync::Arc::new((
+            std::sync::Mutex::new(false),
+            std::sync::Condvar::new(),
+        ));
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("ags-lease-renew".into())
+            .spawn(move || {
+                let compute_wait = |exp_str: &str| -> std::time::Duration {
+                    let now = chrono::Utc::now();
+                    let rem_secs = chrono::DateTime::parse_from_rfc3339(exp_str.trim())
+                        .ok()
+                        .map(|dt| (dt.with_timezone(&chrono::Utc) - now).num_seconds())
+                        .unwrap_or(900);
+                    if rem_secs <= 10 {
+                        std::time::Duration::from_secs(3)
+                    } else if rem_secs <= 180 {
+                        // Short test lease: renew at ~55% of remaining TTL.
+                        std::time::Duration::from_secs(((rem_secs as f64) * 0.55).max(3.0) as u64)
+                    } else {
+                        // Production lease (e.g. 15m): renew 120s before expiry (at ~60-85% TTL).
+                        let target = (rem_secs - 120).min((rem_secs * 7) / 10);
+                        std::time::Duration::from_secs(target.max(15) as u64)
+                    }
+                };
+                let mut next_wait = compute_wait(&initial_expires_at);
+                loop {
+                    {
+                        let (lock, cvar) = &*stop_bg;
+                        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if *guard {
+                            return;
+                        }
+                        let (guard_after, _) = cvar
+                            .wait_timeout(guard, next_wait)
+                            .unwrap_or_else(|e| e.into_inner());
+                        if *guard_after {
+                            return;
+                        }
+                    }
+                    match berth::berth::renew_lease_with_token(&config, &bearer_token, &lease_id) {
+                        Ok(renewed) => {
+                            updater.update_lease_token(renewed.lease_token);
+                            next_wait = compute_wait(&renewed.expires_at);
+                        }
+                        Err(berth::berth::BerthError::ApiStatus { status, .. })
+                            if matches!(status, 401 | 403 | 404 | 409) =>
+                        {
+                            // Lease revoked/expired/unauthorized: stop renewing cleanly.
+                            return;
+                        }
+                        Err(_) => {
+                            // Transient network error: retry promptly before expiry.
+                            next_wait = std::time::Duration::from_secs(5);
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self { stop, thread }
+    }
+
+    fn stop(&mut self) {
+        let (lock, cvar) = &*self.stop;
+        if let Ok(mut g) = lock.lock() {
+            *g = true;
+            cvar.notify_all();
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for LeaseRenewalHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_session_resume_native(
     session_id: &str,
@@ -3171,96 +3407,20 @@ fn cmd_session_resume_native(
     };
     let decryption = berth::session_hub::default_decryption_for(&paths, passphrase);
 
-    // If Berth is configured, acquire lease FIRST so we write directly into the target
-    // account's isolated Berth Sandbox cage home and launch inside the zero-VM sandbox!
-    // Propagate corrupted/unreadable berth.json errors instead of falling back to host home.
-    if let Some(mut config) = berth::berth::load_config(&paths)? {
-        if let Some(z) = zone {
-            config.zone_preference = z.trim().to_string();
-            config.validate()?;
-        }
-        let cli_iso = isolation
-            .map(berth::berth::IsolationMode::parse)
-            .transpose()?;
-        let isolation_mode = berth::berth::resolve_effective_isolation(
-            Some(config.isolation_mode),
-            cli_iso,
-            &paths.state_dir,
-            true,
-        )?;
-        let resolved_auth =
-            berth::berth::resolve_auth_for_agent(&paths, &mut config, target_agent, key)?;
-        let real_home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        let config_dir = paths
-            .config_file
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
-        let uses_normalized_ws = isolation_mode == berth::berth::IsolationMode::Vm
-            || (cfg!(target_os = "linux")
-                && matches!(
-                    isolation_mode,
-                    berth::berth::IsolationMode::Sandbox | berth::berth::IsolationMode::Strict
-                ));
-        let ws_plan = if uses_normalized_ws {
-            let guard = berth::host_mounts::SensitivePathGuard::new(
-                &real_home,
-                &paths.state_dir,
-                &config_dir,
-                &[],
-            );
-            Some(berth::host_mounts::resolve_workspace_plan(
-                &target_ws, &guard,
-            )?)
-        } else {
-            None
-        };
-        let accounts: Vec<String> = account
-            .map(|csv| {
-                csv.split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let req = berth::berth::LeaseRequest {
-            agent: target_agent.to_string(),
-            work_session_id: None,
-            account_preference: accounts,
-            zone_preference: config.zone_preference.clone(),
-            isolation_mode: isolation_mode.wire_lease_mode(),
-            cohort_hint: None,
-            rebind_ref: None,
-            ags_version: berth::berth::AGS_VERSION_HEADER_VALUE.to_string(),
-        };
-        let lease =
-            berth::berth::acquire_lease_with_token(&config, &resolved_auth.bearer_token, &req)?;
-        let account_home = berth::sandbox::prepare_account_cage_home_for_workspace(
-            &paths.state_dir,
-            lease.account_id,
-            &lease.cage,
-            ws_plan.as_ref().map(|p| p.workspace_id.as_str()),
-        )?;
-        // Inside Linux bwrap and Apple Silicon ARM64 Linux Micro-VM, guest HOME is `/home/dev`
-        // and workspace is `/workspace`; on Windows, USERPROFILE points directly to account_home.home_dir.
-        let visible_home = if isolation_mode == berth::berth::IsolationMode::Vm
-            || (cfg!(target_os = "linux")
-                && matches!(
-                    isolation_mode,
-                    berth::berth::IsolationMode::Sandbox | berth::berth::IsolationMode::Strict
-                ))
-        {
-            PathBuf::from("/home/dev")
-        } else {
-            account_home.home_dir.clone()
-        };
-        let visible_ws = ws_plan
-            .as_ref()
-            .map(|p| p.guest_cwd.clone())
-            .unwrap_or_else(|| target_ws.clone());
-
+    // If Berth is configured, dry-run reports plan WITHOUT acquiring any lease or writing disk;
+    // real launch passes PendingSessionMaterialization into `cmd_berth_launch_inner` so ONE
+    // owned lease covers materialization into the exact account cage AND launching the agent!
+    if let Some(config) = berth::berth::load_config(&paths)? {
         if dry_run {
+            let cli_iso = isolation
+                .map(berth::berth::IsolationMode::parse)
+                .transpose()?;
+            let isolation_mode = berth::berth::resolve_effective_isolation(
+                Some(config.isolation_mode),
+                cli_iso,
+                &paths.state_dir,
+                true,
+            )?;
             let canonical = berth::session_hub::load_canonical_session(&paths, &row, &decryption)?;
             let plan = serde_json::json!({
                 "dry_run": true,
@@ -3269,81 +3429,48 @@ fn cmd_session_resume_native(
                 "source_origin": row.origin.short_tag(),
                 "target_agent": target_agent,
                 "target_workspace": target_ws,
-                "target_cage_home": account_home.home_dir,
+                "isolation_mode": isolation_mode.to_string(),
                 "message_count": canonical.messages.len(),
                 "passthrough_args": passthrough_args,
             });
-            let _ = berth::berth::release_lease_with_token(
-                &config,
-                &resolved_auth.bearer_token,
-                &lease.lease_id,
-            );
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&plan)?);
             } else {
                 println!(
-                    "Dry-run resume {} ({}) -> {} ({} messages) in cage {}",
+                    "Dry-run resume {} ({}) -> {} ({} messages, isolation={})",
                     row.session_id,
                     row.provider,
                     target_agent,
                     canonical.messages.len(),
-                    account_home.account_key
+                    isolation_mode
                 );
                 println!("  workspace: {}", target_ws.display());
             }
             return Ok(ExitCode::SUCCESS);
         }
 
-        let prepared = berth::session_hub::materialize_session_into_cage(
-            &paths,
-            &row,
-            target_agent,
-            &visible_ws,
-            &account_home,
-            &visible_home,
-            &decryption,
-        )?;
-
-        let _ = berth::berth::release_lease_with_token(
-            &config,
-            &resolved_auth.bearer_token,
-            &lease.lease_id,
-        );
-
-        let mut full_args = prepared.native_resume_args.clone();
-        full_args.extend(passthrough_args.iter().cloned());
-
-        if !json_mode {
-            for w in &prepared.warnings {
-                eprintln!("[berth] warning: {w}");
-            }
-            eprintln!(
-                "[berth] resuming {} -> {} ({}) inside isolated cage `{}`",
-                row.provider, target_agent, prepared.target_session_id, account_home.account_key
-            );
-        }
-
         // Ensure launched sandbox uses the exact selected workspace directory.
         std::env::set_current_dir(&target_ws)?;
-        // Pin account preference to the exact account whose cage we just hydrated.
-        let pinned_acct = lease
-            .account_id
-            .map(|id| id.to_string())
-            .or_else(|| account.map(ToOwned::to_owned));
-        return cmd_berth_launch(
+        return cmd_berth_launch_inner(
             &paths,
             target_agent,
             key,
-            pinned_acct.as_deref(),
+            account,
             zone,
             isolation,
             &[],
             &[],
-            Some(&lease.work_session_id),
+            None,
             false,
             auto_rebind,
-            &full_args,
+            &[],
             json_mode,
+            Some(PendingSessionMaterialization {
+                row,
+                target_agent,
+                decryption,
+                passthrough_args: passthrough_args.to_vec(),
+            }),
         );
     }
 
@@ -3491,7 +3618,7 @@ fn cmd_delete_native(
         berth::vault_sync::StoreBackendConfig::Berth => {
             let q = berth::vault_sync::berth_vault_delete(&paths, vault_id)?;
             if let Ok(cache) = berth::vault_sync::store_cache_root(&paths, active) {
-                let _ = berth::vault_sync::local_dir_delete(&cache, vault_id);
+                let _ = berth::vault_sync::local_dir_purge_matching(&cache, vault_id, None);
             }
             Some(q)
         }
@@ -3713,7 +3840,53 @@ fn cmd_vault_native(command: VaultCommand, json_mode: bool) -> anyhow::Result<Ex
             }
         }
         VaultCommand::Ls { agent, query } => {
-            return cmd_ls_native(true, agent.as_deref(), query.as_deref(), true, None, json_mode);
+            let (items, quota) = berth::vault_sync::berth_vault_list(
+                &paths,
+                agent.as_deref(),
+                query.as_deref(),
+            )?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "quota": quota,
+                        "items": items,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Berth Cloud Vault: {}  ({} snapshots)",
+                    berth::vault_sync::render_quota_bar(quota.used_bytes, quota.quota_bytes, 24),
+                    quota.item_count
+                );
+                if items.is_empty() {
+                    println!("  (empty)");
+                } else {
+                    println!(
+                        "{:<22} {:<8} {:<5} {:<10} {}",
+                        "VAULT ID", "AGENT", "ENC", "SIZE", "TITLE"
+                    );
+                    for it in &items {
+                        let pin = if it.pinned { "*" } else { " " };
+                        let title = if it.encrypted {
+                            "[encrypted]".to_string()
+                        } else if it.title.trim().is_empty() {
+                            it.logical_id.clone()
+                        } else {
+                            berth::session_hub::sanitize_terminal_text(&it.title)
+                        };
+                        println!(
+                            "{:<22} {:<8} {:<5} {:<10} {}{}",
+                            it.vault_id,
+                            it.provider,
+                            if it.encrypted { "E2EE" } else { "no" },
+                            berth::vault_sync::format_bytes_human(it.stored_bytes),
+                            pin,
+                            title
+                        );
+                    }
+                }
+            }
         }
         VaultCommand::Rename { vault_id, title } => {
             let updated =
@@ -3844,6 +4017,41 @@ fn cmd_berth_launch(
     auto_rebind: bool,
     agent_args: &[String],
     json_mode: bool,
+) -> anyhow::Result<ExitCode> {
+    cmd_berth_launch_inner(
+        paths,
+        agent,
+        key_override,
+        account,
+        zone_override,
+        isolation_override,
+        mounts,
+        ro_mounts,
+        session_id,
+        dry_run,
+        auto_rebind,
+        agent_args,
+        json_mode,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_berth_launch_inner(
+    paths: &berth::berth::BerthPaths,
+    agent: &str,
+    key_override: Option<&str>,
+    account: Option<&str>,
+    zone_override: Option<&str>,
+    isolation_override: Option<&str>,
+    mounts: &[PathBuf],
+    ro_mounts: &[PathBuf],
+    session_id: Option<&str>,
+    dry_run: bool,
+    auto_rebind: bool,
+    agent_args: &[String],
+    json_mode: bool,
+    mut pre_materialize: Option<PendingSessionMaterialization>,
 ) -> anyhow::Result<ExitCode> {
     let mut config =
         berth::berth::load_config(paths)?.ok_or(berth::berth::BerthError::NotConfigured)?;
@@ -3978,6 +4186,11 @@ fn cmd_berth_launch(
         };
         let lease =
             berth::berth::acquire_lease_with_token(&config, &resolved_auth.bearer_token, &req)?;
+        let mut lease_guard = OwnedLeaseGuard::new(
+            config.clone(),
+            resolved_auth.bearer_token.clone(),
+            lease.lease_id.clone(),
+        );
         current_session_id = Some(lease.work_session_id.clone());
 
         let selected = berth::berth::select_best_ingress(&lease.zone.ingress_candidates)?;
@@ -4021,11 +4234,7 @@ fn cmd_berth_launch(
             Ok(env) => env,
             Err(err) => {
                 shim.shutdown();
-                let _ = berth::berth::release_lease_with_token(
-                    &config,
-                    &resolved_auth.bearer_token,
-                    &lease.lease_id,
-                );
+                lease_guard.release_now();
                 return Err(err.into());
             }
         };
@@ -4060,12 +4269,60 @@ fn cmd_berth_launch(
             }
         }
 
-        let account_home = berth::sandbox::prepare_account_cage_home_for_workspace(
+        let account_home = berth::sandbox::prepare_account_cage_home_for_workspace_with_host_root(
             &paths.state_dir,
             lease.account_id,
             &lease.cage,
             ws_plan.as_ref().map(|p| p.workspace_id.as_str()),
+            ws_plan.as_ref().map(|p| p.host_root.as_path()),
         )?;
+
+        // If launching via `bh resume` / `bh restore --launch`, hydrate the target session into
+        // THIS exact owned lease's isolated cage home before launching the CLI!
+        if let Some(pending) = pre_materialize.take() {
+            let visible_home = if uses_normalized_workspace {
+                PathBuf::from("/home/dev")
+            } else {
+                account_home.home_dir.clone()
+            };
+            let visible_ws = ws_plan
+                .as_ref()
+                .map(|p| p.guest_cwd.clone())
+                .unwrap_or_else(|| workspace_dir.clone());
+            let prepared = match berth::session_hub::materialize_session_into_cage(
+                paths,
+                &pending.row,
+                pending.target_agent,
+                &visible_ws,
+                &account_home,
+                &visible_home,
+                &pending.decryption,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    shim.shutdown();
+                    lease_guard.release_now();
+                    return Err(e);
+                }
+            };
+            current_args = build_resumed_agent_args(
+                pending.target_agent,
+                &prepared.native_resume_args,
+                &pending.passthrough_args,
+            );
+            if !json_mode {
+                for w in &prepared.warnings {
+                    eprintln!("[berth] warning: {w}");
+                }
+                eprintln!(
+                    "[berth] resuming {} -> {} ({}) inside isolated cage `{}`",
+                    pending.row.provider,
+                    pending.target_agent,
+                    prepared.target_session_id,
+                    account_home.account_key
+                );
+            }
+        }
         let sandbox_probe = berth::sandbox::probe_sandbox_backend();
         let (ext_staging_dir, ext_dirs) = if let Some(ms_arc) = &mount_session_arc {
             let guard = ms_arc
@@ -4120,11 +4377,7 @@ fn cmd_berth_launch(
                 "agent_args": current_args,
             });
             shim.shutdown();
-            let _ = berth::berth::release_lease_with_token(
-                &config,
-                &resolved_auth.bearer_token,
-                &lease.lease_id,
-            );
+            lease_guard.release_now();
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
             } else {
@@ -4334,8 +4587,16 @@ fn cmd_berth_launch(
             ext_staging_dir,
             ext_dirs,
         };
+        let mut lease_renewer = LeaseRenewalHandle::start(
+            config.clone(),
+            resolved_auth.bearer_token.clone(),
+            lease.lease_id.clone(),
+            lease.expires_at.clone(),
+            shim.lease_token_updater(),
+        );
         let status = berth::sandbox::launch_in_sandbox(&spec, &mut shim)
             .map_err(|e| std::io::Error::other(e.to_string()));
+        lease_renewer.stop();
         let rebind_signal: Option<berth::berth::RebindSignal> = if rebind_file.is_file() {
             std::fs::read_to_string(&rebind_file)
                 .ok()
@@ -4345,11 +4606,7 @@ fn cmd_berth_launch(
         };
 
         shim.shutdown();
-        let _ = berth::berth::release_lease_with_token(
-            &config,
-            &resolved_auth.bearer_token,
-            &lease.lease_id,
-        );
+        lease_guard.release_now();
 
         if let Some(signal) = rebind_signal {
             let has_target = !signal.recommended_cohort_tz.trim().is_empty()

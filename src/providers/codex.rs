@@ -252,6 +252,19 @@ impl Codex {
         session: &CanonicalSession,
         opts: &WriteOptions,
     ) -> anyhow::Result<WrittenSession> {
+        self.write_session_to_home_with_provider(codex_home, visible_codex_home, session, opts, "openai")
+    }
+
+    /// Writes a canonical session into an explicit `codex_home` with an explicit `model_provider`
+    /// (e.g. `"berth"` inside Berth Sandbox cages so `codex resume` matches `config.toml`).
+    pub fn write_session_to_home_with_provider(
+        &self,
+        codex_home: &Path,
+        visible_codex_home: &Path,
+        session: &CanonicalSession,
+        opts: &WriteOptions,
+        model_provider: &str,
+    ) -> anyhow::Result<WrittenSession> {
         if let Ok(meta) = std::fs::symlink_metadata(codex_home) {
             if meta.file_type().is_symlink() {
                 anyhow::bail!(
@@ -291,7 +304,7 @@ impl Codex {
                 "cli_version": env!("CARGO_PKG_VERSION"),
                 "source": "cli",
                 "thread_source": "user",
-                "model_provider": "openai",
+                "model_provider": model_provider,
             }
         }))?);
 
@@ -346,7 +359,7 @@ impl Codex {
                 first_user,
                 &preview,
                 &now,
-                Some("openai"),
+                Some(model_provider),
             ) {
                 warnings.push(format!("could not register thread in cage Codex DB: {e}"));
             }

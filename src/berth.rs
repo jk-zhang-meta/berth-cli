@@ -1285,9 +1285,17 @@ pub fn resolve_vault_owner_token(
     paths: &BerthPaths,
 ) -> Result<(String, String), BerthError> {
     if config.user_session.is_some() {
-        if let Some(session) = ensure_fresh_user_session(paths, config)? {
-            if !session.access_token.trim().is_empty() {
+        match ensure_fresh_user_session(paths, config) {
+            Ok(Some(session)) if !session.access_token.trim().is_empty() => {
                 return Ok((session.access_token, "jwt".to_string()));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                // If an explicit API key is configured alongside an expired/revoked user session,
+                // degrade cleanly to the API key rather than breaking Vault operations.
+                if config.api_key.trim().is_empty() {
+                    return Err(err);
+                }
             }
         }
     }

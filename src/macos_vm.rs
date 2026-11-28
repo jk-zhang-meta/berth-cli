@@ -446,6 +446,14 @@ pub fn build_vz_runtime_args(
         args.push("--mount-ctl-nonce-file".into());
         args.push(nonce_file.to_string_lossy().into_owned());
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = fs::metadata(workspace_root) {
+            args.push("--share-id".into());
+            args.push(format!("workspace={}:{}", meta.dev(), meta.ino()));
+        }
+    }
     args
 }
 
@@ -2090,6 +2098,7 @@ var cmdline = "console=hvc0 root=/dev/vda1 ro rootflags=noload quiet init=/usr/l
 var diskPath: String? = nil
 var diskReadOnly = false
 var shares: [ShareSpec] = []
+var shareExpectedIds: [String: (UInt64, UInt64)] = [:]
 var extStagingPath: String? = nil
 var initialExtDirs: [ExtDirSpec] = []
 var initialExtGen: UInt64 = 0
@@ -2155,6 +2164,19 @@ while i < argv.count {
             rest = String(rest.dropLast(3))
         }
         shares.append(ShareSpec(tag: tag, path: rest, readOnly: ro))
+    case "--share-id":
+        let raw = nextVal()
+        guard let eq = raw.firstIndex(of: "=") else {
+            fputs("berth-vz: invalid --share-id \(raw)\n", stderr)
+            exit(2)
+        }
+        let tag = String(raw[..<eq])
+        let parts = String(raw[raw.index(after: eq)...]).split(separator: ":")
+        guard parts.count == 2, let dev = UInt64(parts[0]), let ino = UInt64(parts[1]) else {
+            fputs("berth-vz: invalid --share-id dev:ino \(raw)\n", stderr)
+            exit(2)
+        }
+        shareExpectedIds[tag] = (dev, ino)
     case "--ext-staging": extStagingPath = nextVal()
     case "--ext-dir-ro":
         let raw = nextVal()
@@ -3330,8 +3352,15 @@ do {
 cfg.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: diskAttachment)]
 
 var fsDevices: [VZDirectorySharingDeviceConfiguration] = []
+var pinnedShareFds: [Int32] = []
 for s in shares {
-    let sharedDir = VZSharedDirectory(url: URL(fileURLWithPath: s.path), readOnly: s.readOnly)
+    let expected = shareExpectedIds[s.tag] ?? (0, 0)
+    guard let (fd, verifiedUrl) = openAndVerifyExtDir(path: s.path, expectedDev: expected.0, expectedIno: expected.1) else {
+        fputs("berth-vz: FATAL share directory identity verification failed for \(s.tag)=\(s.path)\n", stderr)
+        exit(1)
+    }
+    pinnedShareFds.append(fd)
+    let sharedDir = VZSharedDirectory(url: verifiedUrl, readOnly: s.readOnly)
     let single = VZSingleDirectoryShare(directory: sharedDir)
     let dev = VZVirtioFileSystemDeviceConfiguration(tag: s.tag)
     dev.share = single

@@ -832,11 +832,26 @@ printf 'HELP_HAS_CODEXT=%s\n' "$(grep -Fq 'codext' <<< "$help_all" && echo yes |
     assert_eq!(profile["locale"]["lc_all"], "en_US.UTF-8");
 }
 
+#[cfg(target_os = "macos")]
+fn seed_stub_macos_vm_for_dry_run_test(xdg_state: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let vm_dir = xdg_state.join("berth/vm");
+    fs::create_dir_all(&vm_dir).unwrap();
+    let helper = vm_dir.join("berth-vz");
+    fs::write(&helper, b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(vm_dir.join("vmlinux"), b"stub-kernel").unwrap();
+    fs::write(vm_dir.join("initrd.img"), b"stub-initrd").unwrap();
+    fs::write(vm_dir.join("rootfs.raw"), b"stub-rootfs").unwrap();
+}
+
 #[test]
 fn top_level_bh_symlink_init_status_codex_and_clear_work_without_berth_prefix() {
     let dir = TempDir::new().unwrap();
     let xdg_config = dir.path().join("config");
     let xdg_state = dir.path().join("state");
+    #[cfg(target_os = "macos")]
+    seed_stub_macos_vm_for_dry_run_test(&xdg_state);
     let bin_dir = dir.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
 
@@ -991,6 +1006,8 @@ fn cli_bh_login_auto_selects_platform_api_key_for_codex_and_claude_and_logout() 
     let dir = TempDir::new().unwrap();
     let xdg_config = dir.path().join("config");
     let xdg_state = dir.path().join("state");
+    #[cfg(target_os = "macos")]
+    seed_stub_macos_vm_for_dry_run_test(&xdg_state);
     let bin_dir = dir.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
 

@@ -817,22 +817,47 @@ impl Provider for Antigravity {
     fn read_session(&self, path: &Path) -> anyhow::Result<CanonicalSession> {
         debug!(path = %path.display(), "reading Antigravity conversation");
 
-        // `path` is the `<uuid>.db` file. The uuid is the filename stem.
-        let uuid = path
-            .file_stem()
+        let is_direct_transcript = path
+            .file_name()
             .and_then(|s| s.to_str())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| "unknown".to_string());
+            .is_some_and(|n| n.ends_with(".jsonl"));
 
-        // The CLI dir is the grandparent of the db (conversations/<uuid>.db).
-        let cli_dir = path
-            .parent()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf)
-            .or_else(Self::cli_dir)
-            .ok_or_else(|| anyhow::anyhow!("cannot determine Antigravity CLI directory"))?;
+        let (uuid, transcript) = if is_direct_transcript {
+            // `brain/<uuid>/.system_generated/logs/transcript.jsonl` OR staged `transcript.jsonl`
+            let derived_uuid = path
+                .parent() // logs
+                .and_then(Path::parent) // .system_generated
+                .and_then(Path::parent) // <uuid>
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty() && *s != "brain" && *s != "logs" && *s != ".system_generated")
+                .map(ToString::to_string)
+                .unwrap_or_else(|| {
+                    path.file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("unknown")
+                        .to_string()
+                });
+            (derived_uuid, path.to_path_buf())
+        } else {
+            // `path` is the `<uuid>.db` file. The uuid is the filename stem.
+            let uuid = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "unknown".to_string());
 
-        let transcript = Self::transcript_path(&cli_dir, &uuid);
+            // The CLI dir is the grandparent of the db (conversations/<uuid>.db).
+            let cli_dir = path
+                .parent()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+                .or_else(Self::cli_dir)
+                .ok_or_else(|| anyhow::anyhow!("cannot determine Antigravity CLI directory"))?;
+
+            let transcript = Self::transcript_path(&cli_dir, &uuid);
+            (uuid, transcript)
+        };
 
         let mut messages: Vec<CanonicalMessage> = Vec::new();
         let mut started_at: Option<i64> = None;
@@ -919,14 +944,58 @@ impl Provider for Antigravity {
     fn write_session(
         &self,
         session: &CanonicalSession,
-        _opts: &WriteOptions,
+        opts: &WriteOptions,
     ) -> anyhow::Result<WrittenSession> {
-        let python = python_with_sdk().ok_or_else(|| anyhow::anyhow!(ANTIGRAVITY_SDK_REQUIRED))?;
         let cli_dir = Self::cli_dir()
             .context("cannot determine Antigravity CLI directory for target write")?;
+        self.write_session_to_home(&cli_dir, session, opts)
+    }
+
+    fn write_refusal(&self) -> Option<&'static str> {
+        python_with_sdk()
+            .is_none()
+            .then_some(ANTIGRAVITY_SDK_REQUIRED)
+    }
+
+    /// `agy --conversation <uuid>`, with no `--model` / `--effort` pin. See the
+    /// module docs for why ags does not choose a model here.
+    fn resume_command(&self, session_id: &str) -> String {
+        format!("agy --conversation {session_id}")
+    }
+}
+
+impl Antigravity {
+    /// Writes a converted session directly into an explicit Antigravity CLI directory
+    /// (such as a Berth Sandbox cage's `.gemini/antigravity-cli`), refusing symlinks so
+    /// cage conversions never touch the host's ambient `GEMINI_HOME`!
+    pub fn write_session_to_home(
+        &self,
+        cli_dir: &Path,
+        session: &CanonicalSession,
+        _opts: &WriteOptions,
+    ) -> anyhow::Result<WrittenSession> {
+        if let Ok(meta) = std::fs::symlink_metadata(cli_dir) {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!(
+                    "refusing to write Antigravity session through symlinked home {}",
+                    cli_dir.display()
+                );
+            }
+        }
+        std::fs::create_dir_all(cli_dir)?;
         let conversations_dir = cli_dir.join("conversations");
+        if let Ok(meta) = std::fs::symlink_metadata(&conversations_dir) {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!(
+                    "refusing to write Antigravity session through symlinked conversations dir {}",
+                    conversations_dir.display()
+                );
+            }
+        }
+        std::fs::create_dir_all(&conversations_dir)?;
+        let python = python_with_sdk().ok_or_else(|| anyhow::anyhow!(ANTIGRAVITY_SDK_REQUIRED))?;
         let projection = project_replay(session)?;
-        let response = run_sdk_bridge(&python, &cli_dir, &conversations_dir, &projection)?;
+        let response = run_sdk_bridge(&python, cli_dir, &conversations_dir, &projection)?;
 
         if response.conversation_id.is_empty()
             || !response
@@ -1028,18 +1097,6 @@ impl Provider for Antigravity {
             backups: Vec::new(),
             warnings,
         })
-    }
-
-    fn write_refusal(&self) -> Option<&'static str> {
-        python_with_sdk()
-            .is_none()
-            .then_some(ANTIGRAVITY_SDK_REQUIRED)
-    }
-
-    /// `agy --conversation <uuid>`, with no `--model` / `--effort` pin. See the
-    /// module docs for why ags does not choose a model here.
-    fn resume_command(&self, session_id: &str) -> String {
-        format!("agy --conversation {session_id}")
     }
 }
 
