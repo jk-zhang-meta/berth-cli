@@ -1903,6 +1903,8 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
         expected_goal_id: None,
         expected_status: None,
         expected_updated_at_ms: None,
+        require_existing_row: false,
+        macos_lock_dirs: Vec::new(),
     };
 
     #[cfg(target_os = "linux")]
@@ -2082,10 +2084,15 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
         reader.read_line(&mut line).expect("read LOCKED handshake");
         assert_eq!(line.trim(), "LOCKED", "child holder must confirm LOCK_SH acquired");
 
-        let merge_lock_dir =
-            berth::sandbox::cage_host_lock_dir_for_home(&ws_cage.home_dir).unwrap();
+        let merge_lock_dirs =
+            berth::sandbox::cage_host_lock_dirs_for_home(&ws_cage.home_dir).unwrap();
+        assert_eq!(
+            merge_lock_dirs.len(),
+            2,
+            "workspace-scoped cage must lock BOTH legacy R12 account dir and R13+ workspace dir"
+        );
         assert!(
-            berth::sandbox::try_acquire_cage_host_exclusive_lock(&merge_lock_dir).is_err(),
+            berth::sandbox::try_acquire_cage_host_exclusive_lock(&merge_lock_dirs[1]).is_err(),
             "exclusive cage host lock on workspace-scoped cage must fail closed while separate VM-owning process holds --cage-lock"
         );
         // Release child process (closing stdin lets it exit and kernel drops its flock).
@@ -2093,7 +2100,63 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
         let holder_status = holder.wait().expect("wait for flock holder exit");
         assert!(holder_status.success());
 
-        let _excl = berth::sandbox::try_acquire_cage_host_exclusive_lock(&merge_lock_dir).unwrap();
+        // Verify surviving R12 account-level shared lock ALSO blocks child `__internal-merge-codex-goal`!
+        let legacy_r12_lock_file = merge_lock_dirs[0].join(".cage-host-access.lock");
+        let mut r12_holder = Command::new("/usr/bin/python3")
+            .arg("-c")
+            .arg("import fcntl, os, sys; fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600); fcntl.flock(fd, fcntl.LOCK_SH); print('LOCKED', flush=True); sys.stdin.read()")
+            .arg(&legacy_r12_lock_file)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .expect("spawn legacy R12 account flock holder");
+        let mut r12_line = String::new();
+        let mut r12_reader = BufReader::new(r12_holder.stdout.take().unwrap());
+        r12_reader.read_line(&mut r12_line).expect("read R12 LOCKED");
+        assert_eq!(r12_line.trim(), "LOCKED");
+
+        let mut mac_payload = payload.clone();
+        mac_payload.macos_lock_dirs = merge_lock_dirs.clone();
+        let mac_payload_path = dir.path().join("mac-payload.json");
+        berth::sandbox::write_private_file_0600(
+            &mac_payload_path,
+            &serde_json::to_vec(&mac_payload).unwrap(),
+        )
+        .unwrap();
+
+        let blocked_fd = berth::sandbox::open_dir_fd_pinned(&home, &[".codex"], false).unwrap();
+        let blocked_out = Command::new(ags_bin())
+            .arg("__internal-merge-codex-goal")
+            .arg(&mac_payload_path)
+            .stdin(std::process::Stdio::from(blocked_fd))
+            .output()
+            .unwrap();
+        assert!(
+            !blocked_out.status.success(),
+            "child merge helper MUST fail closed while a surviving R12 VM holds account-level LOCK_SH"
+        );
+        drop(r12_holder.stdin.take());
+        assert!(r12_holder.wait().unwrap().success());
+
+        // Empty macos_lock_dirs MUST fail closed on macOS!
+        let empty_lock_payload_path = dir.path().join("empty-lock-payload.json");
+        berth::sandbox::write_private_file_0600(
+            &empty_lock_payload_path,
+            &serde_json::to_vec(&payload).unwrap(),
+        )
+        .unwrap();
+        let empty_fd = berth::sandbox::open_dir_fd_pinned(&home, &[".codex"], false).unwrap();
+        let empty_out = Command::new(ags_bin())
+            .arg("__internal-merge-codex-goal")
+            .arg(&empty_lock_payload_path)
+            .stdin(std::process::Stdio::from(empty_fd))
+            .output()
+            .unwrap();
+        assert!(
+            !empty_out.status.success(),
+            "macOS child merge helper MUST refuse empty macos_lock_dirs"
+        );
 
         // Destination rollback journal carrying a SQLite super-journal trailer MUST be rejected
         // by `__internal-merge-codex-goal` BEFORE opening SQLite read-write!
@@ -2111,17 +2174,10 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
         let evil_jpath = codex_dir.join("goals_1.sqlite-journal");
         std::fs::write(&evil_jpath, &evil_journal).unwrap();
 
-        let payload_path = dir.path().join("payload.json");
-        berth::sandbox::write_private_file_0600(
-            &payload_path,
-            &serde_json::to_vec(&payload).unwrap(),
-        )
-        .unwrap();
-
         let evil_fd = berth::sandbox::open_dir_fd_pinned(&home, &[".codex"], false).unwrap();
         let evil_out = Command::new(ags_bin())
             .arg("__internal-merge-codex-goal")
-            .arg(&payload_path)
+            .arg(&mac_payload_path)
             .stdin(std::process::Stdio::from(evil_fd))
             .output()
             .unwrap();
@@ -2142,7 +2198,7 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
 
         let out = Command::new(ags_bin())
             .arg("__internal-merge-codex-goal")
-            .arg(&payload_path)
+            .arg(&mac_payload_path)
             .stdin(std::process::Stdio::from(dir_fd))
             .output()
             .unwrap();

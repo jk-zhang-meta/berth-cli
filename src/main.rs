@@ -4626,11 +4626,12 @@ fn cmd_berth_launch_inner(
         } else {
             berth::rebind_continue::PreLaunchCodexGoals::known_empty()
         };
-        let pre_launch_grok_sessions = if canonical_agent == "grok" {
-            berth::rebind_continue::snapshot_grok_session_ids(&inspect_home_for_attempt)
-        } else {
-            std::collections::BTreeSet::new()
-        };
+        let (pre_launch_grok_sessions, pre_launch_grok_indeterminate) =
+            if canonical_agent == "grok" {
+                berth::rebind_continue::snapshot_grok_session_ids_checked(&inspect_home_for_attempt)
+            } else {
+                (std::collections::BTreeSet::new(), false)
+            };
         let (grok_explicit_resume_id, grok_expected_prompt) = if canonical_agent == "grok" {
             berth::rebind_continue::extract_grok_launch_evidence_from_args(&current_args)
         } else {
@@ -4734,6 +4735,7 @@ fn cmd_berth_launch_inner(
                     explicit_resume_id: grok_explicit_resume_id,
                     expected_prompt: grok_expected_prompt,
                     pre_launch_session_ids: pre_launch_grok_sessions,
+                    pre_launch_scan_indeterminate: pre_launch_grok_indeterminate,
                     // Fail CLOSED if active_launch_guard failed to acquire: never treat an
                     // unverified launch window as free of concurrent sibling Grok sessions!
                     sibling_launch_overlapped: active_launch_guard

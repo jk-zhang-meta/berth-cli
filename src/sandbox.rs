@@ -595,6 +595,30 @@ pub fn cage_host_lock_dir_for_home(home_dir: &Path) -> Result<PathBuf, BerthErro
         })
 }
 
+/// Returns every host-only lock directory that MUST be exclusively locked before host-side
+/// SQLite access on macOS, in canonical parent-then-child order (preventing lock-order deadlocks):
+/// - For workspace-scoped cages (`<acct>/ws-<id>/home`): BOTH the legacy R12 account-level lock
+///   dir (`<acct>`) AND the R13+ workspace-scoped lock dir (`<acct>/ws-<id>`), so neither a
+///   surviving R12 Micro-VM nor an R13+ Micro-VM can run concurrently with host SQLite access!
+/// - For legacy account-level cages (`<acct>/home`): `<acct>`.
+pub fn cage_host_lock_dirs_for_home(home_dir: &Path) -> Result<Vec<PathBuf>, BerthError> {
+    let primary = cage_host_lock_dir_for_home(home_dir)?;
+    let mut dirs = Vec::with_capacity(2);
+    if primary
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.starts_with("ws-"))
+    {
+        if let Some(acct_dir) = primary.parent().filter(|p| !p.as_os_str().is_empty()) {
+            dirs.push(acct_dir.to_path_buf());
+        }
+    }
+    if !dirs.contains(&primary) {
+        dirs.push(primary);
+    }
+    Ok(dirs)
+}
+
 /// Host-only shared lock acquired by every live sandboxed guest (e.g. macOS Micro-VM) on
 /// `<cage_lock_dir>/.cage-host-access.lock` (outside `home/`, invisible to the guest) so host-side
 /// SQLite merges on macOS can prove via exclusive `flock` that zero guest VMs are mounted on

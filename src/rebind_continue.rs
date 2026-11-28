@@ -177,6 +177,9 @@ pub struct GrokLaunchEvidence {
     pub expected_prompt: Option<String>,
     /// Existing Grok session directory IDs present BEFORE this launch began.
     pub pre_launch_session_ids: BTreeSet<String>,
+    /// True if pre-launch session directory scanning encountered an I/O or metadata error
+    /// (making the pre-launch set incomplete, so we must fail closed without explicit --resume).
+    pub pre_launch_scan_indeterminate: bool,
     /// True if another sibling Grok process was concurrently active in this cage at launch
     /// start, started/finished during our launch window, or guard acquisition failed!
     pub sibling_launch_overlapped: bool,
@@ -279,58 +282,101 @@ impl Drop for CageActiveLaunchGuard {
 }
 
 fn has_other_active_launch_lock(lock_dir: &Path, agent_prefix: &str, self_path: &Path) -> bool {
-    let Ok(rd) = fs::read_dir(lock_dir) else {
-        return false;
+    // Fail CLOSED on any unreadable lock directory, entry enumeration error, non-NotFound
+    // lock-file open error, or non-WouldBlock flock error so incomplete visibility can NEVER
+    // be mistaken for absence of a concurrent sibling launch!
+    let rd = match fs::read_dir(lock_dir) {
+        Ok(rd) => rd,
+        Err(_) => return true,
     };
-    for ent in rd.flatten() {
+    for ent_res in rd {
+        let ent = match ent_res {
+            Ok(e) => e,
+            Err(_) => return true,
+        };
         let p = ent.path();
         if p == self_path {
             continue;
         }
         let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
-            continue;
+            return true;
         };
         if !name.starts_with(agent_prefix) || !name.ends_with(".lock") {
             continue;
         }
-        if let Ok(f) = fs::OpenOptions::new().read(true).write(true).open(&p) {
-            match f.try_lock() {
+        match fs::OpenOptions::new().read(true).write(true).open(&p) {
+            Ok(f) => match f.try_lock() {
                 Err(std::fs::TryLockError::WouldBlock) => return true,
                 Ok(()) => {
-                    // Stale unlinked/crashed lock file: leave/drop cleanly without treating as live.
+                    // Stale unlinked/crashed lock file: drop cleanly without treating as live.
                     drop(f);
                 }
-                Err(_) => {}
+                Err(std::fs::TryLockError::Error(_)) => return true,
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Sibling lock vanished concurrently (exited; its launch already bumped epoch).
+                continue;
             }
+            Err(_) => return true,
         }
     }
     false
 }
 
 /// Snapshots existing Grok session directory IDs under `<home_dir>/.grok/sessions/*/*`
-/// BEFORE a launch starts so a brand-new launch with zero updates NEVER claims a pre-existing
-/// sibling session that happened to update during the launch window!
-pub fn snapshot_grok_session_ids(home_dir: &Path) -> BTreeSet<String> {
+/// BEFORE a launch starts AND reports whether directory enumeration was indeterminate
+/// (`(session_ids, scan_indeterminate)`). Any non-`NotFound` read_dir / metadata / UTF-8
+/// error marks the scan indeterminate so callers fail CLOSED without explicit `--resume`!
+pub fn snapshot_grok_session_ids_checked(home_dir: &Path) -> (BTreeSet<String>, bool) {
     let mut out = BTreeSet::new();
     let sessions_dir = home_dir.join(".grok").join("sessions");
-    let Ok(ws_dirs) = fs::read_dir(&sessions_dir) else {
-        return out;
+    let ws_dirs = match fs::read_dir(&sessions_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (out, false),
+        Err(_) => return (out, true),
     };
-    for ws_ent in ws_dirs.flatten() {
-        if !ws_ent.file_type().map(|t| t.is_dir() && !t.is_symlink()).unwrap_or(false) {
+    for ws_res in ws_dirs {
+        let ws_ent = match ws_res {
+            Ok(e) => e,
+            Err(_) => return (out, true),
+        };
+        let ws_ft = match ws_ent.file_type() {
+            Ok(ft) => ft,
+            Err(_) => return (out, true),
+        };
+        if !ws_ft.is_dir() || ws_ft.is_symlink() {
             continue;
         }
-        if let Ok(sess_dirs) = fs::read_dir(ws_ent.path()) {
-            for s_ent in sess_dirs.flatten() {
-                if s_ent.file_type().map(|t| t.is_dir() && !t.is_symlink()).unwrap_or(false) {
-                    if let Some(name) = s_ent.file_name().to_str() {
+        let sess_dirs = match fs::read_dir(ws_ent.path()) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return (out, true),
+        };
+        for s_res in sess_dirs {
+            let s_ent = match s_res {
+                Ok(e) => e,
+                Err(_) => return (out, true),
+            };
+            let s_ft = match s_ent.file_type() {
+                Ok(ft) => ft,
+                Err(_) => return (out, true),
+            };
+            if s_ft.is_dir() && !s_ft.is_symlink() {
+                match s_ent.file_name().to_str() {
+                    Some(name) => {
                         out.insert(name.to_string());
                     }
+                    None => return (out, true),
                 }
             }
         }
     }
-    out
+    (out, false)
+}
+
+/// Snapshots existing Grok session directory IDs under `<home_dir>/.grok/sessions/*/*`.
+pub fn snapshot_grok_session_ids(home_dir: &Path) -> BTreeSet<String> {
+    snapshot_grok_session_ids_checked(home_dir).0
 }
 
 /// Extracts explicit `--resume`/`-r` session ID and non-interactive `-p`/`--prompt` text
@@ -440,15 +486,19 @@ pub fn enforce_grok_post_inspect_guard(
     evidence: &GrokLaunchEvidence,
     post_inspect_overlapped: bool,
 ) {
+    // Unconditionally fail closed on post-inspection overlap (INCLUDING zero-candidate
+    // `Turn1Unpersisted` results where `session_id.is_none()`) so overlap detected during
+    // inspection can NEVER either cross-copy a sibling OR replay original CLI args!
     if agent == "grok"
         && post_inspect_overlapped
         && evidence.explicit_resume_id.is_none()
-        && detected.session_id.is_some()
+        && (detected.session_id.is_some()
+            || matches!(detected.state, SessionInterruptState::Turn1Unpersisted))
     {
         detected.session_id = None;
         detected.session_path = None;
         detected.state = SessionInterruptState::HumanBlockedOrPaused {
-            reason: "concurrent sibling Grok launch overlapped during inspection without explicit --resume; refusing cross-account session copy".into(),
+            reason: "concurrent sibling Grok launch overlapped during inspection without explicit --resume; refusing cross-account session copy or replay".into(),
         };
     }
 }
@@ -1376,22 +1426,43 @@ fn inspect_grok_cage(
     min_mtime: Option<SystemTime>,
     evidence: &GrokLaunchEvidence,
 ) -> DetectedCageSession {
-    // Whenever ANY concurrent sibling Grok launch overlapped this launch's window without an
-    // explicit `--resume <id>`, fail CLOSED immediately (BEFORE candidate enumeration or
-    // `Turn1Unpersisted` replay!) so we neither cross-copy a sibling conversation (even with
-    // an identical `-p` prompt) nor blindly replay CLI args over an indeterminate launch!
-    if evidence.sibling_launch_overlapped && evidence.explicit_resume_id.is_none() {
+    // Whenever ANY concurrent sibling Grok launch overlapped OR pre-launch session enumeration
+    // was indeterminate without an explicit `--resume <id>`, fail CLOSED immediately (BEFORE
+    // candidate enumeration or `Turn1Unpersisted` replay!) so we neither cross-copy a sibling
+    // conversation nor blindly replay CLI args over an indeterminate launch!
+    if (evidence.sibling_launch_overlapped || evidence.pre_launch_scan_indeterminate)
+        && evidence.explicit_resume_id.is_none()
+    {
+        let reason = if evidence.pre_launch_scan_indeterminate {
+            "pre-launch Grok session scan was incomplete/unreadable without explicit --resume; refusing automatic cross-account copy or replay"
+        } else {
+            "concurrent sibling Grok launch overlapped this cage without explicit --resume; refusing automatic cross-account copy or replay"
+        };
         return DetectedCageSession {
             agent: "grok".into(),
             session_id: None,
             session_path: None,
             state: SessionInterruptState::HumanBlockedOrPaused {
-                reason: "concurrent sibling Grok launch overlapped this cage without explicit --resume; refusing automatic cross-account copy or replay".into(),
+                reason: reason.into(),
             },
         };
     }
 
     let sessions_dir = old_home.join(".grok").join("sessions");
+    if evidence.explicit_resume_id.is_none() {
+        // Also verify current `sessions_dir` tree is readable without partial I/O errors!
+        let (_, cur_scan_indeterminate) = snapshot_grok_session_ids_checked(old_home);
+        if cur_scan_indeterminate {
+            return DetectedCageSession {
+                agent: "grok".into(),
+                session_id: None,
+                session_path: None,
+                state: SessionInterruptState::HumanBlockedOrPaused {
+                    reason: "Grok sessions directory scan was incomplete/unreadable during inspection; refusing automatic cross-account copy or replay".into(),
+                },
+            };
+        }
+    }
     let ws_norm = workspace.to_string_lossy();
     let ws_norm = ws_norm.trim_end_matches('/');
 
@@ -2477,7 +2548,19 @@ pub struct PinnedCodexGoalMergePayload {
     pub expected_status: Option<String>,
     #[serde(default)]
     pub expected_updated_at_ms: Option<i64>,
+    /// When `true` (same-cage rebind where the goal existed at inspection time), a missing row
+    /// inside `BEGIN IMMEDIATE` MUST NOT be re-inserted as active — it indicates the user or
+    /// agent cleared the goal after snapshotting, so auto-continue is withheld cleanly.
+    #[serde(default)]
+    pub require_existing_row: bool,
+    /// Host-only cage lock directories (`<acct>` and `<acct>/ws-<id>`) that the child merge
+    /// helper itself MUST exclusively `flock` BEFORE validating/opening SQLite on macOS,
+    /// holding exclusion across the entire SQLite connection lifetime even if parent dies!
+    #[serde(default)]
+    pub macos_lock_dirs: Vec<PathBuf>,
 }
+
+const PINNED_MERGE_DELETE_SENTINEL: &str = "__berth_delete_if_matching__";
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct PinnedCodexGoalMergeOutput {
@@ -2519,6 +2602,28 @@ fn upsert_goal_row_on_conn(
             Err(rusqlite::Error::QueryReturnedNoRows) => None,
             Err(e) => return Err(e.into()),
         };
+
+        if p.target_status == PINNED_MERGE_DELETE_SENTINEL {
+            if let Some((dst_goal_id, dst_status, dst_updated_ms)) = existing_dst {
+                let matches = p.expected_goal_id.as_deref() == Some(dst_goal_id.as_str())
+                    && p.expected_status.as_deref() == Some(dst_status.as_str())
+                    && p.expected_updated_at_ms == Some(dst_updated_ms);
+                if matches {
+                    dst.execute(
+                        "DELETE FROM thread_goals WHERE thread_id = ?1",
+                        [&p.thread_id],
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+
+        if existing_dst.is_none() && p.require_existing_row {
+            withheld_reason = Some(
+                "same-cage Codex `/goal` row was cleared after inspection; refusing to recreate deleted goal and withholding auto-continue".into(),
+            );
+            return Ok(());
+        }
 
         if let Some((dst_goal_id, dst_status, dst_updated_ms)) = existing_dst {
             if p.activate {
@@ -2595,7 +2700,7 @@ fn upsert_goal_row_on_conn(
             return Err(e);
         }
     }
-    if withheld_reason.is_some() {
+    if withheld_reason.is_some() || p.target_status == PINNED_MERGE_DELETE_SENTINEL {
         return Ok(withheld_reason);
     }
     // Post-commit readback verification: guarantee the expected goal row & status are durably
@@ -2638,6 +2743,21 @@ pub fn run_pinned_codex_goal_merge_helper(payload_path: &Path) -> Result<()> {
     let payload: PinnedCodexGoalMergePayload = serde_json::from_slice(&payload_bytes)
         .context("decode internal codex goal merge payload")?;
 
+    // Acquire host-only exclusive cage locks INSIDE THIS CHILD PROCESS before validating
+    // sidecars/journals or opening SQLite, holding them through SQLite connection close so
+    // exclusion survives parent termination and blocks BOTH R13 workspace VMs AND surviving
+    // R12 account-level VMs!
+    #[cfg(target_os = "macos")]
+    if payload.macos_lock_dirs.is_empty() {
+        anyhow::bail!("macOS pinned codex goal merge helper requires non-empty macos_lock_dirs");
+    }
+    let mut _child_excl_locks: Vec<fs::File> = Vec::with_capacity(payload.macos_lock_dirs.len());
+    for lock_dir in &payload.macos_lock_dirs {
+        _child_excl_locks.push(crate::sandbox::try_acquire_cage_host_exclusive_lock(
+            lock_dir,
+        )?);
+    }
+
     let verify_entries = || -> Result<()> {
         let db_st = statat(&stdin, "goals_1.sqlite", AtFlags::SYMLINK_NOFOLLOW)
             .map_err(|e| anyhow::anyhow!("statat goals_1.sqlite: {e}"))?;
@@ -2671,7 +2791,9 @@ pub fn run_pinned_codex_goal_merge_helper(payload_path: &Path) -> Result<()> {
     )?;
     let _ = conn.execute_batch("PRAGMA trusted_schema = OFF;");
     let withheld_reason = upsert_goal_row_on_conn(&conn, &payload)?;
+    drop(conn);
     verify_entries()?;
+    drop(_child_excl_locks);
     if let Some(reason) = withheld_reason {
         println!(
             "{}",
@@ -2855,11 +2977,19 @@ fn merge_existing_destination_goals_sqlite_pinned(
     new_codex_home: &Path,
     payload: &PinnedCodexGoalMergePayload,
 ) -> Result<Option<String>> {
-    #[cfg(all(target_os = "macos", not(test)))]
-    let _cage_excl_lock = {
-        let cage_lock_dir = crate::sandbox::cage_host_lock_dir_for_home(new_anchor)
+    // On macOS, pass ALL required host-only lock directories (`<acct>` + `<acct>/ws-<id>`)
+    // directly into the child merge helper (`payload.macos_lock_dirs`) so the child process
+    // owning the SQLite connection acquires AND retains `LOCK_EX` through connection close
+    // (surviving parent SIGKILL and blocking BOTH R13 workspace VMs AND surviving R12 VMs!).
+    #[cfg(all(target_os = "macos", test))]
+    let _cage_excl_locks: Vec<fs::File> = {
+        let lock_dirs = crate::sandbox::cage_host_lock_dirs_for_home(new_anchor)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        crate::sandbox::try_acquire_cage_host_exclusive_lock(&cage_lock_dir)?
+        let mut locks = Vec::with_capacity(lock_dirs.len());
+        for d in &lock_dirs {
+            locks.push(crate::sandbox::try_acquire_cage_host_exclusive_lock(d)?);
+        }
+        locks
     };
 
     let dir_fd = crate::sandbox::open_dir_fd_pinned(new_anchor, new_rel, true)?;
@@ -2884,9 +3014,16 @@ fn merge_existing_destination_goals_sqlite_pinned(
     #[cfg(all(not(target_os = "linux"), not(test)))]
     {
         let _ = new_codex_home;
+        let mut child_payload = payload.clone();
+        #[cfg(target_os = "macos")]
+        {
+            child_payload.macos_lock_dirs =
+                crate::sandbox::cage_host_lock_dirs_for_home(new_anchor)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
         let tmp = crate::sandbox::create_private_tempdir("berth-goals-merge-")?;
         let payload_path = tmp.path().join("payload.json");
-        let payload_bytes = serde_json::to_vec(payload)?;
+        let payload_bytes = serde_json::to_vec(&child_payload)?;
         crate::sandbox::write_private_file_0600(&payload_path, &payload_bytes)?;
         let exe = std::env::current_exe().context("resolve current berth executable")?;
         let out = std::process::Command::new(exe)
@@ -2939,6 +3076,37 @@ fn merge_existing_destination_goals_sqlite_pinned(
     }
 }
 
+fn read_source_goal_revision(
+    old_codex_home: &Path,
+    thread_id: &str,
+) -> Result<Option<(String, String, i64)>> {
+    let Some((_tmp, conn)) = stage_codex_sqlite_readonly(old_codex_home)? else {
+        return Ok(None);
+    };
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'thread_goals')",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0;
+    if !has_table {
+        return Ok(None);
+    }
+    match conn.query_row(
+        "SELECT goal_id, status, updated_at_ms FROM thread_goals WHERE thread_id = ?1",
+        [thread_id],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+    ) {
+        Ok(row) => Ok(Some(row)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(anyhow::anyhow!(
+            "re-read source Codex goal row for thread `{thread_id}` failed: {e}"
+        )),
+    }
+}
+
 fn migrate_codex_goal_row(
     old_codex_home: &Path,
     new_codex_home: &Path,
@@ -2947,6 +3115,46 @@ fn migrate_codex_goal_row(
     expect_goal_row: bool,
     expected_goal: Option<&InspectedCodexGoal>,
 ) -> Result<Option<String>> {
+    let old_canon = fs::canonicalize(old_codex_home).unwrap_or_else(|_| old_codex_home.to_path_buf());
+    let new_canon = fs::canonicalize(new_codex_home).unwrap_or_else(|_| new_codex_home.to_path_buf());
+    let same_cage = old_canon == new_canon;
+
+    // Serialize BOTH source and destination migrations in canonical path order BEFORE snapshotting
+    // source `goals_1.sqlite` (and on macOS hold host-only exclusive cage locks on the source
+    // cage when cross-cage so zero live source VM can pause/complete/clear the goal mid-migration!).
+    let mut lock_targets: Vec<&Path> = if same_cage {
+        vec![new_codex_home]
+    } else if old_canon <= new_canon {
+        vec![old_codex_home, new_codex_home]
+    } else {
+        vec![new_codex_home, old_codex_home]
+    };
+    let mut _mig_locks: Vec<GoalsMigrationLock> = Vec::with_capacity(lock_targets.len());
+    for target in lock_targets.drain(..) {
+        _mig_locks.push(GoalsMigrationLock::acquire(target)?);
+    }
+    #[cfg(target_os = "macos")]
+    let _src_cage_excl_locks: Vec<fs::File> = if !same_cage {
+        let (old_anchor, _) = codex_home_anchor_and_rel(old_codex_home);
+        let (new_anchor_pre, _) = codex_home_anchor_and_rel(new_codex_home);
+        let src_dirs = crate::sandbox::cage_host_lock_dirs_for_home(old_anchor)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let dst_dirs = crate::sandbox::cage_host_lock_dirs_for_home(new_anchor_pre)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        // Lock every source lock dir that is NOT also locked by the destination merge helper
+        // (shared parent lock dirs like `<acct>` are locked exclusively by the child merge helper
+        // itself so parent & child never self-block on the same flock!).
+        let mut locks = Vec::with_capacity(src_dirs.len());
+        for d in &src_dirs {
+            if !dst_dirs.contains(d) {
+                locks.push(crate::sandbox::try_acquire_cage_host_exclusive_lock(d)?);
+            }
+        }
+        locks
+    } else {
+        Vec::new()
+    };
+
     // Stage a transactionally consistent snapshot of source `goals_1.sqlite` (+ `-wal`) strictly
     // via pinned `dir_fd` reads into a private `0700`/`0600` host `TempDir` BEFORE opening SQLite!
     let Some((_src_tmp, src)) = stage_codex_sqlite_readonly(old_codex_home)? else {
@@ -2993,6 +3201,11 @@ fn migrate_codex_goal_row(
     ) {
         Ok(r) => r,
         Err(rusqlite::Error::QueryReturnedNoRows) => {
+            if expected_goal.is_some() {
+                return Ok(Some(format!(
+                    "source Codex `/goal` row for thread `{thread_id}` was cleared after inspection; refusing to recreate deleted goal and withholding auto-continue"
+                )));
+            }
             if expect_goal_row {
                 anyhow::bail!(
                     "expected active Codex goal row for thread `{thread_id}` missing from source goals_1.sqlite"
@@ -3007,6 +3220,7 @@ fn migrate_codex_goal_row(
         }
     };
     let (goal_id, objective, old_status, token_budget, tokens_used, time_used, created_ms, updated_ms) = row;
+    let snap_source_rev = (goal_id.clone(), old_status.clone(), updated_ms);
     let mut effective_activate = activate;
     let mut activation_withheld_reason: Option<String> = None;
     if activate {
@@ -3031,7 +3245,7 @@ fn migrate_codex_goal_row(
     } else {
         old_status
     };
-    let payload = PinnedCodexGoalMergePayload {
+    let mut payload = PinnedCodexGoalMergePayload {
         thread_id: thread_id.to_string(),
         goal_id,
         objective,
@@ -3045,11 +3259,11 @@ fn migrate_codex_goal_row(
         expected_goal_id: expected_goal.map(|g| g.goal_id.clone()),
         expected_status: expected_goal.map(|g| g.status.clone()),
         expected_updated_at_ms: expected_goal.map(|g| g.updated_at_ms),
+        require_existing_row: same_cage && (expected_goal.is_some() || expect_goal_row),
+        macos_lock_dirs: Vec::new(),
     };
 
     let (new_anchor, new_rel) = codex_home_anchor_and_rel(new_codex_home);
-    // Serialize concurrent rebind migrations targeting the exact same shared destination cage home.
-    let _mig_lock = GoalsMigrationLock::acquire(new_codex_home)?;
 
     #[cfg(unix)]
     {
@@ -3058,7 +3272,31 @@ fn migrate_codex_goal_row(
             crate::sandbox::verify_regular_or_absent_under_dir_fd(&dir_fd, "goals_1.sqlite")?;
         drop(dir_fd);
 
+        let mut published_new = false;
         if !already_exists {
+            // Re-validate source authority IMMEDIATELY before publishing a new destination DB
+            // so a pause, completion, replacement, or clear committed to the source after the
+            // initial snapshot NEVER publishes a superseded active goal into an empty destination!
+            if !same_cage && effective_activate {
+                match read_source_goal_revision(old_codex_home, thread_id)? {
+                    Some(cur_rev) if cur_rev == snap_source_rev => {}
+                    Some((cur_id, cur_st, cur_ms)) => {
+                        effective_activate = false;
+                        payload.activate = false;
+                        payload.goal_id = cur_id.clone();
+                        payload.target_status = cur_st.clone();
+                        payload.updated_ms = cur_ms;
+                        activation_withheld_reason = Some(format!(
+                            "source Codex `/goal` changed before cross-cage publication (now id={cur_id} status={cur_st} rev={cur_ms}); withholding auto-continue"
+                        ));
+                    }
+                    None => {
+                        return Ok(Some(format!(
+                            "source Codex `/goal` for thread `{thread_id}` was cleared before cross-cage publication; refusing to publish deleted goal and withholding auto-continue"
+                        )));
+                    }
+                }
+            }
             // Destination has no `goals_1.sqlite` yet: build a complete single-file DB inside a
             // private `0700`/`0600` TempDir, then publish ATOMICALLY WITHOUT REPLACEMENT via
             // `openat(tmp) + sync_all + linkat(tmp -> goals_1.sqlite) + unlinkat(tmp)` so a live
@@ -3088,18 +3326,67 @@ fn migrate_codex_goal_row(
                 "goals_1.sqlite",
                 &final_bytes,
             )? {
-                return Ok(activation_withheld_reason);
+                published_new = true;
             }
             // Explicit `EEXIST` from `linkat` (destination writer created `goals_1.sqlite` first):
             // fall through to the kernel-pinned `fchdir(dir_fd)` SQLite merge!
         }
 
-        let dst_withheld = merge_existing_destination_goals_sqlite_pinned(
-            new_anchor,
-            new_rel,
-            new_codex_home,
-            &payload,
-        )?;
+        let dst_withheld = if published_new {
+            None
+        } else {
+            merge_existing_destination_goals_sqlite_pinned(
+                new_anchor,
+                new_rel,
+                new_codex_home,
+                &payload,
+            )?
+        };
+
+        // Post-publish cross-cage source re-validation: if a concurrent source writer paused,
+        // completed, replaced, or cleared the source row DURING destination commit, reconcile
+        // destination immediately (downgrading or deleting the just-activated row) and withhold
+        // auto-continue!
+        if !same_cage && effective_activate && dst_withheld.is_none() {
+            match read_source_goal_revision(old_codex_home, thread_id)? {
+                Some(cur_rev) if cur_rev == snap_source_rev => {}
+                Some((cur_id, cur_st, cur_ms)) => {
+                    let mut reconcile_payload = payload.clone();
+                    reconcile_payload.activate = false;
+                    reconcile_payload.goal_id = cur_id.clone();
+                    reconcile_payload.target_status = cur_st.clone();
+                    reconcile_payload.updated_ms = cur_ms;
+                    reconcile_payload.require_existing_row = false;
+                    let _ = merge_existing_destination_goals_sqlite_pinned(
+                        new_anchor,
+                        new_rel,
+                        new_codex_home,
+                        &reconcile_payload,
+                    );
+                    return Ok(Some(format!(
+                        "source Codex `/goal` changed during cross-cage publication (now id={cur_id} status={cur_st} rev={cur_ms}); reconciled destination and withheld auto-continue"
+                    )));
+                }
+                None => {
+                    let mut delete_payload = payload.clone();
+                    delete_payload.activate = false;
+                    delete_payload.target_status = PINNED_MERGE_DELETE_SENTINEL.into();
+                    delete_payload.expected_goal_id = Some(payload.goal_id.clone());
+                    delete_payload.expected_status = Some("active".into());
+                    delete_payload.expected_updated_at_ms = Some(payload.updated_ms);
+                    let _ = merge_existing_destination_goals_sqlite_pinned(
+                        new_anchor,
+                        new_rel,
+                        new_codex_home,
+                        &delete_payload,
+                    );
+                    return Ok(Some(format!(
+                        "source Codex `/goal` for thread `{thread_id}` was cleared during cross-cage publication; removed activated destination row and withheld auto-continue"
+                    )));
+                }
+            }
+        }
+
         Ok(activation_withheld_reason.or(dst_withheld))
     }
 
@@ -3937,6 +4224,7 @@ mod tests {
             explicit_resume_id: None,
             expected_prompt: None,
             pre_launch_session_ids: pre_ids.clone(),
+            pre_launch_scan_indeterminate: false,
             sibling_launch_overlapped: false,
         };
         let det_a = inspect_cage_session_with_evidence(
@@ -3980,6 +4268,7 @@ mod tests {
             explicit_resume_id: None,
             expected_prompt: None,
             pre_launch_session_ids: pre_ids.clone(),
+            pre_launch_scan_indeterminate: false,
             sibling_launch_overlapped: my_guard.sibling_overlapped(),
         };
         let det_b = inspect_cage_session_with_evidence(
@@ -4002,6 +4291,7 @@ mod tests {
             explicit_resume_id: None,
             expected_prompt: Some("my unique prompt".into()),
             pre_launch_session_ids: pre_ids.clone(),
+            pre_launch_scan_indeterminate: false,
             sibling_launch_overlapped: true,
         };
         let det_c = inspect_cage_session_with_evidence(
@@ -4021,6 +4311,7 @@ mod tests {
             explicit_resume_id: None,
             expected_prompt: Some("my unique prompt".into()),
             pre_launch_session_ids: pre_ids.clone(),
+            pre_launch_scan_indeterminate: false,
             sibling_launch_overlapped: false,
         };
         let det_c2 = inspect_cage_session_with_evidence(
@@ -4039,6 +4330,7 @@ mod tests {
             explicit_resume_id: Some("my-own-id".into()),
             expected_prompt: None,
             pre_launch_session_ids: pre_ids.clone(),
+            pre_launch_scan_indeterminate: false,
             sibling_launch_overlapped: true,
         };
         let det_d = inspect_cage_session_with_evidence(
@@ -4069,6 +4361,7 @@ mod tests {
             explicit_resume_id: None,
             expected_prompt: Some("my unique prompt".into()),
             pre_launch_session_ids: pre_ids.clone(),
+            pre_launch_scan_indeterminate: false,
             sibling_launch_overlapped: false,
         };
         let det_e = inspect_cage_session_with_evidence(
@@ -4475,6 +4768,8 @@ mod tests {
                     expected_goal_id: Some("g-orig".into()),
                     expected_status: Some("usage_limited".into()),
                     expected_updated_at_ms: Some(4),
+                    require_existing_row: true,
+                    macos_lock_dirs: Vec::new(),
                 };
                 let withheld = upsert_goal_row_on_conn(&c, &stale_payload).unwrap();
                 assert!(
@@ -4489,6 +4784,130 @@ mod tests {
                     )
                     .unwrap();
                 assert_eq!(live_st, "paused", "post-snapshot paused goal must NOT be overwritten");
+
+                // R14 P1 regression: Same-cage row CLEARED after snapshot (`QueryReturnedNoRows`)
+                // with `require_existing_row: true` MUST NOT be re-inserted as active!
+                c.execute("DELETE FROM thread_goals WHERE thread_id = ?1", [tid])
+                    .unwrap();
+                let withheld_cleared = upsert_goal_row_on_conn(&c, &stale_payload).unwrap();
+                assert!(
+                    withheld_cleared.is_some(),
+                    "same-cage cleared goal must withhold activation instead of recreating row"
+                );
+                let count_after: i64 = c
+                    .query_row(
+                        "SELECT COUNT(*) FROM thread_goals WHERE thread_id = ?1",
+                        [tid],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    count_after, 0,
+                    "cleared same-cage goal MUST NOT be recreated as active"
+                );
+                // Re-seed for following cross-cage test
+                c.execute(
+                    "INSERT INTO thread_goals VALUES (?1, 'g-orig', 'Orig Goal', 'usage_limited', NULL, 1, 2, 3, 4)",
+                    [tid],
+                )
+                .unwrap();
+            }
+
+            // R14 P1 regression: Cross-cage migration when source goal was CLEARED after
+            // inspection MUST withhold auto-continue and NOT publish an empty-dest active goal!
+            {
+                let mut det_cleared_src = inspect_cage_session(
+                    "codex",
+                    &old_home.home_dir,
+                    &ws,
+                    None,
+                    &PreLaunchCodexGoals::known_empty(),
+                );
+                assert!(matches!(det_cleared_src.state, SessionInterruptState::ActiveGoal { .. }));
+                {
+                    let c = Connection::open(old_home.home_dir.join(".codex/goals_1.sqlite")).unwrap();
+                    c.execute("DELETE FROM thread_goals WHERE thread_id = ?1", [tid])
+                        .unwrap();
+                }
+                let dst_empty = prepare_account_cage_home(
+                    cage_tmp.path(),
+                    Some(92),
+                    &cage_profile("America/Los_Angeles", "US", "en_US.UTF-8"),
+                )
+                .unwrap();
+                migrate_session_for_rebind_checked(
+                    "codex",
+                    &old_home,
+                    &dst_empty,
+                    &mut det_cleared_src,
+                )
+                .unwrap();
+                assert!(
+                    matches!(det_cleared_src.state, SessionInterruptState::HumanBlockedOrPaused { .. }),
+                    "cleared source goal must downgrade cross-cage detected.state to HumanBlockedOrPaused"
+                );
+                assert!(!decide_continuation("codex", &det_cleared_src).should_auto_continue);
+                assert!(
+                    !dst_empty.home_dir.join(".codex/goals_1.sqlite").exists(),
+                    "cleared source goal MUST NOT publish goals_1.sqlite into empty destination"
+                );
+                // Re-seed source row for following test
+                let c = Connection::open(old_home.home_dir.join(".codex/goals_1.sqlite")).unwrap();
+                c.execute(
+                    "INSERT INTO thread_goals VALUES (?1, 'g-orig', 'Orig Goal', 'usage_limited', NULL, 1, 2, 3, 4)",
+                    [tid],
+                )
+                .unwrap();
+            }
+
+            // R14 P1 regressions: Grok post-inspect overlap on Turn1Unpersisted (session_id=None)
+            // AND indeterminate pre-launch scan / unreadable lock dir MUST fail CLOSED!
+            {
+                let mut det_turn1 = DetectedCageSession {
+                    agent: "grok".into(),
+                    session_id: None,
+                    session_path: None,
+                    state: SessionInterruptState::Turn1Unpersisted,
+                };
+                enforce_grok_post_inspect_guard(
+                    "grok",
+                    &mut det_turn1,
+                    &GrokLaunchEvidence::default(),
+                    true,
+                );
+                assert!(
+                    matches!(det_turn1.state, SessionInterruptState::HumanBlockedOrPaused { .. }),
+                    "post-inspection overlap MUST block Turn1Unpersisted replay even when session_id is None"
+                );
+                assert!(!decide_continuation("grok", &det_turn1).replay_original_args);
+
+                let indet_ev = GrokLaunchEvidence {
+                    pre_launch_scan_indeterminate: true,
+                    ..GrokLaunchEvidence::default()
+                };
+                let det_indet = inspect_cage_session_with_evidence(
+                    "grok",
+                    &old_home.home_dir,
+                    &ws,
+                    None,
+                    &PreLaunchCodexGoals::known_empty(),
+                    &indet_ev,
+                );
+                assert!(
+                    matches!(det_indet.state, SessionInterruptState::HumanBlockedOrPaused { .. }),
+                    "indeterminate pre-launch Grok scan must fail closed to HumanBlockedOrPaused"
+                );
+                assert!(!decide_continuation("grok", &det_indet).replay_original_args);
+
+                let missing_lock_dir = cage_tmp.path().join("nonexistent-lock-dir");
+                assert!(
+                    has_other_active_launch_lock(
+                        &missing_lock_dir,
+                        "grok-",
+                        &missing_lock_dir.join("grok-self.lock"),
+                    ),
+                    "unreadable lock dir must fail closed as overlapped"
+                );
             }
 
             // 2) Cross-cage migration into a destination DB that ALREADY contains a newer

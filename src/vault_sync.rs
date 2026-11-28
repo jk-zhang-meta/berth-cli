@@ -3301,6 +3301,41 @@ fn sync_berth_cloud(
             if !is_valid_sha256_hex(&tsha) {
                 bail!("invalid tombstone sha256 `{tsha}` during cache commit");
             }
+            // Generation gate FIRST: never let an earlier-generation tombstone response delete
+            // a live record, unlink its blob, or clear pending reconciliation after a concurrent
+            // conflict, deferral, or R11->R12 floor migration!
+            let fresh_gen = fresh
+                .pending_reconcile_gen
+                .get(&ts.vault_id)
+                .copied()
+                .unwrap_or(0);
+            let snap_gen = snap_reconcile_gen
+                .get(&ts.vault_id)
+                .copied()
+                .unwrap_or(0);
+            if fresh_gen != snap_gen {
+                let already_newer_live = fresh
+                    .records
+                    .get(&ts.vault_id)
+                    .is_some_and(|r| r.change_seq > ts.change_seq);
+                let already_newer_ts = find_tombstone_key(&fresh.tombstones, &ts.vault_id, &tsha)
+                    .and_then(|k| fresh.tombstones.get(&k))
+                    .is_some_and(|cur| cur.change_seq >= ts.change_seq);
+                if ts.change_seq > 0 && !already_newer_live && !already_newer_ts {
+                    fresh.pending_reconcile_vault_ids.insert(ts.vault_id.clone());
+                }
+                continue;
+            }
+            // Revision floor gate BEFORE removing any live record, unlinking any blob, or
+            // clearing pending reconciliation!
+            let required_min = fresh
+                .pending_reconcile_min_seq
+                .get(&ts.vault_id)
+                .copied()
+                .unwrap_or(0);
+            if required_min > 0 && ts.change_seq < required_min {
+                continue;
+            }
             let superseded_by_live = fresh
                 .records
                 .get(&ts.vault_id)
@@ -3324,14 +3359,6 @@ fn sync_berth_cloud(
             unlink_blob_if_unreferenced(&local_cache, &remaining_after, &tsha, None)?;
             fresh.records = remaining_after;
             if !keep_existing_ts {
-                let required_min = fresh
-                    .pending_reconcile_min_seq
-                    .get(&ts.vault_id)
-                    .copied()
-                    .unwrap_or(0);
-                if ts.change_seq < required_min {
-                    continue;
-                }
                 remove_matching_tombstone(&mut fresh.tombstones, &ts.vault_id, &tsha);
                 let tkey = tombstone_key_for(&ts.vault_id, &tsha);
                 fresh.tombstones.insert(tkey, ts.clone());
@@ -3400,6 +3427,20 @@ fn sync_berth_cloud(
                 .copied()
                 .unwrap_or(0);
             if fresh_gen != snap_gen {
+                // If this pull is advancing `fresh.last_change_seq` past an unsatisfied newer
+                // server revision (e.g. concurrent reconciler installed rev 11 and cleared the
+                // queue while we fetched rev 12 from the feed), preserve a pending by-ID retry
+                // so the next pull ALWAYS converges to rev 12 instead of stalling at rev 11!
+                let unsatisfied_newer = item.change_seq > 0
+                    && fresh
+                        .records
+                        .get(&item.vault_id)
+                        .is_none_or(|cur| item.change_seq > cur.change_seq);
+                if unsatisfied_newer {
+                    fresh
+                        .pending_reconcile_vault_ids
+                        .insert(item.vault_id.clone());
+                }
                 continue;
             }
             // Require the staged item to satisfy any pending minimum observed winner revision!
@@ -5349,6 +5390,245 @@ mod tests {
             let done_idx = local_dir_load_index(&owner_cache).unwrap();
             assert_eq!(done_idx.records.get("vlt_r13_ov").map(|r| r.change_seq), Some(11));
             assert!(!done_idx.pending_reconcile_vault_ids.contains("vlt_r13_ov"));
+            drop(srv);
+        }
+
+        // 2g. R14 P2 regression: Stale remote tombstone (earlier generation OR below
+        //     `pending_reconcile_min_seq`) MUST NOT remove a live record, unlink its blob,
+        //     or clear `pending_reconcile_vault_ids`!
+        {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            use std::sync::{Arc, Mutex};
+
+            let tmp_ts = TempDir::new().unwrap();
+            let paths = BerthPaths {
+                config_file: tmp_ts.path().join("cfg/berth.json"),
+                state_dir: tmp_ts.path().join("state"),
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let central_url = format!("http://{addr}");
+            let cfg = BerthConfig {
+                schema: crate::berth::BERTH_CONFIG_SCHEMA.into(),
+                central_url: central_url.clone(),
+                api_key: "sk_test_r14_stale_ts".into(),
+                platform_keys: BTreeMap::new(),
+                user_session: None,
+                mgmt_entries: Vec::new(),
+                zone_preference: "auto".into(),
+                isolation_mode: crate::berth::IsolationMode::Auto,
+                allow_insecure_http_for_tests: true,
+            };
+            crate::berth::save_config(&paths, &cfg).unwrap();
+            let owner_key = format!("key:{}", &sha256_hex(b"sk_test_r14_stale_ts")[..16]);
+            let owner_cache = berth_cache_root_for_owner(&paths, &central_url, &owner_key);
+            fs::create_dir_all(&owner_cache).unwrap();
+            store_verified_object_bytes(&owner_cache, &built.sha256, &built.bytes).unwrap();
+
+            let mut idx = StoreIndexFile::default();
+            idx.schema_version = 1;
+            idx.updated_at = Utc::now();
+            idx.reconcile_min_seq_per_id_v2 = true;
+            idx.last_change_seq = 5;
+            idx.pending_reconcile_vault_ids.insert("vlt_r14_ts".into());
+            idx.pending_reconcile_min_seq.insert("vlt_r14_ts".into(), 10);
+            idx.pending_reconcile_gen.insert("vlt_r14_ts".into(), 1);
+            idx.records
+                .insert("vlt_r14_ts".into(), make_sib("vlt_r14_ts", "claude-code:r14-ts", 9));
+            local_dir_save_index(&owner_cache, &idx).unwrap();
+
+            let stale_del_meta = serde_json::json!({
+                "vault_id": "vlt_r14_ts",
+                "logical_id": "claude-code:r14-ts",
+                "provider": "claude-code",
+                "source_session_id": "r14-ts",
+                "title": "deleted-stale",
+                "description": "",
+                "tags": [],
+                "workspace_hint": "/tmp/ws",
+                "git_repo": "",
+                "git_branch": "",
+                "message_count": 2,
+                "raw_bytes": built.bytes.len(),
+                "stored_bytes": built.bytes.len(),
+                "sha256": built.sha256,
+                "tombstone_sha256": built.sha256,
+                "encoding": "zstd",
+                "encrypted": false,
+                "redacted": true,
+                "redacted_count": 0,
+                "pinned": false,
+                "revision": 1,
+                "change_seq": 8,
+                "updated_at": Utc::now().to_rfc3339(),
+                "deleted_at": Utc::now().to_rfc3339()
+            });
+            let cache_hook = owner_cache.clone();
+            let mutated = Arc::new(Mutex::new(false));
+            let mutated_srv = Arc::clone(&mutated);
+            let srv = std::thread::spawn(move || {
+                for _ in 0..4 {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        continue;
+                    }
+                    let first = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string();
+                    if first.starts_with("GET /api/v1/berth/vault/changes") {
+                        let body = r#"{"code":0,"message":"ok","data":{"items":[],"next_seq":5}}"#;
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if first.contains("meta_only=1") {
+                        // Simulate concurrent gen bump & floor lowering during by-ID lookup!
+                        let mut m = mutated_srv.lock().unwrap();
+                        if !*m {
+                            *m = true;
+                            let mut cur = local_dir_load_index(&cache_hook).unwrap();
+                            cur.pending_reconcile_gen.insert("vlt_r14_ts".into(), 2);
+                            cur.pending_reconcile_min_seq.insert("vlt_r14_ts".into(), 9);
+                            local_dir_save_index(&cache_hook, &cur).unwrap();
+                        }
+                        let body = serde_json::json!({"code":0,"message":"ok","data":&stale_del_meta}).to_string();
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+            });
+            let _ = sync_berth_cloud(&paths, "berth", SyncDirection::PullOnly, false).unwrap();
+            let after_ts = local_dir_load_index(&owner_cache).unwrap();
+            assert!(
+                after_ts.records.contains_key("vlt_r14_ts"),
+                "stale tombstone must NOT delete live record before gen/floor check"
+            );
+            assert!(
+                owner_cache
+                    .join("objects")
+                    .join(&built.sha256[..2])
+                    .join(format!("{}.bhv1", built.sha256))
+                    .is_file(),
+                "stale tombstone must NOT unlink live record blob"
+            );
+            assert!(
+                after_ts.pending_reconcile_vault_ids.contains("vlt_r14_ts"),
+                "stale tombstone must NOT clear pending_reconcile_vault_ids"
+            );
+            drop(srv);
+        }
+
+        // 2h. R14 P2 regression: Older-generation pull fetching rev=12 from feed while a
+        //     concurrent reconciler installs rev=11 & clears queue MUST re-queue `vlt_r14_rev12`
+        //     before advancing `last_change_seq=12` so the next pull converges to rev=12!
+        {
+            use base64::Engine as _;
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            use std::sync::{Arc, Mutex};
+
+            let tmp_c = TempDir::new().unwrap();
+            let paths = BerthPaths {
+                config_file: tmp_c.path().join("cfg/berth.json"),
+                state_dir: tmp_c.path().join("state"),
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let central_url = format!("http://{addr}");
+            let cfg = BerthConfig {
+                schema: crate::berth::BERTH_CONFIG_SCHEMA.into(),
+                central_url: central_url.clone(),
+                api_key: "sk_test_r14_rev12_cursor".into(),
+                platform_keys: BTreeMap::new(),
+                user_session: None,
+                mgmt_entries: Vec::new(),
+                zone_preference: "auto".into(),
+                isolation_mode: crate::berth::IsolationMode::Auto,
+                allow_insecure_http_for_tests: true,
+            };
+            crate::berth::save_config(&paths, &cfg).unwrap();
+            let owner_key = format!("key:{}", &sha256_hex(b"sk_test_r14_rev12_cursor")[..16]);
+            let owner_cache = berth_cache_root_for_owner(&paths, &central_url, &owner_key);
+            fs::create_dir_all(&owner_cache).unwrap();
+
+            let mut idx0 = StoreIndexFile::default();
+            idx0.schema_version = 1;
+            idx0.updated_at = Utc::now();
+            idx0.reconcile_min_seq_per_id_v2 = true;
+            idx0.last_change_seq = 10;
+            local_dir_save_index(&owner_cache, &idx0).unwrap();
+
+            let rev11_item = make_sib("vlt_r14_rev12", "claude-code:r14-rev12", 11);
+            let rev12_item = make_sib("vlt_r14_rev12", "claude-code:r14-rev12", 12);
+            let bytes_srv = built.bytes.clone();
+            let sha_srv = built.sha256.clone();
+            let cache_hook = owner_cache.clone();
+            let injected = Arc::new(Mutex::new(false));
+            let injected_srv = Arc::clone(&injected);
+            let srv = std::thread::spawn(move || {
+                for _ in 0..8 {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        continue;
+                    }
+                    let first = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string();
+                    if first.starts_with("GET /api/v1/berth/vault/changes") {
+                        let body = if first.contains("since=10") {
+                            serde_json::json!({"code":0,"message":"ok","data":{"items":[&rev12_item],"next_seq":12}}).to_string()
+                        } else {
+                            r#"{"code":0,"message":"ok","data":{"items":[],"next_seq":12}}"#.to_string()
+                        };
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if first.contains("meta_only=1") {
+                        let body = serde_json::json!({"code":0,"message":"ok","data":&rev12_item}).to_string();
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if first.starts_with("GET /api/v1/berth/vault/sessions/vlt_r14_rev12") {
+                        // On Pull 1's blob GET, simulate concurrent reconciler installing rev=11,
+                        // bumping gen=1, and clearing pending_reconcile_vault_ids!
+                        let mut done = injected_srv.lock().unwrap();
+                        if !*done {
+                            *done = true;
+                            store_verified_object_bytes(&cache_hook, &sha_srv, &bytes_srv).unwrap();
+                            let mut cur = local_dir_load_index(&cache_hook).unwrap();
+                            cur.pending_reconcile_gen.insert("vlt_r14_rev12".into(), 1);
+                            cur.pending_reconcile_vault_ids.remove("vlt_r14_rev12");
+                            cur.records.insert("vlt_r14_rev12".into(), rev11_item.clone());
+                            local_dir_save_index(&cache_hook, &cur).unwrap();
+                        }
+                        let meta_b64 = base64::engine::general_purpose::STANDARD
+                            .encode(serde_json::to_vec(&rev12_item).unwrap());
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Berth-Vault-Meta: {meta_b64}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes_srv.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(&bytes_srv);
+                    }
+                }
+            });
+
+            // Pull 1 advances cursor=12, skips rev=12 on gen mismatch, and MUST re-queue vlt_r14_rev12!
+            let _ = sync_berth_cloud(&paths, "berth", SyncDirection::PullOnly, false).unwrap();
+            let mid = local_dir_load_index(&owner_cache).unwrap();
+            assert_eq!(mid.last_change_seq, 12);
+            assert_eq!(mid.records.get("vlt_r14_rev12").map(|r| r.change_seq), Some(11));
+            assert!(
+                mid.pending_reconcile_vault_ids.contains("vlt_r14_rev12"),
+                "generation skip past unsatisfied rev=12 must preserve pending_reconcile_vault_ids retry"
+            );
+
+            // Pull 2 reconciles by ID at the new generation and converges cleanly to rev=12!
+            let _ = sync_berth_cloud(&paths, "berth", SyncDirection::PullOnly, false).unwrap();
+            let fin = local_dir_load_index(&owner_cache).unwrap();
+            assert_eq!(fin.records.get("vlt_r14_rev12").map(|r| r.change_seq), Some(12));
+            assert!(!fin.pending_reconcile_vault_ids.contains("vlt_r14_rev12"));
             drop(srv);
         }
 
