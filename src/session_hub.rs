@@ -1237,7 +1237,12 @@ fn read_local_row_canonical(row: &UnifiedSessionRow) -> Result<Option<CanonicalS
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("session.jsonl");
-            let staged = tmp.path().join(fname);
+            // Nest staged files inside `tmp/staged/conversations/<fname>` so providers like
+            // Antigravity that inspect `path.parent().parent()` (expecting `conversations/<id>.db`)
+            // remain strictly confined inside our private 0700 TempDir and can NEVER escape to `/tmp`!
+            let staged_dir = tmp.path().join("staged").join("conversations");
+            fs::create_dir_all(&staged_dir)?;
+            let staged = staged_dir.join(fname);
             fs::write(&staged, &bytes)?;
             return Ok(Some(read_canonical_file(&row.provider, &staged)?));
         }
@@ -1294,7 +1299,9 @@ pub fn load_canonical_session(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("session.jsonl");
-    let staged_file = tmp.path().join(fname);
+    let staged_dir = tmp.path().join("staged").join("conversations");
+    fs::create_dir_all(&staged_dir)?;
+    let staged_file = staged_dir.join(fname);
     fs::write(&staged_file, bytes)?;
     let mut sess = read_canonical_file(&unpacked.manifest.provider, &staged_file)?;
     if !unpacked.manifest.source_session_id.is_empty()
@@ -2060,7 +2067,7 @@ pub fn format_store_backend(backend: &StoreBackendConfig) -> String {
         StoreBackendConfig::Local { path } => format!("local: {}", path.display()),
         StoreBackendConfig::Git { url, branch } => format!(
             "git: {} (branch={branch})",
-            crate::vault_sync::sanitize_url_credentials(url)
+            crate::vault_sync::sanitize_remote_url_value(url)
         ),
         StoreBackendConfig::Sftp {
             target,
@@ -2167,5 +2174,57 @@ mod tests {
         assert!(!row_matches_workspace(&row_b, &key_a, Some(&ws_a)));
         assert!(!row_matches_workspace(&row_unknown, &key_a, Some(&ws_a)));
         assert!(!row_matches_workspace(&row_raw_cage, &key_a, Some(&ws_a)));
+    }
+
+    #[test]
+    fn antigravity_db_only_cage_preview_cannot_escape_private_staging_dir() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cage_home = tmp.path().join("cage-home");
+        let conv_dir = cage_home.join(".gemini/antigravity-cli/conversations");
+        fs::create_dir_all(&conv_dir).unwrap();
+        let sid = format!("r9-agy-escape-{}", uuid::Uuid::new_v4().simple());
+        let db_path = conv_dir.join(format!("{sid}.db"));
+        fs::write(&db_path, b"not-a-real-transcript").unwrap();
+
+        // Plant a decoy transcript under the shared host temp root's `brain/<sid>/...` to prove
+        // DB-only staging NEVER uses `/tmp` as Antigravity's `cli_dir` grandparent!
+        let decoy_dir = std::env::temp_dir()
+            .join("brain")
+            .join(&sid)
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&decoy_dir).unwrap();
+        fs::write(
+            decoy_dir.join("transcript.jsonl"),
+            "{\"source\":\"USER_EXPLICIT\",\"content\":\"DECOY_OUTSIDE_TEMP_SECRET\"}\n",
+        )
+        .unwrap();
+
+        let row = UnifiedSessionRow {
+            session_id: sid.clone(),
+            provider: "antigravity".into(),
+            origin: SessionOrigin::Cage("acct-1".into()),
+            title: "agy".into(),
+            custom_name: None,
+            workspace: String::new(),
+            workspace_id: None,
+            git_branch: String::new(),
+            message_count: 0,
+            size_bytes: 21,
+            updated_at: Utc::now(),
+            pinned: false,
+            encrypted: false,
+            in_cloud: false,
+            vault_id: None,
+            source_path: Some(db_path),
+            local_store_cache_dir: None,
+            cage_home_root: Some(cage_home),
+        };
+        let preview = preview_session_tail(&row, 5).join("\n");
+        let _ = fs::remove_dir_all(std::env::temp_dir().join("brain").join(&sid));
+        assert!(
+            !preview.contains("DECOY_OUTSIDE_TEMP_SECRET"),
+            "DB-only Antigravity preview must never read transcripts outside private staging dir, got:\n{preview}"
+        );
     }
 }

@@ -314,17 +314,49 @@ pub fn write_new_file_under_cage_dir(
 
     #[cfg(not(unix))]
     {
-        use std::io::Write as _;
-        if let Some(parent) = logical_path.parent() {
-            fs::create_dir_all(parent)?;
+        let _ = (&logical_path, content);
+        anyhow::bail!(
+            "refusing unpinned non-Unix cage file creation under {}; handle-relative O_NOFOLLOW isolation requires Linux/WSL bwrap or macOS Micro-VM",
+            anchor_dir.display()
+        )
+    }
+}
+
+/// Pins a cage subdirectory (`anchor_dir / rel_dirs...`) strictly via kernel `O_DIRECTORY | O_NOFOLLOW`
+/// file descriptors so callers can inspect or coordinate files inside the pinned directory without
+/// path-traversal races.
+#[cfg(unix)]
+pub fn open_dir_fd_pinned(
+    anchor_dir: &Path,
+    rel_dirs: &[&str],
+    create_missing: bool,
+) -> anyhow::Result<rustix::fd::OwnedFd> {
+    open_dir_fd_no_symlink_under(anchor_dir, rel_dirs, create_missing)
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// Checks via `fstatat(AT_SYMLINK_NOFOLLOW)` on a pinned `dir_fd` whether `filename` is absent
+/// (`Ok(false)`), a regular file (`Ok(true)`), or a forbidden symlink/FIFO/directory (`Err`).
+#[cfg(unix)]
+pub fn verify_regular_or_absent_under_dir_fd(
+    dir_fd: &rustix::fd::OwnedFd,
+    filename: &str,
+) -> anyhow::Result<bool> {
+    use rustix::fs::{AtFlags, statat};
+    use rustix::io::Errno;
+
+    validate_rel_segment(filename).map_err(|e| anyhow::anyhow!("{e}"))?;
+    const S_IFMT: u32 = 0o170000;
+    const S_IFREG: u32 = 0o100000;
+    match statat(dir_fd, filename, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => {
+            if (st.st_mode as u32 & S_IFMT) != S_IFREG {
+                anyhow::bail!("refusing symlinked or non-regular cage file `{filename}`");
+            }
+            Ok(true)
         }
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&logical_path)?;
-        file.write_all(content)?;
-        file.sync_all()?;
-        Ok(logical_path)
+        Err(Errno::NOENT) => Ok(false),
+        Err(e) => anyhow::bail!("statat `{filename}` inside pinned cage dir: {e}"),
     }
 }
 
@@ -397,43 +429,11 @@ pub fn write_or_replace_file_under_cage_dir(
 
     #[cfg(not(unix))]
     {
-        use std::io::Write as _;
-        let mut cur = anchor_dir.to_path_buf();
-        if let Ok(meta) = fs::symlink_metadata(&cur) {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                anyhow::bail!("refusing symlinked cage anchor {}", cur.display());
-            }
-        } else {
-            fs::create_dir_all(&cur)?;
-        }
-        for seg in rel_dirs {
-            cur = cur.join(seg);
-            if let Ok(meta) = fs::symlink_metadata(&cur) {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    anyhow::bail!("refusing symlinked cage directory {}", cur.display());
-                }
-            } else {
-                fs::create_dir(&cur)?;
-            }
-        }
-        if let Ok(meta) = fs::symlink_metadata(&logical_path) {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                anyhow::bail!("refusing to replace symlink or non-regular file {}", logical_path.display());
-            }
-        }
-        let tmp = cur.join(format!(".berth-tmp-{}", uuid::Uuid::new_v4().simple()));
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        if let Err(err) = file.write_all(content).and_then(|()| file.sync_all()) {
-            drop(file);
-            let _ = fs::remove_file(&tmp);
-            return Err(err.into());
-        }
-        drop(file);
-        fs::rename(&tmp, &logical_path)?;
-        Ok(logical_path)
+        let _ = (&logical_path, content);
+        anyhow::bail!(
+            "refusing unpinned non-Unix cage file replacement under {}; handle-relative O_NOFOLLOW isolation requires Linux/WSL bwrap or macOS Micro-VM",
+            anchor_dir.display()
+        )
     }
 }
 
@@ -465,17 +465,10 @@ pub fn remove_optional_file_under_cage_dir(
     }
     #[cfg(not(unix))]
     {
-        let mut p = anchor_dir.to_path_buf();
-        for seg in rel_dirs {
-            p = p.join(seg);
-        }
-        p = p.join(filename);
-        if let Err(e) = fs::remove_file(&p) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                return Err(e.into());
-            }
-        }
-        Ok(())
+        anyhow::bail!(
+            "refusing unpinned non-Unix cage file deletion `{filename}` under {}; handle-relative O_NOFOLLOW isolation requires Linux/WSL bwrap or macOS Micro-VM",
+            anchor_dir.display()
+        )
     }
 }
 
@@ -589,36 +582,12 @@ pub fn open_optional_regular_file_under_anchor(
 
     #[cfg(not(unix))]
     {
-        let mut cur = anchor_dir.to_path_buf();
-        let meta = match fs::symlink_metadata(&cur) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            anyhow::bail!("refusing symlinked anchor {}", cur.display());
-        }
-        for seg in rel_dirs {
-            cur = cur.join(seg);
-            let meta = match fs::symlink_metadata(&cur) {
-                Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(e.into()),
-            };
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                anyhow::bail!("refusing symlinked directory component {}", cur.display());
-            }
-        }
-        cur = cur.join(filename);
-        let meta = match fs::symlink_metadata(&cur) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            anyhow::bail!("refusing symlinked or non-regular file {}", cur.display());
-        }
-        Ok(Some(fs::File::open(&cur)?))
+        let _ = (filename, rel_dirs);
+        anyhow::bail!(
+            "refusing unpinned non-Unix cage file read {} under {}; handle-relative O_NOFOLLOW isolation requires Linux/WSL bwrap or macOS Micro-VM",
+            target_path.display(),
+            anchor_dir.display()
+        )
     }
 }
 
@@ -929,29 +898,16 @@ pub fn probe_sandbox_backend() -> SandboxProbe {
 
     #[cfg(target_os = "windows")]
     {
-        let mut notes = Vec::new();
-        let has_powershell = which::which("powershell.exe").is_ok()
-            || which::which("pwsh.exe").is_ok();
-        let loopback_ready = windows_loopback_exempt_active();
-        if loopback_ready && has_powershell {
-            notes.push(
-                "Windows AppContainer (`Berth.Cage.Sandbox`) ready with zero network capabilities (blocks direct internet TCP/UDP/IPv6/DNS)".into(),
-            );
-        } else if has_powershell {
-            notes.push(
-                "Run once in an elevated terminal: `bh sandbox init-windows` to enable Windows AppContainer loopback bridge for kernel-level egress blocking".into(),
-            );
-        } else {
-            notes.push("powershell.exe not found; Windows AppContainer helper unavailable".into());
-        }
         return SandboxProbe {
             os,
             is_wsl: false,
-            backend: "windows-appcontainer".into(),
-            available: has_powershell && loopback_ready,
-            kernel_egress_blocked: has_powershell && loopback_ready,
+            backend: "windows-wsl2-required".into(),
+            available: false,
+            kernel_egress_blocked: false,
             localtime_mount_override: false,
-            notes,
+            notes: vec![
+                "Native Windows AppContainer is disabled because safe Rust stdlib cannot enforce handle-relative O_NOFOLLOW cage file access; run `bh` inside WSL2 Linux (`bwrap --unshare-net`) instead".into(),
+            ],
         };
     }
 
@@ -1725,13 +1681,10 @@ pub fn launch_in_sandbox(
 
     #[cfg(target_os = "windows")]
     {
-        if probe.available {
-            return launch_windows_appcontainer(spec, shim);
-        }
-        return Err(BerthError::StrictIsolationUnavailable(format!(
-            "Windows AppContainer sandbox unavailable ({}); no unisolated fallback is permitted",
-            probe.notes.join("; ")
-        )));
+        let _ = (spec, shim, probe);
+        return Err(BerthError::StrictIsolationUnavailable(
+            "native Windows AppContainer is disabled because safe Rust stdlib cannot enforce handle-relative O_NOFOLLOW cage file access; run `bh` inside WSL2 Linux (`bwrap --unshare-net`) instead".into(),
+        ));
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]

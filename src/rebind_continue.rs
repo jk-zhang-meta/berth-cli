@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 
 use crate::providers::claude_code::project_dir_key;
 use crate::sandbox::AccountCageHome;
@@ -890,9 +890,26 @@ fn inspect_codex_cage(
 
 fn inspect_grok_cage(old_home: &Path, min_mtime: Option<SystemTime>) -> DetectedCageSession {
     let sessions_dir = old_home.join(".grok").join("sessions");
-    let Some(updates_path) = newest_file_matching(&sessions_dir, min_mtime, |p| {
+    // Fail closed when multiple Grok conversations changed during the launch window (matching
+    // Claude, Codex, and Antigravity ambiguity guards) so a sibling session can NEVER be copied
+    // into another account's cage!
+    let candidates = matching_files(&sessions_dir, min_mtime, |p| {
         p.file_name().and_then(|n| n.to_str()) == Some("updates.jsonl")
-    }) else {
+    });
+    if candidates.len() > 1 {
+        return DetectedCageSession {
+            agent: "grok".into(),
+            session_id: None,
+            session_path: None,
+            state: SessionInterruptState::HumanBlockedOrPaused {
+                reason: format!(
+                    "{} concurrent Grok sessions modified in this cage; refusing ambiguous automatic migration (resume manually)",
+                    candidates.len()
+                ),
+            },
+        };
+    }
+    let Some(updates_path) = candidates.into_iter().next() else {
         return DetectedCageSession {
             agent: "grok".into(),
             session_id: None,
@@ -1631,104 +1648,81 @@ fn extract_update_goal_status(args: Option<&serde_json::Value>) -> Option<String
     None
 }
 
-fn migrate_codex_goal_row(
-    old_codex_home: &Path,
-    new_codex_home: &Path,
-    thread_id: &str,
-    activate: bool,
-) -> Result<()> {
-    // Stage source strictly via pinned `dir_fd` reads into a private host `TempDir` so host
-    // SQLite NEVER touches `old_codex_home` directly (reading any uncheckpointed `-wal` pages
-    // safely from the staged copy).
-    let Some((_src_tmp, src)) = stage_codex_sqlite_readonly(old_codex_home)? else {
-        return Ok(());
-    };
-    let row: Option<(String, String, String, Option<i64>, i64, i64, i64, i64)> = src
-        .query_row(
-            "SELECT goal_id, objective, status, token_budget, tokens_used, time_used_seconds, created_at_ms, updated_at_ms
-             FROM thread_goals WHERE thread_id = ?1",
-            [thread_id],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                ))
-            },
-        )
-        .ok();
-    let Some((goal_id, objective, old_status, token_budget, tokens_used, time_used, created_ms, updated_ms)) = row else {
-        return Ok(());
-    };
+/// Host-owned cross-process exclusive lock coordinating concurrent Codex `goals_1.sqlite`
+/// migrations into the same shared destination cage home. Stored under host temp dir
+/// (outside any writable cage home) so sandboxed agents cannot tamper with or unlink it.
+struct GoalsMigrationLock {
+    _file: fs::File,
+}
 
-    // Perform ALL destination SQLite mutations inside a host-owned private `TempDir`, then
-    // publish the resulting self-contained single-file DB into `new_codex_home` strictly via
-    // kernel-pinned `dir_fd` (`write_or_replace_file_under_cage_dir`).
-    let (new_anchor, new_rel) = codex_home_anchor_and_rel(new_codex_home);
-    let dst_tmp = tempfile::Builder::new()
-        .prefix("berth-codex-goals-dst-")
-        .tempdir()?;
-    let staged_dst = dst_tmp.path().join("goals_1.sqlite");
-
-    let existing_new_db = crate::sandbox::read_optional_regular_file_under_anchor(
-        new_anchor,
-        &new_codex_home.join("goals_1.sqlite"),
-        MAX_CAGE_SQLITE_BYTES,
-    )?;
-    if let Some(existing_bytes) = existing_new_db {
-        fs::write(&staged_dst, &existing_bytes)?;
-        if let Some(wal_bytes) = crate::sandbox::read_optional_regular_file_under_anchor(
-            new_anchor,
-            &new_codex_home.join("goals_1.sqlite-wal"),
-            MAX_CAGE_SQLITE_BYTES,
-        )? {
-            fs::write(dst_tmp.path().join("goals_1.sqlite-wal"), &wal_bytes)?;
-        }
-    } else {
-        // Materialize a clean schema snapshot (including `_sqlx_migrations`) strictly from our
-        // already-staged source DB, then strip every sibling thread's rows so ZERO cross-account
-        // history leaks.
-        let vacuum_ok = src
-            .execute("VACUUM INTO ?1", [staged_dst.to_string_lossy().as_ref()])
-            .is_ok()
-            && staged_dst.is_file();
-        if vacuum_ok {
-            let mut dst = Connection::open(&staged_dst)?;
-            let tx = dst.transaction()?;
-            let _ = tx.execute("DELETE FROM thread_goal_continuation_deferrals", []);
-            tx.execute("DELETE FROM thread_goals", [])?;
-            tx.commit()?;
+impl GoalsMigrationLock {
+    fn acquire(codex_home: &Path) -> Result<Self> {
+        let lock_dir = std::env::temp_dir().join("berth-goals-locks");
+        fs::create_dir_all(&lock_dir)?;
+        let canon = fs::canonicalize(codex_home).unwrap_or_else(|_| codex_home.to_path_buf());
+        let key = crate::bundle::sha256_hex(canon.to_string_lossy().as_bytes());
+        let lock_path = lock_dir.join(format!("{}.lock", &key[..32]));
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("open goals migration lock {}", lock_path.display()))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        anyhow::bail!(
+                            "timed out acquiring goals migration lock {}",
+                            lock_path.display()
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(e)
+                        .with_context(|| format!("lock goals migration {}", lock_path.display()));
+                }
+            }
         }
     }
+}
 
-    {
-        let dst = Connection::open(&staged_dst)?;
-        dst.execute_batch(
-            "CREATE TABLE IF NOT EXISTS thread_goals (
-                thread_id TEXT PRIMARY KEY NOT NULL,
-                goal_id TEXT NOT NULL,
-                objective TEXT NOT NULL,
-                status TEXT NOT NULL CHECK(status IN ('active','paused','blocked','usage_limited','budget_limited','complete')),
-                token_budget INTEGER,
-                tokens_used INTEGER NOT NULL DEFAULT 0,
-                time_used_seconds INTEGER NOT NULL DEFAULT 0,
-                created_at_ms INTEGER NOT NULL,
-                updated_at_ms INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS thread_goal_continuation_deferrals (
-                thread_id TEXT PRIMARY KEY NOT NULL REFERENCES thread_goals(thread_id) ON DELETE CASCADE
-            );",
-        )?;
-        let target_status = if activate {
-            "active".to_string()
-        } else {
-            old_status
-        };
+fn upsert_goal_row_on_conn(
+    dst: &Connection,
+    thread_id: &str,
+    goal_id: &str,
+    objective: &str,
+    target_status: &str,
+    token_budget: Option<i64>,
+    tokens_used: i64,
+    time_used: i64,
+    created_ms: i64,
+    updated_ms: i64,
+    activate: bool,
+) -> Result<()> {
+    dst.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         CREATE TABLE IF NOT EXISTS thread_goals (
+            thread_id TEXT PRIMARY KEY NOT NULL,
+            goal_id TEXT NOT NULL,
+            objective TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('active','paused','blocked','usage_limited','budget_limited','complete')),
+            token_budget INTEGER,
+            tokens_used INTEGER NOT NULL DEFAULT 0,
+            time_used_seconds INTEGER NOT NULL DEFAULT 0,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS thread_goal_continuation_deferrals (
+            thread_id TEXT PRIMARY KEY NOT NULL REFERENCES thread_goals(thread_id) ON DELETE CASCADE
+        );",
+    )?;
+    dst.execute_batch("BEGIN IMMEDIATE;")?;
+    let res = (|| -> Result<()> {
         dst.execute(
             "INSERT INTO thread_goals (thread_id, goal_id, objective, status, token_budget, tokens_used, time_used_seconds, created_at_ms, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -1758,30 +1752,202 @@ fn migrate_codex_goal_row(
                 [thread_id],
             );
         }
-        // Compact into a self-contained WAL-free SQLite image before atomic publication.
-        let _ = dst.execute_batch("PRAGMA journal_mode = DELETE; VACUUM;");
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            dst.execute_batch("COMMIT;")?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = dst.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+/// Opens an existing `goals_1.sqlite` inside `new_codex_home` IN PLACE so live concurrent
+/// destination Codex writers sharing that WAL database NEVER lose commits to an inode swap,
+/// while strictly pinning every directory component via `O_DIRECTORY | O_NOFOLLOW` and
+/// refusing symlinks on `goals_1.sqlite` and all SQLite sidecars via `SQLITE_OPEN_NOFOLLOW`!
+#[cfg(unix)]
+fn open_existing_destination_goals_sqlite_pinned(
+    new_anchor: &Path,
+    new_rel: &[&str],
+    new_codex_home: &Path,
+) -> Result<(rustix::fd::OwnedFd, Connection)> {
+    let dir_fd = crate::sandbox::open_dir_fd_pinned(new_anchor, new_rel, true)?;
+    let has_db = crate::sandbox::verify_regular_or_absent_under_dir_fd(&dir_fd, "goals_1.sqlite")?;
+    if !has_db {
+        anyhow::bail!("destination goals_1.sqlite vanished before pinned merge");
+    }
+    for sidecar in ["goals_1.sqlite-wal", "goals_1.sqlite-shm", "goals_1.sqlite-journal"] {
+        let _ = crate::sandbox::verify_regular_or_absent_under_dir_fd(&dir_fd, sidecar)?;
     }
 
-    let final_bytes = fs::read(&staged_dst)?;
-    crate::sandbox::write_or_replace_file_under_cage_dir(
-        new_anchor,
-        new_rel,
-        "goals_1.sqlite",
-        &final_bytes,
+    // SQLite's `SQLITE_OPEN_NOFOLLOW` rejects symlinks along every path component (including
+    // `/proc/self/fd/<fd>` on Linux and `/var` -> `/private/var` on macOS). Canonicalize the
+    // pinned directory, verify `(st_dev, st_ino)` matches our kernel-pinned `O_DIRECTORY|O_NOFOLLOW`
+    // `dir_fd`, and open strictly with `SQLITE_OPEN_NOFOLLOW`!
+    let open_path = {
+        use std::os::unix::fs::MetadataExt as _;
+        let canon_dir = fs::canonicalize(new_codex_home)?;
+        let st_fd = rustix::fs::fstat(&dir_fd)
+            .map_err(|e| anyhow::anyhow!("fstat pinned destination codex dir: {e}"))?;
+        let st_path = fs::symlink_metadata(&canon_dir)?;
+        if st_path.file_type().is_symlink()
+            || st_fd.st_dev as u64 != st_path.dev()
+            || st_fd.st_ino as u64 != st_path.ino()
+        {
+            anyhow::bail!(
+                "destination codex dir {} changed identity after pinning",
+                new_codex_home.display()
+            );
+        }
+        canon_dir.join("goals_1.sqlite")
+    };
+
+    let conn = Connection::open_with_flags(
+        &open_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    // Remove any stale sidecar files in the destination cage via pinned `dir_fd` so SQLite in
-    // the new cage never replays old WAL frames over our fresh single-file database.
-    let _ = crate::sandbox::remove_optional_file_under_cage_dir(
-        new_anchor,
-        new_rel,
-        "goals_1.sqlite-wal",
-    );
-    let _ = crate::sandbox::remove_optional_file_under_cage_dir(
-        new_anchor,
-        new_rel,
-        "goals_1.sqlite-shm",
-    );
-    Ok(())
+    Ok((dir_fd, conn))
+}
+
+fn migrate_codex_goal_row(
+    old_codex_home: &Path,
+    new_codex_home: &Path,
+    thread_id: &str,
+    activate: bool,
+) -> Result<()> {
+    // Stage source strictly via pinned `dir_fd` reads into a private host `TempDir` so host
+    // SQLite NEVER opens `old_codex_home` directly (reading any uncheckpointed `-wal` pages
+    // safely from the staged copy).
+    let Some((_src_tmp, src)) = stage_codex_sqlite_readonly(old_codex_home)? else {
+        return Ok(());
+    };
+    let row: Option<(String, String, String, Option<i64>, i64, i64, i64, i64)> = src
+        .query_row(
+            "SELECT goal_id, objective, status, token_budget, tokens_used, time_used_seconds, created_at_ms, updated_at_ms
+             FROM thread_goals WHERE thread_id = ?1",
+            [thread_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
+        )
+        .ok();
+    let Some((goal_id, objective, old_status, token_budget, tokens_used, time_used, created_ms, updated_ms)) = row else {
+        return Ok(());
+    };
+    let target_status = if activate {
+        "active".to_string()
+    } else {
+        old_status
+    };
+
+    let (new_anchor, new_rel) = codex_home_anchor_and_rel(new_codex_home);
+    // Serialize concurrent rebind migrations targeting the exact same shared destination cage home.
+    let _mig_lock = GoalsMigrationLock::acquire(new_codex_home)?;
+
+    #[cfg(unix)]
+    {
+        let dir_fd = crate::sandbox::open_dir_fd_pinned(new_anchor, new_rel, true)?;
+        let already_exists =
+            crate::sandbox::verify_regular_or_absent_under_dir_fd(&dir_fd, "goals_1.sqlite")?;
+        drop(dir_fd);
+
+        if !already_exists {
+            // Destination has no `goals_1.sqlite` yet: build a clean single-file DB (preserving
+            // `_sqlx_migrations` and stripping sibling threads) inside a private host TempDir,
+            // then publish strictly with `O_CREAT | O_EXCL | O_NOFOLLOW` so a racing destination
+            // Codex writer can NEVER be clobbered!
+            let dst_tmp = tempfile::Builder::new()
+                .prefix("berth-codex-goals-dst-")
+                .tempdir()?;
+            let staged_dst = dst_tmp.path().join("goals_1.sqlite");
+            let vacuum_ok = src
+                .execute("VACUUM INTO ?1", [staged_dst.to_string_lossy().as_ref()])
+                .is_ok()
+                && staged_dst.is_file();
+            if vacuum_ok {
+                let mut dst = Connection::open(&staged_dst)?;
+                let tx = dst.transaction()?;
+                let _ = tx.execute("DELETE FROM thread_goal_continuation_deferrals", []);
+                tx.execute("DELETE FROM thread_goals", [])?;
+                tx.commit()?;
+            }
+            {
+                let dst = Connection::open(&staged_dst)?;
+                upsert_goal_row_on_conn(
+                    &dst,
+                    thread_id,
+                    &goal_id,
+                    &objective,
+                    &target_status,
+                    token_budget,
+                    tokens_used,
+                    time_used,
+                    created_ms,
+                    updated_ms,
+                    activate,
+                )?;
+                let _ = dst.execute_batch("PRAGMA journal_mode = DELETE; VACUUM;");
+            }
+            let final_bytes = fs::read(&staged_dst)?;
+            if crate::sandbox::write_new_file_under_cage_dir(
+                new_anchor,
+                new_rel,
+                "goals_1.sqlite",
+                &final_bytes,
+            )
+            .is_ok()
+            {
+                return Ok(());
+            }
+            // If `O_CREAT|O_EXCL` lost a race to a newly started destination writer, fall through
+            // to the pinned in-place SQLite transaction below!
+        }
+
+        // Destination `goals_1.sqlite` already exists: merge IN PLACE via kernel-pinned `dir_fd`
+        // + `SQLITE_OPEN_NOFOLLOW` + `BEGIN IMMEDIATE` + `busy_timeout(5000)` so concurrent
+        // rebinds AND live open WAL destination Codex connections all preserve every commit!
+        let (_pinned_fd, dst) =
+            open_existing_destination_goals_sqlite_pinned(new_anchor, new_rel, new_codex_home)?;
+        upsert_goal_row_on_conn(
+            &dst,
+            thread_id,
+            &goal_id,
+            &objective,
+            &target_status,
+            token_budget,
+            tokens_used,
+            time_used,
+            created_ms,
+            updated_ms,
+            activate,
+        )?;
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (new_anchor, new_rel, target_status, goal_id, objective, token_budget, tokens_used, time_used, created_ms, updated_ms);
+        anyhow::bail!(
+            "refusing unpinned non-Unix destination goals_1.sqlite migration under {}; run inside WSL2 Linux bwrap or macOS Micro-VM",
+            new_codex_home.display()
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1931,13 +2097,6 @@ where
     }
     matches.sort_by(|a, b| b.0.cmp(&a.0));
     matches.into_iter().map(|(_, p)| p).collect()
-}
-
-fn newest_file_matching<F>(root: &Path, min_mtime: Option<SystemTime>, pred: F) -> Option<PathBuf>
-where
-    F: Fn(&Path) -> bool,
-{
-    matching_files(root, min_mtime, pred).into_iter().next()
 }
 
 fn extract_codex_rollout_cwd(anchor_home: &Path, path: &Path) -> Option<String> {
@@ -2539,5 +2698,114 @@ mod tests {
         let det_agy = inspect_cage_session("agy", tmp.path(), &ws, Some(now), &BTreeSet::new());
         assert!(det_agy.session_id.is_none());
         assert!(matches!(det_agy.state, SessionInterruptState::HumanBlockedOrPaused { .. }));
+
+        // 4) Grok: two concurrent conversations modified in launch window -> refuse ambiguous migration!
+        let grok_a = tmp.path().join(".grok/sessions/ws/grok-sess-a");
+        let grok_b = tmp.path().join(".grok/sessions/ws/grok-sess-b");
+        fs::create_dir_all(&grok_a).unwrap();
+        fs::create_dir_all(&grok_b).unwrap();
+        fs::write(grok_a.join("updates.jsonl"), "{}\n").unwrap();
+        fs::write(grok_b.join("updates.jsonl"), "{}\n").unwrap();
+        let det_grok = inspect_cage_session("grok", tmp.path(), &ws, Some(now), &BTreeSet::new());
+        assert!(det_grok.session_id.is_none());
+        assert!(matches!(det_grok.state, SessionInterruptState::HumanBlockedOrPaused { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_codex_rebinds_and_live_destination_wal_writer_all_survive() {
+        let tmp = TempDir::new().unwrap();
+        let old1 = tmp.path().join("old1/.codex");
+        let old2 = tmp.path().join("old2/.codex");
+        let dst = tmp.path().join("dst/.codex");
+        fs::create_dir_all(&old1).unwrap();
+        fs::create_dir_all(&old2).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+
+        let seed_db = |dir: &Path, tid: &str, gid: &str, obj: &str| {
+            let conn = Connection::open(dir.join("goals_1.sqlite")).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE thread_goals (
+                    thread_id TEXT PRIMARY KEY NOT NULL,
+                    goal_id TEXT NOT NULL,
+                    objective TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN ('active','paused','blocked','usage_limited','budget_limited','complete')),
+                    token_budget INTEGER,
+                    tokens_used INTEGER NOT NULL DEFAULT 0,
+                    time_used_seconds INTEGER NOT NULL DEFAULT 0,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE thread_goal_continuation_deferrals (
+                    thread_id TEXT PRIMARY KEY NOT NULL REFERENCES thread_goals(thread_id) ON DELETE CASCADE
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO thread_goals VALUES (?1, ?2, ?3, 'usage_limited', NULL, 1, 2, 3, 4)",
+                rusqlite::params![tid, gid, obj],
+            )
+            .unwrap();
+        };
+        seed_db(&old1, "thread-rebind-1", "g1", "Goal 1");
+        seed_db(&old2, "thread-rebind-2", "g2", "Goal 2");
+        seed_db(&dst, "thread-preexisting", "g0", "Existing Goal");
+
+        // Keep a LIVE WAL connection open on destination simulating a running Codex process!
+        let live_writer = Connection::open(dst.join("goals_1.sqlite")).unwrap();
+        live_writer.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;").unwrap();
+
+        let o1 = old1.clone();
+        let o2 = old2.clone();
+        let d1 = dst.clone();
+        let d2 = dst.clone();
+        let h1 = std::thread::spawn(move || migrate_codex_goal_row(&o1, &d1, "thread-rebind-1", true));
+        let h2 = std::thread::spawn(move || migrate_codex_goal_row(&o2, &d2, "thread-rebind-2", true));
+
+        // Concurrently commit an unrelated goal row through the ALREADY-OPEN destination connection!
+        live_writer
+            .execute(
+                "INSERT INTO thread_goals VALUES ('thread-live-concurrent', 'g-live', 'Live Goal', 'active', NULL, 0, 0, 10, 20)",
+                [],
+            )
+            .unwrap();
+
+        h1.join().unwrap().unwrap();
+        h2.join().unwrap().unwrap();
+        drop(live_writer);
+
+        let verify = Connection::open(dst.join("goals_1.sqlite")).unwrap();
+        let mut ids: Vec<String> = verify
+            .prepare("SELECT thread_id FROM thread_goals ORDER BY thread_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec![
+                "thread-live-concurrent",
+                "thread-preexisting",
+                "thread-rebind-1",
+                "thread-rebind-2",
+            ],
+            "both migrated goals and the unrelated concurrent destination commit must all survive"
+        );
+
+        // Symlinked destination goals_1.sqlite-wal MUST fail closed!
+        let sym_dst = tmp.path().join("sym-dst/.codex");
+        fs::create_dir_all(&sym_dst).unwrap();
+        seed_db(&sym_dst, "t0", "g0", "Seed");
+        let outside = tmp.path().join("outside-secret");
+        fs::write(&outside, b"SECRET").unwrap();
+        let _ = fs::remove_file(sym_dst.join("goals_1.sqlite-wal"));
+        std::os::unix::fs::symlink(&outside, sym_dst.join("goals_1.sqlite-wal")).unwrap();
+        assert!(
+            migrate_codex_goal_row(&old1, &sym_dst, "thread-rebind-1", true).is_err(),
+            "symlinked destination goals_1.sqlite-wal must fail closed"
+        );
     }
 }
