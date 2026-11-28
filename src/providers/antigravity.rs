@@ -89,11 +89,12 @@
 //! The generated transcript sidecar preserves the canonical preview and makes
 //! ags's normal read-back verification and rollback cover the import.
 
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::Context;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, trace};
 
@@ -132,6 +133,7 @@ print(sys.executable)
 
 const SDK_BRIDGE: &str = r#"
 import asyncio
+import base64
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -307,16 +309,136 @@ async def import_and_verify(turns, save_dir, app_data_dir, port, token):
   return conversation_id
 
 
+def _validate_segment(seg):
+  if not seg or seg in (".", "..") or "/" in seg or "\\" in seg:
+    raise RuntimeError(f"invalid Antigravity path component: {seg!r}")
+
+
+def _open_dir_nofollow(parent_fd, name, create=False):
+  if parent_fd is not None:
+    _validate_segment(name)
+  flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+  if create:
+    try:
+      if parent_fd is None:
+        os.mkdir(name, 0o700)
+      else:
+        os.mkdir(name, 0o700, dir_fd=parent_fd)
+    except FileExistsError:
+      pass
+  if parent_fd is None:
+    return os.open(name, flags)
+  return os.open(name, flags, dir_fd=parent_fd)
+
+
+def _write_new_file_dirfd(dir_fd, final_name, data):
+  _validate_segment(final_name)
+  tmp_name = f".ags-tmp-{secrets.token_hex(8)}"
+  fd = os.open(
+      tmp_name,
+      os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+      0o600,
+      dir_fd=dir_fd,
+  )
+  try:
+    view = memoryview(data)
+    while view:
+      written = os.write(fd, view)
+      view = view[written:]
+    os.fsync(fd)
+  except Exception:
+    os.close(fd)
+    try:
+      os.unlink(tmp_name, dir_fd=dir_fd)
+    except OSError:
+      pass
+    raise
+  os.close(fd)
+  try:
+    os.link(tmp_name, final_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+  finally:
+    try:
+      os.unlink(tmp_name, dir_fd=dir_fd)
+    except OSError:
+      pass
+  try:
+    os.fsync(dir_fd)
+  except OSError:
+    pass
+
+
+def _publish_posix_dirfd(anchor_dir, rel_cli_segments, conversation_id, db_bytes, transcript_bytes):
+  fds = []
+  conv_fd = None
+  db_name = f"{conversation_id}.db"
+  db_published = False
+  try:
+    cur = _open_dir_nofollow(None, anchor_dir, create=False)
+    fds.append(cur)
+    for seg in rel_cli_segments:
+      cur = _open_dir_nofollow(cur, seg, create=True)
+      fds.append(cur)
+    cli_fd = cur
+    conv_fd = _open_dir_nofollow(cli_fd, "conversations", create=True)
+    fds.append(conv_fd)
+
+    _write_new_file_dirfd(conv_fd, db_name, db_bytes)
+    db_published = True
+
+    brain_fd = _open_dir_nofollow(cli_fd, "brain", create=True)
+    fds.append(brain_fd)
+    conv_brain_fd = _open_dir_nofollow(brain_fd, conversation_id, create=True)
+    fds.append(conv_brain_fd)
+    sysgen_fd = _open_dir_nofollow(conv_brain_fd, ".system_generated", create=True)
+    fds.append(sysgen_fd)
+    logs_fd = _open_dir_nofollow(sysgen_fd, "logs", create=True)
+    fds.append(logs_fd)
+
+    _write_new_file_dirfd(logs_fd, "transcript.jsonl", transcript_bytes)
+  except Exception:
+    if db_published and conv_fd is not None:
+      try:
+        os.unlink(db_name, dir_fd=conv_fd)
+      except OSError:
+        pass
+    raise
+  finally:
+    for fd in reversed(fds):
+      try:
+        os.close(fd)
+      except OSError:
+        pass
+
+
+def _publish_fallback(anchor_dir, rel_cli_segments, conversation_id, db_bytes, transcript_bytes):
+  cli_dir = Path(anchor_dir)
+  for seg in rel_cli_segments:
+    _validate_segment(seg)
+    cli_dir = cli_dir / seg
+  conv_dir = cli_dir / "conversations"
+  logs_dir = cli_dir / "brain" / conversation_id / ".system_generated" / "logs"
+  conv_dir.mkdir(parents=True, exist_ok=True)
+  target_db = conv_dir / f"{conversation_id}.db"
+  if target_db.exists():
+    raise FileExistsError(f"target conversation already exists: {target_db}")
+  target_db.write_bytes(db_bytes)
+  try:
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    target_tr = logs_dir / "transcript.jsonl"
+    target_tr.write_bytes(transcript_bytes)
+  except Exception:
+    try:
+      target_db.unlink()
+    except OSError:
+      pass
+    raise
+
+
 def main():
   request = json.load(sys.stdin)
-  raw_cli = Path(request["cli_dir"])
-  raw_conv = Path(request["conversations_dir"])
-  if raw_cli.is_symlink() or raw_conv.is_symlink():
-    raise RuntimeError("refusing symlinked Antigravity cli_dir or conversations_dir")
-  cli_dir = raw_cli.resolve()
-  conversations_dir = raw_conv.resolve()
-  if conversations_dir.parent != cli_dir or conversations_dir.name != "conversations":
-    raise RuntimeError("conversations_dir must be a direct non-symlink child of cli_dir")
+  anchor_dir = request["anchor_dir"]
+  rel_cli_segments = request["rel_cli_segments"]
+  transcript_bytes = base64.b64decode(request["transcript_b64"])
   turns = request["turns"]
   if not turns:
     raise ValueError("at least one replay turn is required")
@@ -326,8 +448,6 @@ def main():
     if not isinstance(turn.get("assistant"), str) or not turn["assistant"]:
       raise ValueError(f"turn {index} has no assistant content")
 
-  cli_dir.mkdir(parents=True, exist_ok=True)
-  conversations_dir.mkdir(parents=True, exist_ok=True)
   token = secrets.token_urlsafe(24)
   ReplayHandler.responses = deque(turn["assistant"] for turn in turns)
   ReplayHandler.path_token = f"/{token}/"
@@ -335,12 +455,8 @@ def main():
   thread = threading.Thread(target=server.serve_forever, daemon=True)
   thread.start()
 
-  target = None
-  committed = False
   try:
-    with tempfile.TemporaryDirectory(
-        prefix=".ags-antigravity-", dir=cli_dir
-    ) as staging:
+    with tempfile.TemporaryDirectory(prefix="ags-antigravity-") as staging:
       staging = Path(staging)
       save_dir = staging / "conversations"
       app_data_dir = staging / "app-data"
@@ -364,26 +480,33 @@ def main():
       staged_db = save_dir / f"{conversation_id}.db"
       if not staged_db.is_file():
         raise RuntimeError("official SDK did not create the expected conversation database")
-      if staged_db.read_bytes()[:16] != b"SQLite format 3\x00":
+      db_bytes = staged_db.read_bytes()
+      if db_bytes[:16] != b"SQLite format 3\x00":
         raise RuntimeError("official SDK output is not a SQLite conversation database")
 
-      target = conversations_dir / f"{conversation_id}.db"
-      if target.exists():
-        raise FileExistsError(f"target conversation already exists: {target}")
-      os.rename(staged_db, target)
+      use_dirfd = (
+          hasattr(os, "O_DIRECTORY")
+          and hasattr(os, "O_NOFOLLOW")
+          and os.open in os.supports_dir_fd
+          and os.mkdir in os.supports_dir_fd
+          and os.link in os.supports_dir_fd
+          and os.unlink in os.supports_dir_fd
+      )
+      if use_dirfd:
+        _publish_posix_dirfd(
+            anchor_dir, rel_cli_segments, conversation_id, db_bytes, transcript_bytes
+        )
+      else:
+        _publish_fallback(
+            anchor_dir, rel_cli_segments, conversation_id, db_bytes, transcript_bytes
+        )
       result = {"conversation_id": conversation_id}
       print(json.dumps(result), flush=True)
-      committed = True
   finally:
     if server.fileno() != -1:
       server.shutdown()
       thread.join()
       server.server_close()
-    if target is not None and not committed:
-      try:
-        target.unlink()
-      except FileNotFoundError:
-        pass
 
 
 if __name__ == "__main__":
@@ -405,9 +528,10 @@ struct ReplayProjection {
 
 #[derive(Serialize)]
 struct BridgeRequest<'a> {
-    cli_dir: &'a Path,
-    conversations_dir: &'a Path,
+    anchor_dir: &'a Path,
+    rel_cli_segments: &'a [&'a str],
     turns: &'a [ReplayTurn],
+    transcript_b64: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -474,82 +598,30 @@ fn safe_python_cwd() -> PathBuf {
     }
 }
 
-fn ensure_real_dir_under(base: &Path, rel_components: &[&str]) -> anyhow::Result<PathBuf> {
-    if let Ok(meta) = std::fs::symlink_metadata(base) {
-        if meta.file_type().is_symlink() {
-            anyhow::bail!(
-                "refusing symlinked Antigravity cage base directory {}",
-                base.display()
-            );
-        }
-    }
-    std::fs::create_dir_all(base)?;
-    let mut cur = base.to_path_buf();
-    for seg in rel_components {
-        if seg.is_empty() || *seg == "." || *seg == ".." || seg.contains('/') || seg.contains('\\') {
-            anyhow::bail!("invalid relative path component `{seg}` in Antigravity cage write");
-        }
-        cur = cur.join(seg);
-        match std::fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    anyhow::bail!(
-                        "refusing symlinked or non-directory path component {} in Antigravity cage write",
-                        cur.display()
-                    );
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&cur)?;
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
-    Ok(cur)
-}
+const TRUSTED_SYSTEM_PYTHONS: &[&str] = &[
+    "/usr/bin/python3",
+    "/usr/local/bin/python3",
+    "/opt/homebrew/bin/python3",
+    "/usr/bin/python",
+];
 
 fn python_with_sdk() -> Option<PathBuf> {
-    let cwd_canon = std::env::current_dir()
-        .ok()
-        .and_then(|p| std::fs::canonicalize(p).ok());
     let configured = std::env::var_os(ANTIGRAVITY_PYTHON_ENV)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
-    let mut candidates: Vec<PathBuf> = match configured {
+    let candidates: Vec<PathBuf> = match configured {
         Some(path) => vec![path],
         None => {
-            let mut list = Vec::new();
-            // Prefer trusted system interpreter locations before searching ambient PATH.
-            for sys_py in [
-                "/usr/bin/python3",
-                "/usr/local/bin/python3",
-                "/opt/homebrew/bin/python3",
-            ] {
-                let p = PathBuf::from(sys_py);
-                if p.is_file() {
-                    list.push(p);
-                }
-            }
-            for name in ["python3", "python"] {
-                if let Ok(found) = which::which(name) {
-                    if !list.contains(&found) {
-                        list.push(found);
-                    }
-                }
-            }
-            list
+            // Only probe fixed system interpreter locations when `AGS_ANTIGRAVITY_PYTHON`
+            // is unset — NEVER execute an interpreter discovered via ambient `PATH` (which
+            // could reside in a project parent or user-writable workspace).
+            TRUSTED_SYSTEM_PYTHONS
+                .iter()
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .collect()
         }
     };
-    // Never execute a workspace-local Python interpreter discovered via ambient PATH.
-    if std::env::var_os(ANTIGRAVITY_PYTHON_ENV).is_none() {
-        if let Some(ref ws) = cwd_canon {
-            candidates.retain(|p| {
-                std::fs::canonicalize(p)
-                    .map(|cp| !cp.starts_with(ws))
-                    .unwrap_or(false)
-            });
-        }
-    }
 
     candidates.into_iter().find(|python| {
         Command::new(python)
@@ -668,14 +740,16 @@ fn project_replay(session: &CanonicalSession) -> anyhow::Result<ReplayProjection
 
 fn run_sdk_bridge(
     python: &Path,
-    cli_dir: &Path,
-    conversations_dir: &Path,
+    anchor_dir: &Path,
+    rel_cli_segments: &[&str],
     projection: &ReplayProjection,
+    transcript_b64: &str,
 ) -> anyhow::Result<BridgeResponse> {
     let request = BridgeRequest {
-        cli_dir,
-        conversations_dir,
+        anchor_dir,
+        rel_cli_segments,
         turns: &projection.turns,
+        transcript_b64,
     };
     let mut child = Command::new(python)
         // `-I` (isolated mode) + trusted CWD prevents workspace-controlled Python code execution on host!
@@ -1058,32 +1132,70 @@ impl Provider for Antigravity {
 
 impl Antigravity {
     /// Writes a converted session into a Berth Sandbox cage home, walking EVERY component from
-    /// `<cage-home>` through `.gemini/antigravity-cli` without following symlinks so a symlinked
-    /// `.gemini` ancestor can NEVER redirect host-side DB or transcript writes outside the cage!
+    /// `<cage-home>` through `.gemini/antigravity-cli/{conversations,brain/...}` via pinned
+    /// kernel `dir_fd` (`O_DIRECTORY | O_NOFOLLOW` + `*at` syscalls) inside the bridge so a
+    /// concurrent writer inside the writable cage home can NEVER redirect host DB/transcript
+    /// publication or rollback outside the cage!
     pub fn write_session_to_cage_home(
         &self,
         cage_home_dir: &Path,
         session: &CanonicalSession,
         opts: &WriteOptions,
     ) -> anyhow::Result<WrittenSession> {
-        let cli_dir = ensure_real_dir_under(cage_home_dir, &[".gemini", "antigravity-cli"])?;
-        self.write_session_to_home(&cli_dir, session, opts)
+        self.write_session_anchored(cage_home_dir, &[".gemini", "antigravity-cli"], session, opts)
     }
 
     /// Writes a converted session directly into an explicit Antigravity CLI directory
-    /// (such as a Berth Sandbox cage's `.gemini/antigravity-cli`), refusing symlinks so
-    /// cage conversions never touch the host's ambient `GEMINI_HOME`!
+    /// anchored via kernel `dir_fd` (`O_DIRECTORY | O_NOFOLLOW`).
     pub fn write_session_to_home(
         &self,
         cli_dir: &Path,
         session: &CanonicalSession,
+        opts: &WriteOptions,
+    ) -> anyhow::Result<WrittenSession> {
+        if let Ok(meta) = std::fs::symlink_metadata(cli_dir) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                anyhow::bail!(
+                    "refusing symlinked or non-directory Antigravity CLI directory {}",
+                    cli_dir.display()
+                );
+            }
+        } else {
+            std::fs::create_dir_all(cli_dir)?;
+        }
+        self.write_session_anchored(cli_dir, &[], session, opts)
+    }
+
+    fn write_session_anchored(
+        &self,
+        anchor_dir: &Path,
+        rel_cli_segments: &[&str],
+        session: &CanonicalSession,
         _opts: &WriteOptions,
     ) -> anyhow::Result<WrittenSession> {
-        let conversations_dir = ensure_real_dir_under(cli_dir, &["conversations"])?;
-        let _brain_dir = ensure_real_dir_under(cli_dir, &["brain"])?;
+        let anchor_meta = std::fs::symlink_metadata(anchor_dir).with_context(|| {
+            format!(
+                "stat Antigravity anchor directory {}",
+                anchor_dir.display()
+            )
+        })?;
+        if anchor_meta.file_type().is_symlink() || !anchor_meta.file_type().is_dir() {
+            anyhow::bail!(
+                "refusing symlinked or non-directory Antigravity anchor {}",
+                anchor_dir.display()
+            );
+        }
         let python = python_with_sdk().ok_or_else(|| anyhow::anyhow!(ANTIGRAVITY_SDK_REQUIRED))?;
         let projection = project_replay(session)?;
-        let response = run_sdk_bridge(&python, cli_dir, &conversations_dir, &projection)?;
+        let transcript = render_import_transcript(session)?;
+        let transcript_b64 = base64::engine::general_purpose::STANDARD.encode(&transcript);
+        let response = run_sdk_bridge(
+            &python,
+            anchor_dir,
+            rel_cli_segments,
+            &projection,
+            &transcript_b64,
+        )?;
 
         if response.conversation_id.is_empty()
             || !response
@@ -1093,133 +1205,12 @@ impl Antigravity {
         {
             anyhow::bail!("official Antigravity SDK returned an invalid conversation ID");
         }
-        let db_path = Self::db_path(&conversations_dir, &response.conversation_id);
-        let mut sqlite_header = [0u8; 16];
-        if let Err(error) =
-            std::fs::File::open(&db_path).and_then(|mut file| file.read_exact(&mut sqlite_header))
-        {
-            let rollback = std::fs::remove_file(&db_path);
-            return Err(match rollback {
-                Ok(()) => anyhow::anyhow!(
-                    "failed to read Antigravity SDK output {}: {error}; rollback succeeded",
-                    db_path.display()
-                ),
-                Err(rollback_error) => anyhow::anyhow!(
-                    "failed to read Antigravity SDK output {}: {error}; rollback failed: \
-                     {rollback_error}",
-                    db_path.display()
-                ),
-            });
+        let mut cli_dir = anchor_dir.to_path_buf();
+        for seg in rel_cli_segments {
+            cli_dir = cli_dir.join(seg);
         }
-        if sqlite_header != *b"SQLite format 3\0" {
-            let rollback = std::fs::remove_file(&db_path);
-            return Err(match rollback {
-                Ok(()) => anyhow::anyhow!(
-                    "official Antigravity SDK output {} is not a SQLite conversation; \
-                     rollback succeeded",
-                    db_path.display()
-                ),
-                Err(rollback_error) => anyhow::anyhow!(
-                    "official Antigravity SDK output {} is not a SQLite conversation; \
-                     rollback failed: {rollback_error}",
-                    db_path.display()
-                ),
-            });
-        }
-
-        let logs_dir = match ensure_real_dir_under(
-            cli_dir,
-            &["brain", &response.conversation_id, ".system_generated", "logs"],
-        ) {
-            Ok(d) => d,
-            Err(error) => {
-                let rollback = std::fs::remove_file(&db_path);
-                return Err(match rollback {
-                    Ok(()) => anyhow::anyhow!(
-                        "failed to prepare Antigravity transcript directory after SDK import: {error:#}; rollback succeeded"
-                    ),
-                    Err(rollback_error) => anyhow::anyhow!(
-                        "failed to prepare Antigravity transcript directory after SDK import: {error:#}; rollback failed: {rollback_error}"
-                    ),
-                });
-            }
-        };
-        let transcript_path = logs_dir.join("transcript.jsonl");
-        if let Ok(meta) = std::fs::symlink_metadata(&transcript_path) {
-            if meta.file_type().is_symlink() {
-                let _ = std::fs::remove_file(&db_path);
-                anyhow::bail!(
-                    "refusing to overwrite symlinked Antigravity transcript {}",
-                    transcript_path.display()
-                );
-            }
-        }
-        let transcript = match render_import_transcript(session) {
-            Ok(transcript) => transcript,
-            Err(error) => {
-                let rollback = std::fs::remove_file(&db_path);
-                return Err(match rollback {
-                    Ok(()) => anyhow::anyhow!(
-                        "failed to render Antigravity transcript after SDK import: {error:#}; \
-                         rollback succeeded"
-                    ),
-                    Err(rollback_error) => anyhow::anyhow!(
-                        "failed to render Antigravity transcript after SDK import: {error:#}; \
-                         rollback failed: {rollback_error}"
-                    ),
-                });
-            }
-        };
-        // Re-verify the target directory chain has no symlinks immediately before atomic publication,
-        // and write using O_NOFOLLOW-protected temp file inside `logs_dir`.
-        let write_res: anyhow::Result<()> = (|| {
-            let verified_logs = ensure_real_dir_under(
-                cli_dir,
-                &["brain", &response.conversation_id, ".system_generated", "logs"],
-            )?;
-            let tmp_name = format!(".transcript-{}.tmp", uuid::Uuid::now_v7());
-            let tmp_path = verified_logs.join(&tmp_name);
-            let final_path = verified_logs.join("transcript.jsonl");
-            #[cfg(unix)]
-            {
-                use std::io::Write as _;
-                use std::os::unix::fs::OpenOptionsExt as _;
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .mode(0o600)
-                    .open(&tmp_path)?;
-                f.write_all(&transcript)?;
-                f.sync_all()?;
-            }
-            #[cfg(not(unix))]
-            {
-                std::fs::write(&tmp_path, &transcript)?;
-            }
-            if let Ok(meta) = std::fs::symlink_metadata(&final_path) {
-                if meta.file_type().is_symlink() {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    anyhow::bail!("refusing to replace symlinked transcript {}", final_path.display());
-                }
-            }
-            if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(err.into());
-            }
-            Ok(())
-        })();
-        if let Err(error) = write_res {
-            let rollback = std::fs::remove_file(&db_path);
-            return Err(match rollback {
-                Ok(()) => anyhow::anyhow!(
-                    "failed to write Antigravity transcript after SDK import: {error:#}; rollback succeeded"
-                ),
-                Err(rollback_error) => anyhow::anyhow!(
-                    "failed to write Antigravity transcript after SDK import: {error:#}; rollback failed: {rollback_error}"
-                ),
-            });
-        }
+        let db_path = Self::db_path(&cli_dir.join("conversations"), &response.conversation_id);
+        let transcript_path = Self::transcript_path(&cli_dir, &response.conversation_id);
 
         let mut warnings = vec![
             "Antigravity history was rebuilt by google-antigravity's official local harness; \

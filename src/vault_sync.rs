@@ -175,6 +175,8 @@ pub struct TombstoneEntry {
     pub deleted_at: DateTime<Utc>,
     #[serde(default)]
     pub propagated: bool,
+    #[serde(default)]
+    pub change_seq: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -354,30 +356,90 @@ pub fn berth_resolve_owner_session(paths: &BerthPaths) -> Result<(String, String
     Ok((cfg.central_url, token, cache))
 }
 
-/// Redacts embedded `scheme://userinfo@host` credentials from URLs and Git diagnostics before
-/// logging or returning errors.
+/// Redacts embedded credentials from ANY RFC 3986 `<scheme>://userinfo@host` URL (regardless
+/// of scheme or punctuation inside userinfo) as well as SCP-style `user:pass@host:path` tokens
+/// before logging, displaying, or returning errors.
 pub fn sanitize_url_credentials(raw: &str) -> String {
     let mut out = raw.to_string();
-    for scheme in ["https://", "http://", "ssh://", "sftp://", "scp://"] {
-        let mut cursor = 0usize;
-        while let Some(rel_idx) = out[cursor..].to_ascii_lowercase().find(scheme) {
-            let start = cursor + rel_idx + scheme.len();
-            let rest = &out[start..];
-            let end_offset = rest
-                .find(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '\'' | '"' | '`' | ')' | '>'))
-                .unwrap_or(rest.len());
-            let authority = &rest[..end_offset];
-            if let Some(at_pos) = authority.rfind('@') {
-                let host_part = &authority[at_pos + 1..];
-                let replacement = format!("<redacted>@{host_part}");
-                out.replace_range(start..start + end_offset, &replacement);
-                cursor = start + replacement.len();
+    // Pass 1: Redact userinfo in ANY `<scheme>://userinfo@host` URL.
+    let mut cursor = 0usize;
+    while let Some(rel_idx) = out[cursor..].find("://") {
+        let sep_idx = cursor + rel_idx;
+        // Walk backward over valid RFC 3986 scheme characters `[A-Za-z][A-Za-z0-9+.-]*`.
+        let bytes = out.as_bytes();
+        let mut scheme_start = sep_idx;
+        while scheme_start > 0 {
+            let b = bytes[scheme_start - 1];
+            if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+                scheme_start -= 1;
             } else {
-                cursor = start + end_offset;
+                break;
             }
         }
+        let valid_scheme = scheme_start < sep_idx && bytes[scheme_start].is_ascii_alphabetic();
+        let start = sep_idx + 3;
+        if !valid_scheme {
+            cursor = start;
+            continue;
+        }
+        let rest = &out[start..];
+        // Stop authority scan ONLY at path/query/fragment delimiters or ASCII whitespace so
+        // quotes, parentheses, or backticks inside a password can NEVER stop before `@`!
+        let end_offset = rest
+            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '?' | '#'))
+            .unwrap_or(rest.len());
+        let authority = &rest[..end_offset];
+        if let Some(at_pos) = authority.rfind('@') {
+            let replacement = "<redacted>@";
+            out.replace_range(start..start + at_pos + 1, replacement);
+            cursor = start + replacement.len();
+        } else {
+            cursor = start + end_offset;
+        }
     }
-    out
+
+    // Pass 2: Redact SCP-style `user:pass@host:path` tokens (outside `://` URLs).
+    let mut result = String::with_capacity(out.len());
+    let mut idx = 0usize;
+    let bytes = out.as_bytes();
+    while idx < bytes.len() {
+        if bytes[idx].is_ascii_whitespace() {
+            let ws_start = idx;
+            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            result.push_str(&out[ws_start..idx]);
+        } else {
+            let tok_start = idx;
+            while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            let tok = &out[tok_start..idx];
+            if !tok.contains("://") {
+                let lead_len = tok
+                    .bytes()
+                    .take_while(|b| matches!(b, b'\'' | b'"' | b'`' | b'(' | b'<' | b'['))
+                    .count();
+                let core = &tok[lead_len..];
+                if let Some(at_pos) = core.rfind('@') {
+                    let userinfo = &core[..at_pos];
+                    let after_at = &core[at_pos + 1..];
+                    if userinfo.contains(':')
+                        && userinfo != "<redacted>"
+                        && !after_at.is_empty()
+                        && after_at.contains(':')
+                    {
+                        result.push_str(&tok[..lead_len]);
+                        result.push_str("<redacted>@");
+                        result.push_str(after_at);
+                        continue;
+                    }
+                }
+            }
+            result.push_str(tok);
+        }
+    }
+    result
 }
 
 /// Returns a copy of `NamedStore` with any embedded remote URL credentials redacted for safe output.
@@ -1128,111 +1190,39 @@ pub fn local_dir_put_bundle(
     local_dir_put_bundle_with_redacted(dir, bundle, pinned, true)
 }
 
+/// OS-kernel-enforced exclusive lock on `<dir>/.berth-store.lock` using Rust stdlib
+/// `File::try_lock()` (zero `unsafe`, atomically released by the kernel on drop or process crash,
+/// eliminating all empty-lock, stale-lock-theft, and concurrent-reclaim races).
 struct StoreDirLock {
-    path: PathBuf,
-    owner_token: String,
-}
-
-fn lock_holder_is_dead(raw: &str, age: std::time::Duration) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        // An empty lock can only come from an older binary crashing mid-create; reclaim only after 30s.
-        return age > std::time::Duration::from_secs(30);
-    }
-    let pid_str = trimmed.split(':').next().unwrap_or("");
-    if let Ok(pid) = pid_str.parse::<u32>() {
-        if pid > 0 {
-            #[cfg(target_os = "linux")]
-            {
-                return !Path::new(&format!("/proc/{pid}")).exists();
-            }
-            #[cfg(all(unix, not(target_os = "linux")))]
-            {
-                // Safe zero-unsafe PID liveness probe on macOS/BSD via `kill -0 <pid>` (EPERM still exits 0 or prints perm).
-                if let Ok(out) = Command::new("/bin/kill")
-                    .args(["-0", &pid.to_string()])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::piped())
-                    .output()
-                {
-                    if out.status.success() {
-                        return false;
-                    }
-                    let err_s = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
-                    if err_s.contains("not permitted") || err_s.contains("eperm") {
-                        return false;
-                    }
-                    return true;
-                }
-            }
-        }
-    }
-    age > std::time::Duration::from_secs(300)
+    _file: fs::File,
 }
 
 impl StoreDirLock {
     fn acquire(dir: &Path) -> Result<Self> {
         fs::create_dir_all(dir)?;
         let lock_path = dir.join(".berth-store.lock");
-        let nonce = uuid::Uuid::now_v7();
-        let owner_token = format!("{}:{nonce}", std::process::id());
-        // Write full owner token into a private temp file FIRST, then publish atomically via
-        // `hard_link` so a crash can NEVER leave an empty `.berth-store.lock` file behind!
-        let tmp_path = dir.join(format!(".berth-store.lock.tmp.{nonce}"));
-        {
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            f.write_all(owner_token.as_bytes())?;
-            let _ = f.sync_all();
-        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("open store index lock {}", lock_path.display()))?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            match fs::hard_link(&tmp_path, &lock_path) {
-                Ok(()) => {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Ok(Self {
-                        path: lock_path,
-                        owner_token,
-                    });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if let Ok(meta) = fs::metadata(&lock_path) {
-                        let age = meta
-                            .modified()
-                            .ok()
-                            .and_then(|m| m.elapsed().ok())
-                            .unwrap_or_default();
-                        let raw = fs::read_to_string(&lock_path).unwrap_or_default();
-                        if lock_holder_is_dead(&raw, age) {
-                            // Re-verify contents did not change before removing stale lock.
-                            if fs::read_to_string(&lock_path).ok().as_deref() == Some(raw.as_str()) {
-                                let _ = fs::remove_file(&lock_path);
-                                continue;
-                            }
-                        }
-                    }
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) => {
                     if std::time::Instant::now() >= deadline {
-                        let _ = fs::remove_file(&tmp_path);
                         bail!("timed out acquiring store index lock {}", lock_path.display());
                     }
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
-                Err(e) => {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(e.into());
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(e)
+                        .with_context(|| format!("lock store index {}", lock_path.display()));
                 }
             }
-        }
-    }
-}
-
-impl Drop for StoreDirLock {
-    fn drop(&mut self) {
-        // Only unlink if the lock file still belongs to THIS exact acquisition token!
-        if fs::read_to_string(&self.path).ok().as_deref() == Some(self.owner_token.as_str()) {
-            let _ = fs::remove_file(&self.path);
         }
     }
 }
@@ -1345,18 +1335,8 @@ pub fn local_dir_delete(dir: &Path, vault_id: &str) -> Result<()> {
     };
     // Also remove any alias records sharing the exact same digest.
     idx.records.retain(|_, r| r.sha256 != rec.sha256);
-    idx.tombstones.insert(
-        rec.sha256.clone(),
-        TombstoneEntry {
-            vault_id: rec.vault_id.clone(),
-            logical_id: rec.logical_id.clone(),
-            sha256: rec.sha256.clone(),
-            deleted_at: Utc::now(),
-            propagated: false,
-        },
-    );
-    idx.updated_at = Utc::now();
-    local_dir_save_index(dir, &idx)?;
+    // Physically unlink the blob FIRST before committing index removal so a failed unlink
+    // keeps the row discoverable and retryable instead of stranding bytes on disk!
     let still_referenced = idx.records.values().any(|r| r.sha256 == rec.sha256);
     if !still_referenced {
         let blob_path = dir
@@ -1365,14 +1345,30 @@ pub fn local_dir_delete(dir: &Path, vault_id: &str) -> Result<()> {
             .join(format!("{}.bhv1", rec.sha256));
         if let Err(err) = fs::remove_file(&blob_path) {
             if err.kind() != std::io::ErrorKind::NotFound {
-                return Err(err).with_context(|| format!("unlink deleted bundle {}", blob_path.display()));
+                return Err(err)
+                    .with_context(|| format!("unlink deleted bundle {}", blob_path.display()));
             }
         }
     }
+    idx.tombstones.insert(
+        rec.sha256.clone(),
+        TombstoneEntry {
+            vault_id: rec.vault_id.clone(),
+            logical_id: rec.logical_id.clone(),
+            sha256: rec.sha256.clone(),
+            deleted_at: Utc::now(),
+            propagated: false,
+            change_seq: 0,
+        },
+    );
+    idx.updated_at = Utc::now();
+    local_dir_save_index(dir, &idx)?;
     Ok(())
 }
 
 /// Cache purge after an authoritative Berth Cloud delete (removes by vault_id OR digest).
+/// Physically unlinks the cached blob BEFORE committing index removal so retries after a
+/// transient unlink failure still see the row and complete physical deletion!
 pub fn local_dir_purge_matching(dir: &Path, vault_id: &str, sha256_hint: Option<&str>) -> Result<()> {
     let _lock = StoreDirLock::acquire(dir)?;
     let mut idx = local_dir_load_index(dir)?;
@@ -1385,6 +1381,16 @@ pub fn local_dir_purge_matching(dir: &Path, vault_id: &str, sha256_hint: Option<
         if !is_valid_sha256_hex(&sha) {
             bail!("invalid sha256 `{sha}` while purging local cache");
         }
+        let blob_path = dir
+            .join("objects")
+            .join(&sha[..2])
+            .join(format!("{sha}.bhv1"));
+        if let Err(err) = fs::remove_file(&blob_path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(err)
+                    .with_context(|| format!("unlink purged bundle {}", blob_path.display()));
+            }
+        }
         idx.records.retain(|_, r| r.sha256 != sha);
         idx.tombstones.insert(
             sha.clone(),
@@ -1394,19 +1400,11 @@ pub fn local_dir_purge_matching(dir: &Path, vault_id: &str, sha256_hint: Option<
                 sha256: sha.clone(),
                 deleted_at: Utc::now(),
                 propagated: true,
+                change_seq: 0,
             },
         );
         idx.updated_at = Utc::now();
         local_dir_save_index(dir, &idx)?;
-        let blob_path = dir
-            .join("objects")
-            .join(&sha[..2])
-            .join(format!("{sha}.bhv1"));
-        if let Err(err) = fs::remove_file(&blob_path) {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                return Err(err).with_context(|| format!("unlink purged bundle {}", blob_path.display()));
-            }
-        }
     }
     Ok(())
 }
@@ -1720,89 +1718,143 @@ pub fn sync_sftp_store(
     let prep_batch = format!("-mkdir \"{rdir}\"\n-mkdir \"{rdir}/objects\"\nls \"{rdir}\"\n");
     run_sftp_batch(&sftp_bin, target, port, identity_file, &kh, &prep_batch)?;
 
-    // Acquire an atomic remote SFTP lock (`rename` fails if destination exists on OpenSSH SFTPv3)
-    // whenever mutating the remote store so concurrent publishers can NEVER lose updates or
-    // resurrect a concurrent tombstone!
+    // Acquire an atomic POSIX directory lock (`mkdir` is atomic on ALL SFTPv3/OpenSSH servers
+    // and never silently overwrites an existing lock!) plus an owner token verified before unlock.
     struct SftpRemoteLockGuard<'a> {
         sftp_bin: &'a Path,
         target: &'a str,
         port: Option<u16>,
         identity_file: Option<&'a Path>,
         kh: &'a Path,
-        lock_remote: String,
+        lock_dir_remote: String,
+        owner_token: String,
         active: bool,
     }
     impl Drop for SftpRemoteLockGuard<'_> {
         fn drop(&mut self) {
-            if self.active {
-                let batch = format!("-rm \"{}\"\n", self.lock_remote);
-                let _ = run_sftp_batch(
+            if !self.active {
+                return;
+            }
+            let owner_remote = format!("{}/owner", self.lock_dir_remote);
+            // Verify the lock directory still belongs to THIS exact acquisition token before removing!
+            if let Ok(td) = tempfile::TempDir::new() {
+                let verify_path = td.path().join("owner.txt");
+                let get_batch = format!("get \"{owner_remote}\" \"{}\"\n", verify_path.display());
+                if run_sftp_batch(
                     self.sftp_bin,
                     self.target,
                     self.port,
                     self.identity_file,
                     self.kh,
-                    &batch,
-                );
+                    &get_batch,
+                )
+                .is_ok()
+                {
+                    let observed = fs::read_to_string(&verify_path)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    if observed != self.owner_token {
+                        return;
+                    }
+                } else {
+                    return;
+                }
+            } else {
+                return;
             }
+            let batch = format!(
+                "-rm \"{owner_remote}\"\n-rmdir \"{}\"\n",
+                self.lock_dir_remote
+            );
+            let _ = run_sftp_batch(
+                self.sftp_bin,
+                self.target,
+                self.port,
+                self.identity_file,
+                self.kh,
+                &batch,
+            );
         }
     }
+    let lock_nonce = uuid::Uuid::now_v7();
+    let lock_owner_token = format!("{}:{lock_nonce}", std::process::id());
     let mut remote_lock_guard = SftpRemoteLockGuard {
         sftp_bin: &sftp_bin,
         target,
         port,
         identity_file,
         kh: &kh,
-        lock_remote: format!("{rdir}/.berth-sftp.lock"),
+        lock_dir_remote: format!("{rdir}/.berth-sftp.lock.d"),
+        owner_token: lock_owner_token.clone(),
         active: false,
     };
     if !dry_run && direction != SyncDirection::PullOnly {
-        let lock_nonce = uuid::Uuid::now_v7();
-        let local_lock_tmp = tmp.path().join("remote-lock.txt");
-        fs::write(&local_lock_tmp, format!("{}:{lock_nonce}\n", std::process::id()))?;
-        let remote_lock_stage = format!("{rdir}/.tmp-lock-{lock_nonce}");
+        let local_lock_tmp = tmp.path().join("remote-lock-owner.txt");
+        fs::write(&local_lock_tmp, format!("{lock_owner_token}\n"))?;
         let mut acquired = false;
         for attempt in 0..8 {
-            let lock_batch = format!(
-                "put \"{}\" \"{remote_lock_stage}\"\nrename \"{remote_lock_stage}\" \"{}\"\n",
-                local_lock_tmp.display(),
-                remote_lock_guard.lock_remote
-            );
-            if run_sftp_batch(&sftp_bin, target, port, identity_file, &kh, &lock_batch).is_ok() {
+            // `mkdir` fails atomically if `.berth-sftp.lock.d` already exists on ANY SFTP server!
+            let mkdir_batch = format!("mkdir \"{}\"\n", remote_lock_guard.lock_dir_remote);
+            if run_sftp_batch(&sftp_bin, target, port, identity_file, &kh, &mkdir_batch).is_ok() {
+                let put_owner_batch = format!(
+                    "put \"{}\" \"{}/owner\"\n",
+                    local_lock_tmp.display(),
+                    remote_lock_guard.lock_dir_remote
+                );
+                if let Err(err) = run_sftp_batch(
+                    &sftp_bin,
+                    target,
+                    port,
+                    identity_file,
+                    &kh,
+                    &put_owner_batch,
+                ) {
+                    let _ = run_sftp_batch(
+                        &sftp_bin,
+                        target,
+                        port,
+                        identity_file,
+                        &kh,
+                        &format!("-rmdir \"{}\"\n", remote_lock_guard.lock_dir_remote),
+                    );
+                    return Err(err.context("write SFTP lock owner token"));
+                }
                 acquired = true;
                 remote_lock_guard.active = true;
                 break;
             }
-            let _ = run_sftp_batch(
-                &sftp_bin,
-                target,
-                port,
-                identity_file,
-                &kh,
-                &format!("-rm \"{remote_lock_stage}\"\n"),
-            );
             if attempt < 7 {
                 std::thread::sleep(std::time::Duration::from_millis(250 * (attempt as u64 + 1)));
             }
         }
         if !acquired {
             bail!(
-                "timed out acquiring remote SFTP store lock `{}` (another writer may be active)",
-                remote_lock_guard.lock_remote
+                "timed out acquiring remote SFTP store lock `{}` (another writer may be active; if a previous writer crashed, remove that lock directory manually after confirming no sync is running)",
+                remote_lock_guard.lock_dir_remote
             );
         }
     }
 
-    // Explicitly distinguish genuinely absent remote index from transport/read failure (fail closed!).
-    let remote_idx_exists = run_sftp_batch(
+    // List the remote directory and fail closed on ANY transport/auth error — NEVER treat an
+    // SFTP read failure as an empty remote store!
+    let listing_out = run_sftp_batch(
         &sftp_bin,
         target,
         port,
         identity_file,
         &kh,
-        &format!("ls \"{rdir}/{LOCAL_INDEX_FILE}\"\n"),
+        &format!("ls -1 \"{rdir}\"\n"),
     )
-    .is_ok();
+    .context("list remote SFTP store directory")?;
+    let expected_full = format!("{rdir}/{LOCAL_INDEX_FILE}");
+    let remote_idx_exists = listing_out.lines().any(|line| {
+        let t = line.trim();
+        !t.starts_with("sftp>")
+            && (t == LOCAL_INDEX_FILE
+                || t == expected_full
+                || t.ends_with(&format!("/{LOCAL_INDEX_FILE}")))
+    });
     let mut remote_idx: StoreIndexFile = if remote_idx_exists {
         let get_batch = format!(
             "get \"{rdir}/{LOCAL_INDEX_FILE}\" \"{}\"\n",
@@ -1991,17 +2043,39 @@ pub fn sync_sftp_store(
             let push_idx_tmp = tmp.path().join("push-index.json");
             fs::write(&push_idx_tmp, serde_json::to_vec_pretty(&remote_idx)?)?;
             let remote_idx_stage = format!("{rdir}/.tmp-index-{}.json", uuid::Uuid::now_v7());
-            // Protected by remote `.berth-sftp.lock`: publish index atomically or via backup-swap on SFTPv3.
-            let atomic_batch = format!(
-                "put \"{}\" \"{remote_idx_stage}\"\nrename \"{remote_idx_stage}\" \"{rdir}/{LOCAL_INDEX_FILE}\"\n",
+            // Step A: Upload staged index FIRST and verify upload succeeded BEFORE touching the
+            // live remote index — a failed `put` must NEVER enter backup-swap!
+            let stage_put_batch = format!(
+                "put \"{}\" \"{remote_idx_stage}\"\n",
                 push_idx_tmp.display()
             );
-            if run_sftp_batch(&sftp_bin, target, port, identity_file, &kh, &atomic_batch).is_err() {
+            run_sftp_batch(&sftp_bin, target, port, identity_file, &kh, &stage_put_batch)
+                .context("upload staged remote SFTP index")?;
+            // Step B: Protected by remote `.berth-sftp.lock.d`: atomically install staged index,
+            // falling back to backup-swap ONLY if `rename` failed after verified upload.
+            let rename_batch = format!(
+                "rename \"{remote_idx_stage}\" \"{rdir}/{LOCAL_INDEX_FILE}\"\n"
+            );
+            if run_sftp_batch(&sftp_bin, target, port, identity_file, &kh, &rename_batch).is_err() {
                 let backup = format!("{rdir}/.{LOCAL_INDEX_FILE}.prev");
                 let swap_batch = format!(
-                    "-rm \"{backup}\"\n-rename \"{rdir}/{LOCAL_INDEX_FILE}\" \"{backup}\"\nrename \"{remote_idx_stage}\" \"{rdir}/{LOCAL_INDEX_FILE}\"\n-rm \"{backup}\"\n"
+                    "-rm \"{backup}\"\nrename \"{rdir}/{LOCAL_INDEX_FILE}\" \"{backup}\"\nrename \"{remote_idx_stage}\" \"{rdir}/{LOCAL_INDEX_FILE}\"\n-rm \"{backup}\"\n"
                 );
-                run_sftp_batch(&sftp_bin, target, port, identity_file, &kh, &swap_batch)?;
+                if let Err(swap_err) =
+                    run_sftp_batch(&sftp_bin, target, port, identity_file, &kh, &swap_batch)
+                {
+                    let _ = run_sftp_batch(
+                        &sftp_bin,
+                        target,
+                        port,
+                        identity_file,
+                        &kh,
+                        &format!(
+                            "-rename \"{backup}\" \"{rdir}/{LOCAL_INDEX_FILE}\"\n-rm \"{remote_idx_stage}\"\n"
+                        ),
+                    );
+                    return Err(swap_err.context("swap staged remote SFTP index into place"));
+                }
             }
         }
     }
@@ -2131,6 +2205,8 @@ fn sync_berth_cloud(
     let mut remote_tombstone_shas = std::collections::HashSet::new();
     let mut pending_remote_tombstones: Vec<TombstoneEntry> = Vec::new();
     let mut pending_pulled_records: Vec<VaultRecordSummary> = Vec::new();
+    let mut revived_prior_tombstones: std::collections::HashMap<String, (DateTime<Utc>, i64)> =
+        std::collections::HashMap::new();
     let mut propagated_tombstone_shas: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut uploaded_replacements: Vec<(String, VaultRecordSummary)> = Vec::new();
 
@@ -2151,6 +2227,7 @@ fn sync_berth_cloud(
                 if !is_valid_sha256_hex(&tsha) {
                     bail!("invalid tombstone sha256 `{tsha}` from Berth Cloud Vault");
                 }
+                remote_live_shas.remove(&tsha);
                 remote_tombstone_shas.insert(tsha.clone());
                 if direction != SyncDirection::PushOnly {
                     let had_local = local_idx.records.values().any(|r| r.sha256 == tsha)
@@ -2165,12 +2242,32 @@ fn sync_berth_cloud(
                             sha256: tsha.clone(),
                             deleted_at: del_at,
                             propagated: true,
+                            change_seq: item.change_seq,
                         });
                     }
                 }
             } else {
+                remote_tombstone_shas.remove(&item.sha256);
                 remote_live_shas.insert(item.sha256.clone());
-                if direction != SyncDirection::PushOnly && !local_idx.tombstones.contains_key(&item.sha256) {
+                let local_ts = local_idx.tombstones.get(&item.sha256);
+                // An unpropagated local tombstone represents a pending offline delete that Step 2
+                // must propagate. An already-propagated tombstone observed BEFORE calling `/changes`
+                // whose record now comes back LIVE from `/changes` is causally an explicit
+                // server-side revival (even under client/server clock skew!).
+                let blocked_by_local_delete = local_ts.is_some_and(|ts| !ts.propagated);
+                let revived_by_server = local_ts.is_some_and(|ts| {
+                    ts.propagated && (ts.change_seq == 0 || item.change_seq > ts.change_seq)
+                });
+                if revived_by_server {
+                    if let Some(ts) = local_ts {
+                        revived_prior_tombstones
+                            .insert(item.sha256.clone(), (ts.deleted_at, ts.change_seq));
+                    }
+                }
+                if direction != SyncDirection::PushOnly
+                    && !blocked_by_local_delete
+                    && (local_ts.is_none() || revived_by_server)
+                {
                     let blob_path = local_cache
                         .join("objects")
                         .join(&item.sha256[..2])
@@ -2182,8 +2279,9 @@ fn sync_berth_cloud(
                             || cur.pinned != item.pinned
                             || cur.description != item.description
                             || cur.updated_at != item.updated_at
+                            || cur.change_seq != item.change_seq
                     });
-                    if needs_blob || meta_changed {
+                    if needs_blob || meta_changed || revived_by_server {
                         if needs_blob {
                             pulled += 1;
                         }
@@ -2217,13 +2315,14 @@ fn sync_berth_cloud(
         }
     }
 
-    // 2. Propagate ALL unpropagated local `vlt_*` tombstones to Berth Cloud Vault (NOT only those
-    //    appearing in `/changes?since=cursor`, so unchanged remote records are still deleted!).
+    // 2. Propagate ONLY unpropagated offline `vlt_*` tombstones to Berth Cloud Vault.
+    //    An already-propagated tombstone whose record later reappeared live in `/changes`
+    //    is an explicit server-side restoration and MUST NOT be re-deleted!
     if direction != SyncDirection::PullOnly {
         for (tsha, ts) in &local_idx.tombstones {
             let needs_delete = ts.vault_id.starts_with("vlt_")
-                && !remote_tombstone_shas.contains(tsha)
-                && (!ts.propagated || remote_live_shas.contains(tsha));
+                && !ts.propagated
+                && !remote_tombstone_shas.contains(tsha);
             if needs_delete {
                 tombstones_applied += 1;
                 if !dry_run {
@@ -2316,8 +2415,9 @@ fn sync_berth_cloud(
         }
     }
 
-    // 4. Commit all deltas under `StoreDirLock` via reload-and-merge so any concurrent `bh save`
-    //    or `bh delete` that ran while network transfers were in flight is NEVER clobbered!
+    // 4. Commit all deltas under `StoreDirLock` via reload-and-merge ordered strictly by
+    //    `(change_seq, updated_at)` so delayed tombstones or slow upload responses can NEVER
+    //    discard a newer revived record or overwrite newer pulled metadata!
     if !dry_run {
         let _lock = StoreDirLock::acquire(&local_cache)?;
         let mut fresh = local_dir_load_index(&local_cache)?;
@@ -2329,17 +2429,32 @@ fn sync_berth_cloud(
             if !is_valid_sha256_hex(&tsha) {
                 bail!("invalid tombstone sha256 `{tsha}` during cache commit");
             }
-            fresh.tombstones.insert(tsha.clone(), ts);
-            fresh.records.retain(|_, r| r.sha256 != tsha);
+            // Do NOT let a delayed remote tombstone discard a newer live record already revived in `fresh`!
+            let superseded_by_live = fresh
+                .records
+                .values()
+                .any(|r| r.sha256 == tsha && r.change_seq > ts.change_seq);
+            if superseded_by_live {
+                continue;
+            }
             let blob = local_cache
                 .join("objects")
                 .join(&tsha[..2])
                 .join(format!("{tsha}.bhv1"));
             if let Err(err) = fs::remove_file(&blob) {
                 if err.kind() != std::io::ErrorKind::NotFound {
-                    return Err(err).with_context(|| format!("unlink tombstoned blob {}", blob.display()));
+                    return Err(err)
+                        .with_context(|| format!("unlink tombstoned blob {}", blob.display()));
                 }
             }
+            let keep_newer_ts = fresh
+                .tombstones
+                .get(&tsha)
+                .is_some_and(|cur| cur.change_seq > ts.change_seq);
+            if !keep_newer_ts {
+                fresh.tombstones.insert(tsha.clone(), ts);
+            }
+            fresh.records.retain(|_, r| r.sha256 != tsha);
         }
         for tsha in &propagated_tombstone_shas {
             if let Some(ts) = fresh.tombstones.get_mut(tsha) {
@@ -2347,7 +2462,27 @@ fn sync_berth_cloud(
             }
         }
         for item in pending_pulled_records {
-            if !fresh.tombstones.contains_key(&item.sha256) {
+            let blocked = match fresh.tombstones.get(&item.sha256) {
+                Some(ts) if !ts.propagated => true,
+                Some(ts) => {
+                    // Allow revival ONLY if the tombstone in `fresh` is the exact older propagated
+                    // tombstone already observed before `/changes`, OR has a lower known `change_seq`.
+                    // A brand-new concurrent `bh delete` during this sync has a newer `deleted_at`
+                    // (not matching `revived_prior_tombstones`) and stays protected!
+                    let same_prior = revived_prior_tombstones
+                        .get(&item.sha256)
+                        .is_some_and(|&(d, s)| d == ts.deleted_at && s == ts.change_seq);
+                    let newer_seq = ts.change_seq > 0 && item.change_seq > ts.change_seq;
+                    if same_prior || newer_seq {
+                        fresh.tombstones.remove(&item.sha256);
+                        false
+                    } else {
+                        true
+                    }
+                }
+                None => false,
+            };
+            if !blocked {
                 // Guard against slower concurrent pull regressing newer metadata while cursor advances!
                 let should_apply = fresh.records.get(&item.vault_id).is_none_or(|cur| {
                     item.change_seq > cur.change_seq
@@ -2362,12 +2497,35 @@ fn sync_berth_cloud(
             }
         }
         for (old_id, uploaded) in uploaded_replacements {
-            if !fresh.tombstones.contains_key(&uploaded.sha256) {
-                fresh.records.remove(&old_id);
-                fresh
-                    .records
-                    .retain(|k, r| !(r.sha256 == uploaded.sha256 && k != &uploaded.vault_id));
-                fresh.records.insert(uploaded.vault_id.clone(), uploaded);
+            let blocked = match fresh.tombstones.get(&uploaded.sha256) {
+                Some(ts) if !ts.propagated => true,
+                Some(ts) => {
+                    let revived = uploaded.change_seq > ts.change_seq
+                        && (ts.change_seq > 0 || uploaded.updated_at >= ts.deleted_at);
+                    if revived {
+                        fresh.tombstones.remove(&uploaded.sha256);
+                        false
+                    } else {
+                        true
+                    }
+                }
+                None => false,
+            };
+            if !blocked {
+                let should_apply = fresh.records.get(&uploaded.vault_id).is_none_or(|cur| {
+                    uploaded.change_seq > cur.change_seq
+                        || (uploaded.change_seq == cur.change_seq
+                            && uploaded.updated_at >= cur.updated_at)
+                });
+                if should_apply {
+                    fresh.records.remove(&old_id);
+                    fresh
+                        .records
+                        .retain(|k, r| !(r.sha256 == uploaded.sha256 && k != &uploaded.vault_id));
+                    fresh.records.insert(uploaded.vault_id.clone(), uploaded);
+                } else if old_id != uploaded.vault_id {
+                    fresh.records.remove(&old_id);
+                }
             }
         }
         fresh.updated_at = Utc::now();
@@ -2929,22 +3087,41 @@ mod tests {
         let clean = sanitize_url_credentials(raw);
         assert!(!clean.contains("ghp_123456"));
         assert!(clean.contains("https://<redacted>@github.com/org/repo.git"));
+
+        // Non-allowlisted schemes & punctuation inside passwords MUST also be redacted!
+        let custom = "rejected 'ftp://bob:p)a'ss\"word@files.example.com/vault' and git+ssh://tok'en@host/r";
+        let clean_custom = sanitize_url_credentials(custom);
+        assert!(!clean_custom.contains("p)a'ss"));
+        assert!(!clean_custom.contains("tok'en"));
+        assert!(clean_custom.contains("ftp://<redacted>@files.example.com/vault"));
+        assert!(clean_custom.contains("git+ssh://<redacted>@host/r"));
+
+        // SCP-style user:pass@host:path MUST be redacted while normal git@host:path stays intact!
+        let scp_raw = "error on 'alice:mysecret@github.com:org/repo.git' vs git@github.com:org/repo.git";
+        let clean_scp = sanitize_url_credentials(scp_raw);
+        assert!(!clean_scp.contains("mysecret"));
+        assert!(clean_scp.contains("'<redacted>@github.com:org/repo.git'"));
+        assert!(clean_scp.contains("git@github.com:org/repo.git"));
     }
 
     #[test]
-    fn store_dir_lock_drop_never_unlinks_another_owners_lock() {
+    fn store_dir_lock_enforces_kernel_mutual_exclusion() {
         let dir = TempDir::new().unwrap();
         let lock = StoreDirLock::acquire(dir.path()).unwrap();
-        let lock_path = lock.path.clone();
-        // Simulate a newer lock owner holding the file with a distinct owner token.
-        fs::write(&lock_path, "999999:successor-nonce").unwrap();
+        // While held, a second file descriptor on the exact same lock file MUST receive WouldBlock!
+        let probe = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.path().join(".berth-store.lock"))
+            .unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
         drop(lock);
-        // The successor's lock file MUST remain intact!
-        assert_eq!(
-            fs::read_to_string(&lock_path).unwrap(),
-            "999999:successor-nonce"
-        );
-        let _ = fs::remove_file(&lock_path);
+        // Once dropped, acquisition succeeds immediately with zero stale-lock files or unlinks!
+        let lock2 = StoreDirLock::acquire(dir.path()).unwrap();
+        drop(lock2);
     }
 
     #[test]

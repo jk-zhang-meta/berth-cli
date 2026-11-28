@@ -1358,7 +1358,7 @@ fn build_bwrap_args_with_pinned_sources(
     args.push("--dir".into());
     args.push("/var/tmp".into());
 
-    // Synthetic /etc: mount ONLY a strict allowlist of minimal runtime/TLS/NSS/linker/shell
+    // Synthetic /etc: mount ONLY a strict allowlist of minimal runtime/NSS/linker/shell
     // files read-only so NO unlisted host service config, backup, or credential directory under
     // /etc can ever be exposed inside the sandbox cage.
     args.push("--tmpfs".into());
@@ -1384,13 +1384,11 @@ fn build_bwrap_args_with_pinned_sources(
         "mime.types",
         "nsswitch.conf",
         "os-release",
-        "pki",
         "profile",
         "profile.d",
         "protocols",
         "redhat-release",
         "services",
-        "ssl",
         "terminfo",
     ];
     for name in ETC_ALLOWLIST {
@@ -1410,6 +1408,41 @@ fn build_bwrap_args_with_pinned_sources(
                 args.push(dst);
             }
             Err(_) => {}
+        }
+    }
+    // Mount ONLY public TLS CA bundles & OpenSSL config under /etc/ssl and /etc/pki —
+    // NEVER bind wholesale `/etc/ssl` or `/etc/pki` so `/etc/ssl/private` and `/etc/pki/tls/private`
+    // can NEVER be exposed inside the sandbox cage even if readable by the launching user!
+    const ETC_PUBLIC_TLS_SUBPATHS: &[(&str, &[&str])] = &[
+        ("ssl/certs", &["ssl"]),
+        ("ssl/cert.pem", &["ssl"]),
+        ("ssl/openssl.cnf", &["ssl"]),
+        ("pki/tls/certs", &["pki", "pki/tls"]),
+        ("pki/tls/cert.pem", &["pki", "pki/tls"]),
+        ("pki/ca-trust", &["pki"]),
+    ];
+    let mut created_etc_dirs: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (subpath, parents) in ETC_PUBLIC_TLS_SUBPATHS {
+        let host_entry = Path::new("/etc").join(subpath);
+        if let Ok(meta) = fs::symlink_metadata(&host_entry) {
+            for parent in *parents {
+                if created_etc_dirs.insert(parent) {
+                    args.push("--dir".into());
+                    args.push(OsString::from(format!("/etc/{parent}")));
+                }
+            }
+            let dst = OsString::from(format!("/etc/{subpath}"));
+            if meta.file_type().is_symlink() {
+                if let Ok(target) = fs::read_link(&host_entry) {
+                    args.push("--symlink".into());
+                    args.push(target.into_os_string());
+                    args.push(dst);
+                }
+            } else {
+                args.push("--ro-bind".into());
+                args.push(host_entry.into_os_string());
+                args.push(dst);
+            }
         }
     }
 

@@ -32,7 +32,7 @@ use crate::sandbox::AccountCageHome;
 use crate::vault_sync::{
     BerthQuotaInfo, StoreBackendConfig, VaultRecordSummary, berth_vault_download,
     berth_vault_patch, default_age_identity_path,
-    format_bytes_human, load_store_registry, local_cache_root, local_dir_delete,
+    format_bytes_human, load_store_registry, local_dir_delete,
     local_dir_get_bundle, local_dir_load_index, render_quota_bar, save_session_file_to_store,
 };
 
@@ -84,6 +84,8 @@ pub struct UnifiedSessionRow {
     pub vault_id: Option<String>,
     #[serde(default)]
     pub source_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_store_cache_dir: Option<PathBuf>,
 }
 
 impl UnifiedSessionRow {
@@ -315,10 +317,12 @@ pub fn discover_unified_sessions(
                         }
                     }
                     existing_vids.insert(rec.vault_id.clone());
-                    rows.push(row_from_vault_summary(
+                    let mut row = row_from_vault_summary(
                         rec,
                         SessionOrigin::LocalStore(store_label.clone()),
-                    ));
+                    );
+                    row.local_store_cache_dir = Some(cache_dir.clone());
+                    rows.push(row);
                 }
             }
         }
@@ -485,6 +489,7 @@ fn row_from_vault_summary(item: &VaultRecordSummary, origin: SessionOrigin) -> U
         in_cloud: is_cloud,
         vault_id: Some(item.vault_id.clone()),
         source_path: None,
+        local_store_cache_dir: None,
     }
 }
 
@@ -596,6 +601,7 @@ fn quick_inspect_claude_jsonl(
         in_cloud: false,
         vault_id: None,
         source_path: Some(path.to_path_buf()),
+        local_store_cache_dir: None,
     })
 }
 
@@ -700,6 +706,7 @@ fn quick_inspect_codex_rollout(
         in_cloud: false,
         vault_id: None,
         source_path: Some(path.to_path_buf()),
+        local_store_cache_dir: None,
     })
 }
 
@@ -773,6 +780,7 @@ fn collect_grok_sessions(
                 in_cloud: false,
                 vault_id: None,
                 source_path: Some(updates),
+                local_store_cache_dir: None,
             };
             apply_cloud_and_labels(&mut row, cloud_ids, labels);
             out.push(row);
@@ -848,6 +856,7 @@ fn collect_agy_sessions(
                 in_cloud: false,
                 vault_id: None,
                 source_path: Some(transcript),
+                local_store_cache_dir: None,
             };
             apply_cloud_and_labels(&mut row, cloud_ids, labels);
             out.push(row);
@@ -891,6 +900,7 @@ fn collect_agy_sessions(
                 in_cloud: false,
                 vault_id: None,
                 source_path: Some(db_path),
+                local_store_cache_dir: None,
             };
             apply_cloud_and_labels(&mut row, cloud_ids, labels);
             out.push(row);
@@ -1125,20 +1135,12 @@ pub fn load_canonical_session(
     let unpacked: UnpackedBundle = match &row.origin {
         SessionOrigin::CloudVault(_) => berth_vault_download(paths, vid, decryption)?.1,
         SessionOrigin::LocalStore(store_label) => {
-            let mut found = None;
-            for (label, dir) in crate::vault_sync::all_local_cache_roots(paths) {
-                if label == *store_label {
-                    if let Ok((_, u)) = local_dir_get_bundle(&dir, vid, decryption) {
-                        found = Some(u);
-                        break;
-                    }
-                }
-            }
-            found.ok_or_else(|| {
+            let dir = row.local_store_cache_dir.as_deref().ok_or_else(|| {
                 anyhow::anyhow!(
-                    "local vault bundle `{vid}` not found in store partition `{store_label}`"
+                    "local vault bundle `{vid}` from store `{store_label}` has no bound cache directory; refresh session list and retry"
                 )
-            })?
+            })?;
+            local_dir_get_bundle(dir, vid, decryption)?.1
         }
         _ => berth_vault_download(paths, vid, decryption)?.1,
     };
@@ -1634,12 +1636,12 @@ fn run_interactive_tui(
                         if let Some(ref vid) = row.vault_id {
                             let res = match &row.origin {
                                 SessionOrigin::LocalStore(store_label) => {
-                                    let dir = crate::vault_sync::all_local_cache_roots(paths)
-                                        .into_iter()
-                                        .find(|(lbl, _)| lbl == store_label)
-                                        .map(|(_, d)| d)
-                                        .unwrap_or_else(|| local_cache_root(paths));
-                                    local_dir_delete(&dir, vid).map(|_| None)
+                                    match row.local_store_cache_dir.as_deref() {
+                                        Some(dir) => local_dir_delete(dir, vid).map(|_| None),
+                                        None => Err(anyhow::anyhow!(
+                                            "cannot delete `{vid}`: store `{store_label}` cache directory is not bound to this row"
+                                        )),
+                                    }
                                 }
                                 _ => crate::vault_sync::berth_vault_delete_and_purge(paths, vid)
                                     .map(Some),
@@ -1967,6 +1969,7 @@ mod tests {
             in_cloud: true,
             vault_id: Some("vlt_123".into()),
             source_path: None,
+            local_store_cache_dir: None,
         };
         assert!(row_matches_query(&row, "codex vault"));
         assert!(row_matches_query(&row, "acct-7 quota"));
@@ -2004,6 +2007,7 @@ mod tests {
             in_cloud: false,
             vault_id: None,
             source_path: None,
+            local_store_cache_dir: None,
         };
 
         let row_a = make_row(&repo_a.display().to_string(), Some(ws_a.clone()));
