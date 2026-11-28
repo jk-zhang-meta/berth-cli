@@ -6,8 +6,9 @@
 //!    - Linux / WSL2: `bwrap --unshare-net` (empty network namespace — zero host NICs,
 //!      zero IPv6/UDP/DNS leak; bridges loopback `127.0.0.1` over private `0600` Unix
 //!      Domain Sockets to host-side `CageShim` and `ForwardProxy`).
-//!    - macOS: native Seatbelt (`sandbox-exec`) with `(deny network*)`, allowing ONLY
-//!      `localhost:<shim_port>` and `localhost:<proxy_port>` and blocking `mDNSResponder`.
+//!    - macOS: Apple Silicon `Virtualization.framework` ARM64 Linux Micro-VM ONLY
+//!      (zero `virtio-net` NICs; VirtioFS `/workspace` & `/mnt/ext`; `virtio-vsock` transport).
+//!      Host Seatbelt (`sandbox-exec`) and `tz-overlay` are disabled for account safety.
 //!    - Windows: native AppContainer (`Berth.Cage.Sandbox`) with ZERO network capabilities
 //!      (`CapabilityCount = 0`), blocking all direct internet TCP/UDP/IPv6/DNS while
 //!      routing all proxy-aware traffic through `127.0.0.1:<proxy_port>`.
@@ -22,7 +23,6 @@ use std::collections::BTreeMap;
 use std::fs;
 #[cfg(unix)]
 use std::io::{Read, Write};
-use std::net::SocketAddr;
 #[cfg(unix)]
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -389,28 +389,26 @@ pub fn probe_sandbox_backend() -> SandboxProbe {
 
     #[cfg(target_os = "macos")]
     {
+        let paths = crate::berth::BerthPaths::from_env();
+        let vm = crate::macos_vm::probe_macos_vm(&paths.state_dir);
         let mut notes = Vec::new();
-        let seatbelt_bin = Path::new("/usr/bin/sandbox-exec");
-        let works = seatbelt_bin.is_file()
-            && Command::new(seatbelt_bin)
-                .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-        if works {
+        if vm.initialized {
             notes.push(
-                "macOS Seatbelt enforces kernel `(deny network*)`, localhost-only shim/proxy egress, mDNSResponder block, and workspace-only writes".into(),
+                "Apple Silicon Virtualization.framework ARM64 Linux Micro-VM is ready (sole enforced isolation backend on macOS; Seatbelt and tz-overlay are disabled)".into(),
             );
         } else {
-            notes.push("/usr/bin/sandbox-exec unavailable on this macOS host".into());
+            notes.push(
+                "macOS enforces Apple Silicon ARM64 Linux Micro-VM exclusively; run `bh sandbox init-vm`".into(),
+            );
+            notes.extend(vm.notes);
         }
         return SandboxProbe {
             os,
             is_wsl: false,
-            backend: "macos-seatbelt".into(),
-            available: works,
-            kernel_egress_blocked: works,
-            localtime_mount_override: false,
+            backend: "macos-vz-microvm".into(),
+            available: vm.initialized,
+            kernel_egress_blocked: vm.initialized,
+            localtime_mount_override: vm.initialized,
             notes,
         };
     }
@@ -685,7 +683,7 @@ fn build_minimal_synthetic_passwd() -> String {
 /// leakage of host IDE/desktop/WSL/telemetry/other-agent env vars (`ANTIGRAVITY_*`,
 /// `PULSE_SERVER`, `WAYLAND_DISPLAY`, `DISPLAY`, `DBUS_SESSION_BUS_ADDRESS`, `WSL*`,
 /// `HOSTNAME`, `ZSH`, `__CF_USER_TEXT_ENCODING`, `AGS_BERTH_*`, `AGENT_SESSION_*`, etc.).
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn apply_clean_sandbox_env(
     cmd: &mut Command,
     spec: &SandboxLaunchSpec,
@@ -1179,15 +1177,10 @@ pub fn launch_in_sandbox(
 
     #[cfg(target_os = "macos")]
     {
-        if probe.available {
-            return launch_macos_seatbelt(spec, shim);
-        }
-        if !spec.allow_env_fallback {
-            return Err(BerthError::StrictIsolationUnavailable(
-                probe.notes.join("; "),
-            ));
-        }
-        return launch_env_with_proxy(spec, shim);
+        let _ = probe;
+        return Err(BerthError::StrictIsolationUnavailable(
+            "macOS enforces Apple Silicon Micro-VM (`vm`) isolation exclusively; host Seatbelt and env fallback are disabled".into(),
+        ));
     }
 
     #[cfg(target_os = "windows")]
@@ -1213,6 +1206,7 @@ pub fn launch_in_sandbox(
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn launch_env_with_proxy(
     spec: &SandboxLaunchSpec,
     shim: &CageShimHandle,
@@ -1925,375 +1919,9 @@ pub(crate) fn pipe_tcp_and_unix(tcp: TcpStream, unix: std::os::unix::net::UnixSt
     let _ = t.join();
 }
 
-// ---------------------------------------------------------------------------
-// Backend 2: macOS — Native Seatbelt (`sandbox-exec`)
-// ---------------------------------------------------------------------------
-
-fn sbpl_escape(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-}
-
-/// Returns the raw path plus its canonicalized / macOS `/private/*` variants (deduplicated).
-/// On macOS, `/tmp`, `/var`, and `/etc` symlink into `/private/*`, and Seatbelt evaluates
-/// rules against kernel-resolved real paths.
-fn macos_seatbelt_path_variants(path: &Path) -> Vec<PathBuf> {
-    let mut out = vec![path.to_path_buf()];
-    if let Ok(canon) = fs::canonicalize(path) {
-        if !out.contains(&canon) {
-            out.push(canon);
-        }
-    }
-    if let Some(s) = path.to_str() {
-        for prefix in ["/var/", "/tmp/", "/etc/"] {
-            if s.starts_with(prefix) {
-                let priv_path = PathBuf::from(format!("/private{s}"));
-                if !out.contains(&priv_path) {
-                    out.push(priv_path);
-                }
-            }
-        }
-        if matches!(s, "/var" | "/tmp" | "/etc") {
-            let priv_path = PathBuf::from(format!("/private{s}"));
-            if !out.contains(&priv_path) {
-                out.push(priv_path);
-            }
-        }
-    }
-    out
-}
-
-/// Generates a fail-closed macOS Seatbelt (`.sb`) profile enforcing:
-/// - `(deny network*)`, allowing ONLY `localhost:<shim_port>` and `localhost:<proxy_port>`
-///   and blocking `mDNSResponder`
-/// - **Deny-by-default on the entire real `$HOME`** (`(deny file-read* (subpath "<real_home>"))`),
-///   eliminating exposure of `~/.claude.json`, `~/.gitconfig`, `~/.zsh_history`, `~/OneDrive`,
-///   `~/Library/Preferences`, `~/.ssh`, sibling cages, and any future files in `$HOME`
-/// - Blocks host timezone (`/etc/localtime`, `/var/db/timed`), resolver (`/etc/resolv.conf`),
-///   system preferences, `cfprefsd`/`timed`/`locationd`/`SystemConfiguration` Mach IPC,
-///   cross-process enumeration (`process-info*`), IOKit hardware UUID/serial (`iokit-open`/
-///   `iokit-get-properties`), and host-identifying `sysctl` (`kern.uuid`, `kern.boottime`,
-///   `kern.bootuuid`, `kern.proc`, `net.routetable`).
-///   Note: `kern.hostname` is intentionally left readable because macOS `uname(2)` queries
-///   `CTL_KERN/KERN_HOSTNAME` internally; denying it crashes Node 24 (`uv_os_uname`) and
-///   Python `ctypes` (`os.uname()`). `HOSTNAME` env is overridden to the Cage hostname.
-/// - Re-allows reads ONLY inside `$PWD`, the active `<cage_home>`, and narrow safe toolchain dirs
-pub fn generate_macos_seatbelt_profile(
-    workspace_dir: &Path,
-    real_home: &Path,
-    state_dir: &Path,
-    cage_home: &Path,
-    shim_addr: SocketAddr,
-    proxy_addr: SocketAddr,
-) -> String {
-    generate_macos_seatbelt_profile_with_bin(
-        workspace_dir,
-        real_home,
-        state_dir,
-        cage_home,
-        shim_addr,
-        proxy_addr,
-        None,
-    )
-}
-
-pub fn generate_macos_seatbelt_profile_with_bin(
-    workspace_dir: &Path,
-    real_home: &Path,
-    state_dir: &Path,
-    cage_home: &Path,
-    shim_addr: SocketAddr,
-    proxy_addr: SocketAddr,
-    stock_bin: Option<&Path>,
-) -> String {
-    let shim_port = shim_addr.port();
-    let proxy_port = proxy_addr.port();
-
-    let cages_root = state_dir.join("cages");
-    let mut deny_read_lines = Vec::new();
-    // Deny the ENTIRE real home directory by default (catches ~/.claude.json, ~/.gitconfig,
-    // ~/.zsh_history, ~/OneDrive, ~/Library/Preferences, ~/.ssh, etc. with zero blind spots).
-    for rh in macos_seatbelt_path_variants(real_home) {
-        deny_read_lines.push(format!("  (subpath \"{}\")", sbpl_escape(&rh)));
-    }
-    for cr in macos_seatbelt_path_variants(&cages_root) {
-        deny_read_lines.push(format!("  (subpath \"{}\")", sbpl_escape(&cr)));
-    }
-    for sd in macos_seatbelt_path_variants(state_dir) {
-        deny_read_lines.push(format!("  (subpath \"{}\")", sbpl_escape(&sd)));
-    }
-
-    let mut allow_cage_read_lines = Vec::new();
-    for ch in macos_seatbelt_path_variants(cage_home) {
-        allow_cage_read_lines.push(format!("  (subpath \"{}\")", sbpl_escape(&ch)));
-    }
-
-    // Collect narrow safe user toolchain read-only paths inside real_home ONLY when needed
-    // (never ~/.ssh, ~/.berth, ~/.claude, ~/.claude.json, ~/.codex, ~/.config, ~/Library).
-    let mut safe_tool_paths: Vec<PathBuf> = Vec::new();
-    for rel in [
-        ".local/bin",
-        ".local/share/claude/versions",
-        ".local/lib/node_modules",
-        ".cargo/bin",
-        ".rustup",
-        ".nvm",
-        ".fnm",
-        ".pyenv",
-        ".local/share/mise",
-        ".npm-global",
-        ".bun",
-        ".volta",
-        "go/bin",
-    ] {
-        let candidate = real_home.join(rel);
-        if candidate.exists() {
-            safe_tool_paths.push(candidate);
-        }
-    }
-    let is_sensitive_home_path = |p: &Path| -> bool {
-        if let Ok(rel) = p.strip_prefix(real_home) {
-            if let Some(first) = rel.components().next().and_then(|c| c.as_os_str().to_str()) {
-                return matches!(
-                    first,
-                    ".ssh"
-                        | ".berth"
-                        | ".claude"
-                        | ".claude.json"
-                        | ".codex"
-                        | ".grok"
-                        | ".gemini"
-                        | ".aws"
-                        | ".gnupg"
-                        | ".config"
-                        | "Library"
-                );
-            }
-        }
-        false
-    };
-    if let Some(bin) = stock_bin {
-        if let Some(parent) = bin.parent() {
-            if parent.starts_with(real_home) && !is_sensitive_home_path(parent) && parent.is_dir() {
-                safe_tool_paths.push(parent.to_path_buf());
-            }
-        }
-        if let Ok(canon) = fs::canonicalize(bin) {
-            if canon.starts_with(real_home) && !is_sensitive_home_path(&canon) {
-                if let Some(parent) = canon.parent() {
-                    if !is_sensitive_home_path(parent) {
-                        safe_tool_paths.push(parent.to_path_buf());
-                    }
-                }
-            }
-        }
-    }
-    for tp in &safe_tool_paths {
-        for v in macos_seatbelt_path_variants(tp) {
-            let line = format!("  (subpath \"{}\")", sbpl_escape(&v));
-            if !allow_cage_read_lines.contains(&line) {
-                allow_cage_read_lines.push(line);
-            }
-        }
-    }
-
-    // Allow lstat/realpath traversal (`file-read-metadata` ONLY, NOT `file-read-data` / readdir)
-    // on the exact ancestor path literals leading from real_home to cage_home, workspace_dir,
-    // and safe toolchain dirs so fs::canonicalize() succeeds without listing real_home!
-    let mut allow_ancestor_meta_lines = Vec::new();
-    let mut add_ancestors_to = |target: &Path| {
-        let mut cur = target.parent();
-        while let Some(anc) = cur {
-            if anc == Path::new("/") {
-                break;
-            }
-            for variant in macos_seatbelt_path_variants(anc) {
-                let line = format!("  (literal \"{}\")", sbpl_escape(&variant));
-                if !allow_ancestor_meta_lines.contains(&line) {
-                    allow_ancestor_meta_lines.push(line);
-                }
-            }
-            if anc == real_home {
-                break;
-            }
-            cur = anc.parent();
-        }
-    };
-    add_ancestors_to(cage_home);
-    if workspace_dir.starts_with(real_home) {
-        add_ancestors_to(workspace_dir);
-    }
-    for tp in &safe_tool_paths {
-        add_ancestors_to(tp);
-    }
-    for variant in macos_seatbelt_path_variants(real_home) {
-        let line = format!("  (literal \"{}\")", sbpl_escape(&variant));
-        if !allow_ancestor_meta_lines.contains(&line) {
-            allow_ancestor_meta_lines.push(line);
-        }
-    }
-
-    let mut allow_write_lines = Vec::new();
-    for ws in macos_seatbelt_path_variants(workspace_dir) {
-        allow_write_lines.push(format!("  (subpath \"{}\")", sbpl_escape(&ws)));
-    }
-    for ch in macos_seatbelt_path_variants(cage_home) {
-        allow_write_lines.push(format!("  (subpath \"{}\")", sbpl_escape(&ch)));
-    }
-
-    let deny_read_block = deny_read_lines.join("\n");
-    let allow_cage_read_block = allow_cage_read_lines.join("\n");
-    let allow_ancestor_meta_block = allow_ancestor_meta_lines.join("\n");
-    let allow_write_block = allow_write_lines.join("\n");
-
-    let mut allow_unix_sock_lines = vec![
-        "  (literal \"/private/var/run/syslog\")".to_string(),
-        "  (literal \"/var/run/syslog\")".to_string(),
-        "  (subpath \"/tmp\")".to_string(),
-        "  (subpath \"/private/tmp\")".to_string(),
-    ];
-    for ch in macos_seatbelt_path_variants(cage_home) {
-        allow_unix_sock_lines.push(format!("  (subpath \"{}\")", sbpl_escape(&ch)));
-    }
-    let allow_unix_sock_block = allow_unix_sock_lines.join("\n");
-
-    format!(
-        r#"(version 1)
-(allow default)
-
-;; 1. Fail-closed network egress: ONLY allow Berth loopback CageShim & ForwardProxy.
-(deny network*)
-(allow network-outbound (remote ip "localhost:{shim_port}"))
-(allow network-outbound (remote ip "localhost:{proxy_port}"))
-(allow network-inbound (local ip "localhost:*"))
-;; Restrict outbound Unix domain sockets to syslog/tmp/active cage (blocks mDNSResponder, docker, ssh-agent, etc.).
-(allow network-outbound (remote unix-socket
-{allow_unix_sock_block}))
-(deny network-outbound (remote unix-socket (literal "/private/var/run/mDNSResponder")))
-(deny network-outbound (remote unix-socket (literal "/var/run/mDNSResponder")))
-
-;; 2. Hide host timezone, locale, geolocation, system DNS/proxy, ENTIRE real `$HOME` by default,
-;;    Berth config/state, and ALL sibling account cages.
-;; Note: `/var/db/timezone/zoneinfo` and `/usr/share/zoneinfo` remain readable so `TZ=<IANA>`
-;; resolves the Cage timezone cleanly across libc, CoreFoundation (`CFTimeZoneCopySystem`),
-;; ICU/Node/Bun, Python, Go, and Rust without ever seeing the host's `/etc/localtime` symlink.
-(deny file-read*
-  (literal "/etc/localtime")
-  (literal "/private/etc/localtime")
-  (literal "/var/db/timezone/localtime")
-  (literal "/private/var/db/timezone/localtime")
-  (literal "/etc/resolv.conf")
-  (literal "/private/etc/resolv.conf")
-  (literal "/var/run/resolv.conf")
-  (literal "/private/var/run/resolv.conf")
-  (literal "/Library/Preferences/com.apple.timezone.auto.plist")
-  (literal "/Library/Preferences/.GlobalPreferences.plist")
-  (literal "/Library/Preferences/.GlobalPreferences_m.plist")
-  (subpath "/Library/Preferences/SystemConfiguration")
-  (subpath "/private/var/db/timed")
-  (subpath "/var/db/timed")
-{deny_read_block})
-;; Block Mach IPC daemons that bypass file denials to leak real host locale (`en_CN`),
-;; host timezone (`timed`), geolocation (`locationd`), and host DNS/VPN proxy (`SystemConfiguration`).
-(deny mach-lookup
-  (global-name "com.apple.cfprefsd.daemon")
-  (global-name "com.apple.cfprefsd.agent")
-  (global-name "com.apple.cfprefsd.daemon.system")
-  (global-name "com.apple.timed.xpc")
-  (global-name-prefix "com.apple.locationd")
-  (global-name-prefix "com.apple.CoreLocation")
-  (global-name-prefix "com.apple.SystemConfiguration."))
-;; Block host process enumeration (`ps aux` sees only self), IOKit hardware serial/UUID
-;; (`IOPlatformExpertDevice`), and host-identifying `sysctl` (`uuid`, `boottime`, `proc`, `routetable`/`ifconfig`).
-;; Keep `kern.hostname` readable because macOS libc `uname(2)` reads it internally and denying it
-;; aborts Node 24 (`uv_os_uname`) and Python `ctypes` (`os.uname()`).
-(deny process-info* (target others))
-(deny iokit-open)
-(deny iokit-get-properties)
-(deny sysctl-read
-  (sysctl-name "kern.uuid")
-  (sysctl-name "kern.boottime")
-  (sysctl-name "kern.bootuuid")
-  (sysctl-name-prefix "kern.proc")
-  (sysctl-name-prefix "net.routetable"))
-;; Allow lstat metadata ONLY on exact ancestor literals so realpath()/canonicalize() can reach
-;; cage_home/workspace/toolchains without permitting directory listing (`file-read-data`) of real_home!
-(allow file-read-metadata
-{allow_ancestor_meta_block})
-;; Re-allow reading strictly inside the active account's own isolated cage home, workspace, and safe toolchains.
-(allow file-read*
-{allow_cage_read_block}
-{allow_write_block})
-
-;; 3. Restrict file writes strictly to workspace, isolated account home, and temp/tty.
-(deny file-write*)
-(allow file-write*
-{allow_write_block}
-  (subpath "/tmp")
-  (subpath "/private/tmp")
-  (subpath "/private/var/tmp")
-  (literal "/dev/null")
-  (literal "/dev/zero")
-  (literal "/dev/dtracehelper")
-  (literal "/dev/tty")
-  (literal "/dev/ptmx")
-  (regex #"^/dev/ttys[0-9]+$")
-  (regex #"^/dev/fd/[0-9]+$"))
-"#
-    )
-}
-
-#[cfg(target_os = "macos")]
-fn launch_macos_seatbelt(
-    spec: &SandboxLaunchSpec,
-    shim: &CageShimHandle,
-) -> Result<ExitStatus, BerthError> {
-    if spec.agent == "codex" {
-        write_codex_sandbox_config(
-            &spec.account_home,
-            &spec.cage,
-            &shim.listen_url(),
-            &shim.proxy_http_url(),
-            &shim.proxy_socks5_url(),
-            Some(&spec.workspace_dir),
-        )?;
-    }
-
-    let profile = generate_macos_seatbelt_profile_with_bin(
-        &spec.workspace_dir,
-        &spec.real_home,
-        &spec.state_dir,
-        &spec.account_home.home_dir,
-        shim.listen_addr(),
-        shim.proxy_addr(),
-        Some(&spec.stock_bin),
-    );
-    let sb_dir = tempfile::Builder::new()
-        .prefix("berth-seatbelt-")
-        .tempdir()?;
-    let sb_file = sb_dir.path().join("cage.sb");
-    write_private_file_atomic(&sb_file, profile.as_bytes())?;
-
-    let mut cmd = Command::new("/usr/bin/sandbox-exec");
-    cmd.arg("-f").arg(&sb_file);
-    cmd.arg(&spec.stock_bin);
-    cmd.args(&spec.agent_args);
-    cmd.current_dir(&spec.workspace_dir);
-
-    let cage_tmp = spec.account_home.home_dir.join(".tmp");
-    let cage_run = spec.account_home.home_dir.join(".run");
-    apply_clean_sandbox_env(&mut cmd, spec, &cage_tmp, &cage_run);
-    apply_proxy_and_home_env(
-        &mut cmd,
-        &spec.account_home,
-        &shim.proxy_http_url(),
-        &shim.proxy_socks5_url(),
-    );
-
-    let child = cmd.spawn()?;
-    Ok(wait_child_or_rebind(child, shim, spec.auto_rebind)?)
-}
+// Backend 2 (macOS): handled exclusively by `crate::macos_vm::launch_macos_vm`
+// (Apple Silicon `Virtualization.framework` ARM64 Linux Micro-VM). Host Seatbelt
+// (`sandbox-exec`) was removed so macOS cannot downgrade out of Micro-VM isolation.
 
 // ---------------------------------------------------------------------------
 // Backend 3: Windows Native — AppContainer (`Berth.Cage.Sandbox`) + Zero Network Capabilities
@@ -2651,43 +2279,6 @@ mod tests {
     }
 
     #[test]
-    fn macos_seatbelt_profile_blocks_network_mdns_and_ssh_while_allowing_shim_and_workspace() {
-        let sb = generate_macos_seatbelt_profile(
-            Path::new("/var/folders/ab/work/app"),
-            Path::new("/Users/alice"),
-            Path::new("/tmp/berth-state"),
-            Path::new("/tmp/berth-state/cages/acct-7/home"),
-            "127.0.0.1:41001".parse().unwrap(),
-            "127.0.0.1:41002".parse().unwrap(),
-        );
-        assert!(sb.contains("(deny network*)"));
-        assert!(sb.contains("(allow network-outbound (remote ip \"localhost:41001\"))"));
-        assert!(sb.contains("(allow network-outbound (remote ip \"localhost:41002\"))"));
-        assert!(sb.contains("/private/var/run/mDNSResponder"));
-        assert!(sb.contains("(literal \"/etc/localtime\")"));
-        assert!(sb.contains("(literal \"/private/etc/localtime\")"));
-        assert!(sb.contains("(literal \"/etc/resolv.conf\")"));
-        assert!(sb.contains("(literal \"/private/var/run/resolv.conf\")"));
-        assert!(sb.contains("(literal \"/Library/Preferences/.GlobalPreferences.plist\")"));
-        assert!(sb.contains("(subpath \"/Library/Preferences/SystemConfiguration\")"));
-        assert!(sb.contains("(global-name \"com.apple.cfprefsd.daemon\")"));
-        assert!(sb.contains("(global-name \"com.apple.timed.xpc\")"));
-        assert!(sb.contains("(global-name-prefix \"com.apple.SystemConfiguration.\")"));
-        assert!(sb.contains("(deny process-info* (target others))"));
-        assert!(sb.contains("(deny iokit-open)"));
-        assert!(sb.contains("(deny iokit-get-properties)"));
-        assert!(sb.contains("(sysctl-name \"kern.uuid\")"));
-        assert!(!sb.contains("(sysctl-name \"kern.hostname\")"));
-        assert!(sb.contains("(sysctl-name-prefix \"net.routetable\")"));
-        assert!(sb.contains("  (subpath \"/Users/alice\")"));
-        assert!(sb.contains("/private/tmp/berth-state/cages"));
-        assert!(sb.contains("(allow file-read*\n  (subpath \"/tmp/berth-state/cages/acct-7/home\")"));
-        assert!(sb.contains("(subpath \"/var/folders/ab/work/app\")"));
-        assert!(sb.contains("(subpath \"/private/var/folders/ab/work/app\")"));
-        assert!(sb.contains("(subpath \"/private/tmp/berth-state/cages/acct-7/home\")"));
-    }
-
-    #[test]
     fn windows_appcontainer_script_uses_zero_network_capabilities_and_per_account_sid() {
         let ps = generate_windows_appcontainer_script(
             "acct-7",
@@ -2828,7 +2419,7 @@ mod tests {
             .collect();
         assert_eq!(add_dirs, vec!["/custom/pre", "/workspace", "/mnt/ext"]);
 
-        // Non-normalized Seatbelt host path must NOT create /workspace or /mnt/ext grants.
+        // Non-normalized host path must NOT create /workspace or /mnt/ext grants.
         let acct_sb = prepare_account_cage_home(tmp.path(), Some(89), &cage).unwrap();
         write_claude_sandbox_config(&acct_sb, Path::new("/Users/alice/repo")).unwrap();
         assert!(!acct_sb.home_dir.join(".claude/settings.json").exists());

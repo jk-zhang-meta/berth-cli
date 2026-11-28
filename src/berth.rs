@@ -122,20 +122,20 @@ impl From<serde_json::Error> for BerthError {
 #[serde(rename_all = "kebab-case")]
 pub enum IsolationMode {
     /// Automatic host-best isolation:
-    /// - Apple Silicon macOS -> ARM64 Linux Micro-VM (`vm`, fail-closed)
+    /// - Apple Silicon macOS -> ARM64 Linux Micro-VM (`vm`, sole enforced mode; fail-closed)
     /// - Linux / WSL2 -> `bwrap --unshare-net` (`sandbox`)
-    /// - Intel macOS -> `sandbox-exec` (`seatbelt`)
     /// - Windows -> AppContainer (`sandbox`)
     #[default]
     Auto,
     /// Aligns TZ/LANG/LC_ALL, overlay hooks, and scrubs Windows interop PATH.
-    /// Does NOT claim OS-level network egress isolation.
+    /// Does NOT claim OS-level network egress isolation. Disabled on macOS.
     TzOverlay,
     /// Cross-platform native zero-VM kernel sandbox (Linux/WSL2 bwrap --unshare-net,
     /// Windows AppContainer; on Apple Silicon macOS legacy persisted `"sandbox"` auto-promotes
-    /// to `vm` unless `--isolation seatbelt` is passed explicitly).
+    /// to `vm`).
     Sandbox,
-    /// Explicit macOS `sandbox-exec` Seatbelt escape hatch (opt-in on Apple Silicon; default on Intel macOS).
+    /// Legacy macOS Seatbelt variant kept only for config deserialization so old configs
+    /// fail closed with an actionable upgrade error; disabled on all platforms.
     Seatbelt,
     /// Apple Silicon (`aarch64-apple-darwin`) ARM64 Linux Micro-VM backend
     /// powered by native `Virtualization.framework` with zero `virtio-net` NICs,
@@ -167,7 +167,7 @@ impl IsolationMode {
             "vm" | "microvm" | "macos-vm" => Ok(Self::Vm),
             "strict" => Ok(Self::Strict),
             other => Err(BerthError::InvalidArgument(format!(
-                "isolation mode must be `auto`, `vm`, `sandbox`, `seatbelt`, `tz-overlay`, or `strict`; got `{other}`"
+                "isolation mode must be `auto`, `vm`, `sandbox`, `tz-overlay`, or `strict`; got `{other}`"
             ))),
         }
     }
@@ -205,6 +205,70 @@ pub fn is_apple_silicon_host() -> bool {
     }
 }
 
+/// Pure platform policy resolver (testable across all OS/arch matrices from any build host).
+fn resolve_isolation_backend(
+    chosen: IsolationMode,
+    host_os: &str,
+    host_arch: &str,
+    apple_silicon: bool,
+) -> Result<IsolationMode, BerthError> {
+    if host_os == "macos" {
+        if !apple_silicon {
+            return Err(BerthError::StrictIsolationUnavailable(
+                "macOS enforces Apple Silicon ARM64 Linux Micro-VM (`vm`) isolation exclusively; Intel macOS is not supported".into(),
+            ));
+        }
+        if host_arch != "aarch64" {
+            return Err(BerthError::StrictIsolationUnavailable(
+                "running an x86_64 `bh` binary under Rosetta 2 on Apple Silicon; install the native `aarch64-apple-darwin` build for Micro-VM isolation".into(),
+            ));
+        }
+        match chosen {
+            // On Apple Silicon macOS, Micro-VM is the ONE AND ONLY allowed mode.
+            // Default `auto` and legacy persisted `sandbox` promote directly to `vm`.
+            IsolationMode::Auto | IsolationMode::Sandbox | IsolationMode::Vm => {
+                Ok(IsolationMode::Vm)
+            }
+            IsolationMode::Seatbelt => Err(BerthError::StrictIsolationUnavailable(
+                "macOS enforces Apple Silicon Micro-VM (`vm`) isolation exclusively; `seatbelt` is disabled for account safety".into(),
+            )),
+            IsolationMode::TzOverlay => Err(BerthError::StrictIsolationUnavailable(
+                "macOS enforces Apple Silicon Micro-VM (`vm`) isolation exclusively; `tz-overlay` is disabled for account safety".into(),
+            )),
+            IsolationMode::Strict => Err(BerthError::StrictIsolationUnavailable(
+                "`strict` isolation requires Linux unprivileged mount namespaces; macOS enforces Apple Silicon Micro-VM (`vm`) isolation exclusively".into(),
+            )),
+        }
+    } else if host_os == "linux" {
+        match chosen {
+            IsolationMode::Auto | IsolationMode::Sandbox => Ok(IsolationMode::Sandbox),
+            IsolationMode::Strict => Ok(IsolationMode::Strict),
+            IsolationMode::TzOverlay => Ok(IsolationMode::TzOverlay),
+            IsolationMode::Vm => Err(BerthError::StrictIsolationUnavailable(
+                "`vm` isolation mode is only supported on Apple Silicon macOS; use `--isolation sandbox` (bwrap) on Linux/WSL".into(),
+            )),
+            IsolationMode::Seatbelt => Err(BerthError::StrictIsolationUnavailable(
+                "`seatbelt` isolation mode is disabled; use `--isolation sandbox` (bwrap) on Linux/WSL".into(),
+            )),
+        }
+    } else {
+        // Windows / other targets.
+        match chosen {
+            IsolationMode::Auto | IsolationMode::Sandbox => Ok(IsolationMode::Sandbox),
+            IsolationMode::TzOverlay => Ok(IsolationMode::TzOverlay),
+            IsolationMode::Vm => Err(BerthError::StrictIsolationUnavailable(
+                "`vm` isolation mode is only supported on Apple Silicon macOS".into(),
+            )),
+            IsolationMode::Seatbelt => Err(BerthError::StrictIsolationUnavailable(
+                "`seatbelt` isolation mode is disabled".into(),
+            )),
+            IsolationMode::Strict => Err(BerthError::StrictIsolationUnavailable(
+                "`strict` isolation requires Linux unprivileged mount namespaces".into(),
+            )),
+        }
+    }
+}
+
 /// Authoritative single resolver from persisted preference + optional CLI override to the
 /// concrete runtime backend, invoked ONCE before lease acquisition across launch, resume,
 /// dry-run, env planning, and execution-OS reporting.
@@ -217,86 +281,12 @@ pub fn resolve_effective_isolation(
     let chosen = cli_override
         .or(config_pref)
         .unwrap_or(IsolationMode::Auto);
-    let apple_silicon = is_apple_silicon_host();
-
-    let resolved = if cfg!(target_os = "macos") {
-        if apple_silicon {
-            match chosen {
-                // On Apple Silicon macOS, Auto and legacy persisted `sandbox` resolve to Micro-VM!
-                // Users must pass `--isolation seatbelt` explicitly to opt into host Seatbelt.
-                IsolationMode::Auto | IsolationMode::Sandbox | IsolationMode::Vm => {
-                    if !cfg!(target_arch = "aarch64") {
-                        return Err(BerthError::StrictIsolationUnavailable(
-                            "running an x86_64 `bh` binary under Rosetta 2 on Apple Silicon; install the native `aarch64-apple-darwin` build for Micro-VM isolation".into(),
-                        ));
-                    }
-                    IsolationMode::Vm
-                }
-                IsolationMode::Seatbelt => IsolationMode::Seatbelt,
-                IsolationMode::Strict => {
-                    return Err(BerthError::StrictIsolationUnavailable(
-                        "`strict` isolation requires Linux unprivileged mount namespaces; use `--isolation vm` on Apple Silicon macOS".into(),
-                    ));
-                }
-                IsolationMode::TzOverlay => IsolationMode::TzOverlay,
-            }
-        } else {
-            // Intel macOS: Seatbelt is the kernel sandbox; Micro-VM is Apple Silicon only.
-            match chosen {
-                IsolationMode::Auto | IsolationMode::Sandbox | IsolationMode::Seatbelt => {
-                    IsolationMode::Seatbelt
-                }
-                IsolationMode::Vm => {
-                    return Err(BerthError::StrictIsolationUnavailable(
-                        "`vm` isolation mode is supported exclusively on Apple Silicon macOS (aarch64-apple-darwin)".into(),
-                    ));
-                }
-                IsolationMode::Strict => {
-                    return Err(BerthError::StrictIsolationUnavailable(
-                        "`strict` isolation requires Linux unprivileged mount namespaces".into(),
-                    ));
-                }
-                IsolationMode::TzOverlay => IsolationMode::TzOverlay,
-            }
-        }
-    } else if cfg!(target_os = "linux") {
-        match chosen {
-            IsolationMode::Auto | IsolationMode::Sandbox => IsolationMode::Sandbox,
-            IsolationMode::Strict => IsolationMode::Strict,
-            IsolationMode::TzOverlay => IsolationMode::TzOverlay,
-            IsolationMode::Vm => {
-                return Err(BerthError::StrictIsolationUnavailable(
-                    "`vm` isolation mode is only supported on Apple Silicon macOS; use `--isolation sandbox` (bwrap) on Linux/WSL".into(),
-                ));
-            }
-            IsolationMode::Seatbelt => {
-                return Err(BerthError::StrictIsolationUnavailable(
-                    "`seatbelt` isolation mode is macOS-only; use `--isolation sandbox` (bwrap) on Linux/WSL".into(),
-                ));
-            }
-        }
-    } else {
-        // Windows / other targets.
-        match chosen {
-            IsolationMode::Auto | IsolationMode::Sandbox => IsolationMode::Sandbox,
-            IsolationMode::TzOverlay => IsolationMode::TzOverlay,
-            IsolationMode::Vm => {
-                return Err(BerthError::StrictIsolationUnavailable(
-                    "`vm` isolation mode is only supported on Apple Silicon macOS".into(),
-                ));
-            }
-            IsolationMode::Seatbelt => {
-                return Err(BerthError::StrictIsolationUnavailable(
-                    "`seatbelt` isolation mode is macOS-only".into(),
-                ));
-            }
-            IsolationMode::Strict => {
-                return Err(BerthError::StrictIsolationUnavailable(
-                    "`strict` isolation requires Linux unprivileged mount namespaces".into(),
-                ));
-            }
-        }
-    };
+    let resolved = resolve_isolation_backend(
+        chosen,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        is_apple_silicon_host(),
+    )?;
 
     if preflight_ready {
         match resolved {
@@ -304,7 +294,7 @@ pub fn resolve_effective_isolation(
                 let vm_status = crate::macos_vm::probe_macos_vm(state_dir);
                 if !vm_status.initialized {
                     return Err(BerthError::StrictIsolationUnavailable(format!(
-                        "Apple Silicon ARM64 Linux Micro-VM is not initialized at {}; run once: `bh sandbox init-vm` (or pass `--isolation seatbelt` explicitly to opt out)",
+                        "Apple Silicon ARM64 Linux Micro-VM is not initialized at {}; run once: `bh sandbox init-vm` (Micro-VM is the only supported isolation mode on macOS)",
                         vm_status.vm_dir.display()
                     )));
                 }
@@ -2501,25 +2491,32 @@ pub fn evaluate_isolation(
                 host_visible_notes: Vec::new(),
             })
         }
-        IsolationMode::Auto | IsolationMode::Sandbox | IsolationMode::Seatbelt => Ok(IsolationReport {
-            mode: if mode == IsolationMode::Seatbelt {
-                "seatbelt".to_string()
-            } else {
-                "sandbox".to_string()
-            },
-            os_egress_isolation: true,
-            mount_namespace_localtime: caps.os == "linux" && caps.zoneinfo_exists,
-            windows_interop_path_scrubbed: true,
-            strict_eligible,
-            strict_blockers: Vec::new(),
-            host_visible_notes: vec![
-                "sandbox mode routes all outbound network through the Berth Landing proxy with OS-native kernel egress confinement and per-account isolated HOME".into(),
-            ],
-        }),
-        IsolationMode::Vm => {
-            if caps.os != "macos" || !is_apple_silicon_host() {
+        IsolationMode::Seatbelt => Err(BerthError::StrictIsolationUnavailable(
+            "macOS enforces Apple Silicon Micro-VM (`vm`) isolation exclusively; `seatbelt` is disabled for account safety".into(),
+        )),
+        IsolationMode::Auto | IsolationMode::Sandbox => {
+            if caps.os == "macos" {
                 return Err(BerthError::StrictIsolationUnavailable(format!(
-                    "`vm` isolation mode is only supported on Apple Silicon macOS (host OS is `{}`); use `--isolation sandbox` on Linux/WSL/Windows",
+                    "macOS enforces Apple Silicon Micro-VM (`vm`) isolation exclusively; `{}` is not permitted on macOS",
+                    mode
+                )));
+            }
+            Ok(IsolationReport {
+                mode: "sandbox".to_string(),
+                os_egress_isolation: true,
+                mount_namespace_localtime: caps.os == "linux" && caps.zoneinfo_exists,
+                windows_interop_path_scrubbed: true,
+                strict_eligible,
+                strict_blockers: Vec::new(),
+                host_visible_notes: vec![
+                    "sandbox mode routes all outbound network through the Berth Landing proxy with OS-native kernel egress confinement and per-account isolated HOME".into(),
+                ],
+            })
+        }
+        IsolationMode::Vm => {
+            if caps.os != "macos" || !is_apple_silicon_host() || !cfg!(target_arch = "aarch64") {
+                return Err(BerthError::StrictIsolationUnavailable(format!(
+                    "`vm` isolation mode is only supported on native Apple Silicon macOS (host OS is `{}`); use `--isolation sandbox` on Linux/WSL/Windows",
                     caps.os
                 )));
             }
@@ -2535,18 +2532,25 @@ pub fn evaluate_isolation(
                 ],
             })
         }
-        IsolationMode::TzOverlay => Ok(IsolationReport {
-            mode: "tz-overlay".to_string(),
-            os_egress_isolation: false,
-            mount_namespace_localtime: false,
-            windows_interop_path_scrubbed: true,
-            strict_eligible,
-            strict_blockers: blockers,
-            host_visible_notes: vec![
-                "tz-overlay aligns TZ/LANG/LC_ALL, overlay hooks, and scrubbed PATH only; it does NOT enforce OS-level network egress isolation".into(),
-                "raw /etc/localtime reads and direct non-proxy syscalls remain host-visible unless running in strict Linux mode".into(),
-            ],
-        }),
+        IsolationMode::TzOverlay => {
+            if caps.os == "macos" {
+                return Err(BerthError::StrictIsolationUnavailable(
+                    "macOS enforces Apple Silicon Micro-VM (`vm`) isolation exclusively; `tz-overlay` is disabled for account safety".into(),
+                ));
+            }
+            Ok(IsolationReport {
+                mode: "tz-overlay".to_string(),
+                os_egress_isolation: false,
+                mount_namespace_localtime: false,
+                windows_interop_path_scrubbed: true,
+                strict_eligible,
+                strict_blockers: blockers,
+                host_visible_notes: vec![
+                    "tz-overlay aligns TZ/LANG/LC_ALL, overlay hooks, and scrubbed PATH only; it does NOT enforce OS-level network egress isolation".into(),
+                    "raw /etc/localtime reads and direct non-proxy syscalls remain host-visible unless running in strict Linux mode".into(),
+                ],
+            })
+        }
     }
 }
 
@@ -3297,6 +3301,110 @@ mod tests {
         assert!(report.os_egress_isolation);
         assert!(report.mount_namespace_localtime);
         assert!(report.strict_eligible);
+    }
+
+    #[test]
+    fn macos_enforces_apple_silicon_micro_vm_exclusively() {
+        // Native Apple Silicon macOS: ONLY `auto`, legacy `sandbox`, and `vm` resolve -> `Vm`.
+        for mode in [IsolationMode::Auto, IsolationMode::Sandbox, IsolationMode::Vm] {
+            assert_eq!(
+                resolve_isolation_backend(mode, "macos", "aarch64", true).unwrap(),
+                IsolationMode::Vm,
+                "mode {mode} should promote to Vm on Apple Silicon macOS"
+            );
+        }
+        // Seatbelt, tz-overlay, and strict MUST all fail closed on macOS.
+        for forbidden in [
+            IsolationMode::Seatbelt,
+            IsolationMode::TzOverlay,
+            IsolationMode::Strict,
+        ] {
+            let err = resolve_isolation_backend(forbidden, "macos", "aarch64", true).unwrap_err();
+            assert!(
+                matches!(err, BerthError::StrictIsolationUnavailable(_)),
+                "mode {forbidden} must fail closed on Apple Silicon macOS, got {err:?}"
+            );
+        }
+
+        // Rosetta 2 (x86_64 binary on Apple Silicon) MUST fail closed for every mode.
+        for mode in [
+            IsolationMode::Auto,
+            IsolationMode::Sandbox,
+            IsolationMode::Vm,
+            IsolationMode::Seatbelt,
+            IsolationMode::TzOverlay,
+            IsolationMode::Strict,
+        ] {
+            let err = resolve_isolation_backend(mode, "macos", "x86_64", true).unwrap_err();
+            assert!(
+                matches!(err, BerthError::StrictIsolationUnavailable(_)),
+                "Rosetta 2 mode {mode} must fail closed"
+            );
+            assert!(err.to_string().contains("Rosetta 2"));
+        }
+
+        // Intel macOS MUST fail closed for every mode.
+        for mode in [
+            IsolationMode::Auto,
+            IsolationMode::Sandbox,
+            IsolationMode::Vm,
+            IsolationMode::Seatbelt,
+            IsolationMode::TzOverlay,
+            IsolationMode::Strict,
+        ] {
+            let err = resolve_isolation_backend(mode, "macos", "x86_64", false).unwrap_err();
+            assert!(
+                matches!(err, BerthError::StrictIsolationUnavailable(_)),
+                "Intel macOS mode {mode} must fail closed"
+            );
+            assert!(err.to_string().contains("Intel macOS"));
+        }
+
+        // Defense-in-depth: evaluate_isolation also rejects non-VM modes on macOS.
+        let macos = HostIsolationCapabilities {
+            os: "macos".into(),
+            is_wsl: false,
+            wsl_interop_active: false,
+            zoneinfo_exists: false,
+            unshare_user_mount_works: false,
+        };
+        for forbidden in [
+            IsolationMode::Auto,
+            IsolationMode::Sandbox,
+            IsolationMode::Seatbelt,
+            IsolationMode::TzOverlay,
+            IsolationMode::Strict,
+        ] {
+            assert!(
+                matches!(
+                    evaluate_isolation(forbidden, "Asia/Tokyo", &macos),
+                    Err(BerthError::StrictIsolationUnavailable(_))
+                ),
+                "evaluate_isolation must reject {forbidden} on macOS"
+            );
+        }
+
+        // Linux / WSL behavior stays intact (bwrap sandbox, strict, tz-overlay; rejects vm & seatbelt).
+        assert_eq!(
+            resolve_isolation_backend(IsolationMode::Auto, "linux", "x86_64", false).unwrap(),
+            IsolationMode::Sandbox
+        );
+        assert_eq!(
+            resolve_isolation_backend(IsolationMode::Sandbox, "linux", "x86_64", false).unwrap(),
+            IsolationMode::Sandbox
+        );
+        assert_eq!(
+            resolve_isolation_backend(IsolationMode::Strict, "linux", "x86_64", false).unwrap(),
+            IsolationMode::Strict
+        );
+        assert_eq!(
+            resolve_isolation_backend(IsolationMode::TzOverlay, "linux", "x86_64", false).unwrap(),
+            IsolationMode::TzOverlay
+        );
+        assert!(resolve_isolation_backend(IsolationMode::Vm, "linux", "x86_64", false).is_err());
+        assert!(
+            resolve_isolation_backend(IsolationMode::Seatbelt, "linux", "x86_64", false).is_err()
+        );
     }
 
     #[test]

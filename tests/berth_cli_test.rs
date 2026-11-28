@@ -21,6 +21,7 @@ fn ags_script() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins/ags/scripts/ags")
 }
 
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn cli_berth_init_status_clear_redacts_key_and_enforces_https() {
     let dir = TempDir::new().unwrap();
@@ -107,6 +108,7 @@ fn cli_berth_init_status_clear_redacts_key_and_enforces_https() {
     assert!(!cfg_path.exists());
 }
 
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn cli_berth_lease_and_launch_e2e_with_mock_central_ingress_and_stock_codex() {
     let dir = TempDir::new().unwrap();
@@ -1735,5 +1737,57 @@ JSONL
     assert!(
         ls_str.contains("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"),
         "bh ls must discover sessions inside cages/<acct>/ws-<id>/home; got:\n{ls_str}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cli_macos_rejects_seatbelt_tz_overlay_and_strict_modes() {
+    let dir = TempDir::new().unwrap();
+    let xdg_config = dir.path().join("config");
+    let xdg_state = dir.path().join("state");
+
+    for forbidden in ["seatbelt", "tz-overlay", "strict"] {
+        let out = Command::new(ags_bin())
+            .env("XDG_CONFIG_HOME", &xdg_config)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .args([
+                "berth",
+                "init",
+                "--url",
+                "https://berth.example.com",
+                "--key",
+                "sk-berth-test",
+                "--isolation",
+                forbidden,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "macOS `bh berth init --isolation {forbidden}` must fail closed"
+        );
+    }
+
+    // `auto` / `vm` still initializes cleanly (even before `bh sandbox init-vm`).
+    let ok = Command::new(ags_bin())
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .args([
+            "berth",
+            "init",
+            "--url",
+            "https://berth.example.com",
+            "--key",
+            "sk-berth-test",
+            "--isolation",
+            "vm",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "macOS `bh berth init --isolation vm` failed: {}",
+        String::from_utf8_lossy(&ok.stderr)
     );
 }

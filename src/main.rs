@@ -114,7 +114,7 @@ enum BerthCommand {
         /// Logical zone preference (auto|cn_mainland|overseas|home_direct).
         #[arg(long, default_value = "auto")]
         zone: String,
-        /// Client isolation mode (auto|vm|seatbelt|sandbox|tz-overlay|strict).
+        /// Client isolation mode (auto|vm|sandbox|tz-overlay|strict; macOS enforces `vm` exclusively).
         #[arg(long, default_value = "auto")]
         isolation: String,
         /// Allow plaintext http:// central URL for local tests only.
@@ -178,7 +178,7 @@ enum BerthCommand {
         /// Optional comma-separated account preference queue.
         #[arg(long)]
         account: Option<String>,
-        /// Override isolation mode (auto|vm|seatbelt|sandbox|tz-overlay|strict).
+        /// Override isolation mode (auto|vm|sandbox|tz-overlay|strict; macOS enforces `vm` exclusively).
         #[arg(long)]
         isolation: Option<String>,
         /// Mount an additional host directory read-write at `/mnt/ext/<alias>` (VM & Linux bwrap). Repeatable.
@@ -204,7 +204,7 @@ enum BerthCommand {
 
 #[derive(clap::Subcommand, Debug)]
 enum SandboxCommand {
-    /// Probe native sandbox & Apple Silicon Micro-VM capabilities (Linux/WSL2 bwrap, macOS Seatbelt / VZ Micro-VM, Windows AppContainer).
+    /// Probe native sandbox & Apple Silicon Micro-VM capabilities (Linux/WSL2 bwrap, macOS Apple Silicon VZ Micro-VM, Windows AppContainer).
     #[command(name = "check")]
     Check,
     /// One-time setup on Apple Silicon macOS to initialize the hardware-isolated ARM64 Linux Micro-VM (`--isolation vm`).
@@ -292,7 +292,7 @@ struct AgentLaunchArgs {
     /// Override logical zone preference (auto|cn_mainland|overseas|home_direct).
     #[arg(long)]
     zone: Option<String>,
-    /// Override isolation mode (auto|vm|seatbelt|sandbox|tz-overlay|strict).
+    /// Override isolation mode (auto|vm|sandbox|tz-overlay|strict; macOS enforces `vm` exclusively).
     #[arg(long)]
     isolation: Option<String>,
     /// Mount an additional host directory read-write at `/mnt/ext/<alias>` (VM & Linux bwrap). Repeatable.
@@ -369,7 +369,7 @@ enum Command {
         /// Logical zone preference (auto|cn_mainland|overseas|home_direct).
         #[arg(long, default_value = "auto")]
         zone: String,
-        /// Client isolation mode (auto|vm|seatbelt|sandbox|tz-overlay|strict).
+        /// Client isolation mode (auto|vm|sandbox|tz-overlay|strict; macOS enforces `vm` exclusively).
         #[arg(long, default_value = "auto")]
         isolation: String,
         /// Allow plaintext http:// central URL for local tests only.
@@ -2042,11 +2042,31 @@ fn cmd_berth_login(
     let trimmed_url = url.trim_end_matches('/').to_string();
 
     let isolation_mode = match isolation.as_deref() {
-        Some(raw) => berth::berth::IsolationMode::parse(raw)?,
-        None => existing
-            .as_ref()
-            .map(|c| c.isolation_mode)
-            .unwrap_or(berth::berth::IsolationMode::Auto),
+        Some(raw) => {
+            let parsed = berth::berth::IsolationMode::parse(raw)?;
+            // Reject unsupported/disabled modes (e.g. seatbelt / tz-overlay on macOS) before saving.
+            berth::berth::resolve_effective_isolation(None, Some(parsed), &paths.state_dir, false)?;
+            parsed
+        }
+        None => {
+            let prev = existing
+                .as_ref()
+                .map(|c| c.isolation_mode)
+                .unwrap_or(berth::berth::IsolationMode::Auto);
+            if cfg!(target_os = "macos")
+                && berth::berth::resolve_effective_isolation(
+                    Some(prev),
+                    None,
+                    &paths.state_dir,
+                    false,
+                )
+                .is_err()
+            {
+                berth::berth::IsolationMode::Auto
+            } else {
+                prev
+            }
+        }
     };
     let zone_preference = zone
         .or_else(|| existing.as_ref().map(|c| c.zone_preference.clone()))
@@ -2547,6 +2567,14 @@ fn cmd_berth(command: BerthCommand, json_mode: bool) -> anyhow::Result<ExitCode>
             allow_insecure_http_for_tests,
         } => {
             let isolation_mode = berth::berth::IsolationMode::parse(&isolation)?;
+            // Fail closed at init time if the requested mode is disallowed on this platform
+            // (e.g. `--isolation seatbelt` or `--isolation tz-overlay` on macOS).
+            berth::berth::resolve_effective_isolation(
+                None,
+                Some(isolation_mode),
+                &paths.state_dir,
+                false,
+            )?;
             let existing = berth::berth::load_config(&paths).ok().flatten();
             let config = berth::berth::BerthConfig {
                 schema: berth::berth::BERTH_CONFIG_SCHEMA.to_string(),
@@ -2718,6 +2746,12 @@ fn cmd_berth(command: BerthCommand, json_mode: bool) -> anyhow::Result<ExitCode>
             let mut config = berth::berth::load_config(&paths)?
                 .ok_or(berth::berth::BerthError::NotConfigured)?;
             let canonical_agent = berth::berth::validate_agent_name(&agent)?;
+            let effective_iso = berth::berth::resolve_effective_isolation(
+                Some(config.isolation_mode),
+                None,
+                &paths.state_dir,
+                true,
+            )?;
             let resolved_auth = berth::berth::resolve_auth_for_agent(
                 &paths,
                 &mut config,
@@ -2734,12 +2768,6 @@ fn cmd_berth(command: BerthCommand, json_mode: bool) -> anyhow::Result<ExitCode>
                         .collect()
                 })
                 .unwrap_or_default();
-            let effective_iso = berth::berth::resolve_effective_isolation(
-                Some(config.isolation_mode),
-                None,
-                &paths.state_dir,
-                true,
-            )?;
             let req = berth::berth::LeaseRequest {
                 agent: canonical_agent.to_string(),
                 work_session_id: session_id,
@@ -2829,8 +2857,14 @@ fn cmd_berth(command: BerthCommand, json_mode: bool) -> anyhow::Result<ExitCode>
             ready_file,
         } => {
             let lease_token = read_lease_token_from_stdin_or_env()?;
+            let shim_iso = berth::berth::resolve_effective_isolation(
+                None,
+                None,
+                &paths.state_dir,
+                cfg!(target_os = "macos"),
+            )?;
             let (exec_os, exec_os_version, exec_arch) =
-                detect_exec_os_identity(berth::berth::IsolationMode::Sandbox, &paths.state_dir);
+                detect_exec_os_identity(shim_iso, &paths.state_dir);
             let mut handle = berth::cage_shim::CageShim::start(berth::cage_shim::CageShimConfig {
                 bind_addr: bind,
                 ingress_url,
@@ -3146,8 +3180,6 @@ fn cmd_session_resume_native(
             config.zone_preference = z.trim().to_string();
             config.validate()?;
         }
-        let resolved_auth =
-            berth::berth::resolve_auth_for_agent(&paths, &mut config, target_agent, key)?;
         let cli_iso = isolation
             .map(berth::berth::IsolationMode::parse)
             .transpose()?;
@@ -3157,6 +3189,8 @@ fn cmd_session_resume_native(
             &paths.state_dir,
             true,
         )?;
+        let resolved_auth =
+            berth::berth::resolve_auth_for_agent(&paths, &mut config, target_agent, key)?;
         let real_home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let config_dir = paths
             .config_file
@@ -3210,8 +3244,7 @@ fn cmd_session_resume_native(
             ws_plan.as_ref().map(|p| p.workspace_id.as_str()),
         )?;
         // Inside Linux bwrap and Apple Silicon ARM64 Linux Micro-VM, guest HOME is `/home/dev`
-        // and workspace is `/workspace`; on macOS Seatbelt / Windows, HOME/USERPROFILE points
-        // directly to account_home.home_dir.
+        // and workspace is `/workspace`; on Windows, USERPROFILE points directly to account_home.home_dir.
         let visible_home = if isolation_mode == berth::berth::IsolationMode::Vm
             || (cfg!(target_os = "linux")
                 && matches!(
@@ -3820,11 +3853,8 @@ fn cmd_berth_launch(
         config.validate()?;
     }
     let canonical_agent = berth::berth::validate_agent_name(agent)?;
-    let resolved_auth =
-        berth::berth::resolve_auth_for_agent(paths, &mut config, canonical_agent, key_override)?;
-
-    // Resolve effective isolation mode ONCE before leasing (fails closed on Apple Silicon
-    // if VM is uninitialized, on Rosetta 2, or on strict mode if host is ineligible).
+    // Resolve effective isolation mode ONCE BEFORE auth/leasing (fails closed locally with
+    // zero network calls on macOS for non-VM modes, uninitialized VM, Rosetta 2, or strict).
     let cli_iso = isolation_override
         .map(berth::berth::IsolationMode::parse)
         .transpose()?;
@@ -3834,11 +3864,12 @@ fn cmd_berth_launch(
         &paths.state_dir,
         true,
     )?;
+    let resolved_auth =
+        berth::berth::resolve_auth_for_agent(paths, &mut config, canonical_agent, key_override)?;
 
     let uses_isolated_cage_home = matches!(
         isolation_mode,
         berth::berth::IsolationMode::Sandbox
-            | berth::berth::IsolationMode::Seatbelt
             | berth::berth::IsolationMode::Vm
             | berth::berth::IsolationMode::Strict
     );
@@ -4260,9 +4291,9 @@ fn cmd_berth_launch(
             }
         }
 
-        // `sandbox`, `seatbelt`, `vm`, and `strict` modes MUST execute inside a kernel/hypervisor-enforced
-        // network-isolated boundary (`bwrap --unshare-net` on Linux, Apple Silicon ARM64 Linux Micro-VM or
-        // Seatbelt on macOS, AppContainer on Windows) with fail-closed `allow_env_fallback: false`.
+        // `sandbox`, `vm`, and `strict` modes MUST execute inside a kernel/hypervisor-enforced
+        // network-isolated boundary (`bwrap --unshare-net` on Linux, Apple Silicon ARM64 Linux Micro-VM
+        // exclusively on macOS, AppContainer on Windows) with fail-closed `allow_env_fallback: false`.
         let status = if uses_isolated_cage_home {
             let spec = berth::sandbox::SandboxLaunchSpec {
                 agent: canonical_agent.to_string(),
@@ -4293,7 +4324,7 @@ fn cmd_berth_launch(
                 overlay_fs_etc: overlay_plan
                     .as_ref()
                     .map(|p| p.overlay_root.join("fs").join("etc")),
-                // Fail closed when sandbox/seatbelt/vm/strict isolation is selected; users can pass `--isolation tz-overlay` to opt out.
+                // Fail closed when sandbox/vm/strict isolation is selected.
                 allow_env_fallback: false,
                 auto_rebind,
                 use_vm: isolation_mode == berth::berth::IsolationMode::Vm,
@@ -4304,22 +4335,32 @@ fn cmd_berth_launch(
             berth::sandbox::launch_in_sandbox(&spec, &mut shim)
                 .map_err(|e| std::io::Error::other(e.to_string()))
         } else {
-            let mut cmd = std::process::Command::new(&stock_bin);
-            cmd.args(&current_args);
-
-            if let Some(plan) = &overlay_plan {
-                for key in &plan.unset_env {
-                    cmd.env_remove(key);
-                }
-                for (key, value) in &plan.set_env {
-                    cmd.env(key, value);
-                }
-                cmd.env("AGS_FS_OVERLAY", plan.overlay_root.join("fs").join("etc"));
+            #[cfg(target_os = "macos")]
+            {
+                return Err(anyhow::anyhow!(
+                    "macOS enforces Apple Silicon Micro-VM (`vm`) isolation exclusively; unisolated host launch is disabled"
+                ));
             }
-            // Authoritative Berth Cage env & loopback shim URLs override overlay defaults.
-            launch_env.apply_to_command(&mut cmd);
-            cmd.spawn()
-                .and_then(|child| berth::sandbox::wait_child_or_rebind(child, &shim, auto_rebind))
+            #[cfg(not(target_os = "macos"))]
+            {
+                let mut cmd = std::process::Command::new(&stock_bin);
+                cmd.args(&current_args);
+
+                if let Some(plan) = &overlay_plan {
+                    for key in &plan.unset_env {
+                        cmd.env_remove(key);
+                    }
+                    for (key, value) in &plan.set_env {
+                        cmd.env(key, value);
+                    }
+                    cmd.env("AGS_FS_OVERLAY", plan.overlay_root.join("fs").join("etc"));
+                }
+                // Authoritative Berth Cage env & loopback shim URLs override overlay defaults.
+                launch_env.apply_to_command(&mut cmd);
+                cmd.spawn().and_then(|child| {
+                    berth::sandbox::wait_child_or_rebind(child, &shim, auto_rebind)
+                })
+            }
         };
         let rebind_signal: Option<berth::berth::RebindSignal> = if rebind_file.is_file() {
             std::fs::read_to_string(&rebind_file)
@@ -4493,7 +4534,7 @@ fn cmd_sandbox(command: SandboxCommand, json_mode: bool) -> anyhow::Result<ExitC
                 println!("{}", serde_json::to_string_pretty(&status)?);
             } else {
                 println!("Apple Silicon ARM64 Linux Micro-VM ready at {}", status.vm_dir.display());
-                println!("Apple Silicon defaults to this Micro-VM automatically: run `bh claude`, `bh codex`, or `bh agy` (pass `--isolation seatbelt` only to opt out).");
+                println!("Apple Silicon macOS enforces this Micro-VM exclusively: run `bh claude`, `bh codex`, or `bh agy`.");
             }
             Ok(ExitCode::SUCCESS)
         }
