@@ -110,6 +110,28 @@ impl ClaudeCode {
         listing
     }
 
+    /// Writes a canonical session strictly inside a Berth Sandbox cage home using kernel-pinned
+    /// `dir_fd` (`openat`/`mkdirat`/`O_DIRECTORY|O_NOFOLLOW` + `O_CREAT|O_EXCL|O_NOFOLLOW`) so
+    /// no symlink in `.claude/projects/<key>` can ever redirect host writes outside the cage!
+    pub fn write_session_to_cage_home(
+        &self,
+        cage_home_dir: &Path,
+        session: &CanonicalSession,
+        opts: &WriteOptions,
+    ) -> anyhow::Result<WrittenSession> {
+        let workspace_str = session.workspace.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing target workspace path (pass `--workspace <DIR>` instead of defaulting to /tmp)"
+            )
+        })?;
+        self.write_session_inner(
+            ClaudeWriteTarget::CageHome(cage_home_dir),
+            workspace_str,
+            session,
+            opts,
+        )
+    }
+
     /// Writes a canonical session directly into an explicit Claude home directory
     /// (such as a Berth Sandbox cage home), refusing symlinks to prevent confused-deputy writes.
     pub fn write_session_to_home(
@@ -150,12 +172,26 @@ impl ClaudeCode {
         session: &CanonicalSession,
         opts: &WriteOptions,
     ) -> anyhow::Result<WrittenSession> {
+        self.write_session_inner(
+            ClaudeWriteTarget::ProjectsDir(projects_dir),
+            workspace_str,
+            session,
+            opts,
+        )
+    }
+
+    fn write_session_inner(
+        &self,
+        target: ClaudeWriteTarget<'_>,
+        workspace_str: &Path,
+        session: &CanonicalSession,
+        opts: &WriteOptions,
+    ) -> anyhow::Result<WrittenSession> {
         let target_session_id = uuid::Uuid::new_v4().to_string();
         let now = chrono::Utc::now();
         let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let dir_key = project_dir_key(workspace_str);
-        let target_dir = projects_dir.join(&dir_key);
-        let target_path = target_dir.join(format!("{target_session_id}.jsonl"));
+        let filename = format!("{target_session_id}.jsonl");
 
         let mut lines: Vec<String> = Vec::with_capacity(session.messages.len());
         let mut prev_uuid: Option<String> = None;
@@ -200,17 +236,46 @@ impl ClaudeCode {
             content.push('\n');
         }
         let content_bytes = content.into_bytes();
-        let outcome =
-            crate::pipeline::atomic_write(&target_path, &content_bytes, opts.force, self.slug())?;
 
-        Ok(WrittenSession {
-            paths: vec![outcome.target_path.clone()],
-            session_id: target_session_id.clone(),
-            resume_command: self.resume_command(&target_session_id),
-            backups: outcome.displaced().into_iter().collect(),
-            warnings: Vec::new(),
-        })
+        match target {
+            ClaudeWriteTarget::CageHome(cage_home_dir) => {
+                let target_path = crate::sandbox::write_new_file_under_cage_dir(
+                    cage_home_dir,
+                    &[".claude", "projects", &dir_key],
+                    &filename,
+                    &content_bytes,
+                )?;
+                Ok(WrittenSession {
+                    paths: vec![target_path],
+                    session_id: target_session_id.clone(),
+                    resume_command: self.resume_command(&target_session_id),
+                    backups: Vec::new(),
+                    warnings: Vec::new(),
+                })
+            }
+            ClaudeWriteTarget::ProjectsDir(projects_dir) => {
+                let target_path = projects_dir.join(&dir_key).join(&filename);
+                let outcome = crate::pipeline::atomic_write(
+                    &target_path,
+                    &content_bytes,
+                    opts.force,
+                    self.slug(),
+                )?;
+                Ok(WrittenSession {
+                    paths: vec![outcome.target_path.clone()],
+                    session_id: target_session_id.clone(),
+                    resume_command: self.resume_command(&target_session_id),
+                    backups: outcome.displaced().into_iter().collect(),
+                    warnings: Vec::new(),
+                })
+            }
+        }
     }
+}
+
+enum ClaudeWriteTarget<'a> {
+    CageHome(&'a Path),
+    ProjectsDir(&'a Path),
 }
 
 impl Provider for ClaudeCode {

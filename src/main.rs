@@ -3636,9 +3636,12 @@ fn cmd_delete_native(
             Some(q)
         }
         berth::vault_sync::StoreBackendConfig::Local { path } => {
-            berth::vault_sync::local_dir_delete(path, vault_id)?;
             let cache = berth::vault_sync::store_cache_root_for_backend(&paths, active, &named.backend)?;
-            let _ = berth::vault_sync::local_dir_delete(&cache, vault_id);
+            let removed_store = berth::vault_sync::local_dir_delete_if_present(path, vault_id)?;
+            let removed_cache = berth::vault_sync::local_dir_delete_if_present(&cache, vault_id)?;
+            if !removed_store && !removed_cache {
+                anyhow::bail!("session `{vault_id}` not found in local store `{active}`");
+            }
             None
         }
         berth::vault_sync::StoreBackendConfig::Git { url, branch } => {

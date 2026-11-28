@@ -255,6 +255,82 @@ impl Codex {
         self.write_session_to_home_with_provider(codex_home, visible_codex_home, session, opts, "openai")
     }
 
+    /// Writes a canonical session strictly inside a Berth Sandbox cage home using kernel-pinned
+    /// `dir_fd` (`openat`/`mkdirat`/`O_DIRECTORY|O_NOFOLLOW` + `O_CREAT|O_EXCL|O_NOFOLLOW`) so
+    /// no symlink in `.codex/sessions/...` can ever redirect host writes outside the cage, and
+    /// avoids pathname-based SQLite opens inside the writable cage home.
+    pub fn write_session_to_cage_home_with_provider(
+        &self,
+        cage_home_dir: &Path,
+        session: &CanonicalSession,
+        model_provider: &str,
+    ) -> anyhow::Result<WrittenSession> {
+        let target_session_id = uuid::Uuid::new_v4().to_string();
+        let now = chrono::Utc::now();
+        let year = now.format("%Y").to_string();
+        let month = now.format("%m").to_string();
+        let day = now.format("%d").to_string();
+        let ts_part = now.format("%Y-%m-%dT%H-%M-%S").to_string();
+        let filename = format!("rollout-{ts_part}-{target_session_id}.jsonl");
+
+        let cwd = session
+            .workspace
+            .as_deref()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "missing target workspace path (pass `--workspace <DIR>` instead of defaulting to /tmp)"
+                )
+            })?
+            .to_string_lossy()
+            .to_string();
+
+        let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let mut lines: Vec<String> = Vec::with_capacity(session.messages.len() + 1);
+        lines.push(serde_json::to_string(&serde_json::json!({
+            "type": "session_meta",
+            "timestamp": now_iso,
+            "payload": {
+                "id": target_session_id,
+                "session_id": target_session_id,
+                "cwd": cwd,
+                "timestamp": now_iso,
+                "originator": "codex_cli_rs",
+                "cli_version": env!("CARGO_PKG_VERSION"),
+                "source": "cli",
+                "thread_source": "user",
+                "model_provider": model_provider,
+            }
+        }))?);
+
+        for msg in &session.messages {
+            let msg_iso = msg
+                .timestamp
+                .and_then(chrono::DateTime::from_timestamp_millis)
+                .unwrap_or(now)
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            for event in codex_events_for_message(msg, &msg_iso) {
+                lines.push(serde_json::to_string(&event)?);
+            }
+        }
+        let mut content = lines.join("\n");
+        content.push('\n');
+
+        let target_path = crate::sandbox::write_new_file_under_cage_dir(
+            cage_home_dir,
+            &[".codex", SESSIONS_DIR, &year, &month, &day],
+            &filename,
+            content.as_bytes(),
+        )?;
+
+        Ok(WrittenSession {
+            paths: vec![target_path],
+            session_id: target_session_id.clone(),
+            resume_command: self.resume_command(&target_session_id),
+            backups: Vec::new(),
+            warnings: Vec::new(),
+        })
+    }
+
     /// Writes a canonical session into an explicit `codex_home` with an explicit `model_provider`
     /// (e.g. `"berth"` inside Berth Sandbox cages so `codex resume` matches `config.toml`).
     pub fn write_session_to_home_with_provider(

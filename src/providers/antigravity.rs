@@ -333,9 +333,10 @@ def _open_dir_nofollow(parent_fd, name, create=False):
 
 def _write_new_file_dirfd(dir_fd, final_name, data):
   _validate_segment(final_name)
-  tmp_name = f".ags-tmp-{secrets.token_hex(8)}"
+  # Create the final file DIRECTLY under the pinned kernel dir_fd via O_CREAT|O_EXCL|O_NOFOLLOW:
+  # zero mutable temp filename, zero second pathname resolution, zero os.link source-swap race!
   fd = os.open(
-      tmp_name,
+      final_name,
       os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
       0o600,
       dir_fd=dir_fd,
@@ -349,18 +350,11 @@ def _write_new_file_dirfd(dir_fd, final_name, data):
   except Exception:
     os.close(fd)
     try:
-      os.unlink(tmp_name, dir_fd=dir_fd)
+      os.unlink(final_name, dir_fd=dir_fd)
     except OSError:
       pass
     raise
   os.close(fd)
-  try:
-    os.link(tmp_name, final_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-  finally:
-    try:
-      os.unlink(tmp_name, dir_fd=dir_fd)
-    except OSError:
-      pass
   try:
     os.fsync(dir_fd)
   except OSError:
@@ -489,12 +483,15 @@ def main():
           and hasattr(os, "O_NOFOLLOW")
           and os.open in os.supports_dir_fd
           and os.mkdir in os.supports_dir_fd
-          and os.link in os.supports_dir_fd
           and os.unlink in os.supports_dir_fd
       )
       if use_dirfd:
         _publish_posix_dirfd(
             anchor_dir, rel_cli_segments, conversation_id, db_bytes, transcript_bytes
+        )
+      elif request.get("require_dirfd"):
+        raise RuntimeError(
+            "cage-safe POSIX dir_fd publication is unavailable on this platform; refusing pathname fallback"
         )
       else:
         _publish_fallback(
@@ -532,6 +529,7 @@ struct BridgeRequest<'a> {
     rel_cli_segments: &'a [&'a str],
     turns: &'a [ReplayTurn],
     transcript_b64: &'a str,
+    require_dirfd: bool,
 }
 
 #[derive(Deserialize)]
@@ -610,7 +608,10 @@ fn python_with_sdk() -> Option<PathBuf> {
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
     let candidates: Vec<PathBuf> = match configured {
-        Some(path) => vec![path],
+        // Require explicit AGS_ANTIGRAVITY_PYTHON to be an absolute path so a bare name
+        // can never trigger ambient PATH lookup!
+        Some(path) if path.is_absolute() => vec![path],
+        Some(_) => Vec::new(),
         None => {
             // Only probe fixed system interpreter locations when `AGS_ANTIGRAVITY_PYTHON`
             // is unset — NEVER execute an interpreter discovered via ambient `PATH` (which
@@ -744,12 +745,14 @@ fn run_sdk_bridge(
     rel_cli_segments: &[&str],
     projection: &ReplayProjection,
     transcript_b64: &str,
+    require_dirfd: bool,
 ) -> anyhow::Result<BridgeResponse> {
     let request = BridgeRequest {
         anchor_dir,
         rel_cli_segments,
         turns: &projection.turns,
         transcript_b64,
+        require_dirfd,
     };
     let mut child = Command::new(python)
         // `-I` (isolated mode) + trusted CWD prevents workspace-controlled Python code execution on host!
@@ -1195,6 +1198,7 @@ impl Antigravity {
             rel_cli_segments,
             &projection,
             &transcript_b64,
+            cfg!(unix),
         )?;
 
         if response.conversation_id.is_empty()

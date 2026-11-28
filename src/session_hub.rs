@@ -1077,16 +1077,14 @@ pub fn materialize_session_into_cage(
 
     let opts = WriteOptions { force: false };
     let written = match target_agent {
-        "claude" => ClaudeCode.write_session_to_home(
-            &target_cage_home.home_dir.join(".claude"),
+        "claude" => ClaudeCode.write_session_to_cage_home(
+            &target_cage_home.home_dir,
             &canonical,
             &opts,
         )?,
-        "codex" => Codex.write_session_to_home_with_provider(
-            &target_cage_home.home_dir.join(".codex"),
-            &visible_home_in_sandbox.join(".codex"),
+        "codex" => Codex.write_session_to_cage_home_with_provider(
+            &target_cage_home.home_dir,
             &canonical,
-            &opts,
             "berth",
         )?,
         "agy" => crate::providers::antigravity::Antigravity.write_session_to_cage_home(

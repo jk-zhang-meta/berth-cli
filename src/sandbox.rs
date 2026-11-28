@@ -186,42 +186,197 @@ fn is_sensitive_host_env_key(key: &str) -> bool {
         || upper.contains("CREDENTIAL")
 }
 
-fn ensure_dir_no_symlink_under(base: &Path, rel_components: &[&str]) -> Result<PathBuf, BerthError> {
-    if let Ok(meta) = fs::symlink_metadata(base) {
-        if meta.file_type().is_symlink() {
-            return Err(BerthError::Io(format!(
-                "refusing to traverse symlinked cage base directory: {}",
-                base.display()
-            )));
-        }
-        if !meta.is_dir() {
-            return Err(BerthError::Io(format!(
-                "cage base path is not a directory: {}",
-                base.display()
-            )));
-        }
-    } else {
-        fs::create_dir_all(base)?;
+fn validate_rel_segment(seg: &str) -> Result<(), BerthError> {
+    if seg.is_empty()
+        || seg == "."
+        || seg == ".."
+        || seg.contains('/')
+        || seg.contains('\\')
+        || seg.contains('\0')
+    {
+        return Err(BerthError::Io(format!(
+            "invalid relative path segment inside cage: `{seg}`"
+        )));
     }
-    let mut cur = base.to_path_buf();
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_dir_fd_no_symlink_under(
+    base: &Path,
+    rel_components: &[&str],
+    create_missing: bool,
+) -> Result<rustix::fd::OwnedFd, BerthError> {
+    use rustix::fs::{CWD, Mode, OFlags, mkdirat, openat};
+    use rustix::io::Errno;
+
+    if create_missing {
+        if let Ok(meta) = fs::symlink_metadata(base) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(BerthError::Io(format!(
+                    "refusing symlinked or non-directory cage base directory: {}",
+                    base.display()
+                )));
+            }
+        } else {
+            fs::create_dir_all(base)?;
+        }
+    }
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut cur_fd = openat(CWD, base, dir_flags, Mode::empty()).map_err(|e| {
+        BerthError::Io(format!(
+            "open cage base directory {} without symlinks: {e}",
+            base.display()
+        ))
+    })?;
     for seg in rel_components {
-        cur = cur.join(seg);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
+        validate_rel_segment(seg)?;
+        if create_missing {
+            match mkdirat(&cur_fd, *seg, Mode::RWXU) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(e) => {
                     return Err(BerthError::Io(format!(
-                        "refusing symlinked or non-directory path inside cage directory: {}",
-                        cur.display()
+                        "mkdirat `{seg}` under {}: {e}",
+                        base.display()
                     )));
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(&cur)?;
-            }
-            Err(e) => return Err(e.into()),
         }
+        cur_fd = openat(&cur_fd, *seg, dir_flags, Mode::empty()).map_err(|e| {
+            BerthError::Io(format!(
+                "refusing symlinked or non-directory cage component `{seg}` under {}: {e}",
+                base.display()
+            ))
+        })?;
     }
-    Ok(cur)
+    Ok(cur_fd)
+}
+
+#[cfg(unix)]
+fn set_dir_mode_0700_nofollow(base: &Path, rel_components: &[&str]) -> Result<(), BerthError> {
+    use rustix::fs::{Mode, fchmod};
+    let fd = open_dir_fd_no_symlink_under(base, rel_components, true)?;
+    fchmod(&fd, Mode::RWXU).map_err(|e| {
+        BerthError::Io(format!(
+            "fchmod 0700 on pinned cage directory {}: {e}",
+            base.display()
+        ))
+    })?;
+    Ok(())
+}
+
+/// Creates and writes a brand-new regular file strictly inside `anchor_dir / rel_dirs... / filename`
+/// using kernel-pinned `dir_fd` (`openat`/`mkdirat`/`O_DIRECTORY | O_NOFOLLOW` + `O_CREAT | O_EXCL | O_NOFOLLOW`)
+/// on Unix so a concurrent writer inside a writable cage home can NEVER redirect host writes outside the cage!
+pub fn write_new_file_under_cage_dir(
+    anchor_dir: &Path,
+    rel_dirs: &[&str],
+    filename: &str,
+    content: &[u8],
+) -> anyhow::Result<PathBuf> {
+    validate_rel_segment(filename).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut logical_path = anchor_dir.to_path_buf();
+    for seg in rel_dirs {
+        validate_rel_segment(seg).map_err(|e| anyhow::anyhow!("{e}"))?;
+        logical_path = logical_path.join(seg);
+    }
+    logical_path = logical_path.join(filename);
+
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, Mode, OFlags, fsync, openat, unlinkat};
+        use std::io::Write as _;
+
+        let dir_fd = open_dir_fd_no_symlink_under(anchor_dir, rel_dirs, true)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let file_fd = openat(
+            &dir_fd,
+            filename,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "create new cage file `{filename}` under {} with O_CREAT|O_EXCL|O_NOFOLLOW: {e}",
+                anchor_dir.display()
+            )
+        })?;
+        let mut file = fs::File::from(file_fd);
+        if let Err(err) = file.write_all(content).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = unlinkat(&dir_fd, filename, AtFlags::empty());
+            return Err(err.into());
+        }
+        drop(file);
+        let _ = fsync(&dir_fd);
+        Ok(logical_path)
+    }
+
+    #[cfg(not(unix))]
+    {
+        use std::io::Write as _;
+        if let Some(parent) = logical_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&logical_path)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        Ok(logical_path)
+    }
+}
+
+fn ensure_dir_no_symlink_under(base: &Path, rel_components: &[&str]) -> Result<PathBuf, BerthError> {
+    #[cfg(unix)]
+    {
+        let _fd = open_dir_fd_no_symlink_under(base, rel_components, true)?;
+        let mut cur = base.to_path_buf();
+        for seg in rel_components {
+            cur = cur.join(seg);
+        }
+        Ok(cur)
+    }
+    #[cfg(not(unix))]
+    {
+        if let Ok(meta) = fs::symlink_metadata(base) {
+            if meta.file_type().is_symlink() {
+                return Err(BerthError::Io(format!(
+                    "refusing to traverse symlinked cage base directory: {}",
+                    base.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(BerthError::Io(format!(
+                    "cage base path is not a directory: {}",
+                    base.display()
+                )));
+            }
+        } else {
+            fs::create_dir_all(base)?;
+        }
+        let mut cur = base.to_path_buf();
+        for seg in rel_components {
+            validate_rel_segment(seg)?;
+            cur = cur.join(seg);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(BerthError::Io(format!(
+                            "refusing symlinked or non-directory path inside cage directory: {}",
+                            cur.display()
+                        )));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir(&cur)?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(cur)
+    }
 }
 
 fn ensure_dir_no_symlink(path: &Path) -> Result<(), BerthError> {
@@ -627,11 +782,12 @@ pub fn prepare_account_cage_home_for_workspace_with_host_root(
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&root_dir, fs::Permissions::from_mode(0o700));
-        let _ = fs::set_permissions(&home_dir, fs::Permissions::from_mode(0o700));
-        let _ = fs::set_permissions(home_dir.join(".tmp"), fs::Permissions::from_mode(0o700));
-        let _ = fs::set_permissions(home_dir.join(".run"), fs::Permissions::from_mode(0o700));
+        // Use kernel-pinned `openat(..., O_DIRECTORY|O_NOFOLLOW)` + `fchmod` so a concurrent
+        // cage process can NEVER swap `.tmp` or `.run` with a symlink before permission update!
+        set_dir_mode_0700_nofollow(&root_dir, &[])?;
+        set_dir_mode_0700_nofollow(&home_dir, &[])?;
+        set_dir_mode_0700_nofollow(&home_dir, &[".tmp"])?;
+        set_dir_mode_0700_nofollow(&home_dir, &[".run"])?;
     }
 
     let machine_id = deterministic_hex(&format!("berth-cage-machine-id:{account_key}"), 32);
