@@ -4117,6 +4117,7 @@ fn migrate_codex_goal_row(
 
         let mut published_new = false;
         let mut published_paused_pending_promote = false;
+        let mut lost_fresh_publication = false;
         if !already_exists {
             // On macOS fresh publication (which does not spawn the child helper), lock ALL
             // destination lock dirs across source verification and atomic DB publication, then
@@ -4220,10 +4221,12 @@ fn migrate_codex_goal_row(
                     ));
                 }
             } else {
-                // Another writer won fresh publication (`EEXIST`): this migration NEVER owned
-                // any row created by that winning writer, so preserve ANY existing row for
-                // `thread_id` regardless of its timestamp or status!
-                payload.preserve_any_existing_row = true;
+                // Another writer won fresh publication (`EEXIST`): mark ONLY the initial
+                // fallback merge with `preserve_any_existing_row = true` so we preserve any
+                // row the winning writer created for `thread_id`, while leaving `payload`
+                // clean so post-commit repair can still reconcile our own newly inserted row
+                // if the winner's DB held only a different thread!
+                lost_fresh_publication = true;
                 if let Some((gid, st, upd, written_st)) = prepub_replacement_info.take() {
                     activation_withheld_reason = Some(format!(
                         "source Codex `/goal` changed before cross-cage publication (now id={gid} status={st} rev={upd}); merged non-active ({written_st}) into existing destination and withheld auto-continue"
@@ -4279,6 +4282,8 @@ fn migrate_codex_goal_row(
             promote_payload.expected_goal_id = Some(payload.goal_id.clone());
             promote_payload.expected_status = Some("paused".into());
             promote_payload.expected_updated_at_ms = Some(payload.updated_ms);
+            promote_payload.expected_full_row =
+                Some(ExpectedCodexGoalFullRow::from_payload(&payload, "paused"));
             promote_payload.require_existing_row = true;
             promote_payload.verify_source_goal_id = Some(snap_source_rev.0.clone());
             promote_payload.verify_source_status = Some(snap_source_rev.1.clone());
@@ -4347,6 +4352,7 @@ fn migrate_codex_goal_row(
             }
         } else {
             let mut merge_payload = payload.clone();
+            merge_payload.preserve_any_existing_row = lost_fresh_publication;
             let src_for_merge = if !same_cage && effective_activate {
                 merge_payload.verify_source_goal_id = Some(snap_source_rev.0.clone());
                 merge_payload.verify_source_status = Some(snap_source_rev.1.clone());
@@ -6347,10 +6353,10 @@ mod tests {
                 assert_eq!(still_complete, "complete");
 
                 // 3) Full 8-column repair CAS (`expected_full_row`) MUST withhold if destination
-                //    edited objective/budget/counters even when `(goal_id, status, updated_at_ms)` match!
+                //    edited ONLY `objective` while keeping ALL other 7 columns identical!
                 cas_dst
                     .execute(
-                        "UPDATE thread_goals SET goal_id = 'g-orig', objective = 'User edited objective', status = 'active', updated_at_ms = 4 WHERE thread_id = ?1",
+                        "UPDATE thread_goals SET goal_id = 'g-orig', objective = 'User edited objective', status = 'active', token_budget = NULL, tokens_used = 0, time_used_seconds = 0, created_at_ms = 100, updated_at_ms = 4 WHERE thread_id = ?1",
                         [tid],
                     )
                     .unwrap();
@@ -6366,11 +6372,54 @@ mod tests {
                     updated_ms: 4,
                 });
                 let w_full_cas = upsert_goal_row_on_conn(&cas_dst, &full_cas).unwrap();
-                assert!(w_full_cas.is_some(), "full-row CAS must withhold when objective changed under same revision tuple");
+                assert!(w_full_cas.is_some(), "full-row CAS must withhold when ONLY objective changed under identical remaining 7 columns");
                 let edited_obj: String = cas_dst
                     .query_row("SELECT objective FROM thread_goals WHERE thread_id = ?1", [tid], |r| r.get(0))
                     .unwrap();
                 assert_eq!(edited_obj, "User edited objective");
+
+                // 4) R19 P1 regression: EEXIST fallback (`preserve_any_existing_row = true`) against
+                //    a destination DB holding a DIFFERENT thread MUST insert our thread as `active`,
+                //    and subsequent post-commit repair (`preserve_any_existing_row = false` + full
+                //    8-column CAS) MUST reconcile our own row to `paused` without self-blocking!
+                let diff_tid = "thread-r19-eexist-own";
+                let mut eexist_insert = repair_cas.clone();
+                eexist_insert.thread_id = diff_tid.into();
+                eexist_insert.goal_id = "g-own".into();
+                eexist_insert.objective = "Own Goal".into();
+                eexist_insert.target_status = "active".into();
+                eexist_insert.activate = true;
+                eexist_insert.expected_goal_id = None;
+                eexist_insert.expected_status = None;
+                eexist_insert.expected_updated_at_ms = None;
+                eexist_insert.expected_full_row = None;
+                eexist_insert.require_existing_row = false;
+                eexist_insert.preserve_any_existing_row = true;
+                assert!(
+                    upsert_goal_row_on_conn(&cas_dst, &eexist_insert).unwrap().is_none(),
+                    "EEXIST fallback on absent thread must insert cleanly despite another thread in DB"
+                );
+                let mut own_repair = eexist_insert.clone();
+                own_repair.preserve_any_existing_row = false; // scoped to fallback only!
+                own_repair.activate = false;
+                own_repair.target_status = "paused".into();
+                own_repair.updated_ms = 999;
+                own_repair.require_existing_row = true;
+                own_repair.expected_goal_id = Some("g-own".into());
+                own_repair.expected_status = Some("active".into());
+                own_repair.expected_updated_at_ms = Some(eexist_insert.updated_ms);
+                own_repair.expected_full_row = Some(ExpectedCodexGoalFullRow::from_payload(
+                    &eexist_insert,
+                    "active",
+                ));
+                assert!(
+                    upsert_goal_row_on_conn(&cas_dst, &own_repair).unwrap().is_none(),
+                    "post-commit repair on migration's own EEXIST-inserted row must reconcile to paused"
+                );
+                let own_st: String = cas_dst
+                    .query_row("SELECT status FROM thread_goals WHERE thread_id = ?1", [diff_tid], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(own_st, "paused");
 
                 // Cleared destination row -> CAS repair MUST NOT resurrect, and conditional delete reports already absent!
                 cas_dst.execute("DELETE FROM thread_goals WHERE thread_id = ?1", [tid]).unwrap();
