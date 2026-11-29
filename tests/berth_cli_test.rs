@@ -1903,7 +1903,9 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
         expected_goal_id: None,
         expected_status: None,
         expected_updated_at_ms: None,
+        expected_full_row: None,
         require_existing_row: false,
+        preserve_any_existing_row: false,
         macos_lock_dirs: Vec::new(),
         verify_source_goal_id: None,
         verify_source_status: None,
@@ -1911,6 +1913,7 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
         output_path: None,
         macos_source_codex_dir: None,
         bwrap_source_lock_files: Vec::new(),
+        bwrap_source_rel: Vec::new(),
     };
 
     #[cfg(target_os = "linux")]
@@ -2056,7 +2059,9 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
             expected_goal_id: Some("g-r16".into()),
             expected_status: Some("paused".into()),
             expected_updated_at_ms: Some(2),
+            expected_full_row: None,
             require_existing_row: true,
+            preserve_any_existing_row: false,
             macos_lock_dirs: Vec::new(),
             verify_source_goal_id: Some("g-r16".into()),
             verify_source_status: Some("usage_limited".into()),
@@ -2064,6 +2069,7 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
             output_path: None,
             macos_source_codex_dir: None,
             bwrap_source_lock_files: Vec::new(),
+            bwrap_source_rel: vec![".codex".into()],
         };
 
         // 1) Active cross-process source `bwrap` session holding LOCK_SH MUST block promotion!
@@ -2084,7 +2090,8 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
         assert_eq!(lock_line.trim(), "LOCKED");
 
         let d_fd0 = berth::sandbox::open_dir_fd_pinned(&home, &[".codex"], false).unwrap();
-        let s_fd0 = berth::sandbox::open_dir_fd_pinned(&src_home, &[".codex"], false).unwrap();
+        // Bind immutable `src_home` anchor (NOT `.codex`!) so helper acquires LOCK_EX BEFORE resolving `.codex`!
+        let s_fd0 = berth::sandbox::open_dir_fd_pinned(&src_home, &[], false).unwrap();
         let withheld_locked = berth::rebind_continue::spawn_bwrap_pinned_codex_goal_merge_with_source(
             &ags_bin(),
             d_fd0,
@@ -2100,30 +2107,40 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
         drop(src_holder.stdin.take());
         assert!(src_holder.wait().unwrap().success());
 
-        // 2) Source paused before promotion -> withholds and leaves dst `paused`!
+        // 2) Source `.codex` directory replaced AFTER opening `src_home` anchor FD and BEFORE
+        //    helper acquires LOCK_EX: helper MUST resolve the NEW authoritative `.codex` under
+        //    LOCK_EX (seeing `paused`) and withhold promotion!
+        let d_fd_rep = berth::sandbox::open_dir_fd_pinned(&home, &[".codex"], false).unwrap();
+        let s_fd_rep = berth::sandbox::open_dir_fd_pinned(&src_home, &[], false).unwrap();
+        let src_codex_old = src_home.join(".codex.superseded");
+        let src_codex_new = src_home.join(".codex.replacement");
+        std::fs::create_dir_all(&src_codex_new).unwrap();
+        seed(&src_codex_new.join("goals_1.sqlite"), "thread-promote-r16");
         {
-            let sc = rusqlite::Connection::open(src_codex.join("goals_1.sqlite")).unwrap();
-            sc.execute(
-                "UPDATE thread_goals SET status = 'paused', updated_at_ms = 99 WHERE thread_id = 'thread-promote-r16'",
-                [],
+            let sc_new = rusqlite::Connection::open(src_codex_new.join("goals_1.sqlite")).unwrap();
+            sc_new
+                .execute(
+                    "UPDATE thread_goals SET goal_id = 'g-r16', status = 'paused', updated_at_ms = 99 WHERE thread_id = 'thread-promote-r16'",
+                    [],
+                )
+                .unwrap();
+        }
+        std::fs::rename(&src_codex, &src_codex_old).unwrap();
+        std::fs::rename(&src_codex_new, &src_codex).unwrap();
+        let withheld_replaced_dir =
+            berth::rebind_continue::spawn_bwrap_pinned_codex_goal_merge_with_source(
+                &ags_bin(),
+                d_fd_rep,
+                Some(s_fd_rep),
+                &src_lock_dirs,
+                &promote_payload,
             )
             .unwrap();
-        }
-        let d_fd = berth::sandbox::open_dir_fd_pinned(&home, &[".codex"], false).unwrap();
-        let s_fd = berth::sandbox::open_dir_fd_pinned(&src_home, &[".codex"], false).unwrap();
-        let withheld_src = berth::rebind_continue::spawn_bwrap_pinned_codex_goal_merge_with_source(
-            &ags_bin(),
-            d_fd,
-            Some(s_fd),
-            &src_lock_dirs,
-            &promote_payload,
-        )
-        .unwrap();
         assert!(
-            withheld_src.is_some(),
-            "dual-mount bwrap helper MUST withhold promotion when locked source was paused"
+            withheld_replaced_dir.is_some(),
+            "helper resolving .codex AFTER LOCK_EX MUST see replacement .codex directory's paused row and withhold activation"
         );
-        let dst_st_after_withheld: String = rusqlite::Connection::open(codex_dir.join("goals_1.sqlite"))
+        let dst_st_after_rep: String = rusqlite::Connection::open(codex_dir.join("goals_1.sqlite"))
             .unwrap()
             .query_row(
                 "SELECT status FROM thread_goals WHERE thread_id = 'thread-promote-r16'",
@@ -2131,9 +2148,9 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(dst_st_after_withheld, "paused", "destination MUST remain paused after source mismatch");
+        assert_eq!(dst_st_after_rep, "paused");
 
-        // 3) Source lock free & matching `(g-r16, usage_limited, 2)` -> dual-mount promotes cleanly!
+        // 3) Source lock free & authoritative `.codex` matches `(g-r16, usage_limited, 2)` -> promotes!
         {
             let sc = rusqlite::Connection::open(src_codex.join("goals_1.sqlite")).unwrap();
             sc.execute(
@@ -2143,7 +2160,7 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
             .unwrap();
         }
         let d_fd2 = berth::sandbox::open_dir_fd_pinned(&home, &[".codex"], false).unwrap();
-        let s_fd2 = berth::sandbox::open_dir_fd_pinned(&src_home, &[".codex"], false).unwrap();
+        let s_fd2 = berth::sandbox::open_dir_fd_pinned(&src_home, &[], false).unwrap();
         let ok_res = berth::rebind_continue::spawn_bwrap_pinned_codex_goal_merge_with_source(
             &ags_bin(),
             d_fd2,
