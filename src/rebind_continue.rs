@@ -1650,6 +1650,9 @@ fn inspect_grok_cage(
     }
 
     // 2. Check `goal/state.json` (native Grok `/goal` state machine; fail closed on read/parse error!).
+    //    Do NOT return `ActiveGoal` early — we MUST still validate `updates.jsonl` (UTF-8, JSONL
+    //    integrity, and pending human-blocking tools) BEFORE selecting any automatic action!
+    let mut active_goal_objective: Option<Option<String>> = None;
     let goal_state_path = session_dir.join("goal").join("state.json");
     match crate::sandbox::read_optional_regular_file_under_anchor(
         old_home,
@@ -1686,16 +1689,7 @@ fn inspect_grok_cage(
                     | "back_off_paused"
                     | "no_progress_paused"
                     | "paused" => {
-                        return DetectedCageSession {
-                            agent: "grok".into(),
-                            session_id: sid,
-                            session_path: Some(updates_path),
-                            state: SessionInterruptState::ActiveGoal {
-                                objective: obj,
-                                source: "grok:goal/state.json",
-                                codex_goal_rev: None,
-                            },
-                        };
+                        active_goal_objective = Some(obj);
                     }
                     _ => {}
                 }
@@ -1729,7 +1723,8 @@ fn inspect_grok_cage(
     }
 
     // 3. Inspect `updates.jsonl` ACP stream — fail CLOSED on ANY read, UTF-8, or JSONL parse
-    //    error so an unreadable/truncated approval or tool state NEVER becomes `MidTaskInterrupted`!
+    //    error so an unreadable/truncated approval or tool state NEVER becomes `ActiveGoal` or
+    //    `MidTaskInterrupted`!
     let mut last_turn = LastTurnKind::None;
     let mut last_tool_name: Option<String> = None;
     let mut pending_human_tools: HashMap<String, String> = HashMap::new();
@@ -1845,6 +1840,12 @@ fn inspect_grok_cage(
     let state = if let Some((_, tool)) = pending_human_tools.into_iter().next() {
         SessionInterruptState::HumanBlockedOrPaused {
             reason: format!("Grok is awaiting user input for `{tool}`"),
+        }
+    } else if let Some(obj) = active_goal_objective {
+        SessionInterruptState::ActiveGoal {
+            objective: obj,
+            source: "grok:goal/state.json",
+            codex_goal_rev: None,
         }
     } else {
         match last_turn {
@@ -2739,6 +2740,13 @@ pub struct PinnedCodexGoalMergePayload {
     /// exclusively across both source and destination cages.
     #[serde(default)]
     pub macos_source_codex_dir: Option<PathBuf>,
+    /// Container-side paths (`/locks/lock-0`, ...) of host-only source `.cage-host-access.lock`
+    /// files bind-mounted into Linux `bwrap` so the isolated merge helper itself acquires
+    /// non-blocking `flock(LOCK_EX)` before opening SQLite and holds it across source
+    /// verification AND destination `COMMIT`, blocking concurrent source `bwrap` sessions
+    /// from replacing `goals_1.sqlite` or `.codex`!
+    #[serde(default)]
+    pub bwrap_source_lock_files: Vec<PathBuf>,
 }
 
 const PINNED_MERGE_DELETE_SENTINEL: &str = "__berth_delete_if_matching__";
@@ -2785,24 +2793,32 @@ fn upsert_goal_row_on_conn(
         };
 
         if p.target_status == PINNED_MERGE_DELETE_SENTINEL {
-            if let Some((dst_goal_id, dst_status, dst_updated_ms)) = existing_dst {
-                let matches = p.expected_goal_id.as_deref() == Some(dst_goal_id.as_str())
-                    && p.expected_status.as_deref() == Some(dst_status.as_str())
-                    && p.expected_updated_at_ms == Some(dst_updated_ms);
-                if matches {
-                    let deleted = dst.execute(
-                        "DELETE FROM thread_goals WHERE thread_id = ?1",
-                        [&p.thread_id],
-                    )?;
-                    if deleted == 0 {
+            match existing_dst {
+                Some((dst_goal_id, dst_status, dst_updated_ms)) => {
+                    let matches = p.expected_goal_id.as_deref() == Some(dst_goal_id.as_str())
+                        && p.expected_status.as_deref() == Some(dst_status.as_str())
+                        && p.expected_updated_at_ms == Some(dst_updated_ms);
+                    if matches {
+                        let deleted = dst.execute(
+                            "DELETE FROM thread_goals WHERE thread_id = ?1",
+                            [&p.thread_id],
+                        )?;
+                        if deleted == 0 {
+                            withheld_reason = Some(format!(
+                                "conditional deletion of destination Codex `/goal` for thread `{}` deleted 0 rows; destination row was not removed",
+                                p.thread_id
+                            ));
+                        }
+                    } else {
                         withheld_reason = Some(format!(
-                            "conditional deletion of destination Codex `/goal` for thread `{}` deleted 0 rows; destination row was not removed",
-                            p.thread_id
+                            "destination Codex `/goal` diverged before conditional deletion (found id={dst_goal_id} status={dst_status} rev={dst_updated_ms}); preserved destination row without deleting"
                         ));
                     }
-                } else {
+                }
+                None => {
                     withheld_reason = Some(format!(
-                        "destination Codex `/goal` diverged before conditional deletion (found id={dst_goal_id} status={dst_status} rev={dst_updated_ms}); preserved destination row without deleting"
+                        "destination Codex `/goal` row for thread `{}` was already absent; no row deleted",
+                        p.thread_id
                     ));
                 }
             }
@@ -2811,7 +2827,7 @@ fn upsert_goal_row_on_conn(
 
         if existing_dst.is_none() && p.require_existing_row {
             withheld_reason = Some(
-                "same-cage Codex `/goal` row was cleared after inspection; refusing to recreate deleted goal and withholding auto-continue".into(),
+                "destination Codex `/goal` row was cleared before commit; refusing to recreate deleted goal and withholding auto-continue".into(),
             );
             return Ok(());
         }
@@ -2837,6 +2853,20 @@ fn upsert_goal_row_on_conn(
                 if conflict {
                     withheld_reason = Some(format!(
                         "destination Codex `/goal` changed atomically before commit (found id={dst_goal_id} status={dst_status} rev={dst_updated_ms}); preserving destination row and withholding auto-continue"
+                    ));
+                    return Ok(());
+                }
+            } else if let (Some(exp_id), Some(exp_st), Some(exp_rev)) = (
+                p.expected_goal_id.as_deref(),
+                p.expected_status.as_deref(),
+                p.expected_updated_at_ms,
+            ) {
+                // CAS-guarded non-activating repair: MUST match the exact row this migration
+                // previously wrote so an independent destination decision (even with an earlier
+                // timestamp!) is NEVER overwritten!
+                if dst_goal_id != exp_id || dst_status != exp_st || dst_updated_ms != exp_rev {
+                    withheld_reason = Some(format!(
+                        "destination Codex `/goal` diverged before repair (found id={dst_goal_id} status={dst_status} rev={dst_updated_ms}); preserving independent destination row"
                     ));
                     return Ok(());
                 }
@@ -3216,10 +3246,52 @@ pub fn run_bwrap_mounted_codex_goal_merge_helper(
     };
     verify_entries()?;
 
-    let src_lock_ctx: Option<(rustix::fd::OwnedFd, Connection, (u64, u64))> =
+    let src_lock_ctx: Option<(Vec<fs::File>, rustix::fd::OwnedFd, Connection, (u64, u64))> =
         if payload.verify_source_goal_id.is_some() {
             let src_dir = src_mount_dir
                 .context("bwrap --source-mount dir required when verify_source_goal_id is set")?;
+            if payload.bwrap_source_lock_files.is_empty() {
+                anyhow::bail!(
+                    "bwrap-mounted cross-cage activation requires non-empty bwrap_source_lock_files"
+                );
+            }
+            // Acquire host-only exclusive flock(LOCK_EX) on EVERY mounted source cage lock file
+            // BEFORE inspecting `/srcdb` or opening SQLite, holding exclusion across source
+            // verification AND `/db` COMMIT so NO active source `bwrap` session can mutate or
+            // replace `goals_1.sqlite` or `.codex` during promotion!
+            let mut src_excl_locks: Vec<fs::File> =
+                Vec::with_capacity(payload.bwrap_source_lock_files.len());
+            for lock_path in &payload.bwrap_source_lock_files {
+                let lf = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(lock_path)
+                    .with_context(|| {
+                        format!(
+                            "open bwrap-mounted source cage lock {}",
+                            lock_path.display()
+                        )
+                    })?;
+                match lf.try_lock() {
+                    Ok(()) => src_excl_locks.push(lf),
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        write_pinned_merge_output(
+                            &payload,
+                            Some(
+                                "source cage has an active concurrent bwrap session holding .cage-host-access.lock; leaving destination non-active and withholding automatic activation"
+                                    .into(),
+                            ),
+                        )?;
+                        return Ok(());
+                    }
+                    Err(std::fs::TryLockError::Error(e)) => {
+                        return Err(anyhow::Error::from(e).context(format!(
+                            "lock bwrap-mounted source cage lock {}",
+                            lock_path.display()
+                        )));
+                    }
+                }
+            }
             let src_dir_fd = openat(
                 CWD,
                 src_dir,
@@ -3246,7 +3318,7 @@ pub fn run_bwrap_mounted_codex_goal_merge_helper(
                     | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
             let _ = src_conn.execute_batch("PRAGMA trusted_schema = OFF;");
-            Some((src_dir_fd, src_conn, src_id))
+            Some((src_excl_locks, src_dir_fd, src_conn, src_id))
         } else {
             None
         };
@@ -3261,7 +3333,7 @@ pub fn run_bwrap_mounted_codex_goal_merge_helper(
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     let _ = conn.execute_batch("PRAGMA trusted_schema = OFF;");
-    let withheld_reason = if let Some((ref sfd, ref sconn, (sdev, sino))) = src_lock_ctx {
+    let withheld_reason = if let Some((_, ref sfd, ref sconn, (sdev, sino))) = src_lock_ctx {
         let check_src = || -> Result<()> {
             let st = statat(sfd, "goals_1.sqlite", AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(|e| anyhow::anyhow!("statat bwrap source goals_1.sqlite: {e}"))?;
@@ -3305,20 +3377,24 @@ pub fn spawn_bwrap_pinned_codex_goal_merge(
     dir_fd: rustix::fd::OwnedFd,
     payload: &PinnedCodexGoalMergePayload,
 ) -> Result<Option<String>> {
-    spawn_bwrap_pinned_codex_goal_merge_with_source(helper_exe, dir_fd, None, payload)
+    spawn_bwrap_pinned_codex_goal_merge_with_source(helper_exe, dir_fd, None, &[], payload)
 }
 
 /// Spawns `helper_exe` inside a locked-down Linux `bwrap` mount namespace binding destination
-/// `dir_fd` onto `/db` (FD 0) and optionally source `src_dir_fd` onto `/srcdb` (FD 1) so
-/// cross-cage activation holds `BEGIN IMMEDIATE` on `/srcdb/goals_1.sqlite` across source
-/// verification AND `/db/goals_1.sqlite` `COMMIT` inside one isolated helper process!
+/// `dir_fd` onto `/db` (FD 0), optional source `src_dir_fd` onto `/srcdb` (FD 1), and host-only
+/// source `.cage-host-access.lock` files onto `/locks/lock-*` so cross-cage activation holds
+/// BOTH exclusive cage `flock(LOCK_EX)` AND SQLite `BEGIN IMMEDIATE` on `/srcdb/goals_1.sqlite`
+/// across source verification AND `/db/goals_1.sqlite` `COMMIT` inside one isolated helper!
 #[cfg(target_os = "linux")]
 pub fn spawn_bwrap_pinned_codex_goal_merge_with_source(
     helper_exe: &Path,
     dir_fd: rustix::fd::OwnedFd,
     src_dir_fd: Option<rustix::fd::OwnedFd>,
+    src_lock_dirs: &[PathBuf],
     payload: &PinnedCodexGoalMergePayload,
 ) -> Result<Option<String>> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
     let tmp = crate::sandbox::create_private_tempdir("berth-goals-merge-")?;
     let payload_path = tmp.path().join("payload.json");
     let host_output_path = tmp.path().join("output.json");
@@ -3327,6 +3403,32 @@ pub fn spawn_bwrap_pinned_codex_goal_merge_with_source(
     if use_output_file {
         child_payload.output_path = Some(PathBuf::from("/payload/output.json"));
     }
+
+    let mut host_lock_binds: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(src_lock_dirs.len());
+    child_payload.bwrap_source_lock_files.clear();
+    for (idx, lock_dir) in src_lock_dirs.iter().enumerate() {
+        crate::sandbox::create_private_dir_all_0700(lock_dir)?;
+        let host_lock_file = lock_dir.join(".cage-host-access.lock");
+        let _ensure = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&host_lock_file)
+            .with_context(|| {
+                format!(
+                    "prepare host source cage lock file {}",
+                    host_lock_file.display()
+                )
+            })?;
+        let guest_lock_file = PathBuf::from(format!("/locks/lock-{idx}"));
+        child_payload
+            .bwrap_source_lock_files
+            .push(guest_lock_file.clone());
+        host_lock_binds.push((host_lock_file, guest_lock_file));
+    }
+
     let payload_bytes = serde_json::to_vec(&child_payload)?;
     crate::sandbox::write_private_file_0600(&payload_path, &payload_bytes)?;
 
@@ -3366,6 +3468,12 @@ pub fn spawn_bwrap_pinned_codex_goal_merge_with_source(
         cmd.arg("--bind").arg(tmp.path()).arg("/payload");
     } else {
         cmd.arg("--ro-bind").arg(tmp.path()).arg("/payload");
+    }
+    if !host_lock_binds.is_empty() {
+        cmd.args(["--dir", "/locks"]);
+        for (host_lf, guest_lf) in &host_lock_binds {
+            cmd.arg("--bind").arg(host_lf).arg(guest_lf);
+        }
     }
     cmd.args(["--bind-fd", "0", "/db"]);
     if let Some(sfd) = src_dir_fd {
@@ -3465,12 +3573,16 @@ fn merge_existing_destination_goals_sqlite_pinned(
     #[cfg(all(target_os = "linux", not(test)))]
     {
         let _ = new_codex_home;
-        let src_dir_fd = if payload.verify_source_goal_id.is_some() {
+        let (src_dir_fd, src_lock_dirs) = if payload.verify_source_goal_id.is_some() {
             let src_home = src_codex_home
                 .context("source codex home required for cross-cage locked activation")?;
             let (old_anchor, old_rel) = codex_home_anchor_and_rel(src_home);
+            let mut lock_dirs = crate::sandbox::cage_host_lock_dirs_for_home(old_anchor)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            lock_dirs.sort();
+            lock_dirs.dedup();
             match crate::sandbox::open_dir_fd_pinned(old_anchor, old_rel, false) {
-                Ok(fd) => Some(fd),
+                Ok(fd) => (Some(fd), lock_dirs),
                 Err(_) => {
                     return Ok(Some(format!(
                         "source Codex directory {} disappeared before destination activation; withholding auto-continue",
@@ -3479,10 +3591,16 @@ fn merge_existing_destination_goals_sqlite_pinned(
                 }
             }
         } else {
-            None
+            (None, Vec::new())
         };
         let exe = std::env::current_exe().context("resolve current berth executable")?;
-        return spawn_bwrap_pinned_codex_goal_merge_with_source(&exe, dir_fd, src_dir_fd, payload);
+        return spawn_bwrap_pinned_codex_goal_merge_with_source(
+            &exe,
+            dir_fd,
+            src_dir_fd,
+            &src_lock_dirs,
+            payload,
+        );
     }
 
     #[cfg(all(not(target_os = "linux"), not(test)))]
@@ -3526,11 +3644,32 @@ fn merge_existing_destination_goals_sqlite_pinned(
         use rustix::fs::{AtFlags, statat};
         use std::os::unix::fs::MetadataExt as _;
 
-        let src_lock_ctx: Option<(rustix::fd::OwnedFd, Connection, (u64, u64))> =
+        let src_lock_ctx: Option<(Vec<fs::File>, rustix::fd::OwnedFd, Connection, (u64, u64))> =
             if payload.verify_source_goal_id.is_some() {
                 let src_home = src_codex_home
                     .context("source codex home required for cross-cage locked activation")?;
                 let (old_anchor, old_rel) = codex_home_anchor_and_rel(src_home);
+                #[cfg(target_os = "linux")]
+                let src_excl_locks: Vec<fs::File> = {
+                    let mut lock_dirs = crate::sandbox::cage_host_lock_dirs_for_home(old_anchor)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    lock_dirs.sort();
+                    lock_dirs.dedup();
+                    let mut locks = Vec::with_capacity(lock_dirs.len());
+                    for d in &lock_dirs {
+                        match crate::sandbox::try_acquire_cage_host_exclusive_lock(d) {
+                            Ok(lf) => locks.push(lf),
+                            Err(_) => {
+                                return Ok(Some(
+                                    "source cage has an active concurrent bwrap session holding .cage-host-access.lock; leaving destination non-active and withholding automatic activation".into(),
+                                ));
+                            }
+                        }
+                    }
+                    locks
+                };
+                #[cfg(not(target_os = "linux"))]
+                let src_excl_locks: Vec<fs::File> = Vec::new();
                 let src_dir_fd = match crate::sandbox::open_dir_fd_pinned(old_anchor, old_rel, false)
                 {
                     Ok(fd) => fd,
@@ -3555,7 +3694,7 @@ fn merge_existing_destination_goals_sqlite_pinned(
                         | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                 )?;
                 let _ = src_conn.execute_batch("PRAGMA trusted_schema = OFF;");
-                Some((src_dir_fd, src_conn, src_id))
+                Some((src_excl_locks, src_dir_fd, src_conn, src_id))
             } else {
                 None
             };
@@ -3581,7 +3720,7 @@ fn merge_existing_destination_goals_sqlite_pinned(
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         let _ = conn.execute_batch("PRAGMA trusted_schema = OFF;");
-        let withheld = if let Some((ref sfd, ref sconn, (sdev, sino))) = src_lock_ctx {
+        let withheld = if let Some((_, ref sfd, ref sconn, (sdev, sino))) = src_lock_ctx {
             let check_src = || -> Result<()> {
                 let st = statat(sfd, "goals_1.sqlite", AtFlags::SYMLINK_NOFOLLOW)
                     .map_err(|e| anyhow::anyhow!("statat locked source goals_1.sqlite: {e}"))?;
@@ -3849,6 +3988,7 @@ fn migrate_codex_goal_row(
         verify_source_updated_at_ms: None,
         output_path: None,
         macos_source_codex_dir: None,
+        bwrap_source_lock_files: Vec::new(),
     };
 
     let (new_anchor, new_rel) = codex_home_anchor_and_rel(new_codex_home);
@@ -3926,6 +4066,7 @@ fn migrate_codex_goal_row(
             }
 
             // Re-validate full source row IMMEDIATELY BEFORE `publish_new_file_atomically_under_cage_dir`!
+            let mut prepub_replacement_info: Option<(String, String, i64, String)> = None;
             if !same_cage && effective_activate {
                 match read_source_goal_full_row(old_codex_home, thread_id)? {
                     Some(cur) if cur.rev_tuple() == snap_source_rev => {}
@@ -3934,9 +4075,16 @@ fn migrate_codex_goal_row(
                         // Clamps any `"active"` replacement to `"paused"` so a prepublication
                         // replacement is NEVER published durably `active`!
                         cur.apply_to_payload_non_activating(&mut payload);
-                        activation_withheld_reason = Some(format!(
-                            "source Codex `/goal` changed before cross-cage publication (now id={} status={} rev={}); published non-active ({}) and withheld auto-continue",
-                            cur.goal_id, cur.status, cur.updated_ms, payload.target_status
+                        // Clear stale inspection expected_* so fallback EEXIST merge uses
+                        // non-activating timestamp/divergence comparison rather than old CAS.
+                        payload.expected_goal_id = None;
+                        payload.expected_status = None;
+                        payload.expected_updated_at_ms = None;
+                        prepub_replacement_info = Some((
+                            cur.goal_id,
+                            cur.status,
+                            cur.updated_ms,
+                            payload.target_status.clone(),
                         ));
                         let (rebuilt_bytes, rebuilt_withheld) = stage_and_read(&payload)?;
                         if let Some(reason) = rebuilt_withheld {
@@ -3959,6 +4107,17 @@ fn migrate_codex_goal_row(
             )? {
                 published_new = true;
                 published_paused_pending_promote = !same_cage && effective_activate;
+                if let Some((gid, st, upd, written_st)) = prepub_replacement_info.take() {
+                    activation_withheld_reason = Some(format!(
+                        "source Codex `/goal` changed before cross-cage publication (now id={gid} status={st} rev={upd}); published non-active ({written_st}) and withheld auto-continue"
+                    ));
+                }
+            } else if let Some((gid, st, upd, written_st)) = prepub_replacement_info.take() {
+                // Another writer won publication (`EEXIST`); record fallback context that yields
+                // to the actual subsequent merge outcome (`dst_withheld.or(activation_withheld_reason)`).
+                activation_withheld_reason = Some(format!(
+                    "source Codex `/goal` changed before cross-cage publication (now id={gid} status={st} rev={upd}); merged non-active ({written_st}) into existing destination and withheld auto-continue"
+                ));
             }
             #[cfg(target_os = "macos")]
             drop(_fresh_dst_excl_locks);
@@ -3994,7 +4153,7 @@ fn migrate_codex_goal_row(
                     "source Codex `/goal` for thread `{thread_id}` was cleared {phase}; removed destination row and withheld auto-continue"
                 ),
                 Some(detail) => format!(
-                    "source Codex `/goal` for thread `{thread_id}` was cleared {phase}; destination row deletion withheld ({detail}); auto-continue withheld"
+                    "source Codex `/goal` for thread `{thread_id}` was cleared {phase}; destination deletion did not remove row ({detail}); auto-continue withheld"
                 ),
             }
         };
@@ -4002,8 +4161,9 @@ fn migrate_codex_goal_row(
         let dst_withheld = if published_new && !published_paused_pending_promote {
             None
         } else if published_paused_pending_promote {
-            // Atomically promote `paused -> active` while the pinned helper holds `BEGIN IMMEDIATE`
-            // on source `goals_1.sqlite`, verifying `snap_source_rev` verbatim BEFORE `dst` commits!
+            // Atomically promote `paused -> active` while the pinned helper holds BOTH exclusive
+            // source cage lock AND `BEGIN IMMEDIATE` on source `goals_1.sqlite`, verifying
+            // `snap_source_rev` verbatim BEFORE `dst` commits!
             let mut promote_payload = payload.clone();
             promote_payload.expected_goal_id = Some(payload.goal_id.clone());
             promote_payload.expected_status = Some("paused".into());
@@ -4020,13 +4180,16 @@ fn migrate_codex_goal_row(
                 &promote_payload,
             )?;
             if let Some(reason) = promote_withheld {
-                // Promotion did NOT activate `dst` (stays `paused`). Re-read source to reconcile
-                // replacement/paused state or conditionally remove the staged `paused` row!
+                // Promotion did NOT activate `dst` (stays `paused`). Re-read source to CAS-repair
+                // ONLY if destination still holds the exact staged `paused` row we wrote!
                 match read_source_goal_full_row(old_codex_home, thread_id)? {
                     Some(cur) if cur.rev_tuple() != snap_source_rev => {
                         let mut reconcile_payload = payload.clone();
                         cur.apply_to_payload_non_activating(&mut reconcile_payload);
-                        reconcile_payload.require_existing_row = false;
+                        reconcile_payload.require_existing_row = true;
+                        reconcile_payload.expected_goal_id = Some(payload.goal_id.clone());
+                        reconcile_payload.expected_status = Some("paused".into());
+                        reconcile_payload.expected_updated_at_ms = Some(payload.updated_ms);
                         let repair_withheld = merge_existing_destination_goals_sqlite_pinned(
                             new_anchor,
                             new_rel,
@@ -4086,17 +4249,19 @@ fn migrate_codex_goal_row(
             )?
         };
 
-        // Defense-in-depth post-commit source check: `BEGIN IMMEDIATE` on `src_conn` already
-        // prevented any source mutation from serializing before destination `COMMIT`; if a source
-        // update/clear lands right after `COMMIT` before launcher handoff, reconcile (clamping
-        // `"active"` -> `"paused"`) or conditionally delete, reporting withheld outcomes faithfully!
+        // Defense-in-depth post-commit source check: CAS-guarded against the exact `active` row
+        // this migration committed so repair can NEVER resurrect a cleared destination row or
+        // overwrite an independent destination decision!
         if !same_cage && effective_activate && dst_withheld.is_none() {
             match read_source_goal_full_row(old_codex_home, thread_id)? {
                 Some(cur) if cur.rev_tuple() == snap_source_rev => {}
                 Some(cur) => {
                     let mut reconcile_payload = payload.clone();
                     cur.apply_to_payload_non_activating(&mut reconcile_payload);
-                    reconcile_payload.require_existing_row = false;
+                    reconcile_payload.require_existing_row = true;
+                    reconcile_payload.expected_goal_id = Some(payload.goal_id.clone());
+                    reconcile_payload.expected_status = Some("active".into());
+                    reconcile_payload.expected_updated_at_ms = Some(payload.updated_ms);
                     let repair_withheld = merge_existing_destination_goals_sqlite_pinned(
                         new_anchor,
                         new_rel,
@@ -4135,7 +4300,8 @@ fn migrate_codex_goal_row(
             }
         }
 
-        Ok(activation_withheld_reason.or(dst_withheld))
+        // Actual merge outcome (`dst_withheld`) takes precedence over prepublication context!
+        Ok(dst_withheld.or(activation_withheld_reason))
     }
 
     #[cfg(not(unix))]
@@ -5566,6 +5732,7 @@ mod tests {
                     verify_source_updated_at_ms: None,
                     output_path: None,
                     macos_source_codex_dir: None,
+                    bwrap_source_lock_files: Vec::new(),
                 };
                 let withheld = upsert_goal_row_on_conn(&c, &stale_payload).unwrap();
                 assert!(
@@ -5848,6 +6015,7 @@ mod tests {
                     verify_source_updated_at_ms: None,
                     output_path: None,
                     macos_source_codex_dir: None,
+                    bwrap_source_lock_files: Vec::new(),
                 };
                 assert!(upsert_goal_row_on_conn(&c, &replace_payload).unwrap().is_none());
                 let (gid, obj, st, tb, tu, ts, cr, up): (String, String, String, Option<i64>, i64, i64, i64, i64) = c
@@ -5913,6 +6081,99 @@ mod tests {
                     .unwrap();
                 assert_eq!((rgid.as_str(), rst.as_str(), rcr), ("g-rep-active", "paused", 777),
                     "intervening active replacement MUST be published paused (never active) with replacement created_at_ms");
+
+                // R17 P1 regressions:
+                // 1) Grok active `goal/state.json` MUST NOT bypass malformed `updates.jsonl`
+                //    validation (e.g. matching prompt followed by torn approval/tool record)!
+                let grok_goal_tmp = TempDir::new().unwrap();
+                let grok_goal_dir = grok_goal_tmp
+                    .path()
+                    .join(".grok/sessions/%2Fworkspace/grok-active-goal-torn");
+                fs::create_dir_all(grok_goal_dir.join("goal")).unwrap();
+                fs::write(grok_goal_dir.join("summary.json"), r#"{"cwd":"/workspace"}"#).unwrap();
+                fs::write(
+                    grok_goal_dir.join("goal/state.json"),
+                    r#"{"status":"active","objective":"Run task"}"#,
+                )
+                .unwrap();
+                fs::write(
+                    grok_goal_dir.join("updates.jsonl"),
+                    "{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"text\":\"exact prompt\"}}}}\n{\"truncated_approval\":\n",
+                )
+                .unwrap();
+                let ev_goal = GrokLaunchEvidence {
+                    explicit_resume_id: None,
+                    expected_prompt: Some("exact prompt".into()),
+                    pre_launch_session_ids: BTreeSet::new(),
+                    pre_launch_scan_indeterminate: false,
+                    sibling_launch_overlapped: false,
+                };
+                let det_goal_torn = inspect_cage_session_with_evidence(
+                    "grok",
+                    grok_goal_tmp.path(),
+                    &PathBuf::from("/workspace"),
+                    None,
+                    &PreLaunchCodexGoals::known_empty(),
+                    &ev_goal,
+                );
+                assert!(
+                    matches!(det_goal_torn.state, SessionInterruptState::HumanBlockedOrPaused { .. }),
+                    "active goal/state.json MUST NOT bypass malformed updates.jsonl transcript validation"
+                );
+                assert!(!decide_continuation("grok", &det_goal_torn).should_auto_continue);
+
+                // 2) CAS-guarded repair MUST NOT resurrect a cleared destination row OR overwrite
+                //    an independent destination decision (even with an earlier timestamp!), AND
+                //    conditional deletion on an already-absent row reports withheld (not removed)!
+                let cas_dst = Connection::open(dst_rep.home_dir.join(".codex/goals_1.sqlite")).unwrap();
+                cas_dst
+                    .execute(
+                        "UPDATE thread_goals SET goal_id = 'g-indep', status = 'complete', updated_at_ms = 50 WHERE thread_id = ?1",
+                        [tid],
+                    )
+                    .unwrap();
+                let repair_cas = PinnedCodexGoalMergePayload {
+                    thread_id: tid.to_string(),
+                    goal_id: "g-src-rep".into(),
+                    objective: "Source replacement".into(),
+                    target_status: "paused".into(),
+                    token_budget: None,
+                    tokens_used: 0,
+                    time_used: 0,
+                    created_ms: 100,
+                    updated_ms: 900, // newer than independent dst's 50!
+                    activate: false,
+                    expected_goal_id: Some("g-orig".into()),
+                    expected_status: Some("active".into()),
+                    expected_updated_at_ms: Some(4),
+                    require_existing_row: true,
+                    macos_lock_dirs: Vec::new(),
+                    verify_source_goal_id: None,
+                    verify_source_status: None,
+                    verify_source_updated_at_ms: None,
+                    output_path: None,
+                    macos_source_codex_dir: None,
+                    bwrap_source_lock_files: Vec::new(),
+                };
+                let w_indep = upsert_goal_row_on_conn(&cas_dst, &repair_cas).unwrap();
+                assert!(w_indep.is_some(), "CAS repair must withhold when destination holds independent decision");
+                let indep_st: String = cas_dst
+                    .query_row("SELECT status FROM thread_goals WHERE thread_id = ?1", [tid], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(indep_st, "complete", "independent destination completion with earlier timestamp must be preserved");
+
+                // Cleared destination row -> CAS repair MUST NOT resurrect, and conditional delete reports already absent!
+                cas_dst.execute("DELETE FROM thread_goals WHERE thread_id = ?1", [tid]).unwrap();
+                let w_cleared = upsert_goal_row_on_conn(&cas_dst, &repair_cas).unwrap();
+                assert!(w_cleared.is_some(), "CAS repair must NOT resurrect cleared destination row");
+                let cnt_after_repair: i64 = cas_dst
+                    .query_row("SELECT COUNT(*) FROM thread_goals WHERE thread_id = ?1", [tid], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(cnt_after_repair, 0);
+                let mut del_absent = repair_cas.clone();
+                del_absent.target_status = PINNED_MERGE_DELETE_SENTINEL.into();
+                let w_absent_del = upsert_goal_row_on_conn(&cas_dst, &del_absent).unwrap();
+                assert!(w_absent_del.is_some(), "conditional delete on already-absent row must report already absent");
             }
         }
     }

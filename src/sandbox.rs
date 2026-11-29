@@ -2579,9 +2579,22 @@ fn launch_linux_bwrap(
     );
     cmd.env(TRAMPOLINE_SHIM_TOKEN_ENV, shim.shim_token());
 
+    // Hold host-only shared flock(LOCK_SH) on every cage lock directory (`<acct>` and
+    // `<acct>/ws-<id>`, outside `home/` and invisible to the sandbox) across the ENTIRE
+    // `bwrap` child lifetime! Because `bwrap` runs with `--die-with-parent`, parent death
+    // terminates the guest PID namespace immediately, so an exclusive `LOCK_EX` on these
+    // lock files guarantees ZERO active Linux `bwrap` processes can mutate or replace
+    // `goals_1.sqlite` or `.codex` during cross-cage goal activation!
+    let cage_lock_dirs = cage_host_lock_dirs_for_home(&spec.account_home.home_dir)?;
+    let mut _cage_shared_locks: Vec<fs::File> = Vec::with_capacity(cage_lock_dirs.len());
+    for lock_dir in &cage_lock_dirs {
+        _cage_shared_locks.push(acquire_cage_host_shared_lock(lock_dir)?);
+    }
+
     let status = cmd
         .spawn()
         .and_then(|child| wait_child_or_rebind(child, shim, spec.auto_rebind));
+    drop(_cage_shared_locks);
     // Shut down Unix socket bridges BEFORE bridge_tmp drops and unlinks the socket files!
     shim.stop_unix_bridges();
     Ok(status?)

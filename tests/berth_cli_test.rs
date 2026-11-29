@@ -1910,6 +1910,7 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
         verify_source_updated_at_ms: None,
         output_path: None,
         macos_source_codex_dir: None,
+        bwrap_source_lock_files: Vec::new(),
     };
 
     #[cfg(target_os = "linux")]
@@ -2012,18 +2013,25 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
         assert!(orig_ids.contains(&"thread-migrated".to_string()));
         assert!(orig_ids.contains(&"thread-migrated-post-race".to_string()));
 
-        // R16 Linux dual-mount `bwrap --bind-fd 0 /db --bind-fd 1 /srcdb` atomic source verification:
-        // 1) When source row was paused before promotion, helper withholds and leaves dst `paused`!
-        // 2) When source row matches verbatim, helper holds `BEGIN IMMEDIATE` on `/srcdb/goals_1.sqlite`
+        // R16/R17 Linux dual-mount `bwrap --bind-fd 0 /db --bind-fd 1 /srcdb` + source cage
+        // `.cage-host-access.lock` exclusive flock serialization:
+        // 1) When a separate OS process holds `LOCK_SH` on source `.cage-host-access.lock`
+        //    (simulating a live concurrent source `bwrap` session!), helper withholds promotion!
+        // 2) When source row was paused before promotion, helper withholds and leaves dst `paused`!
+        // 3) When source lock is free and source row matches verbatim, helper holds BOTH
+        //    `LOCK_EX` on source cage lock AND `BEGIN IMMEDIATE` on `/srcdb/goals_1.sqlite`
         //    across verification and `/db` COMMIT and promotes dst to `active`!
-        let src_home = dir.path().join("src-cage-home");
+        use std::io::{BufRead, BufReader};
+        let src_cage_root = dir.path().join("src-cage-r17");
+        let src_home = src_cage_root.join("home");
         let src_codex = src_home.join(".codex");
         std::fs::create_dir_all(&src_codex).unwrap();
+        let src_lock_dirs = berth::sandbox::cage_host_lock_dirs_for_home(&src_home).unwrap();
         seed(&src_codex.join("goals_1.sqlite"), "thread-promote-r16");
         {
             let sc = rusqlite::Connection::open(src_codex.join("goals_1.sqlite")).unwrap();
             sc.execute(
-                "UPDATE thread_goals SET goal_id = 'g-r16', status = 'paused', updated_at_ms = 99 WHERE thread_id = 'thread-promote-r16'",
+                "UPDATE thread_goals SET goal_id = 'g-r16', status = 'usage_limited', updated_at_ms = 2 WHERE thread_id = 'thread-promote-r16'",
                 [],
             )
             .unwrap();
@@ -2055,13 +2063,59 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
             verify_source_updated_at_ms: Some(2),
             output_path: None,
             macos_source_codex_dir: None,
+            bwrap_source_lock_files: Vec::new(),
         };
+
+        // 1) Active cross-process source `bwrap` session holding LOCK_SH MUST block promotion!
+        let src_lock_file = src_lock_dirs[0].join(".cage-host-access.lock");
+        let mut src_holder = Command::new("/usr/bin/python3")
+            .arg("-c")
+            .arg("import fcntl, os, sys; fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600); fcntl.flock(fd, fcntl.LOCK_SH); print('LOCKED', flush=True); sys.stdin.read()")
+            .arg(&src_lock_file)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .expect("spawn source cage LOCK_SH holder");
+        let mut lock_line = String::new();
+        BufReader::new(src_holder.stdout.take().unwrap())
+            .read_line(&mut lock_line)
+            .unwrap();
+        assert_eq!(lock_line.trim(), "LOCKED");
+
+        let d_fd0 = berth::sandbox::open_dir_fd_pinned(&home, &[".codex"], false).unwrap();
+        let s_fd0 = berth::sandbox::open_dir_fd_pinned(&src_home, &[".codex"], false).unwrap();
+        let withheld_locked = berth::rebind_continue::spawn_bwrap_pinned_codex_goal_merge_with_source(
+            &ags_bin(),
+            d_fd0,
+            Some(s_fd0),
+            &src_lock_dirs,
+            &promote_payload,
+        )
+        .unwrap();
+        assert!(
+            withheld_locked.is_some(),
+            "dual-mount bwrap helper MUST withhold promotion while a live source bwrap session holds LOCK_SH"
+        );
+        drop(src_holder.stdin.take());
+        assert!(src_holder.wait().unwrap().success());
+
+        // 2) Source paused before promotion -> withholds and leaves dst `paused`!
+        {
+            let sc = rusqlite::Connection::open(src_codex.join("goals_1.sqlite")).unwrap();
+            sc.execute(
+                "UPDATE thread_goals SET status = 'paused', updated_at_ms = 99 WHERE thread_id = 'thread-promote-r16'",
+                [],
+            )
+            .unwrap();
+        }
         let d_fd = berth::sandbox::open_dir_fd_pinned(&home, &[".codex"], false).unwrap();
         let s_fd = berth::sandbox::open_dir_fd_pinned(&src_home, &[".codex"], false).unwrap();
         let withheld_src = berth::rebind_continue::spawn_bwrap_pinned_codex_goal_merge_with_source(
             &ags_bin(),
             d_fd,
             Some(s_fd),
+            &src_lock_dirs,
             &promote_payload,
         )
         .unwrap();
@@ -2079,7 +2133,7 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
             .unwrap();
         assert_eq!(dst_st_after_withheld, "paused", "destination MUST remain paused after source mismatch");
 
-        // Now set source back to matching `(g-r16, usage_limited, 2)` -> dual-mount promotes cleanly!
+        // 3) Source lock free & matching `(g-r16, usage_limited, 2)` -> dual-mount promotes cleanly!
         {
             let sc = rusqlite::Connection::open(src_codex.join("goals_1.sqlite")).unwrap();
             sc.execute(
@@ -2094,6 +2148,7 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
             &ags_bin(),
             d_fd2,
             Some(s_fd2),
+            &src_lock_dirs,
             &promote_payload,
         )
         .unwrap();
