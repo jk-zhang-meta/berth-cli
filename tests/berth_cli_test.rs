@@ -2404,3 +2404,423 @@ fn cli_pinned_codex_goal_merge_helper_ignores_parent_dir_replacement() {
         .collect();
     assert_eq!(victim_ids, vec!["thread-victim"]);
 }
+
+#[cfg(unix)]
+fn build_mock_berth_tar_xz(version_str: &str) -> (Vec<u8>, String) {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let src = TempDir::new().unwrap();
+    let bin = src.path().join("berth");
+    fs::write(
+        &bin,
+        format!("#!/bin/sh\necho 'berth {version_str} (mock-release)'\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let tar_path = src.path().join("berth.tar.xz");
+    let st = Command::new("tar")
+        .args(["-cJf"])
+        .arg(&tar_path)
+        .arg("-C")
+        .arg(src.path())
+        .arg("berth")
+        .status()
+        .unwrap();
+    assert!(st.success(), "tar -cJf failed");
+    let bytes = fs::read(&tar_path).unwrap();
+    let sha = format!("{:x}", Sha256::digest(&bytes));
+    (bytes, sha)
+}
+
+fn clear_proxy_envs(cmd: &mut Command) -> &mut Command {
+    for key in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "BERTH_UPDATE_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "CI",
+        "BERTH_NO_AUTO_UPDATE",
+        "BERTH_AUTO_UPDATE",
+        "AGS_UPDATE_CHECK",
+        "BERTH_UPDATE_INTERVAL_HOURS",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
+#[test]
+fn cli_update_status_and_auto_config_persistence() {
+    let dir = TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+
+    let mut c1 = Command::new(ags_bin());
+    clear_proxy_envs(&mut c1);
+    let out1 = c1
+        .env("BERTH_STATE_DIR", &state_dir)
+        .args(["--json", "update", "--status"])
+        .output()
+        .unwrap();
+    assert!(out1.status.success(), "{}", String::from_utf8_lossy(&out1.stderr));
+    let j1: serde_json::Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(j1["auto_update_mode"], "auto");
+    assert_eq!(j1["auto_update_source"], "config");
+    assert_eq!(j1["interval_hours"], 6);
+
+    let mut c2 = Command::new(ags_bin());
+    clear_proxy_envs(&mut c2);
+    let out2 = c2
+        .env("BERTH_STATE_DIR", &state_dir)
+        .args(["--json", "update", "--auto", "notify", "--interval-hours", "12"])
+        .output()
+        .unwrap();
+    assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+    let j2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(j2["auto_update_mode"], "notify");
+    assert_eq!(j2["configured_mode"], "notify");
+    assert_eq!(j2["interval_hours"], 12);
+
+    // AGS_UPDATE_CHECK=0 must override persisted config to off!
+    let mut c3 = Command::new(ags_bin());
+    clear_proxy_envs(&mut c3);
+    let out3 = c3
+        .env("BERTH_STATE_DIR", &state_dir)
+        .env("AGS_UPDATE_CHECK", "0")
+        .args(["--json", "update", "--status"])
+        .output()
+        .unwrap();
+    assert!(out3.status.success());
+    let j3: serde_json::Value = serde_json::from_slice(&out3.stdout).unwrap();
+    assert_eq!(j3["auto_update_mode"], "off");
+    assert_eq!(j3["auto_update_source"], "env");
+    assert_eq!(j3["configured_mode"], "notify");
+
+    // Invalid mode and out-of-range interval must fail closed.
+    let mut bad = Command::new(ags_bin());
+    clear_proxy_envs(&mut bad);
+    assert!(
+        !bad.env("BERTH_STATE_DIR", &state_dir)
+            .args(["update", "--auto", "bogus"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let mut bad_int = Command::new(ags_bin());
+    clear_proxy_envs(&mut bad_int);
+    assert!(
+        !bad_int
+            .env("BERTH_STATE_DIR", &state_dir)
+            .args(["update", "--interval-hours", "0"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_update_check_version_pin_and_real_self_replace_via_bh_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new().unwrap();
+    let bin_dir = dir.path().join("bin");
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let berth_copy = bin_dir.join("berth");
+    let bh_link = bin_dir.join("bh");
+    fs::copy(ags_bin(), &berth_copy).unwrap();
+    symlink(&berth_copy, &bh_link).unwrap();
+
+    let target = berth::self_update::current_target_triple().unwrap().to_string();
+    let (latest_tar, latest_sha) = build_mock_berth_tar_xz("9.9.0");
+    let (pin_tar, pin_sha) = build_mock_berth_tar_xz("2.2.0");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let target_srv = target.clone();
+    let pin_sha_srv = pin_sha.clone();
+    let srv = thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.split_whitespace().nth(1).unwrap_or("/");
+                    let base = format!("http://127.0.0.1:{port}");
+                    let archive_name = format!("berth-{target_srv}.tar.xz");
+                    let sha_name = format!("{archive_name}.sha256");
+                    let (status, body): (&str, Vec<u8>) = match path {
+                        p if p.ends_with("/releases/latest") => (
+                            "200 OK",
+                            serde_json::json!({
+                                "tag_name": "v9.9.0",
+                                "assets": [
+                                    {"name": archive_name, "browser_download_url": format!("{base}/dl/9.9.0.tar.xz")},
+                                    {"name": sha_name, "browser_download_url": format!("{base}/dl/9.9.0.sha256")}
+                                ]
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        ),
+                        p if p.ends_with("/releases/tags/v2.2.0") => (
+                            "200 OK",
+                            serde_json::json!({
+                                "tag_name": "v2.2.0",
+                                "assets": [
+                                    {"name": archive_name, "browser_download_url": format!("{base}/dl/2.2.0.tar.xz")},
+                                    {"name": sha_name, "browser_download_url": format!("{base}/dl/2.2.0.sha256")}
+                                ]
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        ),
+                        "/dl/9.9.0.tar.xz" => ("200 OK", latest_tar.clone()),
+                        "/dl/9.9.0.sha256" => ("200 OK", format!("{latest_sha}  berth.tar.xz\n").into_bytes()),
+                        "/dl/2.2.0.tar.xz" => ("200 OK", pin_tar.clone()),
+                        "/dl/2.2.0.sha256" => ("200 OK", format!("{pin_sha_srv}  berth.tar.xz\n").into_bytes()),
+                        _ => ("404 Not Found", b"not found".to_vec()),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(&body);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let api_base = format!("http://127.0.0.1:{port}");
+
+    // 1. `--check` reports update available without touching binary.
+    let mut chk = Command::new(&bh_link);
+    clear_proxy_envs(&mut chk);
+    let chk_out = chk
+        .env("BERTH_STATE_DIR", &state_dir)
+        .env("BERTH_UPDATE_API_BASE", &api_base)
+        .args(["--json", "update", "--check"])
+        .output()
+        .unwrap();
+    assert!(chk_out.status.success(), "{}", String::from_utf8_lossy(&chk_out.stderr));
+    let chk_json: serde_json::Value = serde_json::from_slice(&chk_out.stdout).unwrap();
+    assert_eq!(chk_json["latest_version"], "9.9.0");
+    assert_eq!(chk_json["update_available"], true);
+    assert_eq!(chk_json["updated"], false);
+
+    // 2. `--version v2.2.0` rolls back / pins explicitly through the `bh` symlink.
+    let mut pin = Command::new(&bh_link);
+    clear_proxy_envs(&mut pin);
+    let pin_out = pin
+        .env("BERTH_STATE_DIR", &state_dir)
+        .env("BERTH_UPDATE_API_BASE", &api_base)
+        .env("BERTH_UPDATE_SKIP_COSIGN", "1")
+        .args(["--json", "update", "--version", "v2.2.0"])
+        .output()
+        .unwrap();
+    assert!(pin_out.status.success(), "{}", String::from_utf8_lossy(&pin_out.stderr));
+    let pin_json: serde_json::Value = serde_json::from_slice(&pin_out.stdout).unwrap();
+    assert_eq!(pin_json["updated"], true);
+    assert_eq!(pin_json["latest_version"], "2.2.0");
+    assert_eq!(pin_json["sha256"], pin_sha);
+
+    // Symlink `bh -> berth` remains intact and now runs the replaced binary!
+    assert!(fs::symlink_metadata(&bh_link).unwrap().file_type().is_symlink());
+    let ver = Command::new(&bh_link).arg("--version").output().unwrap();
+    assert!(ver.status.success());
+    assert!(
+        String::from_utf8_lossy(&ver.stdout).contains("berth 2.2.0 (mock-release)"),
+        "got: {}",
+        String::from_utf8_lossy(&ver.stdout)
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    srv.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_auto_update_detached_worker_is_nonblocking_and_supports_notify_mode() {
+    let dir = TempDir::new().unwrap();
+    let bin_dir = dir.path().join("bin");
+    let state_dir = dir.path().join("state");
+    let cfg_dir = dir.path().join("config");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let berth_copy = bin_dir.join("berth");
+    fs::copy(ags_bin(), &berth_copy).unwrap();
+
+    let target = berth::self_update::current_target_triple().unwrap().to_string();
+    let (tar_bytes, tar_sha) = build_mock_berth_tar_xz("9.9.1");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let target_srv = target.clone();
+    let srv = thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.split_whitespace().nth(1).unwrap_or("/");
+                    let base = format!("http://127.0.0.1:{port}");
+                    let archive_name = format!("berth-{target_srv}.tar.xz");
+                    let sha_name = format!("{archive_name}.sha256");
+                    if path == "/dl/9.9.1.tar.xz" {
+                        // Deliberate latency to prove foreground `bh status` does NOT wait!
+                        thread::sleep(Duration::from_millis(450));
+                    }
+                    let (status, body): (&str, Vec<u8>) = match path {
+                        p if p.ends_with("/releases/latest") => (
+                            "200 OK",
+                            serde_json::json!({
+                                "tag_name": "v9.9.1",
+                                "assets": [
+                                    {"name": archive_name, "browser_download_url": format!("{base}/dl/9.9.1.tar.xz")},
+                                    {"name": sha_name, "browser_download_url": format!("{base}/dl/9.9.1.sha256")}
+                                ]
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        ),
+                        "/dl/9.9.1.tar.xz" => ("200 OK", tar_bytes.clone()),
+                        "/dl/9.9.1.sha256" => ("200 OK", format!("{tar_sha}  berth.tar.xz\n").into_bytes()),
+                        _ => ("404 Not Found", b"not found".to_vec()),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(&body);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let api_base = format!("http://127.0.0.1:{port}");
+
+    // Part A: Notify mode caches latest version without replacing binary, then notifies once.
+    let notify_state = dir.path().join("notify-state");
+    let mut set_notify = Command::new(&berth_copy);
+    clear_proxy_envs(&mut set_notify);
+    assert!(
+        set_notify
+            .env("BERTH_STATE_DIR", &notify_state)
+            .args(["update", "--auto", "notify"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let mut worker = Command::new(&berth_copy);
+    clear_proxy_envs(&mut worker);
+    assert!(
+        worker
+            .env("BERTH_STATE_DIR", &notify_state)
+            .env("BERTH_UPDATE_API_BASE", &api_base)
+            .arg("__auto-update")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let mut st1 = Command::new(&berth_copy);
+    clear_proxy_envs(&mut st1);
+    let st1_out = st1
+        .env("BERTH_STATE_DIR", &notify_state)
+        .env("BERTH_CONFIG_DIR", &cfg_dir)
+        .env("BERTH_UPDATE_API_BASE", &api_base)
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&st1_out.stderr).contains("new version v9.9.1 available"),
+        "expected one-time notify notice, got stderr: {}",
+        String::from_utf8_lossy(&st1_out.stderr)
+    );
+    // Second run must NOT repeat the same version notice.
+    let mut st2 = Command::new(&berth_copy);
+    clear_proxy_envs(&mut st2);
+    let st2_out = st2
+        .env("BERTH_STATE_DIR", &notify_state)
+        .env("BERTH_CONFIG_DIR", &cfg_dir)
+        .env("BERTH_UPDATE_API_BASE", &api_base)
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&st2_out.stderr).contains("new version v9.9.1 available"));
+
+    // Part B: Default Auto mode spawns detached background worker and exits fast without blocking!
+    let start = std::time::Instant::now();
+    let mut fg = Command::new(&berth_copy);
+    clear_proxy_envs(&mut fg);
+    let _ = fg
+        .env("BERTH_STATE_DIR", &state_dir)
+        .env("BERTH_CONFIG_DIR", &cfg_dir)
+        .env("BERTH_UPDATE_API_BASE", &api_base)
+        .env("BERTH_UPDATE_SKIP_COSIGN", "1")
+        .arg("status")
+        .output()
+        .unwrap();
+    let fg_elapsed = start.elapsed();
+    assert!(
+        fg_elapsed < Duration::from_millis(400),
+        "foreground command must NOT block on 450ms background update download (took {fg_elapsed:?})"
+    );
+
+    // Wait up to 5s for the detached background worker to atomically replace `berth_copy`.
+    let state_file = state_dir.join("update-check.json");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut updated = false;
+    while std::time::Instant::now() < deadline {
+        if let Ok(raw) = fs::read_to_string(&state_file)
+            && raw.contains("\"last_updated_to\": \"9.9.1\"")
+        {
+            updated = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        updated,
+        "detached background worker did not complete update in 5s; state={:?}",
+        fs::read_to_string(&state_file)
+    );
+
+    let ver = Command::new(&berth_copy).arg("--version").output().unwrap();
+    assert!(ver.status.success());
+    assert!(
+        String::from_utf8_lossy(&ver.stdout).contains("berth 9.9.1 (mock-release)"),
+        "got: {}",
+        String::from_utf8_lossy(&ver.stdout)
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    srv.join().unwrap();
+}

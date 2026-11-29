@@ -382,7 +382,7 @@ enum Command {
     /// Remove the saved Berth gateway configuration.
     #[command(name = "clear")]
     Clear,
-    /// Check for and install the latest signed `berth` (`bh`) CLI release.
+    /// Check for and install signed `berth` (`bh`) CLI releases or configure auto-update.
     #[command(name = "update", alias = "self-update")]
     Update {
         /// Check for a newer version without modifying the binary.
@@ -391,7 +391,22 @@ enum Command {
         /// Re-download and reinstall even if already on the latest version.
         #[arg(long)]
         force: bool,
+        /// Install or roll back to a specific release version/tag (e.g. `v2.3.0`).
+        #[arg(long, value_name = "VERSION")]
+        version: Option<String>,
+        /// Show update status, executable path, and auto-update configuration without network I/O.
+        #[arg(long)]
+        status: bool,
+        /// Persist automatic background update mode (`auto`, `notify`, or `off`).
+        #[arg(long, value_name = "MODE")]
+        auto: Option<String>,
+        /// Persist automatic update check interval in hours (1..=720, default: 6).
+        #[arg(long = "interval-hours", value_name = "HOURS")]
+        interval_hours: Option<u64>,
     },
+    /// Internal detached background auto-update worker spawned by interactive commands.
+    #[command(name = "__auto-update", hide = true)]
+    AutoUpdateWorker,
     /// Inspect or initialize the native cross-platform zero-VM sandbox (Linux/WSL2, macOS, Windows).
     #[command(name = "sandbox")]
     Sandbox {
@@ -1348,6 +1363,10 @@ fn main() -> ExitCode {
             | Command::Claude(_)
             | Command::Agy(_)
             | Command::Grok(_)
+            | Command::Ls { .. }
+            | Command::Save { .. }
+            | Command::SessionResume { .. }
+            | Command::Restore { .. }
     ) {
         berth::self_update::maybe_auto_update_on_startup(cli.json);
     }
@@ -1397,7 +1416,18 @@ fn main() -> ExitCode {
         ),
         Command::Status => cmd_berth(BerthCommand::Status, cli.json),
         Command::Clear => cmd_berth(BerthCommand::Clear, cli.json),
-        Command::Update { check, force } => cmd_berth_update(check, force, cli.json),
+        Command::Update {
+            check,
+            force,
+            version,
+            status,
+            auto,
+            interval_hours,
+        } => cmd_berth_update(check, force, version, status, auto, interval_hours, cli.json),
+        Command::AutoUpdateWorker => {
+            berth::self_update::run_auto_update_worker();
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Sandbox { command } => cmd_sandbox(command, cli.json),
         Command::SandboxTrampoline {
             shim_sock,
@@ -2420,9 +2450,82 @@ fn cmd_berth_logout(json_mode: bool) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_berth_update(check_only: bool, force: bool, json_mode: bool) -> anyhow::Result<ExitCode> {
-    let res = berth::self_update::run_update(check_only, force)
-        .map_err(|err| anyhow::anyhow!("{err}"))?;
+fn print_update_status(st: &berth::self_update::UpdateStatus, json_mode: bool) -> anyhow::Result<()> {
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(st)?);
+        return Ok(());
+    }
+    println!("berth update status");
+    println!("  current_version   v{}", st.current_version);
+    println!("  target            {}", st.target);
+    println!("  repo              {}", st.repo);
+    println!(
+        "  executable        {} (writable={})",
+        st.executable.as_deref().unwrap_or("-"),
+        st.writable
+    );
+    println!(
+        "  auto_update       {} (source={}, configured={}, interval={}h)",
+        st.auto_update_mode.as_str(),
+        st.auto_update_source,
+        st.configured_mode.as_str(),
+        st.interval_hours
+    );
+    if let Some(ref latest) = st.latest_version {
+        let suffix = if st.update_available {
+            " (update available — run `bh update`)"
+        } else {
+            " (up to date)"
+        };
+        println!("  latest_cached     v{latest}{suffix}");
+    } else {
+        println!("  latest_cached     (not checked yet)");
+    }
+    if let (Some(from), Some(to)) = (&st.last_updated_from, &st.last_updated_to) {
+        println!("  last_updated      v{from} -> v{to}");
+    }
+    if let Some(ref err) = st.last_error {
+        println!("  last_error        {err}");
+    }
+    Ok(())
+}
+
+fn cmd_berth_update(
+    check_only: bool,
+    force: bool,
+    version: Option<String>,
+    status_only: bool,
+    auto: Option<String>,
+    interval_hours: Option<u64>,
+    json_mode: bool,
+) -> anyhow::Result<ExitCode> {
+    let configuring = auto.is_some() || interval_hours.is_some();
+    if configuring {
+        let parsed_mode = match auto.as_deref() {
+            Some(raw) => Some(
+                berth::self_update::AutoUpdateMode::parse(raw)
+                    .map_err(|err| anyhow::anyhow!("{err}"))?,
+            ),
+            None => None,
+        };
+        let st = berth::self_update::configure_auto_update(parsed_mode, interval_hours)
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        if !check_only && !force && version.is_none() {
+            print_update_status(&st, json_mode)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+    } else if status_only {
+        let st = berth::self_update::get_update_status();
+        print_update_status(&st, json_mode)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let res = berth::self_update::run_update_with_options(berth::self_update::UpdateOptions {
+        check_only,
+        force,
+        version,
+    })
+    .map_err(|err| anyhow::anyhow!("{err}"))?;
     if json_mode {
         println!("{}", serde_json::to_string_pretty(&res)?);
     } else if res.updated {
