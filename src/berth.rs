@@ -2034,6 +2034,400 @@ pub fn list_user_api_keys(
     Ok(data.items)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeProbeEntry {
+    pub ingress_node_id: i64,
+    pub ingress_node_name: String,
+    #[serde(default)]
+    pub zone_slug: String,
+    #[serde(default)]
+    pub browser_probe_base: String,
+    #[serde(default)]
+    pub cli_probe_base: String,
+    #[serde(default)]
+    pub route_hops: Vec<String>,
+    #[serde(default)]
+    pub estimated_rtt_ms: i64,
+    pub probe_token: String,
+    #[serde(default)]
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeProbeTargetPlan {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub proxy_id: i64,
+    #[serde(default)]
+    pub landing_node_id: i64,
+    #[serde(default)]
+    pub landing_node_name: String,
+    #[serde(default)]
+    pub exit_ip: String,
+    #[serde(default)]
+    pub exit_country_code: String,
+    #[serde(default)]
+    pub exit_timezone: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub entries: Vec<EdgeProbeEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProbePlanListData {
+    #[serde(default)]
+    targets: Vec<EdgeProbeTargetPlan>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngressPingSample {
+    pub ingress_node_id: i64,
+    pub ingress_node_name: String,
+    pub zone_slug: String,
+    pub endpoint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeProbeResult {
+    pub landing_node_id: i64,
+    pub landing_node_name: String,
+    pub exit_ip: String,
+    pub exit_country_code: String,
+    pub exit_timezone: String,
+    pub ingress_node_id: i64,
+    pub ingress_node_name: String,
+    pub endpoint: String,
+    pub route_hops: Vec<String>,
+    pub ok: bool,
+    pub upstream_status: u16,
+    pub total_ms: u64,
+    pub client_to_ingress_ms: u64,
+    pub tunnel_ms: u64,
+    pub upstream_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeProbeReport {
+    pub ingress_pings: Vec<IngressPingSample>,
+    pub results: Vec<EdgeProbeResult>,
+}
+
+/// Fetches signed `gstatic/generate_204` probe plans for authorized landing nodes.
+pub fn fetch_user_probe_plans(
+    config: &BerthConfig,
+    bearer: &str,
+    landing_node_id: Option<i64>,
+) -> Result<Vec<EdgeProbeTargetPlan>, BerthError> {
+    let payload = serde_json::json!({
+        "landing_node_id": landing_node_id.unwrap_or(0),
+    });
+    let body = serde_json::to_vec(&payload)
+        .map_err(|e| BerthError::Transport(format!("serialize probe plan request: {e}")))?;
+    let resp = central_http_request_with_token(
+        config,
+        Some(bearer),
+        "POST",
+        "/api/v1/user/landing-nodes/probe-plan",
+        Some(&body),
+    )?;
+    if !(200..300).contains(&resp.status) {
+        return Err(BerthError::ApiStatus {
+            status: resp.status,
+            body: String::from_utf8_lossy(&resp.body).into_owned(),
+        });
+    }
+    let data: ProbePlanListData = decode_envelope_or_direct(&resp.body)?;
+    Ok(data.targets)
+}
+
+fn choose_probe_endpoint(entry: &EdgeProbeEntry, prefer_https: bool) -> Option<String> {
+    let cli = entry.cli_probe_base.trim().trim_end_matches('/');
+    let https = entry.browser_probe_base.trim().trim_end_matches('/');
+    if prefer_https {
+        if !https.is_empty() {
+            return Some(https.to_string());
+        }
+        if !cli.is_empty() {
+            return Some(cli.to_string());
+        }
+    } else {
+        if !cli.is_empty() {
+            return Some(cli.to_string());
+        }
+        if !https.is_empty() {
+            return Some(https.to_string());
+        }
+    }
+    None
+}
+
+/// Measures a direct client-to-ingress RTT against `/edge/v1/probe/ping`.
+pub fn probe_ingress_ping(base_url: &str, timeout: Duration) -> Result<u64, String> {
+    let parsed = ParsedUrl::parse(base_url).map_err(|e| e.to_string())?;
+    let host_header = parsed.host_header();
+    let path = parsed.join_path("/edge/v1/probe/ping");
+    let start = Instant::now();
+    let stream = ClientTransport::connect_direct(&parsed, timeout).map_err(|e| e.to_string())?;
+    let resp = execute_http_once(stream, "GET", &host_header, &path, &[], None)
+        .map_err(|e| e.to_string())?;
+    let elapsed = (start.elapsed().as_millis() as u64).max(1);
+    if resp.status == 204 || (200..300).contains(&resp.status) {
+        Ok(elapsed)
+    } else {
+        Err(format!("HTTP {}", resp.status))
+    }
+}
+
+/// Executes a real local-to-egress `gstatic/generate_204` probe through `entry`.
+pub fn execute_edge_probe_204(
+    entry: &EdgeProbeEntry,
+    target: &EdgeProbeTargetPlan,
+    endpoint: &str,
+    ping_rtt_ms: Option<u64>,
+    timeout: Duration,
+) -> EdgeProbeResult {
+    let mut base_result = EdgeProbeResult {
+        landing_node_id: target.landing_node_id,
+        landing_node_name: target.landing_node_name.clone(),
+        exit_ip: target.exit_ip.clone(),
+        exit_country_code: target.exit_country_code.clone(),
+        exit_timezone: target.exit_timezone.clone(),
+        ingress_node_id: entry.ingress_node_id,
+        ingress_node_name: entry.ingress_node_name.clone(),
+        endpoint: endpoint.to_string(),
+        route_hops: entry.route_hops.clone(),
+        ok: false,
+        upstream_status: 0,
+        total_ms: 0,
+        client_to_ingress_ms: ping_rtt_ms.unwrap_or(0),
+        tunnel_ms: 0,
+        upstream_ms: 0,
+        error: None,
+    };
+
+    let parsed = match ParsedUrl::parse(endpoint) {
+        Ok(p) => p,
+        Err(e) => {
+            base_result.error = Some(format!("invalid endpoint: {e}"));
+            return base_result;
+        }
+    };
+    let host_header = parsed.host_header();
+    let path = parsed.join_path("/edge/v1/probe/204");
+    let headers = vec![
+        ("Accept", "application/json".to_string()),
+        ("X-Berth-Probe-Token", entry.probe_token.clone()),
+    ];
+
+    let start = Instant::now();
+    let stream = match ClientTransport::connect_direct(&parsed, timeout) {
+        Ok(s) => s,
+        Err(e) => {
+            base_result.total_ms = (start.elapsed().as_millis() as u64).max(1);
+            base_result.error = Some(e.to_string());
+            return base_result;
+        }
+    };
+    let resp = match execute_http_once(stream, "GET", &host_header, &path, &headers, None) {
+        Ok(r) => r,
+        Err(e) => {
+            base_result.total_ms = (start.elapsed().as_millis() as u64).max(1);
+            base_result.error = Some(e.to_string());
+            return base_result;
+        }
+    };
+    let total_ms = (start.elapsed().as_millis() as u64).max(1);
+    base_result.total_ms = total_ms;
+
+    let parsed_json: serde_json::Value = match serde_json::from_slice(&resp.body) {
+        Ok(v) => v,
+        Err(_) => {
+            base_result.error = Some(format!("HTTP {} (non-JSON probe response)", resp.status));
+            return base_result;
+        }
+    };
+
+    let ok = (200..300).contains(&resp.status)
+        && parsed_json.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    let upstream_status = parsed_json
+        .get("upstream_status")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u16;
+    let tunnel_ms = parsed_json
+        .get("tunnel_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let upstream_ms = parsed_json
+        .get("upstream_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let edge_total_ms = parsed_json
+        .get("edge_total_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(tunnel_ms.saturating_add(upstream_ms));
+    if let Some(arr) = parsed_json.get("route_hops").and_then(|v| v.as_array()) {
+        let hops: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        if !hops.is_empty() {
+            base_result.route_hops = hops;
+        }
+    }
+
+    base_result.ok = ok;
+    base_result.upstream_status = upstream_status;
+    base_result.tunnel_ms = tunnel_ms;
+    base_result.upstream_ms = upstream_ms;
+    base_result.client_to_ingress_ms = if total_ms > edge_total_ms {
+        (total_ms - edge_total_ms).max(1)
+    } else {
+        ping_rtt_ms.unwrap_or(1)
+    };
+    if !ok {
+        base_result.error = parsed_json
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| Some(format!("probe failed (HTTP {})", resp.status)));
+    }
+    base_result
+}
+
+/// Races all reachable Ingress nodes from the local host and runs end-to-end
+/// `gstatic/generate_204` probes through the selected Ingress to every target Landing node.
+pub fn run_edge_probe_suite(
+    plans: &[EdgeProbeTargetPlan],
+    node_filter: Option<&str>,
+    ingress_filter: Option<&str>,
+    all_ingress: bool,
+    prefer_https: bool,
+) -> EdgeProbeReport {
+    let filtered_plans: Vec<&EdgeProbeTargetPlan> = plans
+        .iter()
+        .filter(|p| match node_filter {
+            Some(f) if !f.trim().is_empty() => {
+                let needle = f.trim().to_ascii_lowercase();
+                p.landing_node_id.to_string() == needle
+                    || p.landing_node_name.to_ascii_lowercase().contains(&needle)
+            }
+            _ => true,
+        })
+        .collect();
+
+    // Deduplicate candidate ingress endpoints for parallel local RTT racing.
+    let mut unique_ingresses: Vec<(i64, String, String, String)> = Vec::new();
+    for plan in &filtered_plans {
+        for entry in &plan.entries {
+            if let Some(f) = ingress_filter
+                && !f.trim().is_empty()
+            {
+                let needle = f.trim().to_ascii_lowercase();
+                if entry.ingress_node_id.to_string() != needle
+                    && !entry.ingress_node_name.to_ascii_lowercase().contains(&needle)
+                {
+                    continue;
+                }
+            }
+            if let Some(ep) = choose_probe_endpoint(entry, prefer_https)
+                && !unique_ingresses.iter().any(|(id, _, _, _)| *id == entry.ingress_node_id)
+            {
+                unique_ingresses.push((
+                    entry.ingress_node_id,
+                    entry.ingress_node_name.clone(),
+                    entry.zone_slug.clone(),
+                    ep,
+                ));
+            }
+        }
+    }
+
+    let mut ingress_pings: Vec<IngressPingSample> = std::thread::scope(|s| {
+        let handles: Vec<_> = unique_ingresses
+            .iter()
+            .map(|(id, name, zone, ep)| {
+                s.spawn(move || match probe_ingress_ping(ep, Duration::from_secs(4)) {
+                    Ok(rtt) => IngressPingSample {
+                        ingress_node_id: *id,
+                        ingress_node_name: name.clone(),
+                        zone_slug: zone.clone(),
+                        endpoint: ep.clone(),
+                        rtt_ms: Some(rtt),
+                        error: None,
+                    },
+                    Err(err) => IngressPingSample {
+                        ingress_node_id: *id,
+                        ingress_node_name: name.clone(),
+                        zone_slug: zone.clone(),
+                        endpoint: ep.clone(),
+                        rtt_ms: None,
+                        error: Some(err),
+                    },
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    ingress_pings.sort_by_key(|p| (p.rtt_ms.unwrap_or(u64::MAX), p.ingress_node_id));
+
+    let ping_map: std::collections::HashMap<i64, (u64, String)> = ingress_pings
+        .iter()
+        .filter_map(|p| p.rtt_ms.map(|rtt| (p.ingress_node_id, (rtt, p.endpoint.clone()))))
+        .collect();
+
+    // Build probe jobs: either every reachable ingress (--all-ingress) or lowest total cost per landing.
+    let mut jobs: Vec<(&EdgeProbeTargetPlan, &EdgeProbeEntry, String, Option<u64>)> = Vec::new();
+    for plan in &filtered_plans {
+        let mut candidates: Vec<(&EdgeProbeEntry, u64, String)> = plan
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let (rtt, ep) = ping_map.get(&entry.ingress_node_id)?;
+                Some((entry, *rtt, ep.clone()))
+            })
+            .collect();
+        candidates.sort_by_key(|(entry, rtt, _)| {
+            (
+                rtt.saturating_add(entry.estimated_rtt_ms.max(0) as u64),
+                entry.ingress_node_id,
+            )
+        });
+        if all_ingress {
+            for (entry, rtt, ep) in candidates {
+                jobs.push((plan, entry, ep, Some(rtt)));
+            }
+        } else if let Some((entry, rtt, ep)) = candidates.into_iter().next() {
+            jobs.push((plan, entry, ep, Some(rtt)));
+        }
+    }
+
+    let mut results: Vec<EdgeProbeResult> = std::thread::scope(|s| {
+        let handles: Vec<_> = jobs
+            .into_iter()
+            .map(|(plan, entry, ep, rtt)| {
+                s.spawn(move || {
+                    execute_edge_probe_204(entry, plan, &ep, rtt, Duration::from_secs(10))
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    results.sort_by_key(|r| (!r.ok, r.total_ms, r.landing_node_id, r.ingress_node_id));
+
+    EdgeProbeReport {
+        ingress_pings,
+        results,
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedAgentAuth {
     pub bearer_token: String,
@@ -4079,5 +4473,81 @@ mod tests {
 
         logout_user_session(&config, config.user_session.as_ref().unwrap()).unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn run_edge_probe_suite_races_ingress_and_measures_gstatic_204() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/");
+                if path == "/edge/v1/probe/ping" {
+                    stream
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .unwrap();
+                } else if path == "/edge/v1/probe/204" {
+                    assert!(req.contains("X-Berth-Probe-Token: mock-probe-jwt"));
+                    let body = serde_json::json!({
+                        "ok": true,
+                        "probe_target": "gstatic_204",
+                        "ingress_node_id": 5,
+                        "ingress_node_name": "hyonix-hk",
+                        "landing_node_id": 10,
+                        "landing_node_name": "houston(zongze)",
+                        "route_hops": ["hyonix-hk", "hyonix-la", "houston(zongze)"],
+                        "upstream_status": 204,
+                        "tunnel_ms": 170,
+                        "upstream_ms": 14,
+                        "edge_total_ms": 184
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                }
+            }
+        });
+
+        let plan = EdgeProbeTargetPlan {
+            mode: "edge_direct".into(),
+            proxy_id: 53,
+            landing_node_id: 10,
+            landing_node_name: "houston(zongze)".into(),
+            exit_ip: "68.77.201.112".into(),
+            exit_country_code: "US".into(),
+            exit_timezone: "America/Chicago".into(),
+            status: "active".into(),
+            entries: vec![EdgeProbeEntry {
+                ingress_node_id: 5,
+                ingress_node_name: "hyonix-hk".into(),
+                zone_slug: "overseas".into(),
+                browser_probe_base: String::new(),
+                cli_probe_base: format!("http://127.0.0.1:{port}"),
+                route_hops: vec!["hyonix-hk".into(), "hyonix-la".into(), "houston(zongze)".into()],
+                estimated_rtt_ms: 190,
+                probe_token: "mock-probe-jwt".into(),
+                expires_at: 2_000_000_000,
+            }],
+        };
+
+        let report = run_edge_probe_suite(&[plan], None, None, false, false);
+        assert_eq!(report.ingress_pings.len(), 1);
+        assert!(report.ingress_pings[0].rtt_ms.is_some());
+        assert_eq!(report.results.len(), 1);
+        let r = &report.results[0];
+        assert!(r.ok);
+        assert_eq!(r.upstream_status, 204);
+        assert_eq!(r.tunnel_ms, 170);
+        assert_eq!(r.upstream_ms, 14);
+        assert_eq!(r.landing_node_name, "houston(zongze)");
+        srv.join().unwrap();
     }
 }

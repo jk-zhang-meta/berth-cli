@@ -407,6 +407,22 @@ enum Command {
     /// Internal detached background auto-update worker spawned by interactive commands.
     #[command(name = "__auto-update", hide = true)]
     AutoUpdateWorker,
+    /// Measure real local-to-egress latency (`gstatic/generate_204`) through Berth Edge nodes.
+    #[command(name = "ping", alias = "probe")]
+    Ping {
+        /// Filter to a specific landing node name or numeric ID.
+        #[arg(long, value_name = "NODE")]
+        node: Option<String>,
+        /// Force probing through a specific ingress node name or numeric ID (e.g. `po0-gz`, `hyonix-hk`).
+        #[arg(long, value_name = "INGRESS")]
+        ingress: Option<String>,
+        /// Probe every reachable ingress node for each landing node instead of only the fastest.
+        #[arg(long)]
+        all_ingress: bool,
+        /// Prefer HTTPS (:443) browser probe endpoints over direct Edge TCP (:19443).
+        #[arg(long)]
+        https: bool,
+    },
     /// Inspect or initialize the native cross-platform zero-VM sandbox (Linux/WSL2, macOS, Windows).
     #[command(name = "sandbox")]
     Sandbox {
@@ -1367,6 +1383,7 @@ fn main() -> ExitCode {
             | Command::Save { .. }
             | Command::SessionResume { .. }
             | Command::Restore { .. }
+            | Command::Ping { .. }
     ) {
         berth::self_update::maybe_auto_update_on_startup(cli.json);
     }
@@ -1428,6 +1445,12 @@ fn main() -> ExitCode {
             berth::self_update::run_auto_update_worker();
             Ok(ExitCode::SUCCESS)
         }
+        Command::Ping {
+            node,
+            ingress,
+            all_ingress,
+            https,
+        } => cmd_berth_ping(node, ingress, all_ingress, https, cli.json),
         Command::Sandbox { command } => cmd_sandbox(command, cli.json),
         Command::SandboxTrampoline {
             shim_sock,
@@ -2548,6 +2571,110 @@ fn cmd_berth_update(
         );
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_berth_ping(
+    node: Option<String>,
+    ingress: Option<String>,
+    all_ingress: bool,
+    prefer_https: bool,
+    json_mode: bool,
+) -> anyhow::Result<ExitCode> {
+    let paths = berth::berth::BerthPaths::from_env();
+    let mut config = berth::berth::load_config(&paths)?
+        .ok_or(berth::berth::BerthError::NotConfigured)?;
+    let bearer = if let Some(session) =
+        berth::berth::ensure_fresh_user_session(&paths, &mut config)?
+    {
+        session.access_token
+    } else if !config.api_key.trim().is_empty() {
+        config.api_key.trim().to_string()
+    } else {
+        anyhow::bail!("no active Berth login session found — run `bh login --url https://berth.itachi.fans`");
+    };
+
+    let landing_id_filter = node.as_deref().and_then(|s| s.trim().parse::<i64>().ok());
+    let plans = berth::berth::fetch_user_probe_plans(&config, &bearer, landing_id_filter)?;
+    let report = berth::berth::run_edge_probe_suite(
+        &plans,
+        node.as_deref(),
+        ingress.as_deref(),
+        all_ingress,
+        prefer_https,
+    );
+
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(if report.results.iter().any(|r| r.ok) || report.results.is_empty() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        });
+    }
+
+    if report.ingress_pings.is_empty() {
+        println!("no reachable Berth Edge ingress nodes found");
+        return Ok(ExitCode::from(1));
+    }
+
+    let ping_summary: Vec<String> = report
+        .ingress_pings
+        .iter()
+        .map(|p| match p.rtt_ms {
+            Some(ms) => format!("{}: {}ms", p.ingress_node_name, ms),
+            None => format!("{}: fail", p.ingress_node_name),
+        })
+        .collect();
+    if let Some(best) = report.ingress_pings.iter().find(|p| p.rtt_ms.is_some()) {
+        println!(
+            "Ingress RTT from this host (best: {} {}ms): [{}]",
+            best.ingress_node_name,
+            best.rtt_ms.unwrap_or(0),
+            ping_summary.join(", ")
+        );
+    } else {
+        println!("Ingress RTT from this host (all unreachable): [{}]", ping_summary.join(", "));
+    }
+
+    if report.results.is_empty() {
+        println!("no landing nodes matched (check `bh login` / landing grants or --node filter)");
+        return Ok(ExitCode::from(1));
+    }
+
+    println!(
+        "\n{:<18} {:<16} {:<38} {:>7} {:>7} {:>7} {:>8}  STATUS",
+        "LANDING", "EXIT IP", "ROUTE", "TOTAL", "LOCAL", "TUNNEL", "GSTATIC"
+    );
+    for r in &report.results {
+        let route = r.route_hops.join(" -> ");
+        let route_short = if route.len() > 38 {
+            format!("{}...", &route[..35])
+        } else {
+            route
+        };
+        let status = if r.ok {
+            format!("{} OK", r.upstream_status)
+        } else {
+            format!("FAIL ({})", r.error.as_deref().unwrap_or("unknown"))
+        };
+        println!(
+            "{:<18} {:<16} {:<38} {:>5}ms {:>5}ms {:>5}ms {:>6}ms  {}",
+            r.landing_node_name,
+            if r.exit_ip.is_empty() { "-" } else { &r.exit_ip },
+            route_short,
+            r.total_ms,
+            r.client_to_ingress_ms,
+            r.tunnel_ms,
+            r.upstream_ms,
+            status
+        );
+    }
+
+    Ok(if report.results.iter().any(|r| r.ok) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
 }
 
 fn cmd_berth_key(command: KeyCommand, json_mode: bool) -> anyhow::Result<ExitCode> {
