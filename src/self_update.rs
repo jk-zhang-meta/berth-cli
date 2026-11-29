@@ -223,8 +223,11 @@ pub fn current_target_triple() -> Result<&'static str, String> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Ok("x86_64-unknown-linux-musl"),
         ("linux", "aarch64") => Ok("aarch64-unknown-linux-musl"),
-        ("macos", "x86_64") => Ok("x86_64-apple-darwin"),
         ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
+        ("macos", "x86_64") => Err(
+            "Intel macOS (x86_64) is not supported; Berth requires Apple Silicon (arm64) or Linux/WSL2"
+                .to_string(),
+        ),
         (os, arch) => Err(format!("unsupported platform for self-update: {os}/{arch}")),
     }
 }

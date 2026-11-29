@@ -1,6 +1,6 @@
 [package]
 name = "berth"
-version = "2.3.0"
+version = "2.3.1"
 edition = "2024"
 description = "Berth CLI (bh / berth) — Cage-isolated AI agent launcher and cross-agent session manager"
 license-file = "LICENSE"
@@ -71,7 +71,7 @@ vergen-gix = { version = "9", features = ["build", "cargo", "rustc"] }
 
 [profile.release]
 opt-level = "z"
-lto = true
-codegen-units = 1
+lto = "thin"
+codegen-units = 4
 panic = "abort"
 strip = true
