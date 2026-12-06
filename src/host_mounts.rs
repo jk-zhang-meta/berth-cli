@@ -2265,6 +2265,80 @@ fn parse_wsl_drvfs_path(p: &Path) -> Option<(char, PathBuf)> {
     Some((ch.to_ascii_lowercase(), rest))
 }
 
+fn parse_windows_userprofile_path(raw: &str) -> Option<(char, String)> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 4
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let rest = trimmed[3..].replace('\\', "/");
+        let mut parts = rest.split('/').filter(|s| !s.is_empty());
+        if let (Some(first), Some(user), None) = (parts.next(), parts.next(), parts.next()) {
+            if first.eq_ignore_ascii_case("Users")
+                && !user.is_empty()
+                && user != "."
+                && user != ".."
+                && !matches!(
+                    user.to_ascii_lowercase().as_str(),
+                    "public" | "default" | "default user" | "all users"
+                )
+            {
+                return Some((drive, user.to_string()));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn query_wsl_active_windows_profile() -> Option<(char, String)> {
+    use std::process::{Command, Stdio};
+    use std::sync::OnceLock;
+
+    static CACHED: OnceLock<Option<(char, String)>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            // Only invoke Windows interop when running inside WSL2 (never on pure Linux).
+            let is_wsl = std::env::var_os("WSL_INTEROP").is_some()
+                || Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists()
+                || fs::read_to_string("/proc/version")
+                    .map(|v| v.to_ascii_lowercase().contains("microsoft"))
+                    .unwrap_or(false);
+            if !is_wsl {
+                return None;
+            }
+            let cmd_exe = [
+                "/mnt/c/Windows/System32/cmd.exe",
+                "/mnt/c/WINDOWS/system32/cmd.exe",
+            ]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())?;
+            let mut cmd = Command::new(cmd_exe);
+            cmd.args(["/d", "/c", "echo %USERPROFILE%"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            if Path::new("/mnt/c").is_dir() {
+                cmd.current_dir("/mnt/c");
+            }
+            let out = cmd.output().ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for line in stdout.lines() {
+                if let Some(profile) = parse_windows_userprofile_path(line) {
+                    return Some(profile);
+                }
+            }
+            None
+        })
+        .clone()
+}
+
 fn detect_active_wsl_windows_profile(real_home: &Path) -> Option<(char, String)> {
     // 1) Authoritative: host HOME itself resides on DrvFs `/mnt/<drive>/Users/<user>`
     if let Some((drive, rest)) = parse_wsl_drvfs_path(real_home) {
@@ -2275,21 +2349,18 @@ fn detect_active_wsl_windows_profile(real_home: &Path) -> Option<(char, String)>
     }
     // 2) Authoritative Windows environment variable (`USERPROFILE=C:\Users\<user>`) when exposed.
     if let Ok(up) = std::env::var("USERPROFILE") {
-        let trimmed = up.trim();
-        let bytes = trimmed.as_bytes();
-        if bytes.len() >= 4
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && (bytes[2] == b'\\' || bytes[2] == b'/')
-        {
-            let drive = (bytes[0] as char).to_ascii_lowercase();
-            let rest = trimmed[3..].replace('\\', "/");
-            let mut parts = rest.split('/').filter(|s| !s.is_empty());
-            if let (Some(first), Some(user)) = (parts.next(), parts.next()) {
-                if first.eq_ignore_ascii_case("Users") && !user.is_empty() {
-                    return Some((drive, user.to_string()));
-                }
-            }
+        if let Some(profile) = parse_windows_userprofile_path(&up) {
+            return Some(profile);
+        }
+    }
+    // 3) WSL2 default shells (including SSH into WSL distros) do not propagate `USERPROFILE`
+    //    into Linux env unless `WSLENV` is customized. Query Windows `cmd.exe` authoritatively
+    //    (cached once per process) so projects under the active Windows user's `/mnt/c/Users/<me>/...`
+    //    (e.g., OneDrive) work while other Windows profiles remain strictly fail-closed.
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(profile) = query_wsl_active_windows_profile() {
+            return Some(profile);
         }
     }
     None
@@ -2788,5 +2859,20 @@ mod tests {
             let p2 = Path::new(OsStr::from_bytes(b"/tmp/proj-\x81"));
             assert_ne!(compute_workspace_id(p1), compute_workspace_id(p2));
         }
+
+        // H19: `parse_windows_userprofile_path` validates strict `X:\Users\<user>` roots.
+        assert_eq!(
+            parse_windows_userprofile_path(r"C:\Users\jesus"),
+            Some(('c', "jesus".to_string()))
+        );
+        assert_eq!(
+            parse_windows_userprofile_path(r"  D:\Users\Alice\  "),
+            Some(('d', "Alice".to_string()))
+        );
+        assert_eq!(parse_windows_userprofile_path(r"C:\Users\Public"), None);
+        assert_eq!(parse_windows_userprofile_path(r"C:\Users\Default"), None);
+        assert_eq!(parse_windows_userprofile_path(r"C:\Users\jesus\Sub"), None);
+        assert_eq!(parse_windows_userprofile_path(r"C:\Windows\System32"), None);
+        assert_eq!(parse_windows_userprofile_path("%USERPROFILE%"), None);
     }
 }
