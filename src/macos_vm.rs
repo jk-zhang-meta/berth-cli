@@ -3790,7 +3790,6 @@ mod tests {
             overlay_fs_etc: None,
             auto_rebind: true,
             use_vm: true,
-            win_bridge: false,
             mount_session: None,
             ext_staging_dir: None,
             ext_dirs: vec![],

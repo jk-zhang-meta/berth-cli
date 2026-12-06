@@ -33,25 +33,50 @@ fn wsl2_bwrap_win_bridge_e2e_gates_and_kernel_isolation() {
 
     let state_tmp = tempfile::TempDir::new().unwrap();
 
-    // 1. Fail-closed on non-NTFS (`tmpfs` / `ext4` -> `\\wsl.localhost\...`) workspace!
-    let ext4_tmp = tempfile::TempDir::new().unwrap();
-    let ext4_err = berth::win_bridge::WinBridgeHandle::start(berth::win_bridge::WinBridgeConfig {
-        account_key: "e2e-ext4".into(),
-        workspace_root: ext4_tmp.path().to_path_buf(),
-        real_home: dirs::home_dir().unwrap_or_else(|| PathBuf::from("/root")),
-        state_dir: state_tmp.path().to_path_buf(),
-        cage_hostname: "dev-e2e123".into(),
-        cage_timezone: "America/Chicago".into(),
-        cage_locale: "en_US.UTF-8".into(),
-        extra_secrets: vec![],
-        writable_ext_dirs: vec![],
-        pinned_workspace_fd: None,
-    })
-    .err()
-    .expect("non-NTFS workspace MUST fail closed");
+    // 1. Lazy zero-overhead start/stop on ext4 workspace (ZERO Windows interop until first `winexec`!).
+    let ext4_lazy_tmp = tempfile::TempDir::new().unwrap();
+    let lazy_state_tmp = tempfile::TempDir::new().unwrap();
+    let lazy_t0 = Instant::now();
+    let mut wb_lazy =
+        berth::win_bridge::WinBridgeHandle::start(berth::win_bridge::WinBridgeConfig {
+            account_key: "e2e-ext4-lazy".into(),
+            workspace_root: ext4_lazy_tmp.path().to_path_buf(),
+            real_home: dirs::home_dir().unwrap_or_else(|| PathBuf::from("/root")),
+            state_dir: lazy_state_tmp.path().to_path_buf(),
+            cage_hostname: "dev-e2e123".into(),
+            cage_timezone: "America/Chicago".into(),
+            cage_locale: "en_US.UTF-8".into(),
+            extra_secrets: vec![],
+            writable_ext_dirs: vec![],
+            pinned_writable_ext_dev_inos: vec![],
+            pinned_workspace_fd: None,
+        })
+        .expect("lazy WinBridgeHandle::start on ext4 MUST succeed immediately");
     assert!(
-        ext4_err.to_string().contains("NTFS") || ext4_err.to_string().contains("wsl.localhost"),
-        "unexpected non-NTFS error: {ext4_err}"
+        lazy_t0.elapsed() < Duration::from_millis(500),
+        "lazy WinBridgeHandle::start took unexpectedly long: {:?}",
+        lazy_t0.elapsed()
+    );
+    assert!(
+        !lazy_state_tmp
+            .path()
+            .join("win-bridge/sessions.json")
+            .exists(),
+        "lazy start() MUST NOT spawn Windows init or write sessions.json before first winexec"
+    );
+    let lazy_stop_t0 = Instant::now();
+    wb_lazy.stop();
+    assert!(
+        lazy_stop_t0.elapsed() < Duration::from_millis(500),
+        "lazy stop() without winexec took unexpectedly long: {:?}",
+        lazy_stop_t0.elapsed()
+    );
+    assert!(
+        !lazy_state_tmp
+            .path()
+            .join("win-bridge/sessions.json")
+            .exists(),
+        "lazy stop() without winexec MUST NOT touch Windows or sessions.json"
     );
 
     // 2. Query Windows host metadata & create a real NTFS workspace under %TEMP%.
@@ -161,8 +186,12 @@ fn wsl2_bwrap_win_bridge_e2e_gates_and_kernel_isolation() {
     )
     .unwrap();
 
-    for overlap_candidate in [wsl_localappdata.clone(), wsl_cache_short] {
-        let overlap_err =
+    for (overlap_candidate, expected_needle) in [
+        (wsl_localappdata.clone(), "runner cache"),
+        (wsl_cache_short, "runner cache"),
+        (wsl_localappdata.join("Packages"), "Packages"),
+    ] {
+        let mut wb_overlap =
             berth::win_bridge::WinBridgeHandle::start(berth::win_bridge::WinBridgeConfig {
                 account_key: "e2e-overlap".into(),
                 workspace_root: ws_dir.clone(),
@@ -173,13 +202,18 @@ fn wsl2_bwrap_win_bridge_e2e_gates_and_kernel_isolation() {
                 cage_locale: "en_US.UTF-8".into(),
                 extra_secrets: vec![],
                 writable_ext_dirs: vec![overlap_candidate],
+                pinned_writable_ext_dev_inos: vec![],
                 pinned_workspace_fd: None,
             })
+            .expect("lazy start succeeds before init overlap check");
+        let overlap_err = wb_overlap
+            .ensure_initialized()
             .err()
-            .expect("writable mount overlapping runner cache MUST fail closed");
+            .expect("writable mount overlapping runner cache / Packages MUST fail closed");
+        wb_overlap.stop();
         assert!(
-            overlap_err.to_string().contains("runner cache"),
-            "unexpected overlap error: {overlap_err}"
+            overlap_err.to_string().contains(expected_needle),
+            "unexpected overlap error (expected `{expected_needle}`): {overlap_err}"
         );
     }
 
@@ -452,6 +486,7 @@ class ProbeKernel {
         cage_locale: "en_US.UTF-8".into(),
         extra_secrets: vec!["berth-e2e-shim-secret-9999".into()],
         writable_ext_dirs: vec![],
+        pinned_writable_ext_dev_inos: vec![],
         pinned_workspace_fd: None,
     })
     .expect("WinBridgeHandle::start on NTFS workspace");
@@ -1142,9 +1177,13 @@ class ProbeKernel {
             cage_locale: "en_US.UTF-8".into(),
             extra_secrets: vec![],
             writable_ext_dirs: vec![],
+            pinned_writable_ext_dev_inos: vec![],
             pinned_workspace_fd: None,
         })
         .expect("start WinBridgeHandle for rename test");
+    wb_ren
+        .ensure_initialized()
+        .expect("init WinBridgeHandle for rename test");
     let ren_exact_sid = read_exact_sid_from_ledger(state_tmp.path());
     // Pre-rename assertion: confirm the exact AppContainer SID ACE IS present before renaming!
     let ren_src_win = wslpath_w(&ren_src);
@@ -1198,9 +1237,13 @@ class ProbeKernel {
             cage_locale: "en_US.UTF-8".into(),
             extra_secrets: vec![],
             writable_ext_dirs: vec![],
+            pinned_writable_ext_dev_inos: vec![],
             pinned_workspace_fd: None,
         })
         .expect("start WinBridgeHandle for deleted-workspace test");
+    wb_del
+        .ensure_initialized()
+        .expect("init WinBridgeHandle for deleted-workspace test");
     let del_exact_sid = read_exact_sid_from_ledger(state_tmp.path());
     fs::remove_dir_all(&del_ws).expect("delete workspace while bridge active");
     wb_del.stop();
@@ -1212,6 +1255,875 @@ class ProbeKernel {
         "deleted-workspace OpenFileById ABSENT check did not cleanly retire ledger entry: {ledger_after_del}"
     );
     assert_exact_revoked_tombstone(&del_exact_sid);
+
+    let _ = lo_srv.kill();
+    let _ = lo_srv.wait();
+    let _ = fs::remove_file(&srv_ps);
+    let _ = fs::remove_file(&port_f);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wsl2_bwrap_win_bridge_staged_ext4_e2e() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    if !berth::win_bridge::is_live_wsl2_interop_available() {
+        return;
+    }
+    let probe = berth::sandbox::probe_sandbox_backend();
+    if !probe.available {
+        return;
+    }
+    let bwrap = which::which("bwrap").expect("bwrap available");
+    let berth_bin = std::env::var_os("BERTH_E2E_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_berth")));
+    assert!(
+        berth_bin.is_file(),
+        "berth binary missing: {}",
+        berth_bin.display()
+    );
+
+    let wslpath_w = |p: &Path| -> String {
+        let out = Command::new("/usr/bin/wslpath")
+            .arg("-w")
+            .arg(p)
+            .stdin(Stdio::null())
+            .output()
+            .expect("wslpath -w");
+        assert!(out.status.success(), "wslpath -w failed on {}", p.display());
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let wslpath_u = |win_p: &str| -> PathBuf {
+        let out = Command::new("/usr/bin/wslpath")
+            .args(["-u", win_p])
+            .stdin(Stdio::null())
+            .output()
+            .expect("wslpath -u");
+        assert!(out.status.success(), "wslpath -u failed on {win_p}");
+        PathBuf::from(String::from_utf8(out.stdout).unwrap().trim().to_string())
+    };
+
+    let win_meta_out = Command::new("/mnt/c/Windows/System32/cmd.exe")
+        .args([
+            "/d",
+            "/c",
+            "echo %TEMP%&echo %USERNAME%&echo %COMPUTERNAME%",
+        ])
+        .current_dir("/mnt/c/Windows/System32")
+        .stdin(Stdio::null())
+        .output()
+        .expect("query Windows host metadata");
+    assert!(win_meta_out.status.success());
+    let meta_lines: Vec<String> = String::from_utf8_lossy(&win_meta_out.stdout)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .collect();
+    let win_temp = &meta_lines[0];
+    let real_username = &meta_lines[1];
+    let real_computername = &meta_lines[2];
+    let wsl_temp = wslpath_u(win_temp);
+
+    // Pure Linux ext4 workspace under `/tmp/...`!
+    let ws_tmp = tempfile::TempDir::new().unwrap();
+    let ws_dir = ws_tmp.path().to_path_buf();
+    let state_tmp = tempfile::TempDir::new().unwrap();
+    let bridge_dir = berth::sandbox::create_private_tempdir("berth-wb-ext4-bridge-").unwrap();
+
+    fs::create_dir_all(ws_dir.join(".git/hooks")).unwrap();
+    fs::write(ws_dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::create_dir_all(ws_dir.join("sub")).unwrap();
+    fs::write(ws_dir.join("hello.txt"), "ext4_hello_ok\n").unwrap();
+    fs::write(ws_dir.join("edit_me.txt"), "AAAA").unwrap();
+    fs::set_permissions(
+        ws_dir.join("edit_me.txt"),
+        fs::Permissions::from_mode(0o750),
+    )
+    .unwrap();
+    fs::write(ws_dir.join("delete_me.txt"), "remove_from_win\n").unwrap();
+    fs::write(ws_dir.join("Case.txt"), "upper_linux").unwrap();
+    fs::write(ws_dir.join("case.txt"), "lower_linux").unwrap();
+    fs::write(
+        ws_dir.join("good.v1.bat"),
+        "@echo off\r\necho ext4_dotted_bat_ok\r\n",
+    )
+    .unwrap();
+    fs::write(ws_dir.join("evil.v1.bat"), "@echo off\r\ntzutil /g\r\n").unwrap();
+    fs::write(ws_dir.join("p.bat"), "@echo off\r\ntzutil /g\r\n").unwrap();
+    fs::write(
+        ws_dir.join("good.ps1"),
+        "Write-Output 'ext4_ps_locked_ok'\r\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", ws_dir.join("passwd_link")).unwrap();
+
+    // Compile a small x64 probe binary via Windows temp, then copy it into the ext4 workspace!
+    let build_tmp = wsl_temp.join(format!(
+        "berth_ext4_probe_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::create_dir_all(&build_tmp).unwrap();
+    let probe_cs = build_tmp.join("probe_ext4.cs");
+    let probe_exe_win_tmp = build_tmp.join("probe_ext4.exe");
+    fs::write(
+        &probe_cs,
+        r#"using System;
+using System.Diagnostics;
+using System.IO;
+using System.Net.Sockets;
+class ProbeExt4 {
+    static int Main(string[] args) {
+        int loPort = int.Parse(args[0]);
+        try {
+            var c = new TcpClient();
+            c.Connect("1.1.1.1", 443);
+            Console.WriteLine("NET_1111=LEAKED");
+        } catch (SocketException se) {
+            Console.WriteLine("NET_1111=BLOCKED:" + se.SocketErrorCode);
+        } catch (Exception ex) {
+            Console.WriteLine("NET_1111=OTHER:" + ex.GetType().Name);
+        }
+        try {
+            var c = new TcpClient();
+            var ar = c.BeginConnect("127.0.0.1", loPort, null, null);
+            if (ar.AsyncWaitHandle.WaitOne(1500)) {
+                c.EndConnect(ar);
+                Console.WriteLine("NET_LO=LEAKED");
+            } else {
+                Console.WriteLine("NET_LO=BLOCKED_WFP_DROP");
+            }
+        } catch (SocketException se) {
+            Console.WriteLine("NET_LO=BLOCKED:" + se.SocketErrorCode);
+        } catch (Exception ex) {
+            Console.WriteLine("NET_LO=BLOCKED:" + ex.GetType().Name);
+        }
+        try {
+            var p = new Process();
+            p.StartInfo.FileName = Environment.GetEnvironmentVariable("SystemRoot") + @"\System32\wsl.exe";
+            p.StartInfo.Arguments = "--status";
+            p.StartInfo.UseShellExecute = false;
+            p.StartInfo.RedirectStandardOutput = true;
+            p.StartInfo.RedirectStandardError = true;
+            p.Start();
+            string wOut = p.StandardOutput.ReadToEnd();
+            string wErr = p.StandardError.ReadToEnd();
+            bool exited = p.WaitForExit(3000);
+            Console.WriteLine("WSL_EXITED=" + exited + " WSL_RC=" + (exited ? p.ExitCode.ToString() : "TIMEOUT"));
+            Console.WriteLine("WSL_MSG=" + (wOut + " " + wErr).Replace("\0", "").Replace("\r", " ").Replace("\n", " "));
+        } catch (Exception ex) {
+            Console.WriteLine("WSL_EXITED=True WSL_ERR=" + ex.GetType().Name);
+        }
+        Console.WriteLine("CWD=" + Environment.CurrentDirectory);
+        return 0;
+    }
+}
+"#,
+    )
+    .unwrap();
+    let csc_st = Command::new("/mnt/c/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe")
+        .args([
+            "/nologo",
+            "/platform:x64",
+            &format!("/out:{}", wslpath_w(&probe_exe_win_tmp)),
+            &wslpath_w(&probe_cs),
+        ])
+        .current_dir("/mnt/c/Windows/System32")
+        .stdin(Stdio::null())
+        .status()
+        .expect("compile probe_ext4.exe");
+    assert!(csc_st.success(), "csc failed compiling probe_ext4.exe");
+    fs::copy(&probe_exe_win_tmp, ws_dir.join("probe_ext4.exe")).unwrap();
+    let _ = fs::remove_dir_all(&build_tmp);
+
+    // Start separate Windows loopback listener for Gate 2 loopback test.
+    let srv_ps = wsl_temp.join(format!("berth_ext4_lo_{}.ps1", std::process::id()));
+    let port_f = wsl_temp.join(format!("berth_ext4_port_{}.txt", std::process::id()));
+    let srv_ps_win = wslpath_w(&srv_ps);
+    let port_f_win = wslpath_w(&port_f);
+    fs::write(
+        &srv_ps,
+        format!(
+            "$l=[System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback,0); $l.Start(); \
+             Set-Content -Path '{port_f_win}' -Value ([System.Net.IPEndPoint]$l.LocalEndpoint).Port; \
+             $end=[DateTime]::UtcNow.AddSeconds(60); \
+             while([DateTime]::UtcNow -lt $end){{ if($l.Pending()){{ $c=$l.AcceptTcpClient(); $c.Close() }} else {{ Start-Sleep -Milliseconds 30 }} }}; \
+             $l.Stop()\n"
+        ),
+    )
+    .unwrap();
+    let mut lo_srv = Command::new("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-InputFormat",
+            "None",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &srv_ps_win,
+        ])
+        .current_dir("/mnt/c/Windows/System32")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn ext4 loopback listener");
+    let wait_start = Instant::now();
+    let lo_port: u16 = loop {
+        if let Ok(txt) = fs::read_to_string(&port_f) {
+            if let Ok(p) = txt.trim().parse::<u16>() {
+                break p;
+            }
+        }
+        assert!(wait_start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    let mut wb = berth::win_bridge::WinBridgeHandle::start(berth::win_bridge::WinBridgeConfig {
+        account_key: "e2e-ext4-acct".into(),
+        workspace_root: ws_dir.clone(),
+        real_home: dirs::home_dir().unwrap_or_else(|| PathBuf::from("/root")),
+        state_dir: state_tmp.path().to_path_buf(),
+        cage_hostname: "dev-ext4-99".into(),
+        cage_timezone: "America/Chicago".into(),
+        cage_locale: "en_US.UTF-8".into(),
+        extra_secrets: vec!["berth-ext4-secret-token-7777".into()],
+        writable_ext_dirs: vec![],
+        pinned_writable_ext_dev_inos: vec![],
+        pinned_workspace_fd: None,
+    })
+    .expect("WinBridgeHandle::start on ext4 workspace");
+    assert!(
+        !state_tmp.path().join("win-bridge/sessions.json").exists(),
+        "sessions.json must not exist before first winexec"
+    );
+
+    let sock_host = wb.sock_host_path().to_path_buf();
+    let tok_host = wb.token_host_path().to_path_buf();
+    let bin_host = wb.bin_host_dir().to_path_buf();
+    let bridge_path = bridge_dir.path().to_path_buf();
+
+    let build_bwrap_cmd = |sh_cmd: &str| -> Command {
+        let mut args: Vec<String> = vec![
+            "--unshare-net".into(),
+            "--unshare-uts".into(),
+            "--unshare-pid".into(),
+            "--die-with-parent".into(),
+            "--proc".into(),
+            "/proc".into(),
+            "--dev".into(),
+            "/dev".into(),
+            "--tmpfs".into(),
+            "/tmp".into(),
+        ];
+        for top in ["/usr", "/bin", "/sbin", "/lib", "/lib64"] {
+            let p = Path::new(top);
+            if let Ok(meta) = fs::symlink_metadata(p) {
+                if meta.file_type().is_symlink() {
+                    if let Ok(t) = fs::read_link(p) {
+                        args.extend([
+                            "--symlink".into(),
+                            t.to_string_lossy().into_owned(),
+                            top.into(),
+                        ]);
+                    }
+                } else if meta.is_dir() {
+                    args.extend(["--ro-bind".into(), top.into(), top.into()]);
+                }
+            }
+        }
+        args.extend([
+            "--bind".into(),
+            ws_dir.to_string_lossy().into_owned(),
+            "/workspace".into(),
+            "--bind".into(),
+            bridge_path.to_string_lossy().into_owned(),
+            "/run/berth".into(),
+            "--ro-bind".into(),
+            berth_bin.to_string_lossy().into_owned(),
+            "/run/berth/bh".into(),
+            "--bind".into(),
+            sock_host.to_string_lossy().into_owned(),
+            berth::win_bridge::GUEST_WINBRIDGE_SOCK.into(),
+            "--ro-bind".into(),
+            tok_host.to_string_lossy().into_owned(),
+            berth::win_bridge::GUEST_WINBRIDGE_TOKEN_FILE.into(),
+            "--ro-bind".into(),
+            bin_host.to_string_lossy().into_owned(),
+            berth::win_bridge::GUEST_WINBRIDGE_BIN_DIR.into(),
+            "--chdir".into(),
+            "/workspace".into(),
+            "--unsetenv".into(),
+            "WSL_INTEROP".into(),
+            "--unsetenv".into(),
+            "WSL_DISTRO_NAME".into(),
+            "--".into(),
+            "/bin/sh".into(),
+            "-c".into(),
+            sh_cmd.into(),
+        ]);
+        let mut cmd = Command::new(&bwrap);
+        cmd.args(&args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/run/berth/bin")
+            .env("HOME", "/tmp")
+            .stdin(Stdio::null());
+        cmd
+    };
+    let run_in_bwrap = |sh_cmd: &str| -> std::process::Output {
+        build_bwrap_cmd(sh_cmd).output().expect("spawn ext4 bwrap")
+    };
+
+    // 1. Basic `echo ok` + `%TEMP%` redaction from pure ext4 `/tmp/...`!
+    let out_ok = run_in_bwrap("winexec cmd.exe /c echo ok");
+    assert!(
+        out_ok.status.success(),
+        "ext4 echo ok failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_ok.stdout),
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out_ok.stdout).trim(), "ok");
+
+    let out_temp = run_in_bwrap("winexec cmd.exe /c echo %TEMP%");
+    assert!(
+        out_temp.status.success(),
+        "ext4 %TEMP% failed: {:?}",
+        out_temp
+    );
+    let temp_str = String::from_utf8_lossy(&out_temp.stdout);
+    assert!(
+        temp_str.contains("/home/dev/.cache/win/Temp"),
+        "unexpected ext4 %TEMP%: {temp_str}"
+    );
+    assert!(
+        !temp_str
+            .to_lowercase()
+            .contains(&real_username.to_lowercase())
+    );
+    assert!(!temp_str.contains("Berth.WinBridge.ZeroNet"));
+
+    // 2. Reading ext4 file + `<AC_FOLDER>\Work` -> `/workspace` redaction (zero username/moniker leak!).
+    let out_read = run_in_bwrap("winexec cmd.exe /c type hello.txt");
+    assert!(
+        out_read.status.success(),
+        "ext4 read failed: {:?}",
+        out_read
+    );
+    assert!(String::from_utf8_lossy(&out_read.stdout).contains("ext4_hello_ok"));
+
+    let out_ps_read = run_in_bwrap(
+        r#"winexec powershell.exe -NoProfile -Command "Get-Content /workspace/hello.txt""#,
+    );
+    assert!(
+        out_ps_read.status.success(),
+        "ext4 ps read failed: {:?}",
+        out_ps_read
+    );
+    assert!(String::from_utf8_lossy(&out_ps_read.stdout).contains("ext4_hello_ok"));
+
+    let out_cd = run_in_bwrap("winexec cmd.exe /c cd");
+    assert!(out_cd.status.success(), "ext4 cd failed: {:?}", out_cd);
+    let cd_str = String::from_utf8_lossy(&out_cd.stdout);
+    assert_eq!(
+        cd_str.trim(),
+        "/workspace",
+        "ext4 cd not redacted: {cd_str}"
+    );
+    assert!(
+        !cd_str
+            .to_lowercase()
+            .contains(&real_username.to_lowercase())
+    );
+    assert!(
+        !cd_str
+            .to_lowercase()
+            .contains(&real_computername.to_lowercase())
+    );
+    assert!(!cd_str.contains("Berth.WinBridge.ZeroNet"));
+
+    // 3. Create, same-second same-length modify, delete, symlink skip, case-collision & `.git/HEAD` protection!
+    let out_cmd_rel = run_in_bwrap(r#"winexec cmd.exe /c "echo cmd_rel_ok> cmd_rel.txt""#);
+    assert!(
+        out_cmd_rel.status.success(),
+        "ext4 cmd.exe relative write failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_cmd_rel.stdout),
+        String::from_utf8_lossy(&out_cmd_rel.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("cmd_rel.txt"))
+            .unwrap()
+            .trim(),
+        "cmd_rel_ok"
+    );
+
+    // Direct bare-relative reference to a case-colliding file MUST fail closed before launch!
+    let out_col_ref = run_in_bwrap("winexec cmd.exe /c type case.txt");
+    assert!(
+        !out_col_ref.status.success()
+            && String::from_utf8_lossy(&out_col_ref.stderr)
+                .contains("ambiguous case-colliding path"),
+        "bare relative colliding reference did not fail closed: status={:?} stdout={} stderr={}",
+        out_col_ref.status,
+        String::from_utf8_lossy(&out_col_ref.stdout),
+        String::from_utf8_lossy(&out_col_ref.stderr)
+    );
+
+    // Construct colliding filename dynamically (`'Ca'+'se.txt'`) so we also verify the defense-in-depth
+    // sync-back quarantine & subsequent ghost pruning inside `AC\Work`!
+    let out_mut = run_in_bwrap(
+        r#"winexec powershell.exe -NoProfile -Command "\$ErrorActionPreference='Stop'; \$w='/workspace'; \$cf='Ca'+'se.txt'; if (Test-Path (Join-Path \$w 'passwd_link')) { throw 'SYMLINK_SYNCED' }; if (Test-Path (Join-Path \$w '.git')) { throw 'GIT_SYNCED' }; if (Test-Path (Join-Path \$w \$cf)) { throw 'COLLISION_SYNCED' }; Set-Content -NoNewline -Path (Join-Path \$w 'created_in_win.txt') -Value 'win_created_ok'; Set-Content -NoNewline -Path (Join-Path \$w 'edit_me.txt') -Value 'BBBB'; [IO.File]::Delete((Join-Path \$w 'delete_me.txt')); New-Item -ItemType Directory -Force -Path (Join-Path \$w '.git') | Out-Null; Set-Content -NoNewline -Path (Join-Path \$w '.git\HEAD') -Value 'POISONED'; Set-Content -NoNewline -Path (Join-Path \$w \$cf) -Value 'POISONED_CASE'; Write-Output 'MUT_DONE'""#,
+    );
+    assert!(
+        out_mut.status.success(),
+        "ext4 mutation script failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_mut.stdout),
+        String::from_utf8_lossy(&out_mut.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out_mut.stdout).contains("MUT_DONE"));
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("created_in_win.txt")).unwrap(),
+        "win_created_ok"
+    );
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("edit_me.txt")).unwrap(),
+        "BBBB"
+    );
+    assert_eq!(
+        fs::metadata(ws_dir.join("edit_me.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o750,
+        "sync-back must preserve existing Linux file mode"
+    );
+    assert!(
+        !ws_dir.join("delete_me.txt").exists(),
+        "deleted synced file must be removed from Linux /workspace"
+    );
+    assert_eq!(
+        fs::read_to_string(ws_dir.join(".git/HEAD")).unwrap(),
+        "ref: refs/heads/main\n",
+        ".git/HEAD must remain untouched!"
+    );
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("Case.txt")).unwrap(),
+        "upper_linux"
+    );
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("case.txt")).unwrap(),
+        "lower_linux"
+    );
+    assert!(
+        fs::symlink_metadata(ws_dir.join("passwd_link"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    // Immediate same-second same-length edit on Linux -> Windows must see `"CCCC"`!
+    fs::write(ws_dir.join("edit_me.txt"), "CCCC").unwrap();
+    let out_same_sec = run_in_bwrap("winexec cmd.exe /c type edit_me.txt");
+    assert!(out_same_sec.status.success());
+    assert_eq!(String::from_utf8_lossy(&out_same_sec.stdout).trim(), "CCCC");
+
+    // Case-only rename (`CaseRename.txt` -> `caserename.txt`) on real DrvFs MUST survive read-only winexec!
+    fs::write(ws_dir.join("CaseRename.txt"), "case_rename_survived").unwrap();
+    let out_cr1 = run_in_bwrap("winexec cmd.exe /c type CaseRename.txt");
+    assert!(out_cr1.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out_cr1.stdout).trim(),
+        "case_rename_survived"
+    );
+    fs::rename(ws_dir.join("CaseRename.txt"), ws_dir.join("caserename.txt")).unwrap();
+    let out_cr2 = run_in_bwrap("winexec cmd.exe /c type caserename.txt");
+    assert!(
+        out_cr2.status.success(),
+        "case-only rename read-only winexec failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_cr2.stdout),
+        String::from_utf8_lossy(&out_cr2.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out_cr2.stdout).trim(),
+        "case_rename_survived"
+    );
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("caserename.txt")).unwrap(),
+        "case_rename_survived",
+        "case-only renamed file MUST NOT be deleted on DrvFs sync cycle"
+    );
+
+    // Live NTFS `$UpCase` oracle: polytonic Greek `ᾀ.txt` (U+1F80) and `ᾈ.txt` (U+1F88) expand
+    // to 2 chars under Rust `.to_uppercase()` (so `ntfs_fold_key` keeps them distinct), yet live
+    // Windows NTFS `$UpCase` maps them 1:1 to the same inode! Our `seen_dst_inodes` + `O_CREAT|O_EXCL`
+    // oracle MUST quarantine BOTH without overwriting or deleting either Linux file, emit a warning,
+    // and fail closed if referenced!
+    fs::write(ws_dir.join("\u{1f80}.txt"), "polytonic_lower_linux").unwrap();
+    fs::write(ws_dir.join("\u{1f88}.txt"), "polytonic_title_linux").unwrap();
+    let out_poly = run_in_bwrap(
+        r#"winexec powershell.exe -NoProfile -Command "if (Get-ChildItem /workspace -Name | Where-Object { \$_ -match '[^\x00-\x7F]' }) { throw 'POLYTONIC_NOT_QUARANTINED' }; Write-Output 'POLY_OK'""#,
+    );
+    assert!(
+        out_poly.status.success() && String::from_utf8_lossy(&out_poly.stdout).contains("POLY_OK"),
+        "live NTFS $UpCase polytonic oracle failed: status={:?} stdout={} stderr={}",
+        out_poly.status,
+        String::from_utf8_lossy(&out_poly.stdout),
+        String::from_utf8_lossy(&out_poly.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_poly.stderr).contains("quarantined NTFS case-colliding"),
+        "expected NTFS live-oracle quarantine warning in stderr, got: {}",
+        String::from_utf8_lossy(&out_poly.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("\u{1f80}.txt")).unwrap(),
+        "polytonic_lower_linux",
+        "ᾀ.txt MUST remain untouched on Linux"
+    );
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("\u{1f88}.txt")).unwrap(),
+        "polytonic_title_linux",
+        "ᾈ.txt MUST remain untouched on Linux"
+    );
+    let out_poly_ref = run_in_bwrap(
+        "winexec powershell.exe -NoProfile -Command \"Get-Content /workspace/\u{1f88}.txt\"",
+    );
+    assert!(
+        !out_poly_ref.status.success()
+            && String::from_utf8_lossy(&out_poly_ref.stderr)
+                .contains("ambiguous case-colliding path"),
+        "referencing NTFS-aliased ᾈ.txt MUST fail closed: status={:?} stdout={} stderr={}",
+        out_poly_ref.status,
+        String::from_utf8_lossy(&out_poly_ref.stdout),
+        String::from_utf8_lossy(&out_poly_ref.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("\u{1f80}.txt")).unwrap(),
+        "polytonic_lower_linux"
+    );
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("\u{1f88}.txt")).unwrap(),
+        "polytonic_title_linux"
+    );
+    fs::remove_file(ws_dir.join("\u{1f80}.txt")).unwrap();
+    fs::remove_file(ws_dir.join("\u{1f88}.txt")).unwrap();
+
+    // Timed-out `winexec` partial write in `AC\Work` MUST NOT be published back to Linux `/workspace`!
+    let out_timeout_partial = run_in_bwrap(
+        r#"winexec --timeout 2 powershell.exe -NoProfile -Command "Set-Content -NoNewline -Path /workspace/timeout_partial.txt -Value 'PARTIAL_DO_NOT_SYNC'; Start-Sleep -Seconds 10""#,
+    );
+    assert_eq!(
+        out_timeout_partial.status.code(),
+        Some(124),
+        "timed-out winexec did not return 124: status={:?} stdout={} stderr={}",
+        out_timeout_partial.status,
+        String::from_utf8_lossy(&out_timeout_partial.stdout),
+        String::from_utf8_lossy(&out_timeout_partial.stderr)
+    );
+    assert!(
+        !ws_dir.join("timeout_partial.txt").exists(),
+        "timed-out partial write MUST NOT sync back to Linux /workspace!"
+    );
+    // Next clean winexec runs pre-sync audit + prunes ghost `timeout_partial.txt` from AC\Work!
+    let out_after_to = run_in_bwrap(
+        r#"winexec powershell.exe -NoProfile -Command "if (Test-Path /workspace/timeout_partial.txt) { throw 'GHOST_NOT_PRUNED' }; Write-Output 'AFTER_TO_CLEAN'""#,
+    );
+    assert!(
+        out_after_to.status.success()
+            && String::from_utf8_lossy(&out_after_to.stdout).contains("AFTER_TO_CLEAN"),
+        "post-timeout ghost file was not pruned: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_after_to.stdout),
+        String::from_utf8_lossy(&out_after_to.stderr)
+    );
+
+    // 4. Gate 1 + benign dotted `good.v1` + `good.ps1` + Gate 2 kernel isolation (`probe_ext4.exe`)!
+    for blocked in [
+        "winexec tzutil /g",
+        "winexec evil.v1",
+        "winexec cmd.exe /c evil.v1.bat",
+        r#"winexec 'a&p.bat'"#,
+        r#"winexec cmd.exe /c 'p^.bat'"#,
+        r#"winexec cmd.exe /c 'mklink /J escape C:\Windows'"#,
+        "winexec --cwd /workspace/passwd_link -- cmd.exe /c echo nope",
+    ] {
+        let res = run_in_bwrap(blocked);
+        assert_eq!(
+            res.status.code(),
+            Some(126),
+            "ext4 Gate 1 probe `{blocked}` not blocked with 126! stdout={} stderr={}",
+            String::from_utf8_lossy(&res.stdout),
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+
+    let out_good_bat = run_in_bwrap("winexec good.v1");
+    assert!(
+        out_good_bat.status.success(),
+        "ext4 benign dotted good.v1 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_good_bat.stdout),
+        String::from_utf8_lossy(&out_good_bat.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out_good_bat.stdout).trim(),
+        "ext4_dotted_bat_ok"
+    );
+
+    let out_good_ps = run_in_bwrap(
+        "winexec powershell.exe -NoProfile -ExecutionPolicy Bypass -File /workspace/good.ps1",
+    );
+    assert!(
+        out_good_ps.status.success(),
+        "ext4 FILE_SHARE_READ good.ps1 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_good_ps.stdout),
+        String::from_utf8_lossy(&out_good_ps.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out_good_ps.stdout).trim(),
+        "ext4_ps_locked_ok"
+    );
+
+    let out_kernel = run_in_bwrap(&format!("winexec /workspace/probe_ext4.exe {lo_port}"));
+    let k_out = String::from_utf8_lossy(&out_kernel.stdout);
+    assert!(
+        out_kernel.status.success(),
+        "ext4 probe_ext4.exe failed: stdout={k_out} stderr={}",
+        String::from_utf8_lossy(&out_kernel.stderr)
+    );
+    assert!(
+        k_out.contains("NET_1111=BLOCKED:AccessDenied"),
+        "ext4 1.1.1.1:443 did not fail with AccessDenied: {k_out}"
+    );
+    assert!(
+        k_out.contains("NET_LO=BLOCKED"),
+        "ext4 loopback not blocked: {k_out}"
+    );
+    assert!(
+        k_out.contains("WSL_EXITED=True")
+            && !k_out.contains("WSL_RC=0")
+            && (k_out.contains("E_ACCESSDENIED")
+                || k_out.contains("Access is denied")
+                || k_out.contains("WSL_ERR=")),
+        "ext4 wsl.exe did not fail cleanly with Access Denied: {k_out}"
+    );
+    assert!(
+        k_out.contains("CWD=/workspace"),
+        "ext4 CWD not redacted: {k_out}"
+    );
+
+    // 5. Win32 native reparse audit catches an NTFS junction planted inside `AC\Work` and refuses sync-back!
+    let ledger_raw = fs::read_to_string(state_tmp.path().join("win-bridge/sessions.json"))
+        .expect("read ext4 sessions.json");
+    let ledger_arr: serde_json::Value = serde_json::from_str(&ledger_raw).unwrap();
+    let entry = &ledger_arr.as_array().unwrap()[0];
+    assert_eq!(
+        entry["staged_ext4"], true,
+        "expected staged_ext4=true in ledger: {ledger_raw}"
+    );
+    let ac_work_win = entry["win_ws_root"].as_str().unwrap().to_string();
+    let ac_work_wsl = wslpath_u(&ac_work_win);
+    assert!(
+        ac_work_wsl.is_dir(),
+        "AC\\Work must exist while active: {}",
+        ac_work_wsl.display()
+    );
+
+    // 5a. Pre-existing NTFS junction in `AC\Work` is caught immediately by `sync_staged_in` O_NOFOLLOW pruner!
+    let pre_junc_win = format!(r"{ac_work_win}\planted_junc_pre");
+    let pre_junc_st = Command::new("/mnt/c/Windows/System32/cmd.exe")
+        .args([
+            "/d",
+            "/c",
+            "mklink",
+            "/J",
+            &pre_junc_win,
+            r"C:\Windows\System32",
+        ])
+        .current_dir("/mnt/c/Windows/System32")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()
+        .expect("plant pre-exec NTFS junction in AC\\Work");
+    assert!(pre_junc_st.success(), "mklink /J pre-exec failed");
+
+    let out_pre_junc = run_in_bwrap("winexec cmd.exe /c echo blocked_by_sync_in");
+    assert!(
+        !out_pre_junc.status.success()
+            && String::from_utf8_lossy(&out_pre_junc.stderr).contains("refusing symlink"),
+        "sync_staged_in pruner did not reject pre-existing junction! stdout={} stderr={}",
+        String::from_utf8_lossy(&out_pre_junc.stdout),
+        String::from_utf8_lossy(&out_pre_junc.stderr)
+    );
+    let _ = Command::new("/mnt/c/Windows/System32/cmd.exe")
+        .args(["/d", "/c", "rmdir", &pre_junc_win])
+        .current_dir("/mnt/c/Windows/System32")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status();
+
+    // 5b. NTFS junction planted DURING Windows execution is caught by `DoExec` post-TerminateJobObject
+    // Win32 native reparse audit (`WORK_REPARSE_CLEAN=0`, exit 126, sync-back refused!) AND blocks
+    // subsequent `winexec` via pre-sync `--audit-staged-work`!
+    let planted_junc_win = format!(r"{ac_work_win}\planted_junc");
+    let mid_child = build_bwrap_cmd(
+        r#"winexec powershell.exe -NoProfile -Command "Set-Content -NoNewline -Path /workspace/after_junc.txt -Value 'SHOULD_NOT_SYNC'; Start-Sleep -Milliseconds 1500""#,
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .expect("spawn mid-exec junction probe");
+
+    let wait_j = Instant::now();
+    while !ac_work_wsl.join("after_junc.txt").exists() {
+        assert!(
+            wait_j.elapsed() < Duration::from_secs(10),
+            "mid-exec child never created after_junc.txt in AC\\Work"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let junc_st = Command::new("/mnt/c/Windows/System32/cmd.exe")
+        .args([
+            "/d",
+            "/c",
+            "mklink",
+            "/J",
+            &planted_junc_win,
+            r"C:\Windows\System32",
+        ])
+        .current_dir("/mnt/c/Windows/System32")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()
+        .expect("plant mid-exec NTFS junction in AC\\Work");
+    assert!(junc_st.success(), "mklink /J into AC\\Work failed");
+
+    let out_junc = mid_child
+        .wait_with_output()
+        .expect("wait mid-exec junction probe");
+    assert_eq!(
+        out_junc.status.code(),
+        Some(126),
+        "DoExec Win32 post-exec reparse audit did not reject mid-exec junction in AC\\Work! stdout={} stderr={}",
+        String::from_utf8_lossy(&out_junc.stdout),
+        String::from_utf8_lossy(&out_junc.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_junc.stderr).contains("refusing staged sync-back"),
+        "missing post-exec sync-back refusal stderr: {}",
+        String::from_utf8_lossy(&out_junc.stderr)
+    );
+    assert!(
+        !ws_dir.join("after_junc.txt").exists(),
+        "sync-back MUST NOT run when WORK_REPARSE_CLEAN != 1"
+    );
+    // Subsequent winexec MUST also fail closed via pre-sync `--audit-staged-work` while junction persists!
+    let out_junc_recheck = run_in_bwrap("winexec cmd.exe /c echo blocked_by_pre_audit");
+    assert_eq!(
+        out_junc_recheck.status.code(),
+        Some(126),
+        "pre-sync --audit-staged-work did not reject lingering junction! stdout={} stderr={}",
+        String::from_utf8_lossy(&out_junc_recheck.stdout),
+        String::from_utf8_lossy(&out_junc_recheck.stderr)
+    );
+
+    // 6. `wb.stop()` safely deletes `AC\Work` (including planted junction without touching target!) & retires `sessions.json`!
+    wb.stop();
+    assert!(
+        !ac_work_wsl.exists(),
+        "AC\\Work was not deleted by wb.stop(): {}",
+        ac_work_wsl.display()
+    );
+    let ledger_after = fs::read_to_string(state_tmp.path().join("win-bridge/sessions.json"))
+        .expect("read ext4 sessions.json after stop");
+    assert_eq!(
+        ledger_after.trim(),
+        "[]",
+        "ext4 sessions.json was not cleanly retired after stop(): {ledger_after}"
+    );
+
+    // 7. `stop()` cancellation during first-call lazy init (while blocked on `compile.lock`)
+    // MUST abort promptly (<3s), return shutdown exit code 130, and leave zero leaked profile/ledger!
+    {
+        let cancel_ws = tempfile::TempDir::new().unwrap();
+        let cancel_state = tempfile::TempDir::new().unwrap();
+        let wb_dir = cancel_state.path().join("win-bridge");
+        fs::create_dir_all(&wb_dir).unwrap();
+        let compile_lock_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(wb_dir.join("compile.lock"))
+            .unwrap();
+        compile_lock_file.lock().unwrap();
+
+        let mut wb_cancel =
+            berth::win_bridge::WinBridgeHandle::start(berth::win_bridge::WinBridgeConfig {
+                account_key: "e2e-cancel-init".into(),
+                workspace_root: cancel_ws.path().to_path_buf(),
+                real_home: dirs::home_dir().unwrap_or_else(|| PathBuf::from("/root")),
+                state_dir: cancel_state.path().to_path_buf(),
+                cage_hostname: "dev-cancel-1".into(),
+                cage_timezone: "America/Chicago".into(),
+                cage_locale: "en_US.UTF-8".into(),
+                extra_secrets: vec![],
+                writable_ext_dirs: vec![],
+                pinned_writable_ext_dev_inos: vec![],
+                pinned_workspace_fd: None,
+            })
+            .expect("start lazy bridge for cancellation test");
+
+        let sock_c = wb_cancel.sock_host_path().to_path_buf();
+        let tok_c = wb_cancel.token_host_path().to_path_buf();
+        let client_handle = std::thread::spawn(move || {
+            Command::new(&berth_bin)
+                .args([
+                    "__win-bridge-exec",
+                    "--sock",
+                    sock_c.to_str().unwrap(),
+                    "--token-file",
+                    tok_c.to_str().unwrap(),
+                    "--",
+                    "cmd.exe",
+                    "/c",
+                    "echo",
+                    "should_cancel",
+                ])
+                .stdin(Stdio::null())
+                .output()
+                .expect("spawn __win-bridge-exec for lazy-init cancellation")
+        });
+
+        // Give the client request time to enter lazy init and wait on `compile.lock`.
+        std::thread::sleep(Duration::from_millis(200));
+        let stop_cancel_t0 = Instant::now();
+        wb_cancel.stop();
+        let stop_cancel_elapsed = stop_cancel_t0.elapsed();
+        drop(compile_lock_file);
+
+        let cancel_out = client_handle.join().expect("join cancel client");
+        assert!(
+            stop_cancel_elapsed < Duration::from_secs(3),
+            "wb.stop() stalled during first-call lazy init cancellation: {stop_cancel_elapsed:?}"
+        );
+        assert_eq!(
+            cancel_out.status.code(),
+            Some(130),
+            "cancelled first-call lazy init did not return 130: status={:?} stderr={}",
+            cancel_out.status,
+            String::from_utf8_lossy(&cancel_out.stderr)
+        );
+        assert!(
+            !cancel_state
+                .path()
+                .join("win-bridge/sessions.json")
+                .exists(),
+            "cancelled lazy init must leave zero leaked sessions.json entries"
+        );
+    }
 
     let _ = lo_srv.kill();
     let _ = lo_srv.wait();

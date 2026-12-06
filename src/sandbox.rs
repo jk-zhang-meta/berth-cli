@@ -1070,9 +1070,6 @@ pub struct SandboxLaunchSpec {
     pub overlay_fs_etc: Option<PathBuf>,
     pub auto_rebind: bool,
     pub use_vm: bool,
-    /// Opt-in controlled WSL2 -> Windows AppContainer command bridge (`--win-bridge`).
-    /// Disabled by default so standard `bh` stays 100% zero-Windows-interop.
-    pub win_bridge: bool,
     /// Host-only per-launch mount grant registry (used by Apple Silicon VM live host attach
     /// and startup `--mount`/`--ro-mount`/`--add-dir` grants; NEVER passed to CageShim!).
     pub mount_session: Option<Arc<Mutex<MountSession>>>,
@@ -1090,7 +1087,6 @@ impl std::fmt::Debug for SandboxLaunchSpec {
             .field("workspace_root", &self.workspace_root)
             .field("guest_cwd", &self.guest_cwd)
             .field("use_vm", &self.use_vm)
-            .field("win_bridge", &self.win_bridge)
             .field("ext_dirs", &self.ext_dirs)
             .finish()
     }
@@ -2439,9 +2435,9 @@ fn build_bwrap_args_with_pinned_sources(
     args.push(bh_exe.as_os_str().to_os_string());
     args.push("/run/berth/bh".into());
 
-    // Opt-in WSL2 -> Windows controlled bridge: bind-mount socket individually (so guest
-    // unlink returns EBUSY) and mount token file + `/run/berth/bin/winexec` strictly read-only
-    // from host-only private dirs outside RW `bridge_dir`.
+    // Unified zero-switch WSL2 -> Windows controlled bridge: bind-mount socket individually (so
+    // guest unlink returns EBUSY) and mount token file + `/run/berth/bin/winexec` strictly
+    // read-only from host-only private dirs outside RW `bridge_dir`.
     if let Some((sock_host_path, token_host_path, bin_host_dir)) = win_bridge_mounts {
         args.push("--bind".into());
         args.push(sock_host_path.as_os_str().to_os_string());
@@ -2524,6 +2520,7 @@ fn launch_linux_bwrap(
     };
     // Require kernel-FD-pinned `/proc/<pid>/fd/<fd>` mount sources whenever `MountSession`
     // is active (fail closed instead of silently falling back to a TOCTOU pathname!).
+    let enable_win_bridge = crate::win_bridge::is_live_wsl2_interop_available();
     let mut ws_bind_source = effective_root.to_path_buf();
     let mut pinned_ext_sources = std::collections::HashMap::new();
     let mut pinned_ws_fd_for_wb: Option<rustix::fd::OwnedFd> = None;
@@ -2534,7 +2531,7 @@ fn launch_linux_bwrap(
         ws_bind_source = ms.pinned_workspace_fd_path().ok_or_else(|| {
             BerthError::Io("missing kernel-FD-pinned workspace descriptor for bwrap".into())
         })?;
-        if spec.win_bridge {
+        if enable_win_bridge {
             pinned_ws_fd_for_wb = Some(ms.clone_workspace_pinned_fd()?);
         }
         for grant in &spec.ext_dirs {
@@ -2547,12 +2544,18 @@ fn launch_linux_bwrap(
             pinned_ext_sources.insert(grant.alias.clone(), dir_fd);
         }
     }
-    let mut win_bridge_handle = if spec.win_bridge {
+    let mut win_bridge_handle = if enable_win_bridge {
         let writable_ext_dirs: Vec<PathBuf> = spec
             .ext_dirs
             .iter()
             .filter(|g| !g.access.is_read_only())
             .map(|g| g.host_path.clone())
+            .collect();
+        let pinned_writable_ext_dev_inos: Vec<(PathBuf, (u64, u64))> = spec
+            .ext_dirs
+            .iter()
+            .filter(|g| !g.access.is_read_only() && (g.identity.dev != 0 || g.identity.ino != 0))
+            .map(|g| (g.host_path.clone(), (g.identity.dev, g.identity.ino)))
             .collect();
         let wb = crate::win_bridge::WinBridgeHandle::start(
             crate::win_bridge::WinBridgeConfig {
@@ -2565,6 +2568,7 @@ fn launch_linux_bwrap(
                 cage_locale: spec.cage.locale.clone(),
                 extra_secrets: vec![shim.shim_token().to_string()],
                 writable_ext_dirs,
+                pinned_writable_ext_dev_inos,
                 pinned_workspace_fd: pinned_ws_fd_for_wb,
             },
         )?;
@@ -3196,11 +3200,11 @@ mod tests {
         assert!(!args.iter().any(|a| a.contains("/home/alice/.local/bin/claude")));
         assert!(!args.iter().any(|a| a.contains("/run/WSL")));
         assert!(!args.iter().any(|a| a.contains(".ssh")));
-        // Default bwrap launch MUST remain 100% zero-Windows-interop (no winbridge token or winexec).
+        // Non-WSL2 Linux bwrap launch has zero Windows-interop mounts (no winbridge token or winexec).
         assert!(!args.iter().any(|a| a.contains("winbridge")));
         assert!(!args.iter().any(|a| a.contains("winexec")));
 
-        // Opt-in win_bridge mounts token & bin dir strictly read-only.
+        // WSL2 win_bridge mounts token & bin dir strictly read-only.
         let wb_args: Vec<String> = build_bwrap_args_with_pinned_sources(
             Path::new("/work/myproj"),
             Path::new("/work/myproj"),
