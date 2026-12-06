@@ -970,6 +970,18 @@ impl MountSession {
         })
     }
 
+    /// Clones the kernel-pinned workspace directory descriptor (`O_DIRECTORY | O_NOFOLLOW`)
+    /// so subsystems like `win_bridge` pin the exact same inode as `bwrap` (fails closed on error).
+    #[cfg(target_os = "linux")]
+    pub fn clone_workspace_pinned_fd(&self) -> Result<rustix::fd::OwnedFd, BerthError> {
+        let f = self.workspace_pinned_fd.as_ref().ok_or_else(|| {
+            BerthError::Io("missing kernel-FD-pinned workspace descriptor for win-bridge".into())
+        })?;
+        f.try_clone()
+            .map(rustix::fd::OwnedFd::from)
+            .map_err(|e| BerthError::Io(format!("clone kernel-FD-pinned workspace descriptor: {e}")))
+    }
+
     /// On Linux, returns a kernel-FD-pinned `/proc/<pid>/fd/<fd>` path for a committed
     /// external directory grant, closing TOCTOU directory-swap races before `bwrap` runs.
     #[cfg(target_os = "linux")]

@@ -196,6 +196,9 @@ enum BerthCommand {
         /// Automatically rebind and relaunch if upstream signals 409 cage_rebind_required.
         #[arg(long)]
         auto_rebind: bool,
+        /// Enable the controlled WSL2 -> Windows AppContainer command bridge (`winexec`). Disabled by default.
+        #[arg(long = "win-bridge")]
+        win_bridge: bool,
         /// Arguments forwarded verbatim to the stock CLI.
         #[arg(last = true, value_name = "AGENT_ARGS")]
         agent_args: Vec<String>,
@@ -310,6 +313,9 @@ struct AgentLaunchArgs {
     /// Automatically rebind and relaunch if upstream signals 409 cage_rebind_required.
     #[arg(long)]
     auto_rebind: bool,
+    /// Enable the controlled WSL2 -> Windows AppContainer command bridge (`winexec`). Disabled by default.
+    #[arg(long = "win-bridge")]
+    win_bridge: bool,
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -540,6 +546,9 @@ enum Command {
         /// Automatically rebind on 409 cage_rebind_required.
         #[arg(long)]
         auto_rebind: bool,
+        /// Enable the controlled WSL2 -> Windows AppContainer command bridge (`winexec`). Disabled by default.
+        #[arg(long = "win-bridge")]
+        win_bridge: bool,
     },
     /// Restore a saved session snapshot from Berth Cloud Vault or active store (optionally launching).
     #[command(name = "restore")]
@@ -566,6 +575,9 @@ enum Command {
         zone: Option<String>,
         #[arg(long)]
         isolation: Option<String>,
+        /// Enable the controlled WSL2 -> Windows AppContainer command bridge (`winexec`) when `--launch` is set.
+        #[arg(long = "win-bridge")]
+        win_bridge: bool,
     },
     /// Delete (tombstone) a snapshot from Berth Cloud Vault or active store and reclaim quota.
     #[command(name = "delete")]
@@ -1154,6 +1166,18 @@ fn validate_resume_passthrough_args(target_agent: &str, args: &[String]) -> anyh
 fn main() -> ExitCode {
     let raw: Vec<OsString> = std::env::args_os().collect();
     #[cfg(unix)]
+    if raw
+        .first()
+        .and_then(|a| Path::new(a).file_name())
+        .is_some_and(|n| n == "winexec")
+    {
+        return berth::win_bridge::run_win_bridge_client(&raw[1..]);
+    }
+    #[cfg(unix)]
+    if raw.get(1).is_some_and(|a| a == "__win-bridge-exec") {
+        return berth::win_bridge::run_win_bridge_client(&raw[2..]);
+    }
+    #[cfg(unix)]
     if raw.len() == 3 && raw[1] == "__internal-merge-codex-goal" {
         match berth::rebind_continue::run_pinned_codex_goal_merge_helper(Path::new(&raw[2])) {
             Ok(()) => return ExitCode::SUCCESS,
@@ -1520,6 +1544,7 @@ fn main() -> ExitCode {
             isolation,
             dry_run,
             auto_rebind,
+            win_bridge,
         } => cmd_session_resume_native(
             &session_id,
             to.as_deref(),
@@ -1532,6 +1557,7 @@ fn main() -> ExitCode {
             isolation.as_deref(),
             dry_run,
             auto_rebind,
+            win_bridge,
             &passthrough_args,
             cli.json,
         ),
@@ -1545,6 +1571,7 @@ fn main() -> ExitCode {
             account,
             zone,
             isolation,
+            win_bridge,
         } => cmd_restore_native(
             &vault_id,
             to.as_deref(),
@@ -1555,6 +1582,7 @@ fn main() -> ExitCode {
             account.as_deref(),
             zone.as_deref(),
             isolation.as_deref(),
+            win_bridge,
             &passthrough_args,
             cli.json,
         ),
@@ -3213,6 +3241,7 @@ fn cmd_berth(command: BerthCommand, json_mode: bool) -> anyhow::Result<ExitCode>
             session_id,
             dry_run,
             auto_rebind,
+            win_bridge,
             agent_args,
         } => cmd_berth_launch(
             &paths,
@@ -3226,6 +3255,7 @@ fn cmd_berth(command: BerthCommand, json_mode: bool) -> anyhow::Result<ExitCode>
             session_id.as_deref(),
             dry_run,
             auto_rebind,
+            win_bridge,
             &agent_args,
             json_mode,
         ),
@@ -3251,6 +3281,7 @@ fn cmd_top_level_launch(
         args.work_session.as_deref(),
         args.dry_run,
         args.auto_rebind,
+        args.win_bridge,
         passthrough_args,
         json_mode,
     )
@@ -3411,6 +3442,7 @@ fn cmd_ls_native(
                 None,
                 None,
                 None,
+                false,
                 false,
                 false,
                 &[],
@@ -3669,6 +3701,7 @@ fn cmd_session_resume_native(
     isolation: Option<&str>,
     dry_run: bool,
     auto_rebind: bool,
+    win_bridge: bool,
     passthrough_args: &[String],
     json_mode: bool,
 ) -> anyhow::Result<ExitCode> {
@@ -3742,6 +3775,7 @@ fn cmd_session_resume_native(
             None,
             false,
             auto_rebind,
+            win_bridge,
             &[],
             json_mode,
             Some(PendingSessionMaterialization {
@@ -3820,6 +3854,7 @@ fn cmd_restore_native(
     account: Option<&str>,
     zone: Option<&str>,
     isolation: Option<&str>,
+    win_bridge: bool,
     passthrough_args: &[String],
     json_mode: bool,
 ) -> anyhow::Result<ExitCode> {
@@ -3836,6 +3871,7 @@ fn cmd_restore_native(
             isolation,
             false,
             false,
+            win_bridge,
             passthrough_args,
             json_mode,
         );
@@ -4319,6 +4355,7 @@ fn cmd_berth_launch(
     session_id: Option<&str>,
     dry_run: bool,
     auto_rebind: bool,
+    win_bridge: bool,
     agent_args: &[String],
     json_mode: bool,
 ) -> anyhow::Result<ExitCode> {
@@ -4334,6 +4371,7 @@ fn cmd_berth_launch(
         session_id,
         dry_run,
         auto_rebind,
+        win_bridge,
         agent_args,
         json_mode,
         None,
@@ -4353,6 +4391,7 @@ fn cmd_berth_launch_inner(
     session_id: Option<&str>,
     dry_run: bool,
     auto_rebind: bool,
+    win_bridge: bool,
     agent_args: &[String],
     json_mode: bool,
     mut pre_materialize: Option<PendingSessionMaterialization>,
@@ -4396,6 +4435,15 @@ fn cmd_berth_launch_inner(
             "`--mount` and `--ro-mount` are supported only in isolated workspace modes (Apple Silicon Micro-VM and Linux/WSL bwrap); current isolation mode is `{}`",
             isolation_mode
         );
+    }
+    if win_bridge {
+        if !berth::win_bridge::is_live_wsl2_interop_available()
+            || isolation_mode == berth::berth::IsolationMode::Vm
+        {
+            anyhow::bail!(
+                "`--win-bridge` is supported only on live WSL2 Linux hosts with active Windows interop running `bwrap` sandbox isolation"
+            );
+        }
     }
 
     let workspace_dir = std::env::current_dir()?;
@@ -4682,6 +4730,7 @@ fn cmd_berth_launch_inner(
                 "ext_mounts": ext_dirs,
                 "sandbox": sandbox_probe,
                 "isolation": launch_env.isolation,
+                "win_bridge": win_bridge,
                 "set_env": redacted_env,
                 "unset_env": launch_env.unset_env,
                 "codex_shell_env_policy_toml": launch_env.codex_shell_env_policy_toml,
@@ -4716,6 +4765,9 @@ fn cmd_berth_launch_inner(
                     sandbox_probe.backend,
                     sandbox_probe.kernel_egress_blocked
                 );
+                if win_bridge {
+                    println!("  win_bridge  enabled (WSL2 AppContainer zero-net; guest command: winexec)");
+                }
                 if let Some(plan) = &ws_plan {
                     println!(
                         "  workspace   /workspace -> {} (cwd={})",
@@ -4930,6 +4982,7 @@ fn cmd_berth_launch_inner(
                 .map(|p| p.overlay_root.join("fs").join("etc")),
             auto_rebind,
             use_vm: isolation_mode == berth::berth::IsolationMode::Vm,
+            win_bridge,
             mount_session: mount_session_arc.clone(),
             ext_staging_dir,
             ext_dirs,

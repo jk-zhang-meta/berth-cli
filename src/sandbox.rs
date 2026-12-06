@@ -1070,6 +1070,9 @@ pub struct SandboxLaunchSpec {
     pub overlay_fs_etc: Option<PathBuf>,
     pub auto_rebind: bool,
     pub use_vm: bool,
+    /// Opt-in controlled WSL2 -> Windows AppContainer command bridge (`--win-bridge`).
+    /// Disabled by default so standard `bh` stays 100% zero-Windows-interop.
+    pub win_bridge: bool,
     /// Host-only per-launch mount grant registry (used by Apple Silicon VM live host attach
     /// and startup `--mount`/`--ro-mount`/`--add-dir` grants; NEVER passed to CageShim!).
     pub mount_session: Option<Arc<Mutex<MountSession>>>,
@@ -1087,6 +1090,7 @@ impl std::fmt::Debug for SandboxLaunchSpec {
             .field("workspace_root", &self.workspace_root)
             .field("guest_cwd", &self.guest_cwd)
             .field("use_vm", &self.use_vm)
+            .field("win_bridge", &self.win_bridge)
             .field("ext_dirs", &self.ext_dirs)
             .finish()
     }
@@ -2084,6 +2088,7 @@ pub fn build_bwrap_args(
         ext_staging_dir,
         ext_dirs,
         &std::collections::HashMap::new(),
+        None,
     )
 }
 
@@ -2105,6 +2110,7 @@ fn build_bwrap_args_with_pinned_sources(
     ext_staging_dir: Option<&Path>,
     ext_dirs: &[LiveDirGrant],
     pinned_ext_sources: &std::collections::HashMap<String, PathBuf>,
+    win_bridge_mounts: Option<(&Path, &Path, &Path)>,
 ) -> Vec<std::ffi::OsString> {
     use std::ffi::OsString;
     let mut args: Vec<OsString> = vec![
@@ -2433,6 +2439,23 @@ fn build_bwrap_args_with_pinned_sources(
     args.push(bh_exe.as_os_str().to_os_string());
     args.push("/run/berth/bh".into());
 
+    // Opt-in WSL2 -> Windows controlled bridge: bind-mount socket individually (so guest
+    // unlink returns EBUSY) and mount token file + `/run/berth/bin/winexec` strictly read-only
+    // from host-only private dirs outside RW `bridge_dir`.
+    if let Some((sock_host_path, token_host_path, bin_host_dir)) = win_bridge_mounts {
+        args.push("--bind".into());
+        args.push(sock_host_path.as_os_str().to_os_string());
+        args.push(crate::win_bridge::GUEST_WINBRIDGE_SOCK.into());
+
+        args.push("--ro-bind".into());
+        args.push(token_host_path.as_os_str().to_os_string());
+        args.push(crate::win_bridge::GUEST_WINBRIDGE_TOKEN_FILE.into());
+
+        args.push("--ro-bind".into());
+        args.push(bin_host_dir.as_os_str().to_os_string());
+        args.push(crate::win_bridge::GUEST_WINBRIDGE_BIN_DIR.into());
+    }
+
     args.push("--chdir".into());
     let effective_guest_cwd = if guest_cwd.starts_with(GUEST_WORKSPACE_ROOT) {
         guest_cwd.as_os_str().to_os_string()
@@ -2503,6 +2526,7 @@ fn launch_linux_bwrap(
     // is active (fail closed instead of silently falling back to a TOCTOU pathname!).
     let mut ws_bind_source = effective_root.to_path_buf();
     let mut pinned_ext_sources = std::collections::HashMap::new();
+    let mut pinned_ws_fd_for_wb: Option<rustix::fd::OwnedFd> = None;
     if let Some(ms_arc) = &spec.mount_session {
         let ms = ms_arc
             .lock()
@@ -2510,6 +2534,9 @@ fn launch_linux_bwrap(
         ws_bind_source = ms.pinned_workspace_fd_path().ok_or_else(|| {
             BerthError::Io("missing kernel-FD-pinned workspace descriptor for bwrap".into())
         })?;
+        if spec.win_bridge {
+            pinned_ws_fd_for_wb = Some(ms.clone_workspace_pinned_fd()?);
+        }
         for grant in &spec.ext_dirs {
             let dir_fd = ms.pinned_dir_fd_path(&grant.alias).ok_or_else(|| {
                 BerthError::Io(format!(
@@ -2520,6 +2547,39 @@ fn launch_linux_bwrap(
             pinned_ext_sources.insert(grant.alias.clone(), dir_fd);
         }
     }
+    let mut win_bridge_handle = if spec.win_bridge {
+        let writable_ext_dirs: Vec<PathBuf> = spec
+            .ext_dirs
+            .iter()
+            .filter(|g| !g.access.is_read_only())
+            .map(|g| g.host_path.clone())
+            .collect();
+        let wb = crate::win_bridge::WinBridgeHandle::start(
+            crate::win_bridge::WinBridgeConfig {
+                account_key: spec.account_home.account_key.clone(),
+                workspace_root: effective_root.to_path_buf(),
+                real_home: spec.real_home.clone(),
+                state_dir: spec.state_dir.clone(),
+                cage_hostname: spec.account_home.hostname.clone(),
+                cage_timezone: spec.cage.timezone.clone(),
+                cage_locale: spec.cage.locale.clone(),
+                extra_secrets: vec![shim.shim_token().to_string()],
+                writable_ext_dirs,
+                pinned_workspace_fd: pinned_ws_fd_for_wb,
+            },
+        )?;
+        Some(wb)
+    } else {
+        None
+    };
+    let win_bridge_mounts = win_bridge_handle.as_ref().map(|wb| {
+        (
+            wb.sock_host_path(),
+            wb.token_host_path(),
+            wb.bin_host_dir(),
+        )
+    });
+
     let bwrap_args = build_bwrap_args_with_pinned_sources(
         effective_root,
         &ws_bind_source,
@@ -2537,6 +2597,7 @@ fn launch_linux_bwrap(
         spec.ext_staging_dir.as_deref(),
         &spec.ext_dirs,
         &pinned_ext_sources,
+        win_bridge_mounts,
     );
 
     // Write Codex shell policy with the exact matching sandbox proxy URLs and `/workspace` + guest_cwd trust.
@@ -2573,10 +2634,15 @@ fn launch_linux_bwrap(
     cmd.env("CODEX_HOME", "/home/dev/.codex");
     cmd.env("CLAUDE_CONFIG_DIR", "/home/dev/.claude");
     cmd.env("GEMINI_HOME", "/home/dev/.gemini");
-    cmd.env(
-        "PATH",
-        "/home/dev/.local/bin:/home/dev/.cargo/bin:/home/dev/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-    );
+    let guest_path = if win_bridge_handle.is_some() {
+        format!(
+            "/home/dev/.local/bin:/home/dev/.cargo/bin:/home/dev/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:{}",
+            crate::win_bridge::GUEST_WINBRIDGE_BIN_DIR
+        )
+    } else {
+        "/home/dev/.local/bin:/home/dev/.cargo/bin:/home/dev/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string()
+    };
+    cmd.env("PATH", guest_path);
     cmd.env(TRAMPOLINE_SHIM_TOKEN_ENV, shim.shim_token());
 
     // Hold host-only shared flock(LOCK_SH) on every cage lock directory (`<acct>` and
@@ -2595,6 +2661,9 @@ fn launch_linux_bwrap(
         .spawn()
         .and_then(|child| wait_child_or_rebind(child, shim, spec.auto_rebind));
     drop(_cage_shared_locks);
+    if let Some(wb) = win_bridge_handle.as_mut() {
+        wb.stop();
+    }
     // Shut down Unix socket bridges BEFORE bridge_tmp drops and unlinks the socket files!
     shim.stop_unix_bridges();
     Ok(status?)
@@ -3127,6 +3196,58 @@ mod tests {
         assert!(!args.iter().any(|a| a.contains("/home/alice/.local/bin/claude")));
         assert!(!args.iter().any(|a| a.contains("/run/WSL")));
         assert!(!args.iter().any(|a| a.contains(".ssh")));
+        // Default bwrap launch MUST remain 100% zero-Windows-interop (no winbridge token or winexec).
+        assert!(!args.iter().any(|a| a.contains("winbridge")));
+        assert!(!args.iter().any(|a| a.contains("winexec")));
+
+        // Opt-in win_bridge mounts token & bin dir strictly read-only.
+        let wb_args: Vec<String> = build_bwrap_args_with_pinned_sources(
+            Path::new("/work/myproj"),
+            Path::new("/work/myproj"),
+            Path::new("/workspace"),
+            Path::new("/home/alice"),
+            &acct,
+            "America/Chicago",
+            Path::new("/tmp/bridge"),
+            Path::new("/usr/local/bin/bh"),
+            41001,
+            41002,
+            "claude",
+            Path::new("/home/alice/.local/bin/claude"),
+            &["--version".into()],
+            None,
+            &[],
+            &std::collections::HashMap::new(),
+            Some((
+                Path::new("/tmp/wb-meta/winbridge.sock"),
+                Path::new("/tmp/wb-meta/winbridge.token"),
+                Path::new("/tmp/wb-meta/bin"),
+            )),
+        )
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+        assert!(wb_args.windows(3).any(|w| {
+            w == [
+                "--bind",
+                "/tmp/wb-meta/winbridge.sock",
+                crate::win_bridge::GUEST_WINBRIDGE_SOCK,
+            ]
+        }));
+        assert!(wb_args.windows(3).any(|w| {
+            w == [
+                "--ro-bind",
+                "/tmp/wb-meta/winbridge.token",
+                crate::win_bridge::GUEST_WINBRIDGE_TOKEN_FILE,
+            ]
+        }));
+        assert!(wb_args.windows(3).any(|w| {
+            w == [
+                "--ro-bind",
+                "/tmp/wb-meta/bin",
+                crate::win_bridge::GUEST_WINBRIDGE_BIN_DIR,
+            ]
+        }));
     }
 
     #[test]

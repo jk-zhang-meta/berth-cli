@@ -35,3 +35,4 @@ pub mod self_update;
 pub mod session_hub;
 pub mod store;
 pub mod vault_sync;
+pub mod win_bridge;
