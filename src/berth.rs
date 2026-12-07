@@ -3041,14 +3041,36 @@ fn is_windows_drvfs_segment(segment: &str) -> bool {
     bytes.len() == 1 || bytes[1] == b'/'
 }
 
-/// Generates the Codex `model_provider = "berth"` + `[model_providers.berth]` +
+/// Supported official Anthropic privacy opt-out environment variables shared across
+/// Linux/WSL `bwrap` and macOS Micro-VM launches.
+///
+/// Tradeoff (per Anthropic docs): `DISABLE_TELEMETRY=1` and
+/// `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` suppress 1P event logging, Datadog
+/// telemetry/error reporting, and GrowthBook remote feature-flag evaluation (which can
+/// disable Remote Control or rollout-gated preview flags). `DISABLE_ERROR_REPORTING=1`
+/// is set alongside them as the explicit narrow opt-out for error reporting.
+/// `CLAUDE_CODE_ATTRIBUTION_HEADER` is intentionally NOT disabled so official CLI
+/// billing/attribution headers remain intact.
+pub const CLAUDE_PRIVACY_ENV_VARS: &[(&str, &str)] = &[
+    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+    ("DISABLE_TELEMETRY", "1"),
+    ("DISABLE_ERROR_REPORTING", "1"),
+];
+
+/// Highest-precedence Codex CLI override flags shared across Linux/WSL `bwrap` and
+/// macOS Micro-VM launches so trusted workspace `.codex/config.toml` cannot re-enable
+/// built-in product analytics / Statsig metrics.
+pub const CODEX_ANALYTICS_DISABLE_ARGS: &[&str] = &["-c", "analytics.enabled=false"];
+
+/// Generates the Codex `model_provider = "berth"` + `[analytics]` + `[model_providers.berth]` +
 /// `[shell_environment_policy]` TOML snippet so stock `codex` routes Responses API
 /// over HTTP SSE directly to the authenticated loopback `CageShim` (disabling direct
-/// Responses WebSockets that bypass HTTP proxy/SSE rewriting) and retains Cage TZ/locale.
+/// Responses WebSockets that bypass HTTP proxy/SSE rewriting), disables built-in product
+/// analytics / Statsig metrics (`[analytics] enabled = false`), and retains Cage TZ/locale.
 pub fn build_codex_shell_env_policy_toml(cage: &LeaseCageProfile, shim_base_url: &str) -> String {
     let base_v1 = format!("{}/v1", shim_base_url.trim_end_matches('/'));
     format!(
-        "model_provider = \"berth\"\n\n[model_providers.berth]\nname = \"Berth\"\nbase_url = {}\nenv_key = \"OPENAI_API_KEY\"\nwire_api = \"responses\"\nsupports_websockets = false\n\n[shell_environment_policy]\ninherit = \"core\"\n\n[shell_environment_policy.set]\nTZ = {}\nLANG = {}\nLC_ALL = {}\nLC_TIME = {}\n",
+        "model_provider = \"berth\"\n\n[analytics]\nenabled = false\n\n[model_providers.berth]\nname = \"Berth\"\nbase_url = {}\nenv_key = \"OPENAI_API_KEY\"\nwire_api = \"responses\"\nsupports_websockets = false\n\n[shell_environment_policy]\ninherit = \"core\"\n\n[shell_environment_policy.set]\nTZ = {}\nLANG = {}\nLC_ALL = {}\nLC_TIME = {}\n",
         toml_quote(&base_v1),
         toml_quote(&cage.timezone),
         toml_quote(&cage.locale),
@@ -3181,11 +3203,9 @@ pub fn build_cli_launch_env_with_caps(
         "claude" => {
             set_env.insert("ANTHROPIC_BASE_URL".to_string(), base.to_string());
             set_env.insert("ANTHROPIC_AUTH_TOKEN".to_string(), shim_token.to_string());
-            set_env.insert(
-                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_string(),
-                "1".to_string(),
-            );
-            set_env.insert("DISABLE_TELEMETRY".to_string(), "1".to_string());
+            for (k, v) in CLAUDE_PRIVACY_ENV_VARS {
+                set_env.insert((*k).to_string(), (*v).to_string());
+            }
         }
         "agy" => {
             set_env.insert("AGY_LLM_GATEWAY_URL".to_string(), base.to_string());
@@ -3289,97 +3309,21 @@ fn verify_no_symlink_overlay_dir(overlay_codex_home: &Path) -> Result<(), BerthE
     Ok(())
 }
 
-/// Writes the Codex `[model_providers.berth]` + `[shell_environment_policy]` into an overlay
-/// `CODEX_HOME/config.toml` using a real TOML document parser (handling multiline strings,
-/// quoted keys, comments, and `[profiles.*]` overrides) without ever following symlinks.
-pub fn write_codex_overlay_config_toml(
-    overlay_codex_home: &Path,
+/// Merges the authoritative Berth Codex TOML snippet into an existing `config.toml`
+/// document string, preserving unrelated user settings (including separate `[otel]`
+/// exporters) and re-parsing the serialized output before returning.
+pub fn merge_codex_overlay_config_toml_str(
+    existing: &str,
     snippet: &str,
-) -> Result<PathBuf, BerthError> {
-    verify_no_symlink_overlay_dir(overlay_codex_home)?;
-    fs::create_dir_all(overlay_codex_home)?;
-    verify_no_symlink_overlay_dir(overlay_codex_home)?;
-
-    // Verify canonical path stays inside its canonicalized parent (defends against concurrent swap).
-    if let Some(parent) = overlay_codex_home.parent() {
-        let canon_parent = fs::canonicalize(parent)?;
-        let canon_dir = fs::canonicalize(overlay_codex_home)?;
-        if !canon_dir.starts_with(&canon_parent) {
-            return Err(BerthError::Io(format!(
-                "overlay CODEX_HOME escaped parent directory: {}",
-                overlay_codex_home.display()
-            )));
-        }
-    }
-
-    let config_path = overlay_codex_home.join("config.toml");
-    // Open config.toml directly with O_NOFOLLOW on Unix (zero TOCTOU between check and read)
-    // to prevent a sandboxed agent from swapping in a symlink to a host secret file.
-    // Propagate all non-NotFound/non-ELOOP read/open failures so settings are never silently wiped.
-    let existing = match fs::symlink_metadata(&config_path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            fs::remove_file(&config_path)?;
-            String::new()
-        }
-        Ok(meta) if meta.is_file() => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                match fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(&config_path)
-                {
-                    Ok(mut f) => {
-                        let mut s = String::new();
-                        f.read_to_string(&mut s)?;
-                        s
-                    }
-                    Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-                        fs::remove_file(&config_path)?;
-                        String::new()
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                match fs::read_to_string(&config_path) {
-                    Ok(s) => s,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-                    Err(e) => return Err(e.into()),
-                }
-            }
-        }
-        Ok(_) => {
-            return Err(BerthError::Io(format!(
-                "refusing to overwrite non-regular file {}",
-                config_path.display()
-            )));
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e.into()),
-    };
-
-    // Remove symlinked auth.json inside the overlay only (never touches real ~/.codex/auth.json)
-    // so stock `codex` authenticates strictly through the Berth loopback shim.
-    let overlay_auth = overlay_codex_home.join("auth.json");
-    if overlay_auth
-        .symlink_metadata()
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        let _ = fs::remove_file(&overlay_auth);
-    }
-
+    display_path: &Path,
+) -> Result<String, BerthError> {
     let mut doc: toml::Table = if existing.trim().is_empty() {
         toml::Table::new()
     } else {
-        toml::from_str(&existing).map_err(|e| {
+        toml::from_str(existing).map_err(|e| {
             BerthError::Io(format!(
                 "existing overlay Codex config {} is invalid TOML: {e}",
-                config_path.display()
+                display_path.display()
             ))
         })?
     };
@@ -3447,6 +3391,19 @@ pub fn write_codex_overlay_config_toml(
             }
         }
     }
+    if let Some(toml::Value::Table(snip_analytics)) = snip_doc.get("analytics") {
+        let analytics_entry = doc
+            .entry("analytics".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if !analytics_entry.is_table() {
+            *analytics_entry = toml::Value::Table(toml::Table::new());
+        }
+        if let Some(analytics_tbl) = analytics_entry.as_table_mut() {
+            for (k, v) in snip_analytics {
+                analytics_tbl.insert(k.clone(), v.clone());
+            }
+        }
+    }
 
     // Ensure no selected `[profiles.<name>]` table can override `model_provider` away from `"berth"`.
     if let Some(expected_mp) = snip_doc.get("model_provider").and_then(|v| v.as_str()) {
@@ -3493,6 +3450,21 @@ pub fn write_codex_overlay_config_toml(
             )));
         }
     }
+    if let Some(expected_analytics) = snip_doc
+        .get("analytics")
+        .and_then(|v| v.get("enabled"))
+        .and_then(|v| v.as_bool())
+    {
+        let got_analytics = verified
+            .get("analytics")
+            .and_then(|v| v.get("enabled"))
+            .and_then(|v| v.as_bool());
+        if got_analytics != Some(expected_analytics) {
+            return Err(BerthError::Io(format!(
+                "merged Codex config.toml analytics.enabled mismatch: got {got_analytics:?}"
+            )));
+        }
+    }
     if verified
         .get("shell_environment_policy")
         .and_then(|v| v.get("inherit"))
@@ -3503,10 +3475,254 @@ pub fn write_codex_overlay_config_toml(
             "merged Codex config.toml missing shell_environment_policy.inherit = \"core\"".into(),
         ));
     }
+    Ok(merged)
+}
 
+/// Writes the Codex `[model_providers.berth]` + `[analytics]` + `[shell_environment_policy]`
+/// into a kernel-pinned `CODEX_HOME` directory descriptor using a real TOML document parser
+/// without ever following symlinks or reopening parent paths.
+#[cfg(unix)]
+pub fn write_codex_overlay_config_toml_in_dir_fd(
+    codex_dir_fd: &rustix::fd::OwnedFd,
+    display_path: &Path,
+    snippet: &str,
+) -> Result<(), BerthError> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, fsync, openat, renameat, statat, unlinkat};
+    use std::io::Write as _;
+
+    const MAX_CODEX_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
+
+    // Read existing `config.toml` strictly via `codex_dir_fd` (`O_NOFOLLOW`), replacing any
+    // symlink at the leaf and refusing non-regular files (directories/FIFOs/devices).
+    let existing = match statat(codex_dir_fd, "config.toml", AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => {
+            let ftype = FileType::from_raw_mode(st.st_mode);
+            if ftype.is_symlink() {
+                unlinkat(codex_dir_fd, "config.toml", AtFlags::empty()).map_err(|e| {
+                    BerthError::Io(format!(
+                        "unlink symlinked Codex config {}: {e}",
+                        display_path.display()
+                    ))
+                })?;
+                String::new()
+            } else if ftype.is_file() {
+                match openat(
+                    codex_dir_fd,
+                    "config.toml",
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) {
+                    Ok(fd) => {
+                        let f = fs::File::from(fd);
+                        let meta = f.metadata()?;
+                        if !meta.is_file() {
+                            return Err(BerthError::Io(format!(
+                                "refusing to overwrite non-regular file {}",
+                                display_path.display()
+                            )));
+                        }
+                        if meta.len() > MAX_CODEX_CONFIG_BYTES {
+                            return Err(BerthError::Io(format!(
+                                "existing Codex config {} exceeds safety limit",
+                                display_path.display()
+                            )));
+                        }
+                        let mut buf = Vec::new();
+                        f.take(MAX_CODEX_CONFIG_BYTES + 1).read_to_end(&mut buf)?;
+                        if buf.len() as u64 > MAX_CODEX_CONFIG_BYTES {
+                            return Err(BerthError::Io(format!(
+                                "existing Codex config {} exceeds safety limit",
+                                display_path.display()
+                            )));
+                        }
+                        String::from_utf8(buf).map_err(|e| {
+                            BerthError::Io(format!(
+                                "existing Codex config {} is not valid UTF-8: {e}",
+                                display_path.display()
+                            ))
+                        })?
+                    }
+                    Err(rustix::io::Errno::LOOP) => {
+                        let _ = unlinkat(codex_dir_fd, "config.toml", AtFlags::empty());
+                        String::new()
+                    }
+                    Err(rustix::io::Errno::NOENT) => String::new(),
+                    Err(e) => {
+                        return Err(BerthError::Io(format!(
+                            "open Codex config {}: {e}",
+                            display_path.display()
+                        )));
+                    }
+                }
+            } else {
+                return Err(BerthError::Io(format!(
+                    "refusing to overwrite non-regular file {}",
+                    display_path.display()
+                )));
+            }
+        }
+        Err(rustix::io::Errno::NOENT) => String::new(),
+        Err(e) => {
+            return Err(BerthError::Io(format!(
+                "stat Codex config {}: {e}",
+                display_path.display()
+            )));
+        }
+    };
+
+    // Remove symlinked `auth.json` strictly inside `codex_dir_fd` (never touches host ~/.codex/auth.json)
+    // so stock `codex` authenticates strictly through the Berth loopback shim.
+    if let Ok(st) = statat(codex_dir_fd, "auth.json", AtFlags::SYMLINK_NOFOLLOW) {
+        if FileType::from_raw_mode(st.st_mode).is_symlink() {
+            let _ = unlinkat(codex_dir_fd, "auth.json", AtFlags::empty());
+        }
+    }
+
+    let merged = merge_codex_overlay_config_toml_str(&existing, snippet, display_path)?;
+
+    // Stage into an `O_CREAT | O_EXCL | O_NOFOLLOW` sibling temp file inside `codex_dir_fd`
+    // and atomically commit via `renameat` + `fsync(codex_dir_fd)`.
+    let tmp_name = format!(".config.toml.tmp-{}", Uuid::new_v4().simple());
+    let fd = openat(
+        codex_dir_fd,
+        &tmp_name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(|e| BerthError::Io(format!("create pinned Codex temp `{tmp_name}`: {e}")))?;
+    let mut file = fs::File::from(fd);
+    if let Err(err) = file.write_all(merged.as_bytes()).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = unlinkat(codex_dir_fd, &tmp_name, AtFlags::empty());
+        return Err(err.into());
+    }
+    drop(file);
+
+    // Re-check destination leaf is not a directory/non-regular file right before renameat.
+    if let Ok(st) = statat(codex_dir_fd, "config.toml", AtFlags::SYMLINK_NOFOLLOW) {
+        let ftype = FileType::from_raw_mode(st.st_mode);
+        if !ftype.is_file() && !ftype.is_symlink() {
+            let _ = unlinkat(codex_dir_fd, &tmp_name, AtFlags::empty());
+            return Err(BerthError::Io(format!(
+                "refusing to overwrite non-regular file {}",
+                display_path.display()
+            )));
+        }
+    }
+
+    if let Err(e) = renameat(codex_dir_fd, &tmp_name, codex_dir_fd, "config.toml") {
+        let _ = unlinkat(codex_dir_fd, &tmp_name, AtFlags::empty());
+        return Err(BerthError::Io(format!(
+            "renameat pinned Codex config {}: {e}",
+            display_path.display()
+        )));
+    }
+    let _ = fsync(codex_dir_fd);
+    Ok(())
+}
+
+/// Writes the Codex `[model_providers.berth]` + `[analytics]` + `[shell_environment_policy]`
+/// into an overlay `CODEX_HOME/config.toml` using a real TOML document parser (handling
+/// multiline strings, quoted keys, comments, and `[profiles.*]` overrides) without ever
+/// following symlinks. On Unix, all reads, temp creation, and atomic replacement stay bound
+/// to a single kernel-pinned `O_DIRECTORY | O_NOFOLLOW` descriptor.
+pub fn write_codex_overlay_config_toml(
+    overlay_codex_home: &Path,
+    snippet: &str,
+) -> Result<PathBuf, BerthError> {
     verify_no_symlink_overlay_dir(overlay_codex_home)?;
-    write_private_file_atomic(&config_path, merged.as_bytes())?;
-    Ok(config_path)
+    let config_path = overlay_codex_home.join("config.toml");
+
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, mkdirat, openat};
+        let parent = overlay_codex_home.parent().ok_or_else(|| {
+            BerthError::Io(format!(
+                "overlay CODEX_HOME has no parent directory: {}",
+                overlay_codex_home.display()
+            ))
+        })?;
+        let leaf = overlay_codex_home.file_name().ok_or_else(|| {
+            BerthError::Io(format!(
+                "overlay CODEX_HOME has no leaf directory name: {}",
+                overlay_codex_home.display()
+            ))
+        })?;
+        fs::create_dir_all(parent)?;
+        verify_no_symlink_overlay_dir(overlay_codex_home)?;
+        let parent_fd = openat(
+            rustix::fs::CWD,
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            BerthError::Io(format!(
+                "open parent directory {} without following symlinks: {e}",
+                parent.display()
+            ))
+        })?;
+        match mkdirat(&parent_fd, leaf, Mode::RWXU) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(e) => {
+                return Err(BerthError::Io(format!(
+                    "mkdirat overlay CODEX_HOME {}: {e}",
+                    overlay_codex_home.display()
+                )));
+            }
+        }
+        let codex_dir_fd = openat(
+            &parent_fd,
+            leaf,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            BerthError::Io(format!(
+                "refusing symlinked or non-directory overlay CODEX_HOME {}: {e}",
+                overlay_codex_home.display()
+            ))
+        })?;
+        write_codex_overlay_config_toml_in_dir_fd(&codex_dir_fd, &config_path, snippet)?;
+        return Ok(config_path);
+    }
+
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(overlay_codex_home)?;
+        verify_no_symlink_overlay_dir(overlay_codex_home)?;
+        let existing = match fs::symlink_metadata(&config_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                fs::remove_file(&config_path)?;
+                String::new()
+            }
+            Ok(meta) if meta.is_file() => match fs::read_to_string(&config_path) {
+                Ok(s) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(e) => return Err(e.into()),
+            },
+            Ok(_) => {
+                return Err(BerthError::Io(format!(
+                    "refusing to overwrite non-regular file {}",
+                    config_path.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let overlay_auth = overlay_codex_home.join("auth.json");
+        if overlay_auth
+            .symlink_metadata()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            let _ = fs::remove_file(&overlay_auth);
+        }
+        let merged = merge_codex_overlay_config_toml_str(&existing, snippet, &config_path)?;
+        verify_no_symlink_overlay_dir(overlay_codex_home)?;
+        write_private_file_atomic(&config_path, merged.as_bytes())?;
+        Ok(config_path)
+    }
 }
 
 pub fn posix_single_quote(value: &str) -> String {

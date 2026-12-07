@@ -381,7 +381,10 @@ curl -fsS -X POST "${OPENAI_BASE_URL}/responses" \
     central_thread.join().unwrap();
 
     let report = fs::read_to_string(&report_file).unwrap();
-    assert!(report.contains("ARGS=--model o3"), "report:\n{report}");
+    assert!(
+        report.contains("ARGS=-c analytics.enabled=false --model o3"),
+        "report:\n{report}"
+    );
     assert!(report.contains("PWD=/workspace"), "report:\n{report}");
     assert!(report.contains("TZ=Asia/Tokyo"), "report:\n{report}");
     assert!(report.contains("LANG=ja_JP.UTF-8"), "report:\n{report}");

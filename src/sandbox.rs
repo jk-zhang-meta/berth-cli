@@ -34,9 +34,10 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+#[cfg(not(unix))]
+use crate::berth::write_codex_overlay_config_toml;
 use crate::berth::{
-    BerthError, CliLaunchEnv, LeaseCageProfile, write_codex_overlay_config_toml,
-    write_private_file_atomic,
+    BerthError, CliLaunchEnv, LeaseCageProfile, write_private_file_atomic,
 };
 use crate::cage_shim::CageShimHandle;
 
@@ -1038,6 +1039,7 @@ pub struct AccountCageHome {
     pub timezone_file: PathBuf,
     pub locale_file: PathBuf,
     pub passwd_file: PathBuf,
+    pub group_file: PathBuf,
     pub resolv_conf_file: PathBuf,
     pub hostname_file: PathBuf,
     pub hosts_file: PathBuf,
@@ -1421,6 +1423,7 @@ pub fn prepare_account_cage_home_for_workspace_with_host_root(
     let timezone_file = etc_dir.join("timezone");
     let locale_file = etc_dir.join("locale.conf");
     let passwd_file = etc_dir.join("passwd");
+    let group_file = etc_dir.join("group");
     let resolv_conf_file = etc_dir.join("resolv.conf");
     let hostname_file = etc_dir.join("hostname");
     let hosts_file = etc_dir.join("hosts");
@@ -1433,6 +1436,8 @@ pub fn prepare_account_cage_home_for_workspace_with_host_root(
     )?;
     let synthetic_passwd = build_minimal_synthetic_passwd();
     write_private_file_atomic(&passwd_file, synthetic_passwd.as_bytes())?;
+    let synthetic_group = build_minimal_synthetic_group();
+    write_private_file_atomic(&group_file, synthetic_group.as_bytes())?;
     write_private_file_atomic(
         &resolv_conf_file,
         b"# Managed local resolver\nnameserver 127.0.0.1\n",
@@ -1470,6 +1475,7 @@ pub fn prepare_account_cage_home_for_workspace_with_host_root(
         timezone_file,
         locale_file,
         passwd_file,
+        group_file,
         resolv_conf_file,
         hostname_file,
         hosts_file,
@@ -1478,36 +1484,151 @@ pub fn prepare_account_cage_home_for_workspace_with_host_root(
     })
 }
 
-/// Builds a minimal `/etc/passwd` containing only `root`, the current host UID entry
-/// (with GECOS real-name field stripped and shell normalized to `/bin/bash`), and `nobody`,
-/// preventing enumeration of sibling host user accounts inside Linux `bwrap`.
-fn build_minimal_synthetic_passwd() -> String {
+/// Returns `true` on Linux when `bh` is running as UID 0 (e.g. default root WSL2 shell)
+/// AND `bwrap` supports BOTH `--unshare-user --uid 1000 --gid 1000` AND `--bind-fd`.
+/// Mapping outer root -> inner `1000(dev)` ensures `whoami`/`id` agree with `USER=dev`
+/// and `HOME=/home/dev` while dropping host root capabilities inside the sandbox.
+#[cfg(target_os = "linux")]
+fn bwrap_use_dev_userns() -> bool {
+    use std::sync::OnceLock;
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        if !rustix::process::geteuid().is_root() {
+            return false;
+        }
+        let Ok(bwrap_bin) = which::which("bwrap") else {
+            return false;
+        };
+        let help_ok = Command::new(&bwrap_bin)
+            .arg("--help")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .map(|o| {
+                o.status.success()
+                    && String::from_utf8_lossy(&o.stdout).contains("--bind-fd")
+            })
+            .unwrap_or(false);
+        if !help_ok {
+            return false;
+        }
+        let mut cmd = Command::new(bwrap_bin);
+        cmd.args([
+            "--unshare-user",
+            "--uid",
+            "1000",
+            "--gid",
+            "1000",
+            "--ro-bind",
+            "/",
+            "/",
+            "--",
+            "/bin/true",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+        cmd.status().map(|s| s.success()).unwrap_or(false)
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bwrap_use_dev_userns() -> bool {
+    false
+}
+
+/// Checks whether a writable mount root remains writable when outer UID 0 is mapped
+/// to inner UID 1000 inside a single-UID `--unshare-user` namespace: true when owned
+/// by UID 0 (including default WSL2 DrvFs & root ext4 workspaces) or world-writable.
+/// Returns `false` for a non-root user's mode-0755 checkout launched via `sudo`,
+/// preserving full write access instead of mapping the directory to read-only `nobody`.
+#[cfg(unix)]
+fn writable_dir_compatible_with_root_remap(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    match fs::metadata(path) {
+        Ok(meta) => meta.uid() == 0 || (meta.mode() & 0o002) != 0,
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn writable_dir_compatible_with_root_remap(_path: &Path) -> bool {
+    false
+}
+
+fn bwrap_use_dev_userns_for_mounts(workspace_root: &Path, ext_dirs: &[LiveDirGrant]) -> bool {
+    if !bwrap_use_dev_userns() {
+        return false;
+    }
+    if !writable_dir_compatible_with_root_remap(workspace_root) {
+        return false;
+    }
+    for grant in ext_dirs {
+        if !grant.access.is_read_only() && !writable_dir_compatible_with_root_remap(&grant.host_path)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn effective_guest_uid_gid_with_userns(use_dev_userns: bool) -> (u32, u32) {
+    #[cfg(unix)]
+    {
+        let euid = rustix::process::geteuid().as_raw();
+        let egid = rustix::process::getegid().as_raw();
+        if euid == 0 && use_dev_userns {
+            (1000, 1000)
+        } else {
+            (euid, egid)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = use_dev_userns;
+        (0, 0)
+    }
+}
+
+/// Builds a minimal `/etc/passwd` containing only `root`, the effective guest UID entry
+/// (`dev`, with GECOS real-name field stripped and shell normalized to `/bin/bash`), and
+/// `nobody`, preventing enumeration of sibling host user accounts inside Linux `bwrap`.
+fn build_minimal_synthetic_passwd_for(use_dev_userns: bool) -> String {
     let default_shell = if Path::new("/bin/bash").is_file() {
         "/bin/bash"
     } else {
         "/bin/sh"
     };
-    let mut uid_str = "0".to_string();
-    let mut gid_str = "0".to_string();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let Some(home) = dirs::home_dir() {
-            if let Ok(meta) = fs::metadata(&home) {
-                uid_str = meta.uid().to_string();
-                gid_str = meta.gid().to_string();
-            }
-        }
-    }
+    let (uid, gid) = effective_guest_uid_gid_with_userns(use_dev_userns);
     let mut lines = Vec::new();
-    if uid_str == "0" {
+    if uid == 0 {
         lines.push(format!("root:x:0:0::/home/dev:{default_shell}"));
     } else {
         lines.push(format!("root:x:0:0::/root:{default_shell}"));
-        lines.push(format!("dev:x:{uid_str}:{gid_str}::/home/dev:{default_shell}"));
+        lines.push(format!("dev:x:{uid}:{gid}::/home/dev:{default_shell}"));
     }
     lines.push("nobody:x:65534:65534::/nonexistent:/usr/sbin/nologin".to_string());
     lines.join("\n") + "\n"
+}
+
+fn build_minimal_synthetic_passwd() -> String {
+    build_minimal_synthetic_passwd_for(bwrap_use_dev_userns())
+}
+
+/// Builds a minimal `/etc/group` matching `build_minimal_synthetic_passwd()`, preventing
+/// enumeration of sibling host user accounts via host `/etc/group` inside Linux `bwrap`.
+fn build_minimal_synthetic_group_for(use_dev_userns: bool) -> String {
+    let (uid, gid) = effective_guest_uid_gid_with_userns(use_dev_userns);
+    let mut lines = vec!["root:x:0:".to_string()];
+    if uid != 0 && gid != 0 {
+        lines.push(format!("dev:x:{gid}:"));
+    }
+    lines.push("nogroup:x:65534:".to_string());
+    lines.join("\n") + "\n"
+}
+
+fn build_minimal_synthetic_group() -> String {
+    build_minimal_synthetic_group_for(bwrap_use_dev_userns())
 }
 
 /// Builds the child environment strictly from an allowlist (`cmd.env_clear()`), preventing
@@ -1646,6 +1767,8 @@ pub fn write_codex_sandbox_config_dirs(
     }
     let snippet = format!(
         "model_provider = \"berth\"\n\n\
+         [analytics]\n\
+         enabled = false\n\n\
          [features]\n\
          daemon_auto_start = false\n\n\
          [model_providers.berth]\n\
@@ -1672,7 +1795,25 @@ pub fn write_codex_sandbox_config_dirs(
         quote(socks5_proxy_url),
         trust_block,
     );
-    write_codex_overlay_config_toml(&account_home.home_dir.join(".codex"), &snippet)
+    #[cfg(unix)]
+    {
+        // Serialize host-side Codex config writes via a host-only lockfile outside `home_dir`
+        // and pin `home_dir/.codex` via kernel `O_DIRECTORY | O_NOFOLLOW` so every read,
+        // symlink removal, temp write, and atomic `renameat` stays bound to the pinned dir_fd.
+        let _lock_guard = acquire_cage_config_lock_named(&account_home.root_dir, ".codex-config.lock")?;
+        let codex_dir_fd = open_dir_fd_no_symlink_under(&account_home.home_dir, &[".codex"], true)?;
+        let config_path = account_home.home_dir.join(".codex").join("config.toml");
+        crate::berth::write_codex_overlay_config_toml_in_dir_fd(
+            &codex_dir_fd,
+            &config_path,
+            &snippet,
+        )?;
+        Ok(config_path)
+    }
+    #[cfg(not(unix))]
+    {
+        write_codex_overlay_config_toml(&account_home.home_dir.join(".codex"), &snippet)
+    }
 }
 
 /// Ensures the isolated per-account `$CLAUDE_CONFIG_DIR/.claude.json` has
@@ -1786,20 +1927,27 @@ struct CageConfigLockGuard {
     _file: fs::File,
 }
 
-fn acquire_cage_config_lock(root_dir: &Path) -> Result<CageConfigLockGuard, BerthError> {
-    let lock_path = root_dir.join(".claude-config.lock");
+fn acquire_cage_config_lock_named(
+    root_dir: &Path,
+    lock_filename: &str,
+) -> Result<CageConfigLockGuard, BerthError> {
+    let lock_path = root_dir.join(lock_filename);
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(&lock_path)
-        .map_err(|e| BerthError::Io(format!("open cage config lock: {e}")))?;
+        .map_err(|e| BerthError::Io(format!("open cage config lock `{lock_filename}`: {e}")))?;
     // Process-held OS file lock (`std::fs::File::lock`, zero unsafe): automatically released
     // by the kernel on process exit/crash and never unlinked while held by a live writer!
     file.lock()
-        .map_err(|e| BerthError::Io(format!("acquire cage config lock: {e}")))?;
+        .map_err(|e| BerthError::Io(format!("acquire cage config lock `{lock_filename}`: {e}")))?;
     Ok(CageConfigLockGuard { _file: file })
+}
+
+fn acquire_cage_config_lock(root_dir: &Path) -> Result<CageConfigLockGuard, BerthError> {
+    acquire_cage_config_lock_named(root_dir, ".claude-config.lock")
 }
 
 pub fn write_claude_sandbox_config(
@@ -2109,7 +2257,17 @@ fn build_bwrap_args_with_pinned_sources(
     win_bridge_mounts: Option<(&Path, &Path, &Path)>,
 ) -> Vec<std::ffi::OsString> {
     use std::ffi::OsString;
-    let mut args: Vec<OsString> = vec![
+    let mut args: Vec<OsString> = Vec::new();
+    if bwrap_use_dev_userns_for_mounts(workspace_root, ext_dirs) {
+        args.extend([
+            "--unshare-user".into(),
+            "--uid".into(),
+            "1000".into(),
+            "--gid".into(),
+            "1000".into(),
+        ]);
+    }
+    args.extend([
         "--unshare-net".into(),
         "--unshare-uts".into(),
         "--unshare-pid".into(),
@@ -2122,7 +2280,7 @@ fn build_bwrap_args_with_pinned_sources(
         "/dev".into(),
         "--tmpfs".into(),
         "/tmp".into(),
-    ];
+    ]);
 
     // Mount standard Linux root directories read-only, respecting Arch/modern merged-usr symlinks.
     // Intentionally omit wholesale `/var` and `/opt` to avoid exposing host service state/secrets;
@@ -2163,8 +2321,6 @@ fn build_bwrap_args_with_pinned_sources(
         "ca-certificates.conf",
         "debian_version",
         "gai.conf",
-        "gitconfig",
-        "group",
         "host.conf",
         "inputrc",
         "ld.so.cache",
@@ -2177,7 +2333,6 @@ fn build_bwrap_args_with_pinned_sources(
         "nsswitch.conf",
         "os-release",
         "profile",
-        "profile.d",
         "protocols",
         "redhat-release",
         "services",
@@ -2259,6 +2414,9 @@ fn build_bwrap_args_with_pinned_sources(
     args.push("--ro-bind".into());
     args.push(account_home.passwd_file.as_os_str().to_os_string());
     args.push("/etc/passwd".into());
+    args.push("--ro-bind".into());
+    args.push(account_home.group_file.as_os_str().to_os_string());
+    args.push("/etc/group".into());
     args.push("--ro-bind".into());
     args.push(account_home.machine_id_file.as_os_str().to_os_string());
     args.push("/etc/machine-id".into());
@@ -2397,9 +2555,18 @@ fn build_bwrap_args_with_pinned_sources(
     }
 
     // Bind-mount ONLY the approved workspace root read-write at neutral `/workspace`
-    // (using the kernel-FD-pinned `/proc/<pid>/fd/<fd>` source when provided to defeat TOCTOU!).
-    args.push("--bind".into());
-    args.push(workspace_bind_source.as_os_str().to_os_string());
+    // (using `--bind-fd <N>` when inherited across `--unshare-user`, or `/proc/<pid>/fd/<fd>`
+    // otherwise, to defeat TOCTOU directory-swap races with zero FD leak to guest!).
+    if let Some(fd_str) = workspace_bind_source
+        .to_str()
+        .and_then(|s| s.strip_prefix("/proc/self/fd/"))
+    {
+        args.push("--bind-fd".into());
+        args.push(OsString::from(fd_str));
+    } else {
+        args.push("--bind".into());
+        args.push(workspace_bind_source.as_os_str().to_os_string());
+    }
     args.push(GUEST_WORKSPACE_ROOT.into());
 
     // Mount explicitly authorized external directories & RO file-snapshot staging under `/mnt/ext`.
@@ -2412,16 +2579,25 @@ fn build_bwrap_args_with_pinned_sources(
             args.push(OsString::from(format!("{GUEST_EXT_ROOT}/{GUEST_FILES_SUBDIR}")));
         }
         for grant in ext_dirs {
-            args.push(if grant.access.is_read_only() {
-                "--ro-bind".into()
-            } else {
-                "--bind".into()
-            });
             let src = pinned_ext_sources
                 .get(&grant.alias)
                 .map(PathBuf::as_path)
                 .unwrap_or(grant.host_path.as_path());
-            args.push(src.as_os_str().to_os_string());
+            if let Some(fd_str) = src.to_str().and_then(|s| s.strip_prefix("/proc/self/fd/")) {
+                args.push(if grant.access.is_read_only() {
+                    "--ro-bind-fd".into()
+                } else {
+                    "--bind-fd".into()
+                });
+                args.push(OsString::from(fd_str));
+            } else {
+                args.push(if grant.access.is_read_only() {
+                    "--ro-bind".into()
+                } else {
+                    "--bind".into()
+                });
+                args.push(src.as_os_str().to_os_string());
+            }
             args.push(OsString::from(format!("{GUEST_EXT_ROOT}/{}", grant.alias)));
         }
     }
@@ -2491,6 +2667,13 @@ fn build_bwrap_args_with_pinned_sources(
         .or(stock_bin_in_home.as_deref())
         .unwrap_or(stock_bin);
     args.push(guest_stock_bin.as_os_str().to_os_string());
+    if agent == "codex" {
+        args.extend(
+            crate::berth::CODEX_ANALYTICS_DISABLE_ARGS
+                .iter()
+                .map(OsString::from),
+        );
+    }
     args.extend(agent_args.iter().map(OsString::from));
     args
 }
@@ -2518,30 +2701,66 @@ fn launch_linux_bwrap(
     } else {
         spec.guest_cwd.as_path()
     };
-    // Require kernel-FD-pinned `/proc/<pid>/fd/<fd>` mount sources whenever `MountSession`
-    // is active (fail closed instead of silently falling back to a TOCTOU pathname!).
+    // Require kernel-FD-pinned mount sources whenever `MountSession` is active (fail closed
+    // instead of silently falling back to a TOCTOU pathname!). When `bwrap --unshare-user`
+    // is active, `bwrap` cannot traverse `/proc/<parent_pid>/fd/<n>` across user namespaces,
+    // so we clone the pinned FDs, clear `FD_CLOEXEC` via safe `rustix::io::fcntl_setfd`
+    // ONLY right before `cmd.spawn()`, pass `--bind-fd <N>` / `--ro-bind-fd <N>` (which
+    // `bwrap` closes automatically before exec'ing the guest!), and drop the parent clones
+    // immediately after `spawn()`.
     let enable_win_bridge = crate::win_bridge::is_live_wsl2_interop_available();
+    let use_dev_userns = bwrap_use_dev_userns_for_mounts(effective_root, &spec.ext_dirs);
+    // Keep synthetic `/etc/passwd` and `/etc/group` strictly aligned with whether this
+    // launch actually remaps UID 0 -> 1000(dev) (e.g., `sudo bh` on a non-root checkout
+    // keeps UID 0 so write access is preserved, so `/etc/passwd` maps UID 0 -> `/home/dev`).
+    write_private_file_atomic(
+        &spec.account_home.passwd_file,
+        build_minimal_synthetic_passwd_for(use_dev_userns).as_bytes(),
+    )?;
+    write_private_file_atomic(
+        &spec.account_home.group_file,
+        build_minimal_synthetic_group_for(use_dev_userns).as_bytes(),
+    )?;
     let mut ws_bind_source = effective_root.to_path_buf();
     let mut pinned_ext_sources = std::collections::HashMap::new();
     let mut pinned_ws_fd_for_wb: Option<rustix::fd::OwnedFd> = None;
+    let mut inherited_bwrap_fds: Vec<rustix::fd::OwnedFd> = Vec::new();
     if let Some(ms_arc) = &spec.mount_session {
+        use std::os::fd::AsRawFd as _;
         let ms = ms_arc
             .lock()
             .map_err(|_| BerthError::Io("mount session mutex poisoned".into()))?;
-        ws_bind_source = ms.pinned_workspace_fd_path().ok_or_else(|| {
-            BerthError::Io("missing kernel-FD-pinned workspace descriptor for bwrap".into())
-        })?;
+        if use_dev_userns {
+            let ws_fd = ms.clone_workspace_pinned_fd()?;
+            let raw = ws_fd.as_raw_fd();
+            ws_bind_source = PathBuf::from(format!("/proc/self/fd/{raw}"));
+            inherited_bwrap_fds.push(ws_fd);
+        } else {
+            ws_bind_source = ms.pinned_workspace_fd_path().ok_or_else(|| {
+                BerthError::Io("missing kernel-FD-pinned workspace descriptor for bwrap".into())
+            })?;
+        }
         if enable_win_bridge {
             pinned_ws_fd_for_wb = Some(ms.clone_workspace_pinned_fd()?);
         }
         for grant in &spec.ext_dirs {
-            let dir_fd = ms.pinned_dir_fd_path(&grant.alias).ok_or_else(|| {
-                BerthError::Io(format!(
-                    "missing kernel-FD-pinned external mount descriptor for `{}`",
-                    grant.alias
-                ))
-            })?;
-            pinned_ext_sources.insert(grant.alias.clone(), dir_fd);
+            if use_dev_userns {
+                let dir_fd = ms.clone_dir_pinned_fd(&grant.alias)?;
+                let raw = dir_fd.as_raw_fd();
+                pinned_ext_sources.insert(
+                    grant.alias.clone(),
+                    PathBuf::from(format!("/proc/self/fd/{raw}")),
+                );
+                inherited_bwrap_fds.push(dir_fd);
+            } else {
+                let dir_fd = ms.pinned_dir_fd_path(&grant.alias).ok_or_else(|| {
+                    BerthError::Io(format!(
+                        "missing kernel-FD-pinned external mount descriptor for `{}`",
+                        grant.alias
+                    ))
+                })?;
+                pinned_ext_sources.insert(grant.alias.clone(), dir_fd);
+            }
         }
     }
     let mut win_bridge_handle = if enable_win_bridge {
@@ -2661,9 +2880,16 @@ fn launch_linux_bwrap(
         _cage_shared_locks.push(acquire_cage_host_shared_lock(lock_dir)?);
     }
 
-    let status = cmd
-        .spawn()
-        .and_then(|child| wait_child_or_rebind(child, shim, spec.auto_rebind));
+    for fd in &inherited_bwrap_fds {
+        rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::empty()).map_err(|e| {
+            BerthError::Io(format!(
+                "clear FD_CLOEXEC on pinned bwrap directory descriptor: {e}"
+            ))
+        })?;
+    }
+    let spawned = cmd.spawn();
+    drop(inherited_bwrap_fds);
+    let status = spawned.and_then(|child| wait_child_or_rebind(child, shim, spec.auto_rebind));
     drop(_cage_shared_locks);
     if let Some(wb) = win_bridge_handle.as_mut() {
         wb.stop();
@@ -3190,6 +3416,11 @@ mod tests {
         assert!(args.contains(&"--unshare-pid".to_string()));
         assert!(args.contains(&"/etc/machine-id".to_string()));
         assert!(args.contains(&"/etc/resolv.conf".to_string()));
+        assert!(args.contains(&"/etc/passwd".to_string()));
+        assert!(args.contains(&"/etc/group".to_string()));
+        assert!(!args.contains(&"/etc/gitconfig".to_string()));
+        assert!(!args.contains(&"/etc/profile.d".to_string()));
+        assert!(args.windows(3).any(|w| w == ["--ro-bind", acct.group_file.to_str().unwrap(), "/etc/group"]));
         assert!(args.contains(&"WSL_INTEROP".to_string()));
         assert!(args.windows(3).any(|w| w == ["--bind", acct.home_dir.to_str().unwrap(), "/home/dev"]));
         assert!(args.windows(3).any(|w| w == ["--bind", "/work/myproj", "/workspace"]));
@@ -3490,7 +3721,16 @@ mod tests {
             "{not-valid-json"
         );
 
-        // Codex subdir trust writes deduplicated trust entries for both /workspace and /workspace/sub.
+        // Codex subdir trust writes deduplicated trust entries, disables built-in analytics,
+        // preserves unrelated user settings (including separate [otel] exporters), and enforces
+        // pinned-FD symlink/FIFO containment on Unix!
+        let codex_dir = acct.home_dir.join(".codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::write(
+            codex_dir.join("config.toml"),
+            "[analytics]\nenabled = true\n\n[otel]\nexporter = \"none\"\n",
+        )
+        .unwrap();
         let cfg_path = write_codex_sandbox_config_dirs(
             &acct,
             &cage,
@@ -3504,8 +3744,94 @@ mod tests {
             ],
         )
         .unwrap();
-        let toml = fs::read_to_string(cfg_path).unwrap();
-        assert_eq!(toml.matches("[projects.\"/workspace\"]").count(), 1);
-        assert_eq!(toml.matches("[projects.\"/workspace/sub\"]").count(), 1);
+        let toml_str = fs::read_to_string(&cfg_path).unwrap();
+        assert_eq!(toml_str.matches("[projects.\"/workspace\"]").count(), 1);
+        assert_eq!(toml_str.matches("[projects.\"/workspace/sub\"]").count(), 1);
+        let parsed: toml::Table = toml::from_str(&toml_str).unwrap();
+        assert_eq!(
+            parsed
+                .get("analytics")
+                .and_then(|v| v.get("enabled"))
+                .and_then(|v| v.as_bool()),
+            Some(false),
+            "Codex built-in analytics must be forced to enabled = false"
+        );
+        assert_eq!(
+            parsed
+                .get("otel")
+                .and_then(|v| v.get("exporter"))
+                .and_then(|v| v.as_str()),
+            Some("none"),
+            "Custom [otel] exporter config must be preserved intact"
+        );
+
+        #[cfg(unix)]
+        {
+            // Symlinked `.codex` dir MUST fail closed and never write outside the cage!
+            let acct_codex_sym = prepare_account_cage_home(tmp.path(), Some(94), &cage).unwrap();
+            let outside = tmp.path().join("outside-codex-dir");
+            fs::create_dir_all(&outside).unwrap();
+            let _ = fs::remove_dir_all(acct_codex_sym.home_dir.join(".codex"));
+            std::os::unix::fs::symlink(&outside, acct_codex_sym.home_dir.join(".codex")).unwrap();
+            assert!(
+                write_codex_sandbox_config_dirs(
+                    &acct_codex_sym,
+                    &cage,
+                    "http://127.0.0.1:41001",
+                    "http://bh:tok@127.0.0.1:41002",
+                    "socks5h://bh:tok@127.0.0.1:41002",
+                    &[Path::new("/workspace")],
+                )
+                .is_err()
+            );
+            assert!(!outside.join("config.toml").exists());
+
+            // Symlinked `config.toml` leaf is replaced strictly inside `.codex` without touching victim!
+            let acct_codex_leaf = prepare_account_cage_home(tmp.path(), Some(95), &cage).unwrap();
+            let cd = acct_codex_leaf.home_dir.join(".codex");
+            fs::create_dir_all(&cd).unwrap();
+            let victim = tmp.path().join("codex-victim.toml");
+            fs::write(&victim, "keep = true\n").unwrap();
+            std::os::unix::fs::symlink(&victim, cd.join("config.toml")).unwrap();
+            write_codex_sandbox_config_dirs(
+                &acct_codex_leaf,
+                &cage,
+                "http://127.0.0.1:41001",
+                "http://bh:tok@127.0.0.1:41002",
+                "socks5h://bh:tok@127.0.0.1:41002",
+                &[Path::new("/workspace")],
+            )
+            .unwrap();
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "keep = true\n");
+            assert!(!fs::symlink_metadata(cd.join("config.toml")).unwrap().file_type().is_symlink());
+
+            // FIFO `config.toml` MUST fail closed immediately without blocking!
+            let acct_codex_fifo = prepare_account_cage_home(tmp.path(), Some(96), &cage).unwrap();
+            let fcd = acct_codex_fifo.home_dir.join(".codex");
+            fs::create_dir_all(&fcd).unwrap();
+            let fifo_toml = fcd.join("config.toml");
+            assert!(Command::new("mkfifo").arg(&fifo_toml).status().unwrap().success());
+            let t0 = std::time::Instant::now();
+            assert!(
+                write_codex_sandbox_config_dirs(
+                    &acct_codex_fifo,
+                    &cage,
+                    "http://127.0.0.1:41001",
+                    "http://bh:tok@127.0.0.1:41002",
+                    "socks5h://bh:tok@127.0.0.1:41002",
+                    &[Path::new("/workspace")],
+                )
+                .is_err()
+            );
+            assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+        }
+
+        // Shared Claude privacy policy includes DISABLE_ERROR_REPORTING=1 alongside telemetry opt-outs.
+        assert!(crate::berth::CLAUDE_PRIVACY_ENV_VARS.contains(&("DISABLE_ERROR_REPORTING", "1")));
+        assert!(crate::berth::CLAUDE_PRIVACY_ENV_VARS.contains(&("DISABLE_TELEMETRY", "1")));
+        assert!(crate::berth::CLAUDE_PRIVACY_ENV_VARS.contains(&(
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+            "1"
+        )));
     }
 }

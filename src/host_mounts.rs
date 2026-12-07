@@ -992,6 +992,24 @@ impl MountSession {
         })
     }
 
+    /// Clones a kernel-pinned external directory descriptor (`O_DIRECTORY | O_NOFOLLOW`)
+    /// so `bwrap --unshare-user` can bind `/proc/self/fd/<fd>` across user namespaces.
+    #[cfg(target_os = "linux")]
+    pub fn clone_dir_pinned_fd(&self, alias: &str) -> Result<rustix::fd::OwnedFd, BerthError> {
+        let f = self.pinned_dir_fds.get(alias).ok_or_else(|| {
+            BerthError::Io(format!(
+                "missing kernel-FD-pinned external mount descriptor for `{alias}`"
+            ))
+        })?;
+        f.try_clone()
+            .map(rustix::fd::OwnedFd::from)
+            .map_err(|e| {
+                BerthError::Io(format!(
+                    "clone kernel-FD-pinned external mount descriptor for `{alias}`: {e}"
+                ))
+            })
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }

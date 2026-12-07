@@ -662,6 +662,22 @@ class ProbeKernel {
     );
     assert!(String::from_utf8_lossy(&out_ps_read.stdout).contains("hello_from_wsl"));
 
+    // Verify real Windows directory enumeration works in DirectNtfs via .NET/Win32 `FindFirstFile`
+    // (note: legacy `cmd /c dir` and PS `Get-ChildItem` probe `C:\` root which zero-cap AppContainer
+    // intentionally denies; `[IO.Directory]::GetFiles` exercises workspace `FILE_LIST_DIRECTORY`).
+    let out_direct_enum = run_in_bwrap(
+        r#"winexec powershell.exe -NoProfile -Command "\$ErrorActionPreference='Stop'; [System.IO.Directory]::GetFiles([System.Environment]::CurrentDirectory) | ForEach-Object { [System.IO.Path]::GetFileName(\$_) }""#,
+    );
+    assert!(
+        out_direct_enum.status.success()
+            && String::from_utf8_lossy(&out_direct_enum.stdout).contains("hello.txt")
+            && String::from_utf8_lossy(&out_direct_enum.stdout).contains("win_out.txt"),
+        "DirectNtfs directory enumeration failed: status={:?} stdout={} stderr={}",
+        out_direct_enum.status,
+        String::from_utf8_lossy(&out_direct_enum.stdout),
+        String::from_utf8_lossy(&out_direct_enum.stderr)
+    );
+
     let out_space = run_in_bwrap(r#"winexec cmd.exe /c type "/workspace/my dir/a.txt""#);
     assert!(
         out_space.status.success(),
@@ -1762,10 +1778,12 @@ class ProbeExt4 {
     // Windows NTFS `$UpCase` maps them 1:1 to the same inode! Our `seen_dst_inodes` + `O_CREAT|O_EXCL`
     // oracle MUST quarantine BOTH without overwriting or deleting either Linux file, emit a warning,
     // and fail closed if referenced!
+    // Use `$ErrorActionPreference='Stop'` + `[System.IO.Directory]::GetFiles` (never non-terminating
+    // `Get-ChildItem`) and assert known clean files ARE enumerated while non-ASCII aliases are absent.
     fs::write(ws_dir.join("\u{1f80}.txt"), "polytonic_lower_linux").unwrap();
     fs::write(ws_dir.join("\u{1f88}.txt"), "polytonic_title_linux").unwrap();
     let out_poly = run_in_bwrap(
-        r#"winexec powershell.exe -NoProfile -Command "if (Get-ChildItem /workspace -Name | Where-Object { \$_ -match '[^\x00-\x7F]' }) { throw 'POLYTONIC_NOT_QUARANTINED' }; Write-Output 'POLY_OK'""#,
+        r#"winexec powershell.exe -NoProfile -Command "\$ErrorActionPreference='Stop'; \$names = [System.IO.Directory]::GetFiles([System.Environment]::CurrentDirectory) | ForEach-Object { [System.IO.Path]::GetFileName(\$_) }; if (\$names -notcontains 'caserename.txt') { throw 'MISSING_EXPECTED_FILE' }; if (\$names | Where-Object { \$_ -match '[^\x00-\x7F]' }) { throw 'POLYTONIC_NOT_QUARANTINED' }; Write-Output 'POLY_OK'""#,
     );
     assert!(
         out_poly.status.success() && String::from_utf8_lossy(&out_poly.stdout).contains("POLY_OK"),

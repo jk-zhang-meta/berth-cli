@@ -181,7 +181,7 @@ pub struct PolicyDenial {
 
 impl std::fmt::Display for PolicyDenial {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "[win-bridge policy: {}] {}", self.category, self.reason)
+        write!(f, "[winexec policy: {}] {}", self.category, self.reason)
     }
 }
 
@@ -377,7 +377,7 @@ fn blocked_command_category(cmd: &str) -> Option<(&'static str, &'static str)> {
         "wsl" | "wslg" | "wslconfig" | "bash" | "ubuntu" | "debian" | "kali" | "opensuse"
         | "sles" | "arch" | "fedora" | "alpine" => Some((
             "escape",
-            "WSL/Linux-interop commands are blocked inside win-bridge (run Linux tools directly in the sandbox)",
+            "WSL/Linux-interop commands are not permitted under winexec; run Linux tools directly",
         )),
         "ssh" | "scp" | "sftp" | "plink" | "pscp" | "psexec" | "winrm" | "winrs"
         | "enter-pssession" | "invoke-command" | "icm" | "new-pssession" | "new-cimsession"
@@ -402,7 +402,7 @@ fn blocked_command_category(cmd: &str) -> Option<(&'static str, &'static str)> {
         | "time"
         | "date" => Some((
             "timezone/clock",
-            "Windows timezone/locale/clock probes are blocked; use Linux `date` / `locale` inside the sandbox (which reflect the Cage timezone)",
+            "Windows timezone/locale/clock queries are not permitted; use Linux `date` / `locale` instead",
         )),
         "ipconfig"
         | "netsh"
@@ -450,7 +450,7 @@ fn blocked_command_category(cmd: &str) -> Option<(&'static str, &'static str)> {
         | "get-netfirewallrule"
         | "get-netconnectionprofile" => Some((
             "network",
-            "Windows host network, DNS, and direct web commands are blocked (use Linux tools routed through the Cage proxy instead)",
+            "Windows network, DNS, and direct web commands are not permitted; use standard Linux network tools instead",
         )),
         "whoami" | "hostname" | "systeminfo" | "wmic" | "msinfo32" | "dxdiag" | "quser"
         | "qwinsta" | "nltest" | "dsregcmd" | "klist" | "gpresult" | "setspn" | "getmac"
@@ -570,8 +570,8 @@ const ANYWHERE_BLOCKED_WORDS: &[(&str, &str, &str)] = &[
     ("scp.exe", "network/remote", "scp.exe is blocked"),
     ("sftp.exe", "network/remote", "sftp.exe is blocked"),
     ("curl.exe", "network", "curl.exe is blocked"),
-    ("mklink", "escape", "mklink is blocked inside win-bridge"),
-    ("fsutil", "escape", "fsutil is blocked inside win-bridge"),
+    ("mklink", "escape", "mklink is not permitted under winexec"),
+    ("fsutil", "escape", "fsutil is not permitted under winexec"),
 ];
 
 const BLOCKED_SUBSTRINGS: &[(&str, &str, &str)] = &[
@@ -861,7 +861,7 @@ const BLOCKED_SUBSTRINGS: &[(&str, &str, &str)] = &[
     (
         "appdata/local/berth",
         "path",
-        "host Berth state path is blocked",
+        "protected host state path is blocked",
     ),
     (
         "appdata/roaming",
@@ -1190,7 +1190,7 @@ fn inspect_text_view(view: &str) -> Result<(), PolicyDenial> {
         return Err(PolicyDenial {
             category: "path",
             reason: format!(
-                "host Linux path `{}` is blocked inside win-bridge; use `/workspace/...`",
+                "host Linux path `{}` is not permitted under winexec; use `/workspace/...`",
                 m[1].trim()
             ),
         });
@@ -11223,7 +11223,9 @@ pub fn run_win_bridge_client(args: &[OsString]) -> ExitCode {
             "-h" | "--help" => {
                 println!(
                     "Usage: winexec [--cwd /workspace[/sub]] [--timeout SECS] [--] <windows-cmd> [args...]\n\
-                     Runs a Windows command inside Berth's zero-network AppContainer bridge."
+                     Runs a Windows command inside a restricted zero-network AppContainer.\n\
+                     Note: legacy `cmd /c dir` and PowerShell `Get-ChildItem` query `C:\\` root (denied by\n\
+                     AppContainer isolation); use Linux `ls` or `[IO.Directory]::GetFiles('.')` for listings."
                 );
                 return ExitCode::SUCCESS;
             }

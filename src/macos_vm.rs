@@ -280,8 +280,9 @@ pub fn build_vm_launch_config(
         "claude" => {
             env.insert("ANTHROPIC_BASE_URL".into(), base_url.clone());
             env.insert("ANTHROPIC_AUTH_TOKEN".into(), shim_token.to_string());
-            env.insert("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into());
-            env.insert("DISABLE_TELEMETRY".into(), "1".into());
+            for (k, v) in crate::berth::CLAUDE_PRIVACY_ENV_VARS {
+                env.insert((*k).into(), (*v).into());
+            }
         }
         "agy" => {
             env.insert("AGY_LLM_GATEWAY_URL".into(), base_url.clone());
@@ -331,12 +332,19 @@ pub fn build_vm_launch_config(
     env.insert("NO_PROXY".into(), "127.0.0.1,localhost".into());
     env.insert("no_proxy".into(), "127.0.0.1,localhost".into());
 
-    let mut command = Vec::with_capacity(spec.agent_args.len() + 1);
+    let mut command = Vec::with_capacity(spec.agent_args.len() + 3);
     let guest_bin = match spec.agent.as_str() {
         "claude" | "codex" | "agy" | "grok" => spec.agent.clone(),
         _ => spec.stock_bin.to_string_lossy().into_owned(),
     };
     command.push(guest_bin);
+    if spec.agent == "codex" {
+        command.extend(
+            crate::berth::CODEX_ANALYTICS_DISABLE_ARGS
+                .iter()
+                .map(|s| (*s).to_string()),
+        );
+    }
     command.extend(spec.agent_args.iter().cloned());
 
     let guest_cwd = if spec.guest_cwd.starts_with(GUEST_WORKSPACE_ROOT) {
