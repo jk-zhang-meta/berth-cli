@@ -2841,8 +2841,34 @@ fn launch_linux_bwrap(
         )?;
     }
 
+    // Pass all host-path bwrap mount/namespace options via an unlinked `tempfile` FD
+    // (`bwrap --args <fd> -- <trampoline...>`) so `/proc/1/cmdline` inside the sandbox
+    // NEVER exposes host paths (`/mnt/c/Users/...`, `/root/...`, `state/cages/acct-...`)
+    // or `--unsetenv WSL_INTEROP` flags, and `bwrap` closes the args FD before guest exec.
+    let mut args_fd_file: Option<fs::File> = None;
     let mut cmd = Command::new(&bwrap_bin);
-    cmd.args(&bwrap_args);
+    if let Some(sep_idx) = bwrap_args.iter().position(|a| a == "--") {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        let mut f = tempfile::tempfile()
+            .map_err(|e| BerthError::Io(format!("create bwrap --args tempfile: {e}")))?;
+        for opt in &bwrap_args[..sep_idx] {
+            f.write_all(opt.as_bytes())?;
+            f.write_all(b"\0")?;
+        }
+        f.flush()?;
+        f.seek(SeekFrom::Start(0))?;
+        rustix::io::fcntl_setfd(&f, rustix::io::FdFlags::empty()).map_err(|e| {
+            BerthError::Io(format!("clear FD_CLOEXEC on bwrap --args descriptor: {e}"))
+        })?;
+        cmd.arg("--args");
+        cmd.arg(f.as_raw_fd().to_string());
+        cmd.args(&bwrap_args[sep_idx..]);
+        args_fd_file = Some(f);
+    } else {
+        cmd.args(&bwrap_args);
+    }
     apply_clean_sandbox_env(&mut cmd, spec, Path::new("/tmp"), Path::new("/tmp/runtime"));
     // Inside bwrap, isolated per-workspace cage home is bind-mounted at neutral `/home/dev`!
     // Pin ALL agent homes and scrubbed neutral PATH AFTER apply_clean_sandbox_env so ZERO host
@@ -2888,6 +2914,7 @@ fn launch_linux_bwrap(
         })?;
     }
     let spawned = cmd.spawn();
+    drop(args_fd_file);
     drop(inherited_bwrap_fds);
     let status = spawned.and_then(|child| wait_child_or_rebind(child, shim, spec.auto_rebind));
     drop(_cage_shared_locks);
