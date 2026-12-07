@@ -1484,6 +1484,35 @@ pub fn prepare_account_cage_home_for_workspace_with_host_root(
     })
 }
 
+/// Returns `true` on Linux when installed `bwrap` supports `--bind-fd` and `--ro-bind-fd`
+/// (bubblewrap >= 0.8.0). Passing kernel-pinned directory descriptors via `--bind-fd` works
+/// reliably for BOTH non-root users (whose `bwrap` automatically creates a child user namespace
+/// where `/proc/<parent_pid>/fd/<n>` fails with `EACCES`) AND root `--unshare-user`, while
+/// `bwrap` automatically closes every bound FD before exec'ing the guest.
+#[cfg(target_os = "linux")]
+fn bwrap_supports_bind_fd() -> bool {
+    use std::sync::OnceLock;
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let Ok(bwrap_bin) = which::which("bwrap") else {
+            return false;
+        };
+        Command::new(&bwrap_bin)
+            .arg("--help")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .map(|o| {
+                if !o.status.success() {
+                    return false;
+                }
+                let help = String::from_utf8_lossy(&o.stdout);
+                help.contains("--bind-fd") && help.contains("--ro-bind-fd")
+            })
+            .unwrap_or(false)
+    })
+}
+
 /// Returns `true` on Linux when `bh` is running as UID 0 (e.g. default root WSL2 shell)
 /// AND `bwrap` supports BOTH `--unshare-user --uid 1000 --gid 1000` AND `--bind-fd`.
 /// Mapping outer root -> inner `1000(dev)` ensures `whoami`/`id` agree with `USER=dev`
@@ -1496,22 +1525,12 @@ fn bwrap_use_dev_userns() -> bool {
         if !rustix::process::geteuid().is_root() {
             return false;
         }
+        if !bwrap_supports_bind_fd() {
+            return false;
+        }
         let Ok(bwrap_bin) = which::which("bwrap") else {
             return false;
         };
-        let help_ok = Command::new(&bwrap_bin)
-            .arg("--help")
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .map(|o| {
-                o.status.success()
-                    && String::from_utf8_lossy(&o.stdout).contains("--bind-fd")
-            })
-            .unwrap_or(false);
-        if !help_ok {
-            return false;
-        }
         let mut cmd = Command::new(bwrap_bin);
         cmd.args([
             "--unshare-user",
@@ -2702,14 +2721,23 @@ fn launch_linux_bwrap(
         spec.guest_cwd.as_path()
     };
     // Require kernel-FD-pinned mount sources whenever `MountSession` is active (fail closed
-    // instead of silently falling back to a TOCTOU pathname!). When `bwrap --unshare-user`
-    // is active, `bwrap` cannot traverse `/proc/<parent_pid>/fd/<n>` across user namespaces,
-    // so we clone the pinned FDs, clear `FD_CLOEXEC` via safe `rustix::io::fcntl_setfd`
-    // ONLY right before `cmd.spawn()`, pass `--bind-fd <N>` / `--ro-bind-fd <N>` (which
-    // `bwrap` closes automatically before exec'ing the guest!), and drop the parent clones
-    // immediately after `spawn()`.
+    // instead of silently falling back to an unverified pathname!).
+    //
+    // On bubblewrap >= 0.8.0 (`bwrap_supports_bind_fd()`), ALWAYS clone the pinned FDs,
+    // clear `FD_CLOEXEC` via safe `rustix::io::fcntl_setfd` right before `cmd.spawn()`,
+    // pass `--bind-fd <N>` / `--ro-bind-fd <N>` (which `bwrap` closes automatically before
+    // exec'ing the guest!), and drop the parent clones right after `spawn()`.
+    // This is mandatory for non-root Linux/WSL2 users (where `bwrap` automatically creates
+    // a child user namespace so `/proc/<parent_pid>/fd/<n>` always fails with `EACCES`)
+    // as well as root `--unshare-user`.
+    // On older `bwrap < 0.8.0`:
+    //   - root keeps `/proc/<parent_pid>/fd/<n>`
+    //   - non-root re-verifies all pinned `(st_dev, st_ino)` & canonical targets immediately
+    //     before spawn and binds the verified canonical paths via `--args <fd>`.
     let enable_win_bridge = crate::win_bridge::is_live_wsl2_interop_available();
     let use_dev_userns = bwrap_use_dev_userns_for_mounts(effective_root, &spec.ext_dirs);
+    let use_bind_fd = bwrap_supports_bind_fd();
+    let is_root = rustix::process::geteuid().is_root();
     // Keep synthetic `/etc/passwd` and `/etc/group` strictly aligned with whether this
     // launch actually remaps UID 0 -> 1000(dev) (e.g., `sudo bh` on a non-root checkout
     // keeps UID 0 so write access is preserved, so `/etc/passwd` maps UID 0 -> `/home/dev`).
@@ -2730,21 +2758,24 @@ fn launch_linux_bwrap(
         let ms = ms_arc
             .lock()
             .map_err(|_| BerthError::Io("mount session mutex poisoned".into()))?;
-        if use_dev_userns {
+        if use_bind_fd {
             let ws_fd = ms.clone_workspace_pinned_fd()?;
             let raw = ws_fd.as_raw_fd();
             ws_bind_source = PathBuf::from(format!("/proc/self/fd/{raw}"));
             inherited_bwrap_fds.push(ws_fd);
-        } else {
+        } else if is_root {
             ws_bind_source = ms.pinned_workspace_fd_path().ok_or_else(|| {
                 BerthError::Io("missing kernel-FD-pinned workspace descriptor for bwrap".into())
             })?;
+        } else {
+            ms.verify_pinned_mount_identities()?;
+            ws_bind_source = ms.workspace.host_root.clone();
         }
         if enable_win_bridge {
             pinned_ws_fd_for_wb = Some(ms.clone_workspace_pinned_fd()?);
         }
         for grant in &spec.ext_dirs {
-            if use_dev_userns {
+            if use_bind_fd {
                 let dir_fd = ms.clone_dir_pinned_fd(&grant.alias)?;
                 let raw = dir_fd.as_raw_fd();
                 pinned_ext_sources.insert(
@@ -2752,7 +2783,7 @@ fn launch_linux_bwrap(
                     PathBuf::from(format!("/proc/self/fd/{raw}")),
                 );
                 inherited_bwrap_fds.push(dir_fd);
-            } else {
+            } else if is_root {
                 let dir_fd = ms.pinned_dir_fd_path(&grant.alias).ok_or_else(|| {
                     BerthError::Io(format!(
                         "missing kernel-FD-pinned external mount descriptor for `{}`",
@@ -2760,6 +2791,8 @@ fn launch_linux_bwrap(
                     ))
                 })?;
                 pinned_ext_sources.insert(grant.alias.clone(), dir_fd);
+            } else {
+                pinned_ext_sources.insert(grant.alias.clone(), grant.host_path.clone());
             }
         }
     }
@@ -3860,5 +3893,65 @@ mod tests {
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
             "1"
         )));
+
+        // Non-root & root Linux bwrap both emit `--bind-fd` / `--ro-bind-fd` for `/proc/self/fd/<N>` sources.
+        let mut pinned_ext = std::collections::HashMap::new();
+        pinned_ext.insert("d0001-ro".to_string(), PathBuf::from("/proc/self/fd/11"));
+        pinned_ext.insert("d0002-rw".to_string(), PathBuf::from("/proc/self/fd/12"));
+        let ext_grants = vec![
+            LiveDirGrant {
+                alias: "d0001-ro".to_string(),
+                host_path: tmp.path().join("ext-ro"),
+                access: crate::host_mounts::MountAccess::Ro,
+                identity: crate::host_mounts::FileIdentity::default(),
+                generation: 1,
+            },
+            LiveDirGrant {
+                alias: "d0002-rw".to_string(),
+                host_path: tmp.path().join("ext-rw"),
+                access: crate::host_mounts::MountAccess::Rw,
+                identity: crate::host_mounts::FileIdentity::default(),
+                generation: 1,
+            },
+        ];
+        let fd_args = build_bwrap_args_with_pinned_sources(
+            tmp.path(),
+            Path::new("/proc/self/fd/9"),
+            Path::new("/workspace"),
+            tmp.path(),
+            &acct,
+            "Asia/Tokyo",
+            tmp.path(),
+            Path::new("/usr/local/bin/bh"),
+            41001,
+            41002,
+            "claude",
+            Path::new("/usr/bin/claude"),
+            &[],
+            None,
+            &ext_grants,
+            &pinned_ext,
+            None,
+        );
+        let fd_strs: Vec<String> = fd_args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            fd_strs.windows(3).any(|w| w == ["--bind-fd", "9", "/workspace"]),
+            "workspace `/proc/self/fd/9` must emit `--bind-fd 9 /workspace`: {fd_strs:?}"
+        );
+        assert!(
+            fd_strs
+                .windows(3)
+                .any(|w| w == ["--ro-bind-fd", "11", "/mnt/ext/d0001-ro"]),
+            "RO ext `/proc/self/fd/11` must emit `--ro-bind-fd 11 /mnt/ext/d0001-ro`: {fd_strs:?}"
+        );
+        assert!(
+            fd_strs
+                .windows(3)
+                .any(|w| w == ["--bind-fd", "12", "/mnt/ext/d0002-rw"]),
+            "RW ext `/proc/self/fd/12` must emit `--bind-fd 12 /mnt/ext/d0002-rw`: {fd_strs:?}"
+        );
     }
 }

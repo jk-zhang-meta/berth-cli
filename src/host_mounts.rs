@@ -993,7 +993,7 @@ impl MountSession {
     }
 
     /// Clones a kernel-pinned external directory descriptor (`O_DIRECTORY | O_NOFOLLOW`)
-    /// so `bwrap --unshare-user` can bind `/proc/self/fd/<fd>` across user namespaces.
+    /// so `bwrap --bind-fd` / `--ro-bind-fd` can bind it across user namespaces.
     #[cfg(target_os = "linux")]
     pub fn clone_dir_pinned_fd(&self, alias: &str) -> Result<rustix::fd::OwnedFd, BerthError> {
         let f = self.pinned_dir_fds.get(alias).ok_or_else(|| {
@@ -1008,6 +1008,57 @@ impl MountSession {
                     "clone kernel-FD-pinned external mount descriptor for `{alias}`: {e}"
                 ))
             })
+    }
+
+    /// Re-verifies that the authorized canonical paths of `/workspace` and every committed
+    /// external directory grant still resolve (without symlink swaps) to the exact `(st_dev, st_ino)`
+    /// pinned in `MountSession`. Used ONLY as a last-resort fallback on ancient `bwrap < 0.8.0`
+    /// running as non-root (where `--bind-fd` is absent and `/proc/<parent>/fd` returns EACCES
+    /// across the automatic unprivileged user namespace).
+    #[cfg(target_os = "linux")]
+    pub fn verify_pinned_mount_identities(&self) -> Result<(), BerthError> {
+        let ws_pinned = self.workspace_pinned_fd.as_ref().ok_or_else(|| {
+            BerthError::Io("missing kernel-FD-pinned workspace descriptor".into())
+        })?;
+        let ws_pinned_id = FileIdentity::from_metadata(&ws_pinned.metadata()?);
+        if ws_pinned_id != self.workspace.host_root_id {
+            return Err(BerthError::InvalidArgument(
+                "pinned workspace descriptor identity diverged".into(),
+            ));
+        }
+        let ws_canon = fs::canonicalize(&self.workspace.host_root)?;
+        if ws_canon != self.workspace.host_root {
+            return Err(BerthError::InvalidArgument(format!(
+                "workspace path `{}` changed canonical target (TOCTOU rejected)",
+                self.workspace.host_root.display()
+            )));
+        }
+        let _ = open_directory_nofollow_verified(&self.workspace.host_root, ws_pinned_id)?;
+
+        for grant in &self.live_dirs {
+            let dir_pinned = self.pinned_dir_fds.get(&grant.alias).ok_or_else(|| {
+                BerthError::Io(format!(
+                    "missing kernel-FD-pinned external mount descriptor for `{}`",
+                    grant.alias
+                ))
+            })?;
+            let dir_pinned_id = FileIdentity::from_metadata(&dir_pinned.metadata()?);
+            if dir_pinned_id != grant.identity {
+                return Err(BerthError::InvalidArgument(format!(
+                    "pinned external mount `{}` descriptor identity diverged",
+                    grant.alias
+                )));
+            }
+            let dir_canon = fs::canonicalize(&grant.host_path)?;
+            if dir_canon != grant.host_path {
+                return Err(BerthError::InvalidArgument(format!(
+                    "external mount `{}` changed canonical target (TOCTOU rejected)",
+                    grant.host_path.display()
+                )));
+            }
+            let _ = open_directory_nofollow_verified(&grant.host_path, dir_pinned_id)?;
+        }
+        Ok(())
     }
 
     pub fn generation(&self) -> u64 {
@@ -2892,5 +2943,31 @@ mod tests {
         assert_eq!(parse_windows_userprofile_path(r"C:\Users\jesus\Sub"), None);
         assert_eq!(parse_windows_userprofile_path(r"C:\Windows\System32"), None);
         assert_eq!(parse_windows_userprofile_path("%USERPROFILE%"), None);
+
+        // H20: `verify_pinned_mount_identities` succeeds when untouched and fails closed on swap.
+        #[cfg(target_os = "linux")]
+        {
+            session.verify_pinned_mount_identities().unwrap();
+            let swap_dir = tmp.path().join("swap-ws-test");
+            let swap_alt = tmp.path().join("swap-ws-alt");
+            fs::create_dir_all(&swap_dir).unwrap();
+            fs::create_dir_all(&swap_alt).unwrap();
+            let swap_session = MountSession::new(
+                &swap_dir,
+                &home,
+                &state,
+                &cfg,
+                tmp.path().join("staging-swap"),
+            )
+            .unwrap();
+            swap_session.verify_pinned_mount_identities().unwrap();
+            let moved = tmp.path().join("swap-ws-orig-moved");
+            fs::rename(&swap_dir, &moved).unwrap();
+            fs::rename(&swap_alt, &swap_dir).unwrap();
+            assert!(
+                swap_session.verify_pinned_mount_identities().is_err(),
+                "directory swap at workspace path must be rejected fail-closed"
+            );
+        }
     }
 }
