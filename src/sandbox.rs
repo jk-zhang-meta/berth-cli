@@ -1,23 +1,28 @@
 //! Cross-platform zero-VM native OS sandbox for Berth CLI (`bh` / `berth`).
 //!
-//! Enforces three unified security guarantees across Linux/WSL2, macOS, and Windows
+//! Enforces three unified security guarantees across Linux/WSL2 and native macOS
 //! without requiring a VM or Docker daemon:
 //! 1. **Zero Side-Channel Network Leak (Fail-Closed)**:
 //!    - Linux / WSL2: `bwrap --unshare-net` (empty network namespace — zero host NICs,
 //!      zero IPv6/UDP/DNS leak; bridges loopback `127.0.0.1` over private `0600` Unix
 //!      Domain Sockets to host-side `CageShim` and `ForwardProxy`).
-//!    - macOS: Apple Silicon `Virtualization.framework` ARM64 Linux Micro-VM ONLY
-//!      (zero `virtio-net` NICs; VirtioFS `/workspace` & `/mnt/ext`; `virtio-vsock` transport).
-//!      Host Seatbelt (`sandbox-exec`) and `tz-overlay` are disabled for account safety.
-//!    - Windows: native AppContainer (`Berth.Cage.Sandbox`) with ZERO network capabilities
-//!      (`CapabilityCount = 0`), blocking all direct internet TCP/UDP/IPv6/DNS while
-//!      routing all proxy-aware traffic through `127.0.0.1:<proxy_port>`.
-//! 2. **Per-Account Isolated Home (`$HOME` / `USERPROFILE`)**:
-//!    - Prevents `~/.claude.json` (`userID` / `anonymousId`), `~/.claude/`, and `~/.codex/`
-//!      cross-account correlation across account switches.
-//!    - Hides host `~/.ssh`, `~/.berth`, `~/.gnupg`, `~/.aws`, `~/.kube`, and WSL `/run/WSL`.
-//! 3. **Native Full-Speed Local Workspace Access**:
-//!    - Mounts/grants read-write access to `$PWD` at its exact original path.
+//!    - Native macOS: Seatbelt (`/usr/bin/sandbox-exec`) with loopback-only TCP allowlist
+//!      + loopback NFSv3 (`/Users/Shared/dev`, hosted by `berth __daemon`) + per-account
+//!      native-APFS cage under `/Users/Shared/.berth/c/<hash>`. Optional Apple Silicon
+//!      Micro-VM remains supported when `use_vm == true`.
+//!    - Native Windows: unsupported — run `bh` inside WSL2 Linux.
+//! 2. **Universal Path Projection + Per-Account Isolated AI State**:
+//!    - Linux / WSL2: Pure-Rust FUSE VFS (`vfs_fuse`) mounted at `/home/dev` transparently
+//!      redirects `.claude`, `.claude.json`, `.codex`, `.gemini`, `.grok` into the account
+//!      cage while hiding Berth `config_dir`/`state_dir` and preserving full native access
+//!      to `/mnt/<drive>` (WSL2, with `/mnt/<drive>/Users/dev` VFS-filtered) and Linux data roots.
+//!    - Native macOS: Loopback NFSv3 at `/Users/Shared/dev` hides host AI state, Berth
+//!      `config_dir`/`state_dir`, and Keychains; Seatbelt denies real `$HOME` and allows
+//!      only the session's APFS account cage.
+//! 3. **Supervised Process-Group Lifecycle**:
+//!    - Launches sandboxed agents in dedicated process groups (`process_group(0)`), notifies
+//!      `berth __daemon` of `child_pgid`, and cleans up stray child process groups and FUSE
+//!      mounts cleanly on exit.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -27,6 +32,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus};
+use std::sync::{Arc, Mutex};
 #[cfg(unix)]
 use std::thread;
 use std::time::{Duration, Instant};
@@ -40,6 +46,13 @@ use crate::berth::{
     BerthError, CliLaunchEnv, LeaseCageProfile, write_private_file_atomic,
 };
 use crate::cage_shim::CageShimHandle;
+use crate::host_mounts::{
+    GUEST_EXT_ROOT, GUEST_FILES_SUBDIR, GUEST_WORKSPACE_ROOT, LiveDirGrant, MountSession,
+};
+use crate::projection::{
+    LINUX_VIRTUAL_HOME, MACOS_VIRTUAL_HOME, OsProjectionKind, ProjectionTable,
+    macos_account_cage_dir,
+};
 
 pub const WINDOWS_APPCONTAINER_NAME: &str = "Berth.Cage.Sandbox";
 #[cfg(unix)]
@@ -84,55 +97,86 @@ pub fn quote_win32_arg(arg: &str) -> String {
     out
 }
 
-/// Validates that `workspace_dir` will not expose the user's real `$HOME` or the
-/// Berth state/cages directory inside a sandboxed agent.
-pub fn validate_sandbox_workspace(
-    workspace_dir: &Path,
-    real_home: &Path,
-    state_dir: &Path,
-) -> Result<(), BerthError> {
-    let norm = |p: &Path| -> PathBuf {
-        if let Ok(c) = fs::canonicalize(p) {
-            return c;
+fn normalize_path_best_effort(p: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(p) {
+        return c;
+    }
+    // Walk up to the deepest existing ancestor so symlinks like macOS
+    // `/var` -> `/private/var` or `/tmp` -> `/private/tmp` are resolved
+    // even when `p` itself does not exist yet.
+    let mut suffix = Vec::new();
+    let mut cur = p;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            suffix.push(name.to_os_string());
         }
-        // Walk up to the deepest existing ancestor so symlinks like macOS
-        // `/var` -> `/private/var` or `/tmp` -> `/private/tmp` are resolved
-        // even when `p` itself does not exist yet.
-        let mut suffix = Vec::new();
-        let mut cur = p;
-        while let Some(parent) = cur.parent() {
-            if let Some(name) = cur.file_name() {
-                suffix.push(name.to_os_string());
+        if let Ok(mut base) = fs::canonicalize(parent) {
+            for part in suffix.into_iter().rev() {
+                base.push(part);
             }
-            if let Ok(mut base) = fs::canonicalize(parent) {
-                for part in suffix.into_iter().rev() {
-                    base.push(part);
-                }
-                return base;
-            }
-            cur = parent;
+            return base;
         }
-        p.to_path_buf()
-    };
-    let ws = norm(workspace_dir);
-    let home = norm(real_home);
-    let state = norm(state_dir);
+        cur = parent;
+    }
+    p.to_path_buf()
+}
 
-    if ws == home || home.starts_with(&ws) {
+/// Validates that `workspace_dir` exists, is a directory, and is NOT inside Berth's own
+/// `state_dir` or `config_dir`.
+///
+/// Users are free to launch `bh` from `$HOME`, `/root`, `/mnt/c/Users/...`, `/Users/...`,
+/// `/tmp`, or anywhere they have OS permissions (Berth's VFS / Seatbelt rules independently
+/// hide `state_dir` and `config_dir`).
+pub fn validate_sandbox_workspace_with_config(
+    workspace_dir: &Path,
+    state_dir: &Path,
+    config_dir: Option<&Path>,
+) -> Result<(), BerthError> {
+    let meta = fs::metadata(workspace_dir).map_err(|e| {
+        BerthError::InvalidArgument(format!(
+            "sandbox workspace `{}` does not exist or is not accessible: {e}",
+            workspace_dir.display()
+        ))
+    })?;
+    if !meta.is_dir() {
         return Err(BerthError::InvalidArgument(format!(
-            "refusing to mount `{}` as sandbox workspace because it exposes your real home directory `{}`; cd into a specific project directory instead",
-            workspace_dir.display(),
-            real_home.display()
+            "sandbox workspace `{}` is not a directory",
+            workspace_dir.display()
         )));
     }
-    if ws == state || state.starts_with(&ws) || ws.starts_with(&state) {
-        return Err(BerthError::InvalidArgument(format!(
-            "refusing to mount `{}` as sandbox workspace because it overlaps Berth's isolated state/cages directory `{}`",
-            workspace_dir.display(),
-            state_dir.display()
-        )));
+
+    let ws = normalize_path_best_effort(workspace_dir);
+    if !state_dir.as_os_str().is_empty() {
+        let state = normalize_path_best_effort(state_dir);
+        if ws.starts_with(&state) {
+            return Err(BerthError::InvalidArgument(format!(
+                "refusing to launch inside Berth's state directory `{}` (workspace `{}`)",
+                state_dir.display(),
+                workspace_dir.display()
+            )));
+        }
+    }
+    if let Some(cfg) = config_dir.filter(|p| !p.as_os_str().is_empty()) {
+        let cfg_norm = normalize_path_best_effort(cfg);
+        if ws.starts_with(&cfg_norm) {
+            return Err(BerthError::InvalidArgument(format!(
+                "refusing to launch inside Berth's config directory `{}` (workspace `{}`)",
+                cfg.display(),
+                workspace_dir.display()
+            )));
+        }
     }
     Ok(())
+}
+
+/// Validates that `workspace_dir` exists, is a directory, and is not inside Berth's
+/// `state_dir`. Preserves the 3-argument signature used by `macos_vm.rs`.
+pub fn validate_sandbox_workspace(
+    workspace_dir: &Path,
+    _real_home: &Path,
+    state_dir: &Path,
+) -> Result<(), BerthError> {
+    validate_sandbox_workspace_with_config(workspace_dir, state_dir, None)
 }
 
 /// Removes sensitive host environment variables before launching a sandboxed agent.
@@ -1047,23 +1091,19 @@ pub struct AccountCageHome {
     pub machine_id: String,
 }
 
-use std::sync::{Arc, Mutex};
-use crate::host_mounts::{GUEST_EXT_ROOT, GUEST_FILES_SUBDIR, GUEST_WORKSPACE_ROOT, LiveDirGrant, MountSession};
-
 /// Parameters for launching an agent binary inside the cross-platform Berth sandbox.
 #[derive(Clone)]
 pub struct SandboxLaunchSpec {
     pub agent: String,
     /// Host `cwd` (or workspace root when `workspace_root` is empty).
     pub workspace_dir: PathBuf,
-    /// Authoritative Git-aware host workspace root mounted at `/workspace` (VM & Linux bwrap).
+    /// Authoritative Git-aware host workspace root mounted at `/workspace` (legacy VM & bwrap).
     pub workspace_root: PathBuf,
     /// Exact guest working directory (`/workspace` or `/workspace/<relpath>`).
     pub guest_cwd: PathBuf,
     pub real_home: PathBuf,
     pub state_dir: PathBuf,
-    /// Host Berth config directory (`~/.config/berth`), used by interactive `Ctrl+]`
-    /// on Linux/WSL2 to persist directory mounts into `mounts.json`.
+    /// Host Berth config directory (`~/.config/berth`), hidden from sandboxed agents.
     pub config_dir: Option<PathBuf>,
     pub account_home: AccountCageHome,
     pub cage: LeaseCageProfile,
@@ -1082,6 +1122,17 @@ pub struct SandboxLaunchSpec {
     pub ext_staging_dir: Option<PathBuf>,
     /// Explicitly granted external directories mounted at `/mnt/ext/<alias>`.
     pub ext_dirs: Vec<LiveDirGrant>,
+    /// Universal bidirectional host <-> virtual path projection table.
+    pub projection: Arc<crate::projection::ProjectionTable>,
+    /// Canonical account identifier used for per-account isolation (e.g., macOS APFS cage hash).
+    pub account_id: String,
+    /// When `true`, native macOS Seatbelt permits loopback `localhost:*` dev traffic
+    /// (while still explicitly denying the internal NFSv3 port).
+    pub allow_localhost: bool,
+    /// Loopback NFSv3 port hosted by `berth __daemon` for native macOS `/Users/Shared/dev`.
+    pub macos_nfs_port: Option<u16>,
+    /// Optional supervised session handle to `berth __daemon` for immediate `child_pgid` reporting.
+    pub daemon_session: Option<Arc<Mutex<crate::daemon::DaemonSessionHandle>>>,
 }
 
 impl std::fmt::Debug for SandboxLaunchSpec {
@@ -1093,6 +1144,9 @@ impl std::fmt::Debug for SandboxLaunchSpec {
             .field("guest_cwd", &self.guest_cwd)
             .field("use_vm", &self.use_vm)
             .field("ext_dirs", &self.ext_dirs)
+            .field("account_id", &self.account_id)
+            .field("allow_localhost", &self.allow_localhost)
+            .field("macos_nfs_port", &self.macos_nfs_port)
             .finish()
     }
 }
@@ -1166,17 +1220,22 @@ pub fn probe_sandbox_backend() -> SandboxProbe {
             })
             .map(|s| s.success())
             .unwrap_or(false);
+        let fuse_dev_available = Path::new("/dev/fuse").exists();
 
-        if bwrap_works {
+        if bwrap_works && fuse_dev_available {
             if is_wsl {
                 notes.push(
-                    "WSL2 detected: /run/WSL, unrelated /mnt/* mounts, WSL_INTEROP, and Windows PATH are stripped inside sandbox".into(),
+                    "WSL2 detected: universal projection (/home/dev FUSE VFS + native /mnt/<drive> + /mnt/<drive>/Users/dev FUSE VFS); /run/WSL, /mnt/wslg/distro, and WSL_INTEROP are stripped".into(),
+                );
+            } else {
+                notes.push(
+                    "Linux universal projection ready: /home/dev FUSE VFS + native-speed data roots via bwrap --unshare-net".into(),
                 );
             }
             return SandboxProbe {
                 os,
                 is_wsl,
-                backend: "linux-bwrap".into(),
+                backend: "linux-bwrap+fuse".into(),
                 available: true,
                 kernel_egress_blocked: true,
                 localtime_mount_override: Path::new("/usr/share/zoneinfo").is_dir(),
@@ -1188,15 +1247,20 @@ pub fn probe_sandbox_backend() -> SandboxProbe {
             notes.push(
                 "bubblewrap (`bwrap`) not found; install with `sudo pacman -S bubblewrap` (Arch) or `sudo apt install bubblewrap` (Ubuntu/Debian)".into(),
             );
-        } else {
+        } else if !bwrap_works {
             notes.push(
                 "`bwrap --unshare-net` failed (unprivileged user/net namespaces may be disabled via kernel.unprivileged_userns_clone or AppArmor)".into(),
+            );
+        }
+        if !fuse_dev_available {
+            notes.push(
+                "`/dev/fuse` not found; FUSE VFS home projection requires kernel FUSE support (`fuse3` / `/dev/fuse`)".into(),
             );
         }
         return SandboxProbe {
             os,
             is_wsl,
-            backend: "linux-bwrap".into(),
+            backend: "linux-bwrap+fuse".into(),
             available: false,
             kernel_egress_blocked: false,
             localtime_mount_override: false,
@@ -1206,26 +1270,29 @@ pub fn probe_sandbox_backend() -> SandboxProbe {
 
     #[cfg(target_os = "macos")]
     {
-        let paths = crate::berth::BerthPaths::from_env();
-        let vm = crate::macos_vm::probe_macos_vm(&paths.state_dir);
+        let has_seatbelt = Path::new("/usr/bin/sandbox-exec").is_file();
+        let has_mount_nfs = Path::new("/sbin/mount_nfs").is_file();
+        let available = has_seatbelt && has_mount_nfs;
         let mut notes = Vec::new();
-        if vm.initialized {
+        if available {
             notes.push(
-                "Apple Silicon Virtualization.framework ARM64 Linux Micro-VM is ready (sole enforced isolation backend on macOS; Seatbelt and tz-overlay are disabled)".into(),
+                "macOS native Seatbelt (/usr/bin/sandbox-exec) + loopback NFSv3 (/sbin/mount_nfs) ready".into(),
             );
         } else {
-            notes.push(
-                "macOS enforces Apple Silicon ARM64 Linux Micro-VM exclusively; run `bh sandbox init-vm`".into(),
-            );
-            notes.extend(vm.notes);
+            if !has_seatbelt {
+                notes.push("missing macOS Seatbelt launcher `/usr/bin/sandbox-exec`".into());
+            }
+            if !has_mount_nfs {
+                notes.push("missing macOS NFSv3 mount helper `/sbin/mount_nfs`".into());
+            }
         }
         return SandboxProbe {
             os,
             is_wsl: false,
-            backend: "macos-vz-microvm".into(),
-            available: vm.initialized,
-            kernel_egress_blocked: vm.initialized,
-            localtime_mount_override: vm.initialized,
+            backend: "macos-seatbelt+nfsv3".into(),
+            available,
+            kernel_egress_blocked: available,
+            localtime_mount_override: false,
             notes,
         };
     }
@@ -1239,9 +1306,7 @@ pub fn probe_sandbox_backend() -> SandboxProbe {
             available: false,
             kernel_egress_blocked: false,
             localtime_mount_override: false,
-            notes: vec![
-                "Native Windows AppContainer is disabled because safe Rust stdlib cannot enforce handle-relative O_NOFOLLOW cage file access; run `bh` inside WSL2 Linux (`bwrap --unshare-net`) instead".into(),
-            ],
+            notes: vec!["native Windows is not supported; run inside WSL2 Linux".into()],
         };
     }
 
@@ -1487,37 +1552,8 @@ pub fn prepare_account_cage_home_for_workspace_with_host_root(
     })
 }
 
-/// Returns `true` on Linux when installed `bwrap` supports `--bind-fd` and `--ro-bind-fd`
-/// (bubblewrap >= 0.8.0). Passing kernel-pinned directory descriptors via `--bind-fd` works
-/// reliably for BOTH non-root users (whose `bwrap` automatically creates a child user namespace
-/// where `/proc/<parent_pid>/fd/<n>` fails with `EACCES`) AND root `--unshare-user`, while
-/// `bwrap` automatically closes every bound FD before exec'ing the guest.
-#[cfg(target_os = "linux")]
-fn bwrap_supports_bind_fd() -> bool {
-    use std::sync::OnceLock;
-    static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        let Ok(bwrap_bin) = which::which("bwrap") else {
-            return false;
-        };
-        Command::new(&bwrap_bin)
-            .arg("--help")
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .map(|o| {
-                if !o.status.success() {
-                    return false;
-                }
-                let help = String::from_utf8_lossy(&o.stdout);
-                help.contains("--bind-fd") && help.contains("--ro-bind-fd")
-            })
-            .unwrap_or(false)
-    })
-}
-
 /// Returns `true` on Linux when `bh` is running as UID 0 (e.g. default root WSL2 shell)
-/// AND `bwrap` supports BOTH `--unshare-user --uid 1000 --gid 1000` AND `--bind-fd`.
+/// AND `bwrap` supports `--unshare-user --uid 1000 --gid 1000`.
 /// Mapping outer root -> inner `1000(dev)` ensures `whoami`/`id` agree with `USER=dev`
 /// and `HOME=/home/dev` while dropping host root capabilities inside the sandbox.
 #[cfg(target_os = "linux")]
@@ -1526,9 +1562,6 @@ fn bwrap_use_dev_userns() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
     *SUPPORTED.get_or_init(|| {
         if !rustix::process::geteuid().is_root() {
-            return false;
-        }
-        if !bwrap_supports_bind_fd() {
             return false;
         }
         let Ok(bwrap_bin) = which::which("bwrap") else {
@@ -1594,6 +1627,30 @@ fn bwrap_use_dev_userns_for_mounts(workspace_root: &Path, ext_dirs: &[LiveDirGra
     true
 }
 
+#[cfg(target_os = "linux")]
+fn bwrap_use_dev_userns_for_projection(projection: &ProjectionTable, workspace_dir: &Path) -> bool {
+    if !bwrap_use_dev_userns() {
+        return false;
+    }
+    if !writable_dir_compatible_with_root_remap(projection.real_home()) {
+        return false;
+    }
+    if !writable_dir_compatible_with_root_remap(workspace_dir) {
+        return false;
+    }
+    for drive in projection.wsl_drives().values() {
+        if !writable_dir_compatible_with_root_remap(drive) {
+            return false;
+        }
+    }
+    for root in projection.linux_data_roots() {
+        if !writable_dir_compatible_with_root_remap(root) {
+            return false;
+        }
+    }
+    true
+}
+
 fn effective_guest_uid_gid_with_userns(use_dev_userns: bool) -> (u32, u32) {
     #[cfg(unix)]
     {
@@ -1653,16 +1710,323 @@ fn build_minimal_synthetic_group() -> String {
     build_minimal_synthetic_group_for(bwrap_use_dev_userns())
 }
 
+/// Colon-separated toolchain environment variables translated per segment through `ProjectionTable`.
+const PROJECTED_COLON_ENV_KEYS: &[&str] = &[
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "MANPATH",
+    "INFOPATH",
+    "PYTHONPATH",
+    "NODE_PATH",
+    "GOPATH",
+    "PKG_CONFIG_PATH",
+    "XDG_DATA_DIRS",
+    "XDG_CONFIG_DIRS",
+];
+
+/// Inherited developer toolchain environment variables safely projected into the sandbox.
+const PROJECTED_TOOLCHAIN_ENV_KEYS: &[&str] = &[
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "GOPATH",
+    "GOBIN",
+    "NVM_DIR",
+    "NVM_BIN",
+    "NVM_INC",
+    "FNM_DIR",
+    "FNM_MULTISHELL_PATH",
+    "BUN_INSTALL",
+    "PNPM_HOME",
+    "VOLTA_HOME",
+    "PYENV_ROOT",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "CONDA_DEFAULT_ENV",
+    "MISE_DATA_DIR",
+    "MISE_CONFIG_DIR",
+    "GEM_HOME",
+    "DENO_INSTALL",
+    "SDKMAN_DIR",
+    "HOMEBREW_PREFIX",
+    "HOMEBREW_CELLAR",
+    "HOMEBREW_REPOSITORY",
+    "HOMEBREW_CACHE",
+    "NPM_CONFIG_CACHE",
+    "NPM_CONFIG_PREFIX",
+    "PIP_CACHE_DIR",
+    "UV_CACHE_DIR",
+    "HF_HOME",
+    "TORCH_HOME",
+    "GRADLE_USER_HOME",
+    "M2_HOME",
+    "JAVA_HOME",
+    "ANDROID_HOME",
+    "ANDROID_SDK_ROOT",
+    "FLUTTER_ROOT",
+    "PUB_CACHE",
+    "RBENV_ROOT",
+    "ASDF_DIR",
+    "ASDF_DATA_DIR",
+    "STARSHIP_CONFIG",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "MANPATH",
+    "INFOPATH",
+    "PYTHONPATH",
+    "NODE_PATH",
+    "PKG_CONFIG_PATH",
+    "XDG_DATA_DIRS",
+    "XDG_CONFIG_DIRS",
+];
+
+fn effective_berth_config_dir(spec: &SandboxLaunchSpec) -> PathBuf {
+    spec.config_dir
+        .clone()
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| {
+            crate::berth::BerthPaths::from_env()
+                .config_file
+                .parent()
+                .map(Path::to_path_buf)
+        })
+        .unwrap_or_else(|| spec.real_home.join(".config").join("berth"))
+}
+
+fn path_segment_leaks_host_identity_or_hidden(
+    seg: &str,
+    projection: &ProjectionTable,
+    hidden_host_paths: &[&Path],
+    hidden_virtual_paths: &[PathBuf],
+) -> bool {
+    let p = Path::new(seg);
+    if !p.is_absolute() {
+        return false;
+    }
+    let norm = crate::projection::normalize_lexical(p);
+    let ci = projection.kind() == OsProjectionKind::MacOsNative;
+
+    for hidden in hidden_host_paths {
+        if !hidden.as_os_str().is_empty()
+            && crate::projection::strip_prefix_components(
+                &norm,
+                &crate::projection::normalize_lexical(hidden),
+                ci,
+            )
+            .is_some()
+        {
+            return true;
+        }
+    }
+    for hidden_v in hidden_virtual_paths {
+        if !hidden_v.as_os_str().is_empty()
+            && crate::projection::strip_prefix_components(&norm, hidden_v, ci).is_some()
+        {
+            return true;
+        }
+    }
+
+    let real_home = projection.real_home();
+    let virt_home = projection.virtual_home();
+    if real_home != virt_home
+        && real_home != Path::new("/")
+        && crate::projection::strip_prefix_components(&norm, real_home, ci).is_some()
+    {
+        return true;
+    }
+    if let Some((_, win_profile)) = projection.wsl_win_user_profile() {
+        if crate::projection::strip_prefix_components(&norm, win_profile, true).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves `stock_bin` into the projected virtual path when it (or its symlink target)
+/// resides inside `real_home` or the WSL2 Windows user profile.
+pub fn resolve_projected_stock_bin(projection: &ProjectionTable, stock_bin: &Path) -> PathBuf {
+    if let Some(virt) = projection.host_to_virtual(stock_bin) {
+        return virt;
+    }
+    if let Ok(canon) = fs::canonicalize(stock_bin) {
+        if let Some(virt) = projection.host_to_virtual(&canon) {
+            return virt;
+        }
+    }
+    stock_bin.to_path_buf()
+}
+
+/// Builds a leak-free, deduplicated `PATH` by translating inherited host entries through
+/// `projection.translate_env_value("PATH", ...)` and appending canonical fallback directories.
+pub fn build_projected_path(
+    projection: &ProjectionTable,
+    raw_path: &str,
+    hidden_host_paths: &[&Path],
+    scrub_wsl_interop: bool,
+    extra_tail_dirs: &[&str],
+) -> String {
+    let hidden_virtual_paths: Vec<PathBuf> = hidden_host_paths
+        .iter()
+        .filter_map(|p| projection.host_to_virtual(p))
+        .collect();
+
+    let pre_scrubbed = if scrub_wsl_interop {
+        crate::berth::scrub_windows_interop_path(raw_path)
+    } else {
+        raw_path.to_string()
+    };
+    let translated = projection.translate_env_value("PATH", &pre_scrubbed);
+
+    let mut kept: Vec<String> = Vec::new();
+    let mut push_unique = |seg: &str| {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if path_segment_leaks_host_identity_or_hidden(
+            trimmed,
+            projection,
+            hidden_host_paths,
+            &hidden_virtual_paths,
+        ) {
+            return;
+        }
+        if !kept.iter().any(|existing| existing == trimmed) {
+            kept.push(trimmed.to_string());
+        }
+    };
+
+    for seg in translated.split(':') {
+        push_unique(seg);
+    }
+
+    let vhome = projection.virtual_home().to_string_lossy().into_owned();
+    let default_user_bins = [
+        format!("{vhome}/.local/bin"),
+        format!("{vhome}/.cargo/bin"),
+        format!("{vhome}/go/bin"),
+    ];
+    for bin in &default_user_bins {
+        push_unique(bin);
+    }
+
+    match projection.kind() {
+        OsProjectionKind::MacOsNative => {
+            for sys in [
+                "/opt/homebrew/bin",
+                "/opt/homebrew/sbin",
+                "/usr/local/bin",
+                "/usr/bin",
+                "/bin",
+                "/usr/sbin",
+                "/sbin",
+            ] {
+                push_unique(sys);
+            }
+        }
+        OsProjectionKind::Wsl2 | OsProjectionKind::PureLinux => {
+            for sys in [
+                "/usr/local/sbin",
+                "/usr/local/bin",
+                "/usr/sbin",
+                "/usr/bin",
+                "/sbin",
+                "/bin",
+            ] {
+                push_unique(sys);
+            }
+        }
+    }
+
+    for extra in extra_tail_dirs {
+        push_unique(extra);
+    }
+
+    kept.join(":")
+}
+
+/// Translates allowlisted developer toolchain environment variables from `host_vars` through
+/// `projection.translate_env_value(key, val)`, dropping any value that still leaks `real_home`,
+/// a Windows username, or Berth's hidden config/state directories.
+pub fn build_projected_toolchain_env(
+    projection: &ProjectionTable,
+    host_vars: &[(String, String)],
+    hidden_host_paths: &[&Path],
+) -> Vec<(String, String)> {
+    let hidden_virtual_paths: Vec<PathBuf> = hidden_host_paths
+        .iter()
+        .filter_map(|p| projection.host_to_virtual(p))
+        .collect();
+
+    let mut out = Vec::new();
+    for (key, val) in host_vars {
+        if val.trim().is_empty()
+            || !PROJECTED_TOOLCHAIN_ENV_KEYS.contains(&key.as_str())
+            || is_sensitive_host_env_key(key)
+        {
+            continue;
+        }
+        let translated = projection.translate_env_value(key, val);
+        if PROJECTED_COLON_ENV_KEYS.contains(&key.as_str()) {
+            let filtered: Vec<&str> = translated
+                .split(':')
+                .filter(|seg| {
+                    !seg.is_empty()
+                        && !path_segment_leaks_host_identity_or_hidden(
+                            seg,
+                            projection,
+                            hidden_host_paths,
+                            &hidden_virtual_paths,
+                        )
+                })
+                .collect();
+            if !filtered.is_empty() {
+                out.push((key.clone(), filtered.join(":")));
+            }
+        } else if !path_segment_leaks_host_identity_or_hidden(
+            &translated,
+            projection,
+            hidden_host_paths,
+            &hidden_virtual_paths,
+        ) {
+            out.push((key.clone(), translated));
+        }
+    }
+    out
+}
+
+/// Returns the canonical Claude `permissions.additionalDirectories` roots for `projection`.
+pub fn claude_additional_dirs_for_projection(projection: &ProjectionTable) -> Vec<String> {
+    let vhome = projection.virtual_home().to_string_lossy().into_owned();
+    match projection.kind() {
+        OsProjectionKind::Wsl2 => vec![vhome, "/mnt".to_string()],
+        OsProjectionKind::PureLinux => {
+            let mut dirs = vec![vhome];
+            for root in projection.linux_data_roots() {
+                let s = root.to_string_lossy().into_owned();
+                if !s.is_empty() && !dirs.contains(&s) {
+                    dirs.push(s);
+                }
+            }
+            dirs
+        }
+        OsProjectionKind::MacOsNative => vec![vhome],
+    }
+}
+
 /// Builds the child environment strictly from an allowlist (`cmd.env_clear()`), preventing
 /// leakage of host IDE/desktop/WSL/telemetry/other-agent env vars (`ANTIGRAVITY_*`,
 /// `PULSE_SERVER`, `WAYLAND_DISPLAY`, `DISPLAY`, `DBUS_SESSION_BUS_ADDRESS`, `WSL*`,
-/// `HOSTNAME`, `ZSH`, `__CF_USER_TEXT_ENCODING`, `AGS_BERTH_*`, `AGENT_SESSION_*`, etc.).
-#[cfg(all(unix, not(target_os = "macos")))]
+/// `HOSTNAME`, `ZSH`, `__CF_USER_TEXT_ENCODING`, `AGS_BERTH_*`, `AGENT_SESSION_*`, etc.),
+/// while projecting inherited developer toolchain variables through `spec.projection`.
+#[cfg(target_os = "linux")]
 fn apply_clean_sandbox_env(
     cmd: &mut Command,
     spec: &SandboxLaunchSpec,
     tmp_dir: &Path,
     runtime_dir: &Path,
+    hidden_host_paths: &[&Path],
 ) {
     cmd.env_clear();
 
@@ -1699,6 +2063,13 @@ fn apply_clean_sandbox_env(
         cmd.env("TERM", "xterm-256color");
     }
 
+    // Forward translated toolchain environment variables (CARGO_HOME, RUSTUP_HOME, NVM_DIR, etc.)
+    // with ZERO real username or Berth state/config paths.
+    let host_vars: Vec<(String, String)> = std::env::vars().collect();
+    for (k, v) in build_projected_toolchain_env(&spec.projection, &host_vars, hidden_host_paths) {
+        cmd.env(k, v);
+    }
+
     let shell = if Path::new("/bin/bash").is_file() {
         "/bin/bash"
     } else {
@@ -1709,10 +2080,22 @@ fn apply_clean_sandbox_env(
     cmd.env("TMPDIR", tmp_dir);
     cmd.env("XDG_RUNTIME_DIR", runtime_dir);
 
+    let hidden_virtual_paths: Vec<PathBuf> = hidden_host_paths
+        .iter()
+        .filter_map(|p| spec.projection.host_to_virtual(p))
+        .collect();
     for (key, value) in &spec.overlay_set_env {
-        // Never allow overlay to re-inject berth/cage marker env vars.
+        // Never allow overlay to re-inject berth/cage marker env vars or raw host paths.
         if !key.starts_with("AGS_BERTH_") && !key.starts_with("BERTH_") {
-            cmd.env(key, value);
+            let translated = spec.projection.translate_env_value(key, value);
+            if !path_segment_leaks_host_identity_or_hidden(
+                &translated,
+                &spec.projection,
+                hidden_host_paths,
+                &hidden_virtual_paths,
+            ) {
+                cmd.env(key, translated);
+            }
         }
     }
     for key in &spec.overlay_unset_env {
@@ -1734,9 +2117,76 @@ fn apply_clean_sandbox_env(
     cmd.env("HOSTNAME", &spec.account_home.hostname);
 }
 
-/// Writes Codex `model_provider = "berth"` + `[model_providers.berth]` + `[shell_environment_policy]`
-/// into the isolated per-account `$HOME/.codex/config.toml` so `codex` sends Responses API SSE requests
-/// strictly to the loopback `CageShim` while subshells & MCP tools inherit Cage TZ/locale + ForwardProxy.
+#[cfg(unix)]
+fn ensure_codex_file_credentials_store_in_dir_fd(
+    codex_dir_fd: &rustix::fd::OwnedFd,
+    display_path: &Path,
+) -> Result<(), BerthError> {
+    use rustix::fs::{AtFlags, Mode, OFlags, fsync, openat, renameat, unlinkat};
+    use std::io::Write as _;
+
+    const MAX_CODEX_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
+    let Some(raw) =
+        read_optional_regular_string_under_dir_fd(codex_dir_fd, "config.toml", MAX_CODEX_CONFIG_BYTES)?
+    else {
+        return Ok(());
+    };
+    let mut doc: toml::Table = toml::from_str(&raw).map_err(|e| {
+        BerthError::Io(format!(
+            "parse Codex config {} while enforcing file credentials store: {e}",
+            display_path.display()
+        ))
+    })?;
+    if doc
+        .get("cli_auth_credentials_store")
+        .and_then(|v| v.as_str())
+        == Some("file")
+    {
+        return Ok(());
+    }
+    doc.insert(
+        "cli_auth_credentials_store".to_string(),
+        toml::Value::String("file".to_string()),
+    );
+    let updated = toml::to_string_pretty(&doc).map_err(|e| {
+        BerthError::Io(format!(
+            "serialize Codex config {} with file credentials store: {e}",
+            display_path.display()
+        ))
+    })?;
+
+    let tmp_name = format!(".config.toml.cred-{}", uuid::Uuid::new_v4().simple());
+    let fd = openat(
+        codex_dir_fd,
+        &tmp_name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(|e| BerthError::Io(format!("create pinned Codex temp `{tmp_name}`: {e}")))?;
+    let mut file = fs::File::from(fd);
+    if let Err(err) = file.write_all(updated.as_bytes()).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = unlinkat(codex_dir_fd, &tmp_name, AtFlags::empty());
+        return Err(err.into());
+    }
+    drop(file);
+
+    if let Err(e) = renameat(codex_dir_fd, &tmp_name, codex_dir_fd, "config.toml") {
+        let _ = unlinkat(codex_dir_fd, &tmp_name, AtFlags::empty());
+        return Err(BerthError::Io(format!(
+            "renameat pinned Codex config {}: {e}",
+            display_path.display()
+        )));
+    }
+    let _ = fsync(codex_dir_fd);
+    Ok(())
+}
+
+/// Writes Codex `model_provider = "berth"` + `cli_auth_credentials_store = "file"` +
+/// `[model_providers.berth]` + `[shell_environment_policy]` into the isolated per-account
+/// `$HOME/.codex/config.toml` so `codex` sends Responses API SSE requests strictly to the
+/// loopback `CageShim`, NEVER touches host macOS Keychain or Linux keyring, and propagates
+/// Cage TZ/locale + ForwardProxy to subshells & MCP tools.
 pub fn write_codex_sandbox_config(
     account_home: &AccountCageHome,
     cage: &LeaseCageProfile,
@@ -1757,9 +2207,29 @@ pub fn write_codex_sandbox_config(
 }
 
 /// Same as `write_codex_sandbox_config`, trusting multiple deduplicated project/subdir paths
-/// (e.g. both `/workspace` and `/workspace/<relpath>` when launched from a nested subdirectory).
+/// (e.g. both `/home/dev` and `/home/dev/<proj>` or `/workspace` and `/workspace/<relpath>`).
 pub fn write_codex_sandbox_config_dirs(
     account_home: &AccountCageHome,
+    cage: &LeaseCageProfile,
+    shim_url: &str,
+    http_proxy_url: &str,
+    socks5_proxy_url: &str,
+    trusted_dirs: &[&Path],
+) -> Result<PathBuf, BerthError> {
+    write_codex_sandbox_config_at(
+        &account_home.root_dir,
+        &account_home.home_dir,
+        cage,
+        shim_url,
+        http_proxy_url,
+        socks5_proxy_url,
+        trusted_dirs,
+    )
+}
+
+fn write_codex_sandbox_config_at(
+    lock_root_dir: &Path,
+    cage_home_dir: &Path,
     cage: &LeaseCageProfile,
     shim_url: &str,
     http_proxy_url: &str,
@@ -1788,7 +2258,8 @@ pub fn write_codex_sandbox_config_dirs(
         ));
     }
     let snippet = format!(
-        "model_provider = \"berth\"\n\n\
+        "model_provider = \"berth\"\n\
+         cli_auth_credentials_store = \"file\"\n\n\
          [analytics]\n\
          enabled = false\n\n\
          [features]\n\
@@ -1819,22 +2290,44 @@ pub fn write_codex_sandbox_config_dirs(
     );
     #[cfg(unix)]
     {
-        // Serialize host-side Codex config writes via a host-only lockfile outside `home_dir`
-        // and pin `home_dir/.codex` via kernel `O_DIRECTORY | O_NOFOLLOW` so every read,
+        // Serialize host-side Codex config writes via a host-only lockfile outside `cage_home_dir`
+        // and pin `<cage_home_dir>/.codex` via kernel `O_DIRECTORY | O_NOFOLLOW` so every read,
         // symlink removal, temp write, and atomic `renameat` stays bound to the pinned dir_fd.
-        let _lock_guard = acquire_cage_config_lock_named(&account_home.root_dir, ".codex-config.lock")?;
-        let codex_dir_fd = open_dir_fd_no_symlink_under(&account_home.home_dir, &[".codex"], true)?;
-        let config_path = account_home.home_dir.join(".codex").join("config.toml");
+        let _lock_guard = acquire_cage_config_lock_named(lock_root_dir, ".codex-config.lock")?;
+        let codex_dir_fd = open_dir_fd_no_symlink_under(cage_home_dir, &[".codex"], true)?;
+        let config_path = cage_home_dir.join(".codex").join("config.toml");
         crate::berth::write_codex_overlay_config_toml_in_dir_fd(
             &codex_dir_fd,
             &config_path,
             &snippet,
         )?;
+        // Guarantee `cli_auth_credentials_store = "file"` is persisted even if the upstream
+        // TOML merger only copies its core provider/analytics keys.
+        ensure_codex_file_credentials_store_in_dir_fd(&codex_dir_fd, &config_path)?;
         Ok(config_path)
     }
     #[cfg(not(unix))]
     {
-        write_codex_overlay_config_toml(&account_home.home_dir.join(".codex"), &snippet)
+        let _ = lock_root_dir;
+        let config_path = write_codex_overlay_config_toml(&cage_home_dir.join(".codex"), &snippet)?;
+        if let Ok(raw) = fs::read_to_string(&config_path) {
+            if let Ok(mut doc) = toml::from_str::<toml::Table>(&raw) {
+                if doc
+                    .get("cli_auth_credentials_store")
+                    .and_then(|v| v.as_str())
+                    != Some("file")
+                {
+                    doc.insert(
+                        "cli_auth_credentials_store".to_string(),
+                        toml::Value::String("file".to_string()),
+                    );
+                    if let Ok(updated) = toml::to_string_pretty(&doc) {
+                        write_private_file_atomic(&config_path, updated.as_bytes())?;
+                    }
+                }
+            }
+        }
+        Ok(config_path)
     }
 }
 
@@ -1976,27 +2469,74 @@ pub fn write_claude_sandbox_config(
     account_home: &AccountCageHome,
     workspace_dir: &Path,
 ) -> Result<PathBuf, BerthError> {
+    let additional_dirs: Vec<String> = if workspace_dir.starts_with(GUEST_WORKSPACE_ROOT) {
+        vec![
+            GUEST_WORKSPACE_ROOT.to_string(),
+            GUEST_EXT_ROOT.to_string(),
+        ]
+    } else {
+        Vec::new()
+    };
+    write_claude_sandbox_config_with_roots(account_home, workspace_dir, &additional_dirs)
+}
+
+/// Writes isolated per-account `$CLAUDE_CONFIG_DIR/.claude.json` (pre-trusting `virtual_cwd`
+/// and any projected virtual home root) and merges `additional_dirs` into
+/// `$CLAUDE_CONFIG_DIR/settings.json`'s `permissions.additionalDirectories`.
+pub fn write_claude_sandbox_config_with_roots(
+    account_home: &AccountCageHome,
+    virtual_cwd: &Path,
+    additional_dirs: &[String],
+) -> Result<PathBuf, BerthError> {
+    let mut extra_trust: Vec<&Path> = Vec::new();
+    for dir in additional_dirs {
+        if dir == LINUX_VIRTUAL_HOME || dir == MACOS_VIRTUAL_HOME {
+            extra_trust.push(Path::new(dir.as_str()));
+        }
+    }
+    write_claude_sandbox_config_at(
+        &account_home.root_dir,
+        &account_home.home_dir,
+        virtual_cwd,
+        &extra_trust,
+        additional_dirs,
+    )
+}
+
+fn write_claude_sandbox_config_at(
+    lock_root_dir: &Path,
+    cage_home_dir: &Path,
+    virtual_cwd: &Path,
+    extra_trust_paths: &[&Path],
+    additional_dirs: &[String],
+) -> Result<PathBuf, BerthError> {
     #[cfg(not(unix))]
     {
-        let _ = (account_home, workspace_dir);
+        let _ = (
+            lock_root_dir,
+            cage_home_dir,
+            virtual_cwd,
+            extra_trust_paths,
+            additional_dirs,
+        );
         return Err(BerthError::Unsupported(
-            "anchored Claude cage configuration requires Unix dir_fd isolation (Linux/WSL bwrap or macOS Micro-VM)".into(),
+            "anchored Claude cage configuration requires Unix dir_fd isolation (Linux/WSL bwrap or macOS Seatbelt/Micro-VM)".into(),
         ));
     }
 
     #[cfg(unix)]
     {
         const MAX_CLAUDE_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
-        // Serialize host-side config updates via a host-only lockfile outside `home_dir`
-        // (never mounted inside guest!) so concurrent launches cannot race `.claude` writes.
-        let _lock_guard = acquire_cage_config_lock(&account_home.root_dir)?;
+        // Serialize host-side config updates via a host-only lockfile outside `cage_home_dir`
+        // (never visible inside guest!) so concurrent launches cannot race `.claude` writes.
+        let _lock_guard = acquire_cage_config_lock(lock_root_dir)?;
 
-        // Pin `home_dir/.claude` ONCE via kernel `O_DIRECTORY | O_NOFOLLOW` and perform ALL
+        // Pin `<cage_home_dir>/.claude` ONCE via kernel `O_DIRECTORY | O_NOFOLLOW` and perform ALL
         // reads, temporary creations, and atomic `renameat` commits strictly through this
         // single directory descriptor so a concurrent cage writer swapping `.claude` can
         // NEVER redirect host reads or writes!
-        let claude_dir_fd = open_dir_fd_no_symlink_under(&account_home.home_dir, &[".claude"], true)?;
-        let cfg_path = account_home.home_dir.join(".claude").join(".claude.json");
+        let claude_dir_fd = open_dir_fd_no_symlink_under(cage_home_dir, &[".claude"], true)?;
+        let cfg_path = cage_home_dir.join(".claude").join(".claude.json");
         let mut root: serde_json::Map<String, serde_json::Value> =
             match read_optional_regular_string_under_dir_fd(
                 &claude_dir_fd,
@@ -2026,12 +2566,23 @@ pub fn write_claude_sandbox_config(
             *projects = serde_json::Value::Object(serde_json::Map::new());
         }
         if let Some(proj_map) = projects.as_object_mut() {
-            let mut keys = vec![workspace_dir.to_string_lossy().into_owned()];
-            if let Ok(canon) = fs::canonicalize(workspace_dir) {
-                let cs = canon.to_string_lossy().into_owned();
-                if !keys.contains(&cs) {
-                    keys.push(cs);
+            let mut keys = Vec::new();
+            let mut push_key = |k: String| {
+                if !k.trim().is_empty() && !keys.contains(&k) {
+                    keys.push(k);
                 }
+            };
+            push_key(virtual_cwd.to_string_lossy().into_owned());
+            let is_virtual_projected = virtual_cwd.starts_with(LINUX_VIRTUAL_HOME)
+                || virtual_cwd.starts_with(MACOS_VIRTUAL_HOME)
+                || virtual_cwd.starts_with(GUEST_WORKSPACE_ROOT);
+            if !is_virtual_projected {
+                if let Ok(canon) = fs::canonicalize(virtual_cwd) {
+                    push_key(canon.to_string_lossy().into_owned());
+                }
+            }
+            for extra in extra_trust_paths {
+                push_key(extra.to_string_lossy().into_owned());
             }
             for key in keys {
                 let entry = proj_map
@@ -2051,10 +2602,15 @@ pub fn write_claude_sandbox_config(
         }
         let body = serde_json::to_string_pretty(&serde_json::Value::Object(root))
             .map_err(|e| BerthError::Io(e.to_string()))?;
-        write_claude_file_under_dir_fd(&claude_dir_fd, ".claude.json", ".claude.json", body.as_bytes())?;
+        write_claude_file_under_dir_fd(
+            &claude_dir_fd,
+            ".claude.json",
+            ".claude.json",
+            body.as_bytes(),
+        )?;
 
-        if workspace_dir.starts_with(GUEST_WORKSPACE_ROOT) {
-            let settings_path = account_home.home_dir.join(".claude").join("settings.json");
+        if !additional_dirs.is_empty() {
+            let settings_path = cage_home_dir.join(".claude").join("settings.json");
             let mut settings: serde_json::Map<String, serde_json::Value> =
                 match read_optional_regular_string_under_dir_fd(
                     &claude_dir_fd,
@@ -2093,9 +2649,11 @@ pub fn write_claude_sandbox_config(
                     )));
                 }
                 if let Some(arr) = add_dirs.as_array_mut() {
-                    for allowed in [GUEST_WORKSPACE_ROOT, GUEST_EXT_ROOT] {
-                        if !arr.iter().any(|v| v.as_str() == Some(allowed)) {
-                            arr.push(serde_json::Value::String(allowed.to_string()));
+                    for allowed in additional_dirs {
+                        if !allowed.is_empty()
+                            && !arr.iter().any(|v| v.as_str() == Some(allowed.as_str()))
+                        {
+                            arr.push(serde_json::Value::String(allowed.clone()));
                         }
                     }
                 }
@@ -2134,7 +2692,10 @@ pub fn apply_proxy_and_home_env(
     );
     cmd.env("CODEX_HOME", account_home.home_dir.join(".codex"));
     cmd.env("CLAUDE_CONFIG_DIR", account_home.home_dir.join(".claude"));
+    // Gemini CLI appends `.gemini` to `GEMINI_CLI_HOME`; keep `GEMINI_HOME` pointing at `.gemini`.
+    cmd.env("GEMINI_CLI_HOME", &account_home.home_dir);
     cmd.env("GEMINI_HOME", account_home.home_dir.join(".gemini"));
+    cmd.env("GROK_HOME", account_home.home_dir.join(".grok"));
     #[cfg(windows)]
     {
         cmd.env("USERPROFILE", &account_home.home_dir);
@@ -2152,9 +2713,9 @@ pub fn apply_proxy_and_home_env(
     cmd.env("no_proxy", "127.0.0.1,localhost");
 }
 
-/// Launches the stock CLI inside the OS-native zero-VM sandbox (Linux/WSL2 `bwrap`,
-/// macOS `sandbox-exec`, or Windows `AppContainer`), routing ALL outbound network traffic
-/// through `shim`'s `CageShim` + `ForwardProxy` -> Berth Landing Node.
+/// Launches the stock CLI inside the OS-native zero-VM sandbox (Linux/WSL2 `bwrap`+FUSE or
+/// native macOS Seatbelt+NFSv3, or legacy Apple Silicon Micro-VM when `spec.use_vm == true`),
+/// routing ALL outbound network traffic through `shim`'s `CageShim` + `ForwardProxy` -> Berth Landing Node.
 pub fn launch_in_sandbox(
     spec: &SandboxLaunchSpec,
     shim: &mut CageShimHandle,
@@ -2162,19 +2723,11 @@ pub fn launch_in_sandbox(
     if spec.use_vm {
         return crate::macos_vm::launch_macos_vm(spec, shim);
     }
-    validate_sandbox_workspace(&spec.workspace_dir, &spec.real_home, &spec.state_dir)?;
-    if spec.agent == "claude" {
-        if cfg!(target_os = "linux") {
-            write_claude_sandbox_config(&spec.account_home, Path::new(GUEST_WORKSPACE_ROOT))?;
-            if spec.guest_cwd.starts_with(GUEST_WORKSPACE_ROOT)
-                && spec.guest_cwd != Path::new(GUEST_WORKSPACE_ROOT)
-            {
-                write_claude_sandbox_config(&spec.account_home, &spec.guest_cwd)?;
-            }
-        } else {
-            write_claude_sandbox_config(&spec.account_home, &spec.workspace_dir)?;
-        }
-    }
+    validate_sandbox_workspace_with_config(
+        &spec.workspace_dir,
+        &spec.state_dir,
+        spec.config_dir.as_deref(),
+    )?;
     let probe = probe_sandbox_backend();
 
     #[cfg(target_os = "linux")]
@@ -2183,24 +2736,27 @@ pub fn launch_in_sandbox(
             return launch_linux_bwrap(spec, shim);
         }
         return Err(BerthError::StrictIsolationUnavailable(format!(
-            "Linux/WSL bwrap sandbox unavailable ({}); no unisolated fallback is permitted",
+            "Linux/WSL bwrap+FUSE sandbox unavailable ({}); no unisolated fallback is permitted",
             probe.notes.join("; ")
         )));
     }
 
     #[cfg(target_os = "macos")]
     {
-        let _ = probe;
-        return Err(BerthError::StrictIsolationUnavailable(
-            "macOS enforces Apple Silicon Micro-VM (`vm`) isolation exclusively; host Seatbelt and env fallback are disabled".into(),
-        ));
+        if probe.available {
+            return launch_macos_seatbelt(spec, shim);
+        }
+        return Err(BerthError::StrictIsolationUnavailable(format!(
+            "macOS Seatbelt+NFSv3 sandbox unavailable ({}); no unisolated fallback is permitted",
+            probe.notes.join("; ")
+        )));
     }
 
     #[cfg(target_os = "windows")]
     {
         let _ = (spec, shim, probe);
         return Err(BerthError::StrictIsolationUnavailable(
-            "native Windows AppContainer is disabled because safe Rust stdlib cannot enforce handle-relative O_NOFOLLOW cage file access; run `bh` inside WSL2 Linux (`bwrap --unshare-net`) instead".into(),
+            "native Windows is not supported; run inside WSL2 Linux".into(),
         ));
     }
 
@@ -2425,80 +2981,59 @@ impl PtyPasteStateMachine {
     }
 }
 
-/// Builds the complete `bwrap` argv for a zero-leak Linux/WSL2 sandbox.
-/// Preserves exact `OsString` host paths (zero lossy UTF-8 conversion!) so non-UTF-8
-/// host directories can NEVER bind a replacement-character sibling directory.
-#[allow(clippy::too_many_arguments)]
-pub fn build_bwrap_args(
-    workspace_root: &Path,
-    guest_cwd: &Path,
-    real_home: &Path,
-    account_home: &AccountCageHome,
-    cage_tz: &str,
-    bridge_dir: &Path,
-    bh_exe: &Path,
-    shim_port: u16,
-    proxy_port: u16,
-    agent: &str,
-    stock_bin: &Path,
-    agent_args: &[String],
-    ext_staging_dir: Option<&Path>,
-    ext_dirs: &[LiveDirGrant],
-) -> Vec<std::ffi::OsString> {
-    build_bwrap_args_with_pinned_sources(
-        workspace_root,
-        workspace_root,
-        guest_cwd,
-        real_home,
-        account_home,
-        cage_tz,
-        bridge_dir,
-        bh_exe,
-        shim_port,
-        proxy_port,
-        agent,
-        stock_bin,
-        agent_args,
-        ext_staging_dir,
-        ext_dirs,
-        &std::collections::HashMap::new(),
-        None,
-        false,
-    )
+/// Parameters for building a Universal-Projection Linux/WSL2 `bwrap` command line.
+pub struct ProjectedBwrapArgsSpec<'a> {
+    pub projection: &'a ProjectionTable,
+    pub virtual_cwd: &'a Path,
+    pub vfs_home_mount: &'a Path,
+    pub vfs_winuser_mount: Option<&'a Path>,
+    pub use_dev_userns: bool,
+    pub account_home: &'a AccountCageHome,
+    pub cage_tz: &'a str,
+    pub bridge_dir: &'a Path,
+    pub bh_exe: &'a Path,
+    pub shim_port: u16,
+    pub proxy_port: u16,
+    pub agent: &'a str,
+    pub stock_bin: &'a Path,
+    pub agent_args: &'a [String],
+    pub win_bridge_mounts: Option<(&'a Path, &'a Path, &'a Path)>,
+    pub pty_ctty: bool,
+    pub hidden_host_paths: &'a [PathBuf],
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_bwrap_args_with_pinned_sources(
-    workspace_root: &Path,
-    workspace_bind_source: &Path,
-    guest_cwd: &Path,
-    real_home: &Path,
+/// Computes the effective Linux/WSL2 virtual working directory inside `bwrap`, falling back
+/// to `/home/dev` if the host path is unprojected or resides inside a masked `/mnt/<d>/Users`
+/// sibling directory.
+pub fn effective_linux_virtual_cwd(projection: &ProjectionTable, workspace_dir: &Path) -> PathBuf {
+    let resolved = projection.resolve_startup_cwd(workspace_dir);
+    if projection.kind() == OsProjectionKind::Wsl2 {
+        if let Some((letter, _)) = projection.wsl_win_user_profile() {
+            let masked_users_root = PathBuf::from(format!("/mnt/{letter}/Users"));
+            let projected_user_root = PathBuf::from(format!("/mnt/{letter}/Users/dev"));
+            if crate::projection::strip_prefix_components(&resolved, &masked_users_root, true)
+                .is_some()
+                && crate::projection::strip_prefix_components(
+                    &resolved,
+                    &projected_user_root,
+                    true,
+                )
+                .is_none()
+            {
+                return projection.virtual_home().to_path_buf();
+            }
+        }
+    }
+    resolved
+}
+
+fn push_common_bwrap_base_args(
+    args: &mut Vec<std::ffi::OsString>,
     account_home: &AccountCageHome,
     cage_tz: &str,
-    bridge_dir: &Path,
-    bh_exe: &Path,
-    shim_port: u16,
-    proxy_port: u16,
-    agent: &str,
-    stock_bin: &Path,
-    agent_args: &[String],
-    ext_staging_dir: Option<&Path>,
-    ext_dirs: &[LiveDirGrant],
-    pinned_ext_sources: &std::collections::HashMap<String, PathBuf>,
-    win_bridge_mounts: Option<(&Path, &Path, &Path)>,
-    pty_ctty: bool,
-) -> Vec<std::ffi::OsString> {
+) {
     use std::ffi::OsString;
-    let mut args: Vec<OsString> = Vec::new();
-    if bwrap_use_dev_userns_for_mounts(workspace_root, ext_dirs) {
-        args.extend([
-            "--unshare-user".into(),
-            "--uid".into(),
-            "1000".into(),
-            "--gid".into(),
-            "1000".into(),
-        ]);
-    }
+
     args.extend([
         "--unshare-net".into(),
         "--unshare-uts".into(),
@@ -2515,7 +3050,7 @@ fn build_bwrap_args_with_pinned_sources(
     ]);
 
     // Mount standard Linux root directories read-only, respecting Arch/modern merged-usr symlinks.
-    // Intentionally omit wholesale `/var` and `/opt` to avoid exposing host service state/secrets;
+    // Intentionally omit wholesale `/var` to avoid exposing host service state/secrets;
     // provide a clean synthetic `/var/tmp` tmpfs instead.
     for top in ["/usr", "/bin", "/sbin", "/lib", "/lib64"] {
         let p = Path::new(top);
@@ -2670,6 +3205,380 @@ fn build_bwrap_args_with_pinned_sources(
         args.push(account_home.machine_id_file.as_os_str().to_os_string());
         args.push("/var/lib/dbus/machine-id".into());
     }
+}
+
+/// Builds the complete `bwrap` argv for Universal Path Projection + Pure-Rust FUSE VFS
+/// on Linux and WSL2.
+///
+/// Mount topology:
+/// - `--tmpfs /home`, `--bind <vfs_home_mount> /home/dev`
+/// - WSL2: `--tmpfs /mnt`, `--bind <host_drive> /mnt/<letter>` (100% native kernel speed),
+///   plus `--tmpfs /mnt/<letter>/Users` and `--bind <vfs_winuser_mount> /mnt/<letter>/Users/dev`
+///   on the Windows user profile drive (hiding real Windows usernames and host AI state).
+/// - Pure Linux: `--bind <data_root> <data_root>` for each discovered non-system data root.
+/// - Never mounts `/mnt/wslg/distro` or `/run/WSL`; strips `WSL_INTEROP` and preserves the
+///   zero-net `winexec` bridge when active.
+pub fn build_bwrap_args_projected(spec: &ProjectedBwrapArgsSpec<'_>) -> Vec<std::ffi::OsString> {
+    use std::ffi::OsString;
+
+    let mut args: Vec<OsString> = Vec::new();
+    if spec.use_dev_userns {
+        args.extend([
+            "--unshare-user".into(),
+            "--uid".into(),
+            "1000".into(),
+            "--gid".into(),
+            "1000".into(),
+        ]);
+    }
+    push_common_bwrap_base_args(&mut args, spec.account_home, spec.cage_tz);
+
+    // Universal projected home via Pure-Rust FUSE VFS (transparently routes AI state to cage).
+    args.push("--tmpfs".into());
+    args.push("/home".into());
+    args.push("--bind".into());
+    args.push(spec.vfs_home_mount.as_os_str().to_os_string());
+    args.push(LINUX_VIRTUAL_HOME.into());
+
+    // Platform-specific projected roots (track every raw bind-mounted root so we can
+    // overlay `--tmpfs` on any Berth `state_dir`/`config_dir` that lives inside one):
+    let mut raw_bind_roots: Vec<(PathBuf, PathBuf, PathBuf, bool)> = Vec::new();
+    let mut masked_wsl_users_root: Option<PathBuf> = None;
+    match spec.projection.kind() {
+        OsProjectionKind::Wsl2 => {
+            if !spec.projection.wsl_drives().is_empty() {
+                args.push("--tmpfs".into());
+                args.push("/mnt".into());
+                let win_profile_letter = spec.projection.wsl_win_user_profile().map(|(l, _)| l);
+                for (&letter, host_drive) in spec.projection.wsl_drives() {
+                    let guest_drive = format!("/mnt/{letter}");
+                    args.push("--bind".into());
+                    args.push(host_drive.as_os_str().to_os_string());
+                    args.push(OsString::from(&guest_drive));
+                    raw_bind_roots.push((
+                        crate::projection::normalize_lexical(host_drive),
+                        normalize_path_best_effort(host_drive),
+                        PathBuf::from(&guest_drive),
+                        true,
+                    ));
+                    if win_profile_letter == Some(letter) {
+                        if let Some(winuser_mp) = spec.vfs_winuser_mount {
+                            let users_root = format!("{guest_drive}/Users");
+                            args.push("--tmpfs".into());
+                            args.push(OsString::from(&users_root));
+                            args.push("--bind".into());
+                            args.push(winuser_mp.as_os_str().to_os_string());
+                            args.push(OsString::from(format!("{guest_drive}/Users/dev")));
+                            masked_wsl_users_root = Some(PathBuf::from(users_root));
+                        }
+                    }
+                }
+            }
+        }
+        OsProjectionKind::PureLinux => {
+            for data_root in spec.projection.linux_data_roots() {
+                args.push("--bind".into());
+                args.push(data_root.as_os_str().to_os_string());
+                args.push(data_root.as_os_str().to_os_string());
+                raw_bind_roots.push((
+                    crate::projection::normalize_lexical(data_root),
+                    normalize_path_best_effort(data_root),
+                    data_root.clone(),
+                    false,
+                ));
+            }
+        }
+        OsProjectionKind::MacOsNative => {}
+    }
+
+    // Mask Berth `state_dir`/`config_dir` (and their canonical symlink targets) if they live
+    // inside any raw bind-mounted Linux data root or WSL2 Windows drive: overlay `--tmpfs`
+    // directly over them with zero performance overhead on all other files!
+    if !raw_bind_roots.is_empty() && !spec.hidden_host_paths.is_empty() {
+        let mut mask_targets: Vec<(PathBuf, bool, bool)> = Vec::new();
+        for hp in spec.hidden_host_paths {
+            if hp.as_os_str().is_empty() {
+                continue;
+            }
+            let raw_cand = crate::projection::normalize_lexical(hp);
+            let canon_cand = normalize_path_best_effort(hp);
+            let mut candidates = vec![raw_cand];
+            if !candidates.contains(&canon_cand) {
+                candidates.push(canon_cand);
+            }
+            for cand in &candidates {
+                let is_regular_file = fs::symlink_metadata(cand)
+                    .map(|m| m.is_file())
+                    .unwrap_or(false);
+                for (host_root, host_root_canon, guest_root, case_insensitive) in &raw_bind_roots {
+                    let rel_opt = crate::projection::strip_prefix_components(
+                        cand,
+                        host_root,
+                        *case_insensitive,
+                    )
+                    .or_else(|| {
+                        crate::projection::strip_prefix_components(
+                            cand,
+                            host_root_canon,
+                            *case_insensitive,
+                        )
+                    })
+                    .map(|(_, rel)| rel);
+                    let Some(rel) = rel_opt else {
+                        continue;
+                    };
+                    let guest_target = if rel.as_os_str().is_empty() {
+                        guest_root.clone()
+                    } else {
+                        guest_root.join(&rel)
+                    };
+                    // On WSL2, `/mnt/<letter>/Users` is already masked with `--tmpfs` and
+                    // `/mnt/<letter>/Users/dev` is FUSE-filtered; do NOT create a `--tmpfs`
+                    // subdir inside it that would expose a real Windows username.
+                    if let Some(ref users_root) = masked_wsl_users_root
+                        && crate::projection::strip_prefix_components(
+                            &guest_target,
+                            users_root,
+                            true,
+                        )
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    if !mask_targets.iter().any(|(existing, _, ci)| {
+                        crate::projection::strip_prefix_components(
+                            &guest_target,
+                            existing,
+                            *ci || *case_insensitive,
+                        )
+                        .is_some()
+                            && existing.components().count() == guest_target.components().count()
+                    }) {
+                        mask_targets.push((guest_target, is_regular_file, *case_insensitive));
+                    }
+                }
+            }
+        }
+        // Sort parent-first so overlaying a parent directory skips redundant children.
+        mask_targets.sort_by(|a, b| {
+            a.0.components()
+                .count()
+                .cmp(&b.0.components().count())
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let mut emitted: Vec<(PathBuf, bool)> = Vec::new();
+        for (guest_target, is_regular_file, case_insensitive) in mask_targets {
+            if emitted.iter().any(|(parent, ci)| {
+                crate::projection::strip_prefix_components(
+                    &guest_target,
+                    parent,
+                    *ci || case_insensitive,
+                )
+                .is_some()
+            }) {
+                continue;
+            }
+            if is_regular_file {
+                args.push("--ro-bind".into());
+                args.push("/dev/null".into());
+                args.push(guest_target.as_os_str().to_os_string());
+            } else {
+                args.push("--tmpfs".into());
+                args.push(guest_target.as_os_str().to_os_string());
+            }
+            emitted.push((guest_target, case_insensitive));
+        }
+    }
+
+    // Translate `stock_bin` through the projection table if it (or its symlink target) resides
+    // inside `real_home` or the WSL2 Windows user profile. For custom uncovered binaries outside
+    // `/usr|/bin|/sbin|/lib|/lib64` and outside projected roots, bind-mount only the executable.
+    let guest_stock_bin = resolve_projected_stock_bin(spec.projection, spec.stock_bin);
+    if guest_stock_bin == spec.stock_bin {
+        let covered_by_sys = |p: &Path| {
+            ["/usr", "/bin", "/sbin", "/lib", "/lib64"]
+                .iter()
+                .any(|pref| p.starts_with(pref))
+        };
+        let is_hidden_or_private = |p: &Path| {
+            p.starts_with(spec.projection.real_home())
+                || spec
+                    .projection
+                    .wsl_win_user_profile()
+                    .is_some_and(|(_, wp)| p.starts_with(wp))
+                || spec
+                    .hidden_host_paths
+                    .iter()
+                    .any(|h| !h.as_os_str().is_empty() && p.starts_with(h))
+        };
+        if spec.projection.host_to_virtual(spec.stock_bin).is_none()
+            && !covered_by_sys(spec.stock_bin)
+            && spec.stock_bin.is_file()
+            && !is_hidden_or_private(spec.stock_bin)
+        {
+            args.push("--ro-bind".into());
+            args.push(spec.stock_bin.as_os_str().to_os_string());
+            args.push(spec.stock_bin.as_os_str().to_os_string());
+        }
+        if let Ok(resolved_bin) = fs::canonicalize(spec.stock_bin) {
+            if resolved_bin != spec.stock_bin
+                && spec.projection.host_to_virtual(&resolved_bin).is_none()
+                && !covered_by_sys(&resolved_bin)
+                && resolved_bin.is_file()
+                && !is_hidden_or_private(&resolved_bin)
+            {
+                args.push("--ro-bind".into());
+                args.push(resolved_bin.as_os_str().to_os_string());
+                args.push(resolved_bin.into_os_string());
+            }
+        }
+    }
+
+    // Mount private host Unix socket bridge dir + bh binary into /run/berth.
+    args.push("--bind".into());
+    args.push(spec.bridge_dir.as_os_str().to_os_string());
+    args.push("/run/berth".into());
+
+    args.push("--ro-bind".into());
+    args.push(spec.bh_exe.as_os_str().to_os_string());
+    args.push("/run/berth/bh".into());
+
+    // Unified zero-switch WSL2 -> Windows controlled bridge: bind-mount socket individually (so
+    // guest unlink returns EBUSY) and mount token file + `/run/berth/bin/winexec` strictly
+    // read-only from host-only private dirs outside RW `bridge_dir`.
+    if let Some((sock_host_path, token_host_path, bin_host_dir)) = spec.win_bridge_mounts {
+        args.push("--bind".into());
+        args.push(sock_host_path.as_os_str().to_os_string());
+        args.push(crate::win_bridge::GUEST_WINBRIDGE_SOCK.into());
+
+        args.push("--ro-bind".into());
+        args.push(token_host_path.as_os_str().to_os_string());
+        args.push(crate::win_bridge::GUEST_WINBRIDGE_TOKEN_FILE.into());
+
+        args.push("--ro-bind".into());
+        args.push(bin_host_dir.as_os_str().to_os_string());
+        args.push(crate::win_bridge::GUEST_WINBRIDGE_BIN_DIR.into());
+    }
+
+    args.push("--chdir".into());
+    args.push(spec.virtual_cwd.as_os_str().to_os_string());
+
+    // Explicitly clear WSL Windows interop env vars inside sandbox.
+    for wsl_var in [
+        "WSL_INTEROP",
+        "WSL_DISTRO_NAME",
+        "WSLENV",
+        "WT_SESSION",
+        "WT_PROFILE_ID",
+    ] {
+        args.push("--unsetenv".into());
+        args.push(wsl_var.into());
+    }
+
+    args.push("--".into());
+    args.push("/run/berth/bh".into());
+    args.push("__sandbox-trampoline".into());
+    args.push("--shim-sock".into());
+    args.push("/run/berth/shim.sock".into());
+    args.push("--proxy-sock".into());
+    args.push("/run/berth/proxy.sock".into());
+    args.push("--shim-port".into());
+    args.push(OsString::from(spec.shim_port.to_string()));
+    args.push("--proxy-port".into());
+    args.push(OsString::from(spec.proxy_port.to_string()));
+    args.push("--agent".into());
+    args.push(OsString::from(spec.agent));
+    if spec.pty_ctty {
+        args.push("--pty-ctty".into());
+    }
+    args.push("--".into());
+    args.push(guest_stock_bin.into_os_string());
+    if spec.agent == "codex" {
+        args.extend(
+            crate::berth::CODEX_ANALYTICS_DISABLE_ARGS
+                .iter()
+                .map(OsString::from),
+        );
+    }
+    args.extend(spec.agent_args.iter().map(OsString::from));
+    args
+}
+
+/// Builds the legacy `/workspace` + `/mnt/ext` `bwrap` argv (retained for unit test compatibility).
+/// Preserves exact `OsString` host paths (zero lossy UTF-8 conversion!) so non-UTF-8
+/// host directories can NEVER bind a replacement-character sibling directory.
+#[allow(clippy::too_many_arguments)]
+pub fn build_bwrap_args(
+    workspace_root: &Path,
+    guest_cwd: &Path,
+    real_home: &Path,
+    account_home: &AccountCageHome,
+    cage_tz: &str,
+    bridge_dir: &Path,
+    bh_exe: &Path,
+    shim_port: u16,
+    proxy_port: u16,
+    agent: &str,
+    stock_bin: &Path,
+    agent_args: &[String],
+    ext_staging_dir: Option<&Path>,
+    ext_dirs: &[LiveDirGrant],
+) -> Vec<std::ffi::OsString> {
+    build_bwrap_args_with_pinned_sources(
+        workspace_root,
+        workspace_root,
+        guest_cwd,
+        real_home,
+        account_home,
+        cage_tz,
+        bridge_dir,
+        bh_exe,
+        shim_port,
+        proxy_port,
+        agent,
+        stock_bin,
+        agent_args,
+        ext_staging_dir,
+        ext_dirs,
+        &std::collections::HashMap::new(),
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_bwrap_args_with_pinned_sources(
+    workspace_root: &Path,
+    workspace_bind_source: &Path,
+    guest_cwd: &Path,
+    real_home: &Path,
+    account_home: &AccountCageHome,
+    cage_tz: &str,
+    bridge_dir: &Path,
+    bh_exe: &Path,
+    shim_port: u16,
+    proxy_port: u16,
+    agent: &str,
+    stock_bin: &Path,
+    agent_args: &[String],
+    ext_staging_dir: Option<&Path>,
+    ext_dirs: &[LiveDirGrant],
+    pinned_ext_sources: &std::collections::HashMap<String, PathBuf>,
+    win_bridge_mounts: Option<(&Path, &Path, &Path)>,
+    pty_ctty: bool,
+) -> Vec<std::ffi::OsString> {
+    use std::ffi::OsString;
+    let mut args: Vec<OsString> = Vec::new();
+    if bwrap_use_dev_userns_for_mounts(workspace_root, ext_dirs) {
+        args.extend([
+            "--unshare-user".into(),
+            "--uid".into(),
+            "1000".into(),
+            "--gid".into(),
+            "1000".into(),
+        ]);
+    }
+    push_common_bwrap_base_args(&mut args, account_home, cage_tz);
 
     // Mount isolated per-account/per-workspace cage home at neutral `/home/dev`
     // (eliminating host username / `$HOME` path leakage in env, prompts, and transcripts!).
@@ -2724,9 +3633,6 @@ fn build_bwrap_args_with_pinned_sources(
             Some(Path::new(GUEST_WORKSPACE_ROOT).join(rel))
         });
 
-    // If `stock_bin` (or its symlink target, e.g. `/root/.local/bin/claude -> /root/.local/share/claude/versions/X`)
-    // lives inside one of the safe user dirs mounted under `/home/dev`, launch the RESOLVED target
-    // by its neutral `/home/dev/...` guest path so neither `argv[0]` nor symlink resolution leaks `$HOME`!
     let stock_bin_in_home = if stock_bin_in_ws.is_none() {
         let resolved_candidate = fs::canonicalize(stock_bin).unwrap_or_else(|_| stock_bin.to_path_buf());
         [
@@ -2754,41 +3660,34 @@ fn build_bwrap_args_with_pinned_sources(
         None
     };
 
-    if stock_bin_in_ws.is_none() {
-        if stock_bin_in_home.is_none() {
-            // Bind ONLY the specific custom CLI executable (and its canonical target if symlinked),
-            // never its entire parent directory, and only when not already mounted via /usr|/bin|/sbin.
-            let covered_by_sys = |p: &Path| {
-                let s = p.to_string_lossy();
-                ["/usr", "/bin", "/sbin"].iter().any(|pref| s.starts_with(pref))
-            };
-            if !covered_by_sys(stock_bin)
-                && stock_bin.is_file()
-                && !stock_bin.starts_with(real_home)
-                && !is_sensitive_home_path(stock_bin)
+    if stock_bin_in_ws.is_none() && stock_bin_in_home.is_none() {
+        let covered_by_sys = |p: &Path| {
+            let s = p.to_string_lossy();
+            ["/usr", "/bin", "/sbin"].iter().any(|pref| s.starts_with(pref))
+        };
+        if !covered_by_sys(stock_bin)
+            && stock_bin.is_file()
+            && !stock_bin.starts_with(real_home)
+            && !is_sensitive_home_path(stock_bin)
+        {
+            args.push("--ro-bind".into());
+            args.push(stock_bin.as_os_str().to_os_string());
+            args.push(stock_bin.as_os_str().to_os_string());
+        }
+        if let Ok(resolved_bin) = fs::canonicalize(stock_bin) {
+            if resolved_bin != stock_bin
+                && !covered_by_sys(&resolved_bin)
+                && resolved_bin.is_file()
+                && !resolved_bin.starts_with(real_home)
+                && !is_sensitive_home_path(&resolved_bin)
             {
                 args.push("--ro-bind".into());
-                args.push(stock_bin.as_os_str().to_os_string());
-                args.push(stock_bin.as_os_str().to_os_string());
-            }
-            if let Ok(resolved_bin) = fs::canonicalize(stock_bin) {
-                if resolved_bin != stock_bin
-                    && !covered_by_sys(&resolved_bin)
-                    && resolved_bin.is_file()
-                    && !resolved_bin.starts_with(real_home)
-                    && !is_sensitive_home_path(&resolved_bin)
-                {
-                    args.push("--ro-bind".into());
-                    args.push(resolved_bin.as_os_str().to_os_string());
-                    args.push(resolved_bin.into_os_string());
-                }
+                args.push(resolved_bin.as_os_str().to_os_string());
+                args.push(resolved_bin.into_os_string());
             }
         }
     }
 
-    // Bind-mount ONLY the approved workspace root read-write at neutral `/workspace`
-    // (using `--bind-fd <N>` when inherited across `--unshare-user`, or `/proc/<pid>/fd/<fd>`
-    // otherwise, to defeat TOCTOU directory-swap races with zero FD leak to guest!).
     if let Some(fd_str) = workspace_bind_source
         .to_str()
         .and_then(|s| s.strip_prefix("/proc/self/fd/"))
@@ -2801,7 +3700,6 @@ fn build_bwrap_args_with_pinned_sources(
     }
     args.push(GUEST_WORKSPACE_ROOT.into());
 
-    // Mount explicitly authorized external directories & RO file-snapshot staging under `/mnt/ext`.
     if ext_staging_dir.is_some() || !ext_dirs.is_empty() {
         args.push("--tmpfs".into());
         args.push(GUEST_EXT_ROOT.into());
@@ -2834,7 +3732,6 @@ fn build_bwrap_args_with_pinned_sources(
         }
     }
 
-    // Mount private host Unix socket bridge dir + bh binary into /run/berth.
     args.push("--bind".into());
     args.push(bridge_dir.as_os_str().to_os_string());
     args.push("/run/berth".into());
@@ -2843,9 +3740,6 @@ fn build_bwrap_args_with_pinned_sources(
     args.push(bh_exe.as_os_str().to_os_string());
     args.push("/run/berth/bh".into());
 
-    // Unified zero-switch WSL2 -> Windows controlled bridge: bind-mount socket individually (so
-    // guest unlink returns EBUSY) and mount token file + `/run/berth/bin/winexec` strictly
-    // read-only from host-only private dirs outside RW `bridge_dir`.
     if let Some((sock_host_path, token_host_path, bin_host_dir)) = win_bridge_mounts {
         args.push("--bind".into());
         args.push(sock_host_path.as_os_str().to_os_string());
@@ -2868,7 +3762,6 @@ fn build_bwrap_args_with_pinned_sources(
     };
     args.push(effective_guest_cwd);
 
-    // Explicitly clear WSL Windows interop env vars inside sandbox.
     for wsl_var in [
         "WSL_INTEROP",
         "WSL_DISTRO_NAME",
@@ -2918,17 +3811,350 @@ fn build_bwrap_args_with_pinned_sources(
     args
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn notify_daemon_child_pgid(
+    daemon_session: Option<&Arc<Mutex<crate::daemon::DaemonSessionHandle>>>,
+    child_pgid: i32,
+) {
+    if let Some(ds) = daemon_session {
+        match ds.lock() {
+            Ok(mut guard) => {
+                if let Err(err) = guard.update_child_pgid(child_pgid) {
+                    tracing::warn!(
+                        child_pgid,
+                        error = %err,
+                        "failed to report child process group to berth supervisor daemon"
+                    );
+                }
+            }
+            Err(_) => {
+                tracing::warn!(
+                    child_pgid,
+                    "berth supervisor daemon session mutex poisoned while reporting child_pgid"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn notify_daemon_register_mounts(
+    daemon_session: Option<&Arc<Mutex<crate::daemon::DaemonSessionHandle>>>,
+    fuse_mountpoints: Vec<PathBuf>,
+    cleanup_paths: Vec<PathBuf>,
+) {
+    if let Some(ds) = daemon_session {
+        match ds.lock() {
+            Ok(mut guard) => {
+                if let Err(err) = guard.register_mounts(fuse_mountpoints, cleanup_paths) {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to register FUSE mountpoints with berth supervisor daemon"
+                    );
+                }
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "berth supervisor daemon session mutex poisoned while registering FUSE mountpoints"
+                );
+            }
+        }
+    }
+}
+
+/// Safely kills any remaining processes in `pgid` (guarding `pgid > 1 && pgid != self_pgid`).
+#[cfg(target_os = "linux")]
+fn terminate_stray_process_group(pgid: i32) {
+    let self_pgid = rustix::process::getpgrp().as_raw_pid();
+    if pgid <= 1 || pgid == self_pgid {
+        return;
+    }
+    let Some(pid) = rustix::process::Pid::from_raw(pgid) else {
+        return;
+    };
+    if rustix::process::test_kill_process_group(pid).is_err() {
+        return;
+    }
+    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::TERM);
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < deadline {
+        if rustix::process::test_kill_process_group(pid).is_err() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+}
+
+/// Sends `SIGTERM` to `child_pgid`, waits up to `grace` reaping `child`, then escalates to
+/// `SIGKILL` on the entire process group and waits for `child`.
+#[cfg(target_os = "linux")]
+fn terminate_child_and_group(
+    child: &mut Child,
+    child_pgid: i32,
+    grace: Duration,
+) -> std::io::Result<ExitStatus> {
+    let self_pgid = rustix::process::getpgrp().as_raw_pid();
+    if child_pgid > 1 && child_pgid != self_pgid {
+        if let Some(pid) = rustix::process::Pid::from_raw(child_pgid) {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::TERM);
+        }
+    }
+    let deadline = Instant::now() + grace;
+    loop {
+        if let Some(st) = child.try_wait()? {
+            terminate_stray_process_group(child_pgid);
+            return Ok(st);
+        }
+        if Instant::now() >= deadline {
+            if child_pgid > 1 && child_pgid != self_pgid {
+                if let Some(pid) = rustix::process::Pid::from_raw(child_pgid) {
+                    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+                }
+            }
+            let _ = child.kill();
+            return child.wait();
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wait_child_or_rebind_pgid(
+    mut child: Child,
+    child_pgid: i32,
+    shim: &CageShimHandle,
+    auto_rebind: bool,
+) -> std::io::Result<ExitStatus> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let term_flag = Arc::new(AtomicBool::new(false));
+    let _sigterm_guard = signal_hook::flag::register(
+        signal_hook::consts::SIGTERM,
+        Arc::clone(&term_flag),
+    )
+    .ok()
+    .map(SigIdGuard);
+    let _sighup_guard = signal_hook::flag::register(
+        signal_hook::consts::SIGHUP,
+        Arc::clone(&term_flag),
+    )
+    .ok()
+    .map(SigIdGuard);
+
+    let mut rebind_seen_at: Option<Instant> = None;
+    let mut sigterm_sent_at: Option<Instant> = None;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if term_flag.load(Ordering::Acquire) {
+            break terminate_child_and_group(&mut child, child_pgid, Duration::from_secs(1))?;
+        }
+        if auto_rebind && shim.has_rebind_signal() {
+            let first_seen = *rebind_seen_at.get_or_insert_with(Instant::now);
+            if first_seen.elapsed() >= Duration::from_millis(350) {
+                match sigterm_sent_at {
+                    None => {
+                        let self_pgid = rustix::process::getpgrp().as_raw_pid();
+                        if child_pgid > 1 && child_pgid != self_pgid {
+                            if let Some(pid) = rustix::process::Pid::from_raw(child_pgid) {
+                                let _ = rustix::process::kill_process_group(
+                                    pid,
+                                    rustix::process::Signal::TERM,
+                                );
+                            }
+                        }
+                        sigterm_sent_at = Some(Instant::now());
+                    }
+                    Some(t) if t.elapsed() >= Duration::from_secs(2) => {
+                        break terminate_child_and_group(
+                            &mut child,
+                            child_pgid,
+                            Duration::from_millis(100),
+                        )?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    terminate_stray_process_group(child_pgid);
+    Ok(status)
+}
+
+/// Mounts a Linux FUSE VFS in the **parent's mount namespace** so `bwrap --bind <mountpoint> ...`
+/// ALWAYS binds the live FUSE superblock (never an empty directory masked in a child helper's
+/// private `CLONE_NEWNS`):
+/// - When running as root (`euid == 0`): uses `FuseMountHandle::mount_for_bwrap` whose direct
+///   helper mounts in the host mount namespace with `allow_other` (zero `fusermount3` dependency,
+///   Tier-1 `FUSE_PASSTHROUGH` enabled, accessible by `bwrap --unshare-user --uid 1000`).
+/// - When running as non-root (`euid != 0`): uses `FuseMountHandle::mount_standalone`
+///   (`fuser::spawn_mount` via `fusermount3`) directly in the parent's mount namespace, avoiding
+///   `mount_for_bwrap`'s private-`mntns` helper which is invisible to `bwrap --bind`, while the
+///   kernel's `fuse_allow_current_process` authorizes the matching host `kuid`/`kgid` inside `bwrap`.
+#[cfg(target_os = "linux")]
+fn mount_vfs_visible_to_bwrap(
+    config: crate::vfs_fuse::FuseMountConfig,
+    bh_exe: &Path,
+) -> Result<crate::vfs_fuse::FuseMountHandle, BerthError> {
+    if rustix::process::geteuid().is_root() {
+        match crate::vfs_fuse::FuseMountHandle::mount_for_bwrap(config.clone(), bh_exe) {
+            Ok((handle, None)) => return Ok(handle),
+            Ok((mut handle, Some(_userns_fd))) => {
+                // Mounted inside a private child mount namespace invisible to `bwrap --bind`;
+                // cleanly tear down and fall back to parent-mntns `mount_standalone`.
+                handle.unmount();
+            }
+            Err(err) => {
+                tracing::debug!(
+                    mountpoint = %config.mountpoint.display(),
+                    error = %err,
+                    "mount_for_bwrap failed as root; falling back to mount_standalone"
+                );
+            }
+        }
+    }
+    crate::vfs_fuse::FuseMountHandle::mount_standalone(config).map_err(|e| {
+        BerthError::Io(format!(
+            "mount Linux FUSE VFS (requires /dev/fuse and fusermount3 for non-root): {e}"
+        ))
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn launch_linux_bwrap(
     spec: &SandboxLaunchSpec,
     shim: &mut CageShimHandle,
 ) -> Result<ExitStatus, BerthError> {
+    use std::os::unix::process::CommandExt as _;
+
     let bwrap_bin = which::which("bwrap").map_err(|_| {
         BerthError::StrictIsolationUnavailable("bubblewrap (`bwrap`) binary not found".into())
     })?;
     let current_exe = std::env::current_exe()?;
     let bridge_tmp = create_private_tempdir("berth-sandbox-bridge-")
         .map_err(|e| BerthError::Io(e.to_string()))?;
+    let vfs_tmp = create_private_tempdir("berth-vfs-mounts-")
+        .map_err(|e| BerthError::Io(e.to_string()))?;
+
+    let virtual_cwd = effective_linux_virtual_cwd(&spec.projection, &spec.workspace_dir);
+    let berth_config_dir = effective_berth_config_dir(spec);
+    let mut hidden_host_paths = vec![spec.state_dir.clone()];
+    if !berth_config_dir.as_os_str().is_empty() && !hidden_host_paths.contains(&berth_config_dir) {
+        hidden_host_paths.push(berth_config_dir.clone());
+    }
+    let hidden_refs: Vec<&Path> = hidden_host_paths.iter().map(PathBuf::as_path).collect();
+
+    // Sync AI CLI configs inside the isolated per-account cage BEFORE starting FUSE mounts.
+    if spec.agent == "claude" {
+        let additional_dirs = claude_additional_dirs_for_projection(&spec.projection);
+        write_claude_sandbox_config_at(
+            &spec.account_home.root_dir,
+            &spec.account_home.home_dir,
+            &virtual_cwd,
+            &[spec.projection.virtual_home()],
+            &additional_dirs,
+        )?;
+    }
+    if spec.agent == "codex" {
+        let trusted = [virtual_cwd.as_path(), spec.projection.virtual_home()];
+        write_codex_sandbox_config_dirs(
+            &spec.account_home,
+            &spec.cage,
+            &shim.listen_url(),
+            &shim.proxy_http_url(),
+            &shim.proxy_socks5_url(),
+            &trusted,
+        )?;
+    }
+
+    // Build & mount Pure-Rust FUSE VFS for `/home/dev` (transparently redirecting `.claude`,
+    // `.claude.json`, `.codex`, `.gemini`, `.grok` to `<cage_home>` with zero host pollution).
+    let worker_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4);
+    let mut vfs_handles: Vec<crate::vfs_fuse::FuseMountHandle> = Vec::with_capacity(2);
+
+    let home_vfs = Arc::new(
+        crate::vfs_core::VfsCore::new(crate::vfs_core::VfsCoreConfig {
+            backing_root: spec.real_home.clone(),
+            projection: Arc::clone(&spec.projection),
+            overlay_mode: crate::vfs_core::RootOverlayMode::RedirectToCage(
+                spec.account_home.home_dir.clone(),
+            ),
+            hidden_host_paths: hidden_host_paths.clone(),
+            synthesize_metadata_never_index: false,
+            fd_cache_capacity: 512,
+        })
+        .map_err(|e| BerthError::Io(format!("initialize Linux /home/dev VfsCore: {e}")))?,
+    );
+    let vfs_home_mount = vfs_tmp.path().join("vfs-home");
+    let home_fuse = mount_vfs_visible_to_bwrap(
+        crate::vfs_fuse::FuseMountConfig {
+            vfs: home_vfs,
+            mountpoint: vfs_home_mount.clone(),
+            fs_name: "berth-home".to_string(),
+            prefer_passthrough: true,
+            worker_threads,
+        },
+        &current_exe,
+    )?;
+    vfs_handles.push(home_fuse);
+
+    // On WSL2, mount a second FUSE VFS over the Windows user profile so `/mnt/<drive>/Users/dev`
+    // hides host Windows AI state and Berth config/state while keeping sibling drives native-speed.
+    let vfs_winuser_mount = if let Some((_letter, win_profile)) =
+        spec.projection.wsl_win_user_profile()
+    {
+        if win_profile.is_dir() {
+            let winuser_vfs = Arc::new(
+                crate::vfs_core::VfsCore::new(crate::vfs_core::VfsCoreConfig {
+                    backing_root: win_profile.to_path_buf(),
+                    projection: Arc::clone(&spec.projection),
+                    overlay_mode: crate::vfs_core::RootOverlayMode::HideAllAiState,
+                    hidden_host_paths: hidden_host_paths.clone(),
+                    synthesize_metadata_never_index: false,
+                    fd_cache_capacity: 256,
+                })
+                .map_err(|e| {
+                    BerthError::Io(format!("initialize WSL2 Windows-profile VfsCore: {e}"))
+                })?,
+            );
+            let win_mp = vfs_tmp.path().join("vfs-winuser");
+            let win_fuse = mount_vfs_visible_to_bwrap(
+                crate::vfs_fuse::FuseMountConfig {
+                    vfs: winuser_vfs,
+                    mountpoint: win_mp.clone(),
+                    fs_name: "berth-winuser".to_string(),
+                    prefer_passthrough: true,
+                    worker_threads,
+                },
+                &current_exe,
+            )?;
+            vfs_handles.push(win_fuse);
+            Some(win_mp)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Immediately register mounted FUSE mountpoints and temp dirs with `berth __daemon` so even
+    // a `SIGKILL` of `bh` detaches those mounts BEFORE removing temp directories.
+    let mut registered_fuse_mountpoints = vec![vfs_home_mount.clone()];
+    if let Some(ref win_mp) = vfs_winuser_mount {
+        registered_fuse_mountpoints.push(win_mp.clone());
+    }
+    notify_daemon_register_mounts(
+        spec.daemon_session.as_ref(),
+        registered_fuse_mountpoints,
+        vec![vfs_tmp.path().to_path_buf(), bridge_tmp.path().to_path_buf()],
+    );
+
     let (_shim_sock, _proxy_sock) = shim.start_unix_bridges(bridge_tmp.path())?;
 
     let effective_root = if spec.workspace_root.as_os_str().is_empty() {
@@ -2936,32 +4162,10 @@ fn launch_linux_bwrap(
     } else {
         spec.workspace_root.as_path()
     };
-    let effective_guest_cwd = if spec.guest_cwd.as_os_str().is_empty() {
-        Path::new(GUEST_WORKSPACE_ROOT)
-    } else {
-        spec.guest_cwd.as_path()
-    };
-    // Require kernel-FD-pinned mount sources whenever `MountSession` is active (fail closed
-    // instead of silently falling back to an unverified pathname!).
-    //
-    // On bubblewrap >= 0.8.0 (`bwrap_supports_bind_fd()`), ALWAYS clone the pinned FDs,
-    // clear `FD_CLOEXEC` via safe `rustix::io::fcntl_setfd` right before `cmd.spawn()`,
-    // pass `--bind-fd <N>` / `--ro-bind-fd <N>` (which `bwrap` closes automatically before
-    // exec'ing the guest!), and drop the parent clones right after `spawn()`.
-    // This is mandatory for non-root Linux/WSL2 users (where `bwrap` automatically creates
-    // a child user namespace so `/proc/<parent_pid>/fd/<n>` always fails with `EACCES`)
-    // as well as root `--unshare-user`.
-    // On older `bwrap < 0.8.0`:
-    //   - root keeps `/proc/<parent_pid>/fd/<n>`
-    //   - non-root re-verifies all pinned `(st_dev, st_ino)` & canonical targets immediately
-    //     before spawn and binds the verified canonical paths via `--args <fd>`.
     let enable_win_bridge = crate::win_bridge::is_live_wsl2_interop_available();
-    let use_dev_userns = bwrap_use_dev_userns_for_mounts(effective_root, &spec.ext_dirs);
-    let use_bind_fd = bwrap_supports_bind_fd();
-    let is_root = rustix::process::geteuid().is_root();
+    let use_dev_userns = bwrap_use_dev_userns_for_projection(&spec.projection, &spec.workspace_dir);
     // Keep synthetic `/etc/passwd` and `/etc/group` strictly aligned with whether this
-    // launch actually remaps UID 0 -> 1000(dev) (e.g., `sudo bh` on a non-root checkout
-    // keeps UID 0 so write access is preserved, so `/etc/passwd` maps UID 0 -> `/home/dev`).
+    // launch actually remaps UID 0 -> 1000(dev).
     write_private_file_atomic(
         &spec.account_home.passwd_file,
         build_minimal_synthetic_passwd_for(use_dev_userns).as_bytes(),
@@ -2970,53 +4174,16 @@ fn launch_linux_bwrap(
         &spec.account_home.group_file,
         build_minimal_synthetic_group_for(use_dev_userns).as_bytes(),
     )?;
-    let mut ws_bind_source = effective_root.to_path_buf();
-    let mut pinned_ext_sources = std::collections::HashMap::new();
-    let mut pinned_ws_fd_for_wb: Option<rustix::fd::OwnedFd> = None;
-    let mut inherited_bwrap_fds: Vec<rustix::fd::OwnedFd> = Vec::new();
-    if let Some(ms_arc) = &spec.mount_session {
-        use std::os::fd::AsRawFd as _;
-        let ms = ms_arc
-            .lock()
-            .map_err(|_| BerthError::Io("mount session mutex poisoned".into()))?;
-        if use_bind_fd {
-            let ws_fd = ms.clone_workspace_pinned_fd()?;
-            let raw = ws_fd.as_raw_fd();
-            ws_bind_source = PathBuf::from(format!("/proc/self/fd/{raw}"));
-            inherited_bwrap_fds.push(ws_fd);
-        } else if is_root {
-            ws_bind_source = ms.pinned_workspace_fd_path().ok_or_else(|| {
-                BerthError::Io("missing kernel-FD-pinned workspace descriptor for bwrap".into())
-            })?;
-        } else {
-            ms.verify_pinned_mount_identities()?;
-            ws_bind_source = ms.workspace.host_root.clone();
-        }
-        if enable_win_bridge {
-            pinned_ws_fd_for_wb = Some(ms.clone_workspace_pinned_fd()?);
-        }
-        for grant in &spec.ext_dirs {
-            if use_bind_fd {
-                let dir_fd = ms.clone_dir_pinned_fd(&grant.alias)?;
-                let raw = dir_fd.as_raw_fd();
-                pinned_ext_sources.insert(
-                    grant.alias.clone(),
-                    PathBuf::from(format!("/proc/self/fd/{raw}")),
-                );
-                inherited_bwrap_fds.push(dir_fd);
-            } else if is_root {
-                let dir_fd = ms.pinned_dir_fd_path(&grant.alias).ok_or_else(|| {
-                    BerthError::Io(format!(
-                        "missing kernel-FD-pinned external mount descriptor for `{}`",
-                        grant.alias
-                    ))
-                })?;
-                pinned_ext_sources.insert(grant.alias.clone(), dir_fd);
-            } else {
-                pinned_ext_sources.insert(grant.alias.clone(), grant.host_path.clone());
-            }
-        }
-    }
+
+    let pinned_ws_fd_for_wb = if enable_win_bridge {
+        spec.mount_session
+            .as_ref()
+            .and_then(|ms_arc| ms_arc.lock().ok())
+            .and_then(|ms| ms.clone_workspace_pinned_fd().ok())
+    } else {
+        None
+    };
+
     let mut win_bridge_handle = if enable_win_bridge {
         let writable_ext_dirs: Vec<PathBuf> = spec
             .ext_dirs
@@ -3061,54 +4228,70 @@ fn launch_linux_bwrap(
         use std::io::IsTerminal as _;
         std::io::stdin().is_terminal()
             && std::io::stdout().is_terminal()
-            && spec.mount_session.is_some()
             && std::env::var_os("BERTH_NO_PTY_PROXY")
                 .is_none_or(|v| v.is_empty() || v == "0")
     };
 
-    let bwrap_args = build_bwrap_args_with_pinned_sources(
-        effective_root,
-        &ws_bind_source,
-        effective_guest_cwd,
-        &spec.real_home,
-        &spec.account_home,
-        &spec.cage.timezone,
-        bridge_tmp.path(),
-        &current_exe,
-        shim.listen_addr().port(),
-        shim.proxy_addr().port(),
-        &spec.agent,
-        &spec.stock_bin,
-        &spec.agent_args,
-        spec.ext_staging_dir.as_deref(),
-        &spec.ext_dirs,
-        &pinned_ext_sources,
-        win_bridge_mounts,
-        use_pty_proxy,
-    );
-
-    // Write Codex shell policy with the exact matching sandbox proxy URLs and `/workspace` + guest_cwd trust.
-    if spec.agent == "codex" {
-        let mut trusted: Vec<&Path> = vec![Path::new(GUEST_WORKSPACE_ROOT)];
-        if effective_guest_cwd.starts_with(GUEST_WORKSPACE_ROOT)
-            && effective_guest_cwd != Path::new(GUEST_WORKSPACE_ROOT)
-        {
-            trusted.push(effective_guest_cwd);
+    // Stage the tiny synthetic `/etc/*` files under the neutral `/tmp/berth-sandbox-bridge-.../etc`
+    // directory so `/proc/self/mountinfo` NEVER exposes the host username via `<state_dir>/cages/...`!
+    let mut staged_account_home = spec.account_home.clone();
+    let staged_etc_dir = bridge_tmp.path().join("etc");
+    if fs::create_dir_all(&staged_etc_dir).is_ok() {
+        let stage_one = |src: &Path, name: &str| -> Option<PathBuf> {
+            let dst = staged_etc_dir.join(name);
+            fs::copy(src, &dst).ok()?;
+            Some(dst)
+        };
+        if let Some(p) = stage_one(&spec.account_home.timezone_file, "timezone") {
+            staged_account_home.timezone_file = p;
         }
-        write_codex_sandbox_config_dirs(
-            &spec.account_home,
-            &spec.cage,
-            &shim.listen_url(),
-            &shim.proxy_http_url(),
-            &shim.proxy_socks5_url(),
-            &trusted,
-        )?;
+        if let Some(p) = stage_one(&spec.account_home.locale_file, "locale.conf") {
+            staged_account_home.locale_file = p;
+        }
+        if let Some(p) = stage_one(&spec.account_home.passwd_file, "passwd") {
+            staged_account_home.passwd_file = p;
+        }
+        if let Some(p) = stage_one(&spec.account_home.group_file, "group") {
+            staged_account_home.group_file = p;
+        }
+        if let Some(p) = stage_one(&spec.account_home.machine_id_file, "machine-id") {
+            staged_account_home.machine_id_file = p;
+        }
+        if let Some(p) = stage_one(&spec.account_home.resolv_conf_file, "resolv.conf") {
+            staged_account_home.resolv_conf_file = p;
+        }
+        if let Some(p) = stage_one(&spec.account_home.hostname_file, "hostname") {
+            staged_account_home.hostname_file = p;
+        }
+        if let Some(p) = stage_one(&spec.account_home.hosts_file, "hosts") {
+            staged_account_home.hosts_file = p;
+        }
     }
+
+    let bwrap_args = build_bwrap_args_projected(&ProjectedBwrapArgsSpec {
+        projection: &spec.projection,
+        virtual_cwd: &virtual_cwd,
+        vfs_home_mount: &vfs_home_mount,
+        vfs_winuser_mount: vfs_winuser_mount.as_deref(),
+        use_dev_userns,
+        account_home: &staged_account_home,
+        cage_tz: &spec.cage.timezone,
+        bridge_dir: bridge_tmp.path(),
+        bh_exe: &current_exe,
+        shim_port: shim.listen_addr().port(),
+        proxy_port: shim.proxy_addr().port(),
+        agent: &spec.agent,
+        stock_bin: &spec.stock_bin,
+        agent_args: &spec.agent_args,
+        win_bridge_mounts,
+        pty_ctty: use_pty_proxy,
+        hidden_host_paths: &hidden_host_paths,
+    });
 
     // Pass all host-path bwrap mount/namespace options via an unlinked `tempfile` FD
     // (`bwrap --args <fd> -- <trampoline...>`) so `/proc/1/cmdline` inside the sandbox
-    // NEVER exposes host paths (`/mnt/c/Users/...`, `/root/...`, `state/cages/acct-...`)
-    // or `--unsetenv WSL_INTEROP` flags, and `bwrap` closes the args FD before guest exec.
+    // NEVER exposes host paths or `--unsetenv WSL_INTEROP` flags, and `bwrap` closes the
+    // args FD before guest exec.
     let mut args_fd_file: Option<fs::File> = None;
     let mut cmd = Command::new(&bwrap_bin);
     if let Some(sep_idx) = bwrap_args.iter().position(|a| a == "--") {
@@ -3133,80 +4316,89 @@ fn launch_linux_bwrap(
     } else {
         cmd.args(&bwrap_args);
     }
-    apply_clean_sandbox_env(&mut cmd, spec, Path::new("/tmp"), Path::new("/tmp/runtime"));
-    // Inside bwrap, isolated per-workspace cage home is bind-mounted at neutral `/home/dev`!
-    // Pin ALL agent homes and scrubbed neutral PATH AFTER apply_clean_sandbox_env so ZERO host
-    // home / OneDrive / Windows profile path ever leaks into guest environment variables.
-    cmd.env("HOME", "/home/dev");
+
+    apply_clean_sandbox_env(
+        &mut cmd,
+        spec,
+        Path::new("/tmp"),
+        Path::new("/tmp/runtime"),
+        &hidden_refs,
+    );
+    // Authoritative virtual home, agent homes, and translated PATH with ZERO real username!
+    cmd.env("HOME", LINUX_VIRTUAL_HOME);
     cmd.env("USER", "dev");
     cmd.env("LOGNAME", "dev");
+    cmd.env("PWD", &virtual_cwd);
     cmd.env("XDG_CONFIG_HOME", "/home/dev/.config");
     cmd.env("XDG_CACHE_HOME", "/home/dev/.cache");
     cmd.env("XDG_DATA_HOME", "/home/dev/.local/share");
     cmd.env("XDG_STATE_HOME", "/home/dev/.local/state");
     cmd.env("CODEX_HOME", "/home/dev/.codex");
     cmd.env("CLAUDE_CONFIG_DIR", "/home/dev/.claude");
+    cmd.env("GEMINI_CLI_HOME", LINUX_VIRTUAL_HOME);
     cmd.env("GEMINI_HOME", "/home/dev/.gemini");
-    let guest_path = if win_bridge_handle.is_some() {
-        format!(
-            "/home/dev/.local/bin:/home/dev/.cargo/bin:/home/dev/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:{}",
-            crate::win_bridge::GUEST_WINBRIDGE_BIN_DIR
-        )
+    cmd.env("GROK_HOME", "/home/dev/.grok");
+    let raw_host_path = std::env::var("PATH").unwrap_or_else(|_| spec.launch_env.scrubbed_path.clone());
+    let extra_tail: Vec<&str> = if win_bridge_handle.is_some() {
+        vec![crate::win_bridge::GUEST_WINBRIDGE_BIN_DIR]
     } else {
-        "/home/dev/.local/bin:/home/dev/.cargo/bin:/home/dev/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string()
+        Vec::new()
     };
+    let guest_path = build_projected_path(
+        &spec.projection,
+        &raw_host_path,
+        &hidden_refs,
+        true,
+        &extra_tail,
+    );
     cmd.env("PATH", guest_path);
     cmd.env(TRAMPOLINE_SHIM_TOKEN_ENV, shim.shim_token());
+    // Dedicated process group (100% safe Rust via `CommandExt::process_group`):
+    // guarantees `berth __daemon` and clean-exit teardown reap the entire guest tree.
+    cmd.process_group(0);
 
-    // Hold host-only shared flock(LOCK_SH) on every cage lock directory (`<acct>` and
-    // `<acct>/ws-<id>`, outside `home/` and invisible to the sandbox) across the ENTIRE
-    // `bwrap` child lifetime! Because `bwrap` runs with `--die-with-parent`, parent death
-    // terminates the guest PID namespace immediately, so an exclusive `LOCK_EX` on these
-    // lock files guarantees ZERO active Linux `bwrap` processes can mutate or replace
-    // `goals_1.sqlite` or `.codex` during cross-cage goal activation!
+    // Hold host-only shared flock(LOCK_SH) on every cage lock directory across the child lifetime.
     let cage_lock_dirs = cage_host_lock_dirs_for_home(&spec.account_home.home_dir)?;
     let mut _cage_shared_locks: Vec<fs::File> = Vec::with_capacity(cage_lock_dirs.len());
     for lock_dir in &cage_lock_dirs {
         _cage_shared_locks.push(acquire_cage_host_shared_lock(lock_dir)?);
     }
 
-    for fd in &inherited_bwrap_fds {
-        rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::empty()).map_err(|e| {
-            BerthError::Io(format!(
-                "clear FD_CLOEXEC on pinned bwrap directory descriptor: {e}"
-            ))
-        })?;
-    }
     let status = if use_pty_proxy {
-        if let Some(ms_arc) = spec.mount_session.as_ref() {
-            run_linux_bwrap_with_pty(
-                cmd,
-                args_fd_file,
-                inherited_bwrap_fds,
-                ms_arc,
-                spec.config_dir.as_deref(),
-                &spec.workspace_dir,
-                shim,
-                spec.auto_rebind,
-            )
-        } else {
-            let spawned = cmd.spawn();
-            drop(args_fd_file);
-            drop(inherited_bwrap_fds);
-            spawned.and_then(|child| wait_child_or_rebind(child, shim, spec.auto_rebind))
-        }
+        run_linux_bwrap_with_pty(
+            cmd,
+            args_fd_file,
+            &spec.projection,
+            spec.daemon_session.as_ref(),
+            shim,
+            spec.auto_rebind,
+        )
     } else {
         let spawned = cmd.spawn();
         drop(args_fd_file);
-        drop(inherited_bwrap_fds);
-        spawned.and_then(|child| wait_child_or_rebind(child, shim, spec.auto_rebind))
+        match spawned {
+            Ok(child) => {
+                let child_pgid = child.id() as i32;
+                notify_daemon_child_pgid(spec.daemon_session.as_ref(), child_pgid);
+                wait_child_or_rebind_pgid(child, child_pgid, shim, spec.auto_rebind)
+            }
+            Err(err) => Err(err),
+        }
     };
+
     drop(_cage_shared_locks);
     if let Some(wb) = win_bridge_handle.as_mut() {
         wb.stop();
     }
     // Shut down Unix socket bridges BEFORE bridge_tmp drops and unlinks the socket files!
     shim.stop_unix_bridges();
+    // Explicitly unmount all FUSE VFS handles in reverse order BEFORE `vfs_tmp` is removed!
+    for handle in vfs_handles.iter_mut().rev() {
+        handle.unmount();
+    }
+    drop(vfs_handles);
+    drop(vfs_tmp);
+    drop(bridge_tmp);
     Ok(status?)
 }
 
@@ -3274,14 +4466,11 @@ fn allocate_linux_pty() -> std::io::Result<(rustix::fd::OwnedFd, rustix::fd::Own
 }
 
 #[cfg(target_os = "linux")]
-#[allow(clippy::too_many_arguments)]
 fn run_linux_bwrap_with_pty(
     mut cmd: Command,
     args_fd_file: Option<fs::File>,
-    inherited_bwrap_fds: Vec<rustix::fd::OwnedFd>,
-    mount_session: &Arc<Mutex<MountSession>>,
-    config_dir: Option<&Path>,
-    workspace_dir: &Path,
+    projection: &ProjectionTable,
+    daemon_session: Option<&Arc<Mutex<crate::daemon::DaemonSessionHandle>>>,
     shim: &CageShimHandle,
     auto_rebind: bool,
 ) -> std::io::Result<ExitStatus> {
@@ -3340,7 +4529,9 @@ fn run_linux_bwrap_with_pty(
     drop(cmd);
     drop(slave_fd);
     drop(args_fd_file);
-    drop(inherited_bwrap_fds);
+
+    let child_pgid = child.id() as i32;
+    notify_daemon_child_pgid(daemon_session, child_pgid);
 
     // Put ONLY our freshly opened PTY master into O_NONBLOCK (never modify host stdin/stdout flags!).
     let cur_flags = rustix::fs::fcntl_getfl(&master_fd)
@@ -3350,7 +4541,6 @@ fn run_linux_bwrap_with_pty(
 
     let mut parser = PtyPasteStateMachine::new();
     let mut to_master: VecDeque<u8> = VecDeque::new();
-    let mut queued_stdin: Vec<u8> = Vec::new();
     let mut stdin_eof = false;
     let mut master_closed = false;
     let mut lone_esc_since: Option<Instant> = None;
@@ -3381,44 +4571,13 @@ fn run_linux_bwrap_with_pty(
         }
 
         // Handle SIGTERM / SIGHUP cleanly so `RawTermiosGuard::drop()` always restores the host
-        // terminal and reaps the child instead of exiting raw!
+        // terminal and reaps the child process group cleanly!
         if exit_status.is_none() && term_flag.load(Ordering::Acquire) {
-            let _ = Command::new("kill")
-                .args(["-TERM", &child.id().to_string()])
-                .status();
-            let term_deadline = Instant::now() + Duration::from_secs(1);
-            loop {
-                if let Some(st) = child.try_wait()? {
-                    exit_status = Some(st);
-                    break;
-                }
-                if Instant::now() >= term_deadline {
-                    let _ = child.kill();
-                    exit_status = Some(child.wait()?);
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-        }
-
-        // Process any leftover bytes captured after a `Ctrl+]` prompt before polling again.
-        if exit_status.is_none() && !queued_stdin.is_empty() {
-            let batch = std::mem::take(&mut queued_stdin);
-            process_linux_pty_input_chunk(
-                &mut parser,
-                &batch,
-                mount_session,
-                config_dir,
-                workspace_dir,
-                &master_fd,
-                &mut to_master,
-                &mut queued_stdin,
+            exit_status = Some(terminate_child_and_group(
                 &mut child,
-                &term_flag,
-                shim,
-                auto_rebind,
-            );
-            continue;
+                child_pgid,
+                Duration::from_secs(1),
+            )?);
         }
 
         // Check child exit and `--auto-rebind` signal.
@@ -3430,14 +4589,23 @@ fn run_linux_bwrap_with_pty(
                 if first_seen.elapsed() >= Duration::from_millis(350) {
                     match sigterm_sent_at {
                         None => {
-                            let _ = Command::new("kill")
-                                .args(["-TERM", &child.id().to_string()])
-                                .status();
+                            let self_pgid = rustix::process::getpgrp().as_raw_pid();
+                            if child_pgid > 1 && child_pgid != self_pgid {
+                                if let Some(pid) = rustix::process::Pid::from_raw(child_pgid) {
+                                    let _ = rustix::process::kill_process_group(
+                                        pid,
+                                        rustix::process::Signal::TERM,
+                                    );
+                                }
+                            }
                             sigterm_sent_at = Some(Instant::now());
                         }
                         Some(t) if t.elapsed() >= Duration::from_secs(2) => {
-                            let _ = child.kill();
-                            exit_status = Some(child.wait()?);
+                            exit_status = Some(terminate_child_and_group(
+                                &mut child,
+                                child_pgid,
+                                Duration::from_millis(100),
+                            )?);
                         }
                         _ => {}
                     }
@@ -3555,33 +4723,15 @@ fn run_linux_bwrap_with_pty(
                     Ok(0) => {
                         stdin_eof = true;
                         for action in parser.finish_on_eof() {
-                            match action {
-                                PtyInputAction::Forward(bytes) => to_master.extend(bytes),
-                                PtyInputAction::CompletedPaste(paste_bytes) => {
-                                    handle_linux_pty_paste(
-                                        mount_session,
-                                        &paste_bytes,
-                                        &mut to_master,
-                                    );
-                                }
-                                PtyInputAction::CtrlRBracket { .. } => {}
-                            }
+                            handle_linux_pty_action(action, projection, &mut to_master);
                         }
                     }
                     Ok(n) => {
-                        process_linux_pty_input_chunk(
+                        feed_linux_pty_input_chunk(
                             &mut parser,
                             &in_buf[..n],
-                            mount_session,
-                            config_dir,
-                            workspace_dir,
-                            &master_fd,
+                            projection,
                             &mut to_master,
-                            &mut queued_stdin,
-                            &mut child,
-                            &term_flag,
-                            shim,
-                            auto_rebind,
                         );
                     }
                     Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => {}
@@ -3598,6 +4748,7 @@ fn run_linux_bwrap_with_pty(
         }
     }
 
+    terminate_stray_process_group(child_pgid);
     match exit_status {
         Some(st) => Ok(st),
         None => child.wait(),
@@ -3628,380 +4779,56 @@ fn drain_to_master(master_fd: &rustix::fd::OwnedFd, to_master: &mut std::collect
 }
 
 #[cfg(target_os = "linux")]
-#[allow(clippy::too_many_arguments)]
-fn process_linux_pty_input_chunk(
+fn feed_linux_pty_input_chunk(
     parser: &mut PtyPasteStateMachine,
     chunk: &[u8],
-    mount_session: &Arc<Mutex<MountSession>>,
-    config_dir: Option<&Path>,
-    workspace_dir: &Path,
-    master_fd: &rustix::fd::OwnedFd,
+    projection: &ProjectionTable,
     to_master: &mut std::collections::VecDeque<u8>,
-    queued_stdin: &mut Vec<u8>,
-    child: &mut Child,
-    term_flag: &Arc<std::sync::atomic::AtomicBool>,
-    shim: &CageShimHandle,
-    auto_rebind: bool,
 ) {
-    for action in parser.feed(chunk) {
-        match action {
-            PtyInputAction::Forward(bytes) => to_master.extend(bytes),
-            PtyInputAction::CompletedPaste(paste_bytes) => {
-                handle_linux_pty_paste(mount_session, &paste_bytes, to_master);
-            }
-            PtyInputAction::CtrlRBracket { remaining } => {
-                let leftover = handle_linux_pty_ctrl_rbracket(
-                    mount_session,
-                    config_dir,
-                    workspace_dir,
-                    master_fd,
-                    to_master,
-                    remaining,
-                    child,
-                    term_flag,
-                    shim,
-                    auto_rebind,
-                );
-                if !leftover.is_empty() {
-                    queued_stdin.extend(leftover);
+    let mut pending = chunk.to_vec();
+    while !pending.is_empty() {
+        let batch = std::mem::take(&mut pending);
+        for action in parser.feed(&batch) {
+            match action {
+                PtyInputAction::CtrlRBracket { remaining } => {
+                    // Universal projection removes the obsolete Ctrl+] interactive mount prompt;
+                    // forward 0x1d verbatim to the guest application.
+                    to_master.push_back(CTRL_RBRACKET_BYTE);
+                    pending = remaining;
+                    break;
                 }
-                break;
+                other => handle_linux_pty_action(other, projection, to_master),
             }
         }
     }
 }
 
 #[cfg(target_os = "linux")]
-fn handle_linux_pty_paste(
-    mount_session: &Arc<Mutex<MountSession>>,
-    paste_bytes: &[u8],
+fn handle_linux_pty_action(
+    action: PtyInputAction,
+    projection: &ProjectionTable,
     to_master: &mut std::collections::VecDeque<u8>,
 ) {
-    let Ok(pasted_str) = std::str::from_utf8(paste_bytes) else {
-        let mut err = std::io::stderr();
-        let _ = write!(err, "\x07\r\n[berth] blocked paste: invalid UTF-8\r\n");
-        let _ = err.flush();
-        return;
-    };
-    let outcome = match mount_session.lock() {
-        Ok(mut guard) => guard.rewrite_host_paste_linux_bwrap(pasted_str),
-        Err(_) => crate::host_mounts::PasteRewriteOutcome::Blocked {
-            reason: "host mount session mutex poisoned".into(),
-        },
-    };
-    match outcome {
-        crate::host_mounts::PasteRewriteOutcome::Unchanged => {
-            to_master.extend(PASTE_START_SEQ);
-            to_master.extend(paste_bytes);
-            to_master.extend(PASTE_END_SEQ);
-        }
-        crate::host_mounts::PasteRewriteOutcome::Rewritten { text, .. } => {
-            to_master.extend(PASTE_START_SEQ);
-            to_master.extend(text.as_bytes());
-            to_master.extend(PASTE_END_SEQ);
-        }
-        crate::host_mounts::PasteRewriteOutcome::Blocked { reason } => {
-            let mut err = std::io::stderr();
-            let _ = write!(err, "\x07\r\n[berth] blocked host path: {reason}\r\n");
-            let _ = err.flush();
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn read_prompt_line_raw(
-    prefill: Vec<u8>,
-    child: &mut Child,
-    term_flag: &Arc<std::sync::atomic::AtomicBool>,
-    shim: &CageShimHandle,
-    auto_rebind: bool,
-) -> (Option<String>, Vec<u8>) {
-    use std::sync::atomic::Ordering;
-
-    let stdin = std::io::stdin();
-    let mut err = std::io::stderr();
-    let mut bytes: Vec<u8> = Vec::new();
-    let mut pending = std::collections::VecDeque::from(prefill);
-    let mut in_paste = false;
-    let mut esc_buf: Vec<u8> = Vec::new();
-    let mut end_buf: Vec<u8> = Vec::new();
-
-    let next_byte = |pending: &mut std::collections::VecDeque<u8>,
-                         timeout_ms: Option<i64>,
-                         child: &mut Child|
-     -> Option<u8> {
-        if let Some(b) = pending.pop_front() {
-            return Some(b);
-        }
-        if let Some(ms) = timeout_ms {
-            let ts = rustix::event::Timespec {
-                tv_sec: 0,
-                tv_nsec: ms * 1_000_000,
-            };
-            let mut pfd = [rustix::event::PollFd::new(&stdin, rustix::event::PollFlags::IN)];
-            match rustix::event::poll(&mut pfd, Some(&ts)) {
-                Ok(0) | Err(_) => return None,
-                Ok(_) => {}
-            }
-        } else {
-            // Poll in 100ms increments so child exit, SIGTERM/SIGHUP, or `--auto-rebind`
-            // immediately cancels the prompt instead of hanging indefinitely!
-            loop {
-                if term_flag.load(Ordering::Acquire)
-                    || (auto_rebind && shim.has_rebind_signal())
-                    || child.try_wait().ok().flatten().is_some()
-                {
-                    return None;
+    match action {
+        PtyInputAction::Forward(bytes) => to_master.extend(bytes),
+        PtyInputAction::CompletedPaste(paste_bytes) => {
+            match projection.rewrite_pasted_bytes(&paste_bytes) {
+                Ok(rewritten) => {
+                    to_master.extend(PASTE_START_SEQ);
+                    to_master.extend(rewritten);
+                    to_master.extend(PASTE_END_SEQ);
                 }
-                let ts = rustix::event::Timespec {
-                    tv_sec: 0,
-                    tv_nsec: 100_000_000,
-                };
-                let mut pfd = [rustix::event::PollFd::new(&stdin, rustix::event::PollFlags::IN)];
-                match rustix::event::poll(&mut pfd, Some(&ts)) {
-                    Ok(0) => continue,
-                    Ok(_) => break,
-                    Err(rustix::io::Errno::INTR) => continue,
-                    Err(_) => return None,
-                }
-            }
-        }
-        let mut single = [0u8; 1];
-        loop {
-            match rustix::io::read(&stdin, &mut single) {
-                Ok(1) => return Some(single[0]),
-                Ok(_) => return None,
-                Err(rustix::io::Errno::INTR) => continue,
-                Err(_) => return None,
-            }
-        }
-    };
-
-    loop {
-        let Some(ch) = next_byte(&mut pending, None, child) else {
-            let _ = write!(err, "\r\n");
-            let _ = err.flush();
-            return (None, Vec::new());
-        };
-        if in_paste {
-            end_buf.push(ch);
-            if end_buf == PASTE_END_SEQ {
-                end_buf.clear();
-                in_paste = false;
-                continue;
-            }
-            while !end_buf.is_empty() && !PASTE_END_SEQ.starts_with(&end_buf) {
-                let b = end_buf.remove(0);
-                if b >= 0x20 && b != 0x7f && bytes.len() < 4096 {
-                    bytes.push(b);
-                    let _ = err.write_all(&[b]);
+                Err(()) => {
+                    let mut err = std::io::stderr();
+                    let _ = write!(err, "\x07\r\n[berth] blocked paste: invalid UTF-8\r\n");
                     let _ = err.flush();
                 }
             }
-            continue;
         }
-        if ch == 0x1b {
-            // Distinguish bare Esc (cancel!) from bracketed paste `\x1b[200~` pasted into prompt!
-            esc_buf.clear();
-            esc_buf.push(0x1b);
-            let mut started_paste = false;
-            while esc_buf.len() < PASTE_START_SEQ.len() {
-                if let Some(nb) = next_byte(&mut pending, Some(30), child) {
-                    esc_buf.push(nb);
-                    if esc_buf == PASTE_START_SEQ {
-                        started_paste = true;
-                        break;
-                    }
-                    if !PASTE_START_SEQ.starts_with(&esc_buf) {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-            if started_paste {
-                in_paste = true;
-                end_buf.clear();
-                continue;
-            }
-            let _ = write!(err, "\r\n");
-            let _ = err.flush();
-            return (None, Vec::new());
-        }
-        if ch == 0x03 || ch == 0x04 {
-            let _ = write!(err, "\r\n");
-            let _ = err.flush();
-            return (None, Vec::new());
-        }
-        if ch == b'\r' || ch == b'\n' {
-            let _ = write!(err, "\r\n");
-            let _ = err.flush();
-            let leftover: Vec<u8> = pending.into_iter().collect();
-            return (String::from_utf8(bytes).ok(), leftover);
-        }
-        if ch == 0x7f || ch == 0x08 {
-            if !bytes.is_empty() {
-                // Pop full UTF-8 character so backspace handles CJK cleanly.
-                while let Some(last) = bytes.pop() {
-                    if (last & 0b1100_0000) != 0b1000_0000 {
-                        break;
-                    }
-                }
-                let _ = write!(err, "\x08 \x08");
-                let _ = err.flush();
-            }
-            continue;
-        }
-        if bytes.len() < 4096 && (ch >= 0x20 || ch >= 0x80) {
-            bytes.push(ch);
-            let _ = err.write_all(&[ch]);
-            let _ = err.flush();
+        PtyInputAction::CtrlRBracket { .. } => {
+            to_master.push_back(CTRL_RBRACKET_BYTE);
         }
     }
-}
-
-#[cfg(target_os = "linux")]
-#[allow(clippy::too_many_arguments)]
-fn handle_linux_pty_ctrl_rbracket(
-    mount_session: &Arc<Mutex<MountSession>>,
-    config_dir: Option<&Path>,
-    workspace_dir: &Path,
-    master_fd: &rustix::fd::OwnedFd,
-    to_master: &mut std::collections::VecDeque<u8>,
-    prefill: Vec<u8>,
-    child: &mut Child,
-    term_flag: &Arc<std::sync::atomic::AtomicBool>,
-    shim: &CageShimHandle,
-    auto_rebind: bool,
-) -> Vec<u8> {
-    let mut err = std::io::stderr();
-    let _ = write!(
-        err,
-        "\r\n[berth attach] Host file (instant RO snapshot) or dir (save mount) [C:\\..., ~/..., /...; Esc/Enter to cancel]: "
-    );
-    let _ = err.flush();
-
-    let (line_opt, leftover) = read_prompt_line_raw(prefill, child, term_flag, shim, auto_rebind);
-    let raw_input = line_opt.as_deref().unwrap_or("").trim();
-    if raw_input.is_empty() {
-        let _ = write!(err, "[berth attach] cancelled\r\n");
-        let _ = err.flush();
-        if let Ok(ws) = rustix::termios::tcgetwinsize(std::io::stdin()) {
-            let _ = rustix::termios::tcsetwinsize(master_fd, ws);
-        }
-        return leftover;
-    }
-
-    // Strip matching outer quotes if the user pasted a quoted Windows/Unix path.
-    let unquoted = if raw_input.len() >= 2
-        && ((raw_input.starts_with('"') && raw_input.ends_with('"'))
-            || (raw_input.starts_with('\'') && raw_input.ends_with('\'')))
-    {
-        &raw_input[1..raw_input.len() - 1]
-    } else {
-        raw_input
-    };
-
-    let attach_res = match mount_session.lock() {
-        Ok(mut ms) => ms.attach_for_linux_bwrap(unquoted),
-        Err(_) => Err(BerthError::Io("host mount session mutex poisoned".into())),
-    };
-    match attach_res {
-        Ok(crate::host_mounts::LinuxAttachResult::AlreadyMounted { guest_path, access }) => {
-            let _ = write!(
-                err,
-                "[berth attach] ready -> {guest_path} [mounted ({})]\r\n",
-                access.as_str()
-            );
-            let _ = err.flush();
-            let quoted = crate::host_mounts::shell_quote_if_needed(&guest_path);
-            to_master.extend(quoted.as_bytes());
-            to_master.push_back(b' ');
-        }
-        Ok(crate::host_mounts::LinuxAttachResult::FileSnapshot { guest_path }) => {
-            let _ = write!(
-                err,
-                "[berth attach] ready -> {guest_path} [file snapshot (ro)]\r\n"
-            );
-            let _ = err.flush();
-            let quoted = crate::host_mounts::shell_quote_if_needed(&guest_path);
-            to_master.extend(quoted.as_bytes());
-            to_master.push_back(b' ');
-        }
-        Ok(crate::host_mounts::LinuxAttachResult::UnmountedDirectory { canonical_path }) => {
-            let _ = write!(
-                err,
-                "[berth attach] `{}` is not mounted in this running Linux/WSL sandbox.\r\n",
-                canonical_path.display()
-            );
-            if let Some(cfg_dir) = config_dir {
-                let _ = write!(
-                    err,
-                    "[berth attach] Save for future launches? [ro / rw / global-ro / global-rw / N]: "
-                );
-                let _ = err.flush();
-                let (ans_opt, _) =
-                    read_prompt_line_raw(Vec::new(), child, term_flag, shim, auto_rebind);
-                let ans = ans_opt.as_deref().unwrap_or("").trim().to_ascii_lowercase();
-                let save_choice = match ans.as_str() {
-                    "ro" | "y" | "yes" => Some((false, crate::host_mounts::MountAccess::Ro)),
-                    "rw" => Some((false, crate::host_mounts::MountAccess::Rw)),
-                    "global-ro" | "gro" => Some((true, crate::host_mounts::MountAccess::Ro)),
-                    "global-rw" | "grw" => Some((true, crate::host_mounts::MountAccess::Rw)),
-                    _ => None,
-                };
-                if let Some((is_global, access)) = save_choice {
-                    let save_res = match mount_session.lock() {
-                        Ok(ms) => {
-                            let ws_opt = if is_global { None } else { Some(&ms.workspace) };
-                            crate::host_mounts::add_saved_mount(
-                                cfg_dir,
-                                ms.guard(),
-                                workspace_dir,
-                                ws_opt,
-                                &canonical_path.to_string_lossy(),
-                                access,
-                                None,
-                            )
-                        }
-                        Err(_) => Err(BerthError::Io("host mount session mutex poisoned".into())),
-                    };
-                    match save_res {
-                        Ok(entry) => {
-                            let scope = if is_global { "global" } else { "workspace" };
-                            let alias = entry.alias.as_deref().unwrap_or("ext");
-                            let _ = write!(
-                                err,
-                                "[berth attach] saved ({scope}, {}) -> /mnt/ext/{alias} (active on next launch / rebind)\r\n",
-                                entry.access.as_str()
-                            );
-                        }
-                        Err(e) => {
-                            let _ = write!(err, "[berth attach] error saving mount: {e}\r\n");
-                        }
-                    }
-                } else {
-                    let _ = write!(err, "[berth attach] cancelled\r\n");
-                }
-            } else {
-                let _ = write!(
-                    err,
-                    "[berth attach] tip: run `bh mount add \"{}\" --ro` (or `--rw`) before launching\r\n",
-                    canonical_path.display()
-                );
-            }
-            let _ = err.flush();
-        }
-        Err(e) => {
-            let _ = write!(err, "[berth attach] blocked: {e}\r\n");
-            let _ = err.flush();
-        }
-    }
-
-    if let Ok(ws) = rustix::termios::tcgetwinsize(std::io::stdin()) {
-        let _ = rustix::termios::tcsetwinsize(master_fd, ws);
-    }
-    leftover
 }
 
 /// Runs INSIDE the Linux/WSL2 `--unshare-net` namespace:
@@ -4237,9 +5064,370 @@ pub(crate) fn pipe_tcp_and_unix(tcp: TcpStream, unix: std::os::unix::net::UnixSt
     let _ = t.join();
 }
 
-// Backend 2 (macOS): handled exclusively by `crate::macos_vm::launch_macos_vm`
-// (Apple Silicon `Virtualization.framework` ARM64 Linux Micro-VM). Host Seatbelt
-// (`sandbox-exec`) was removed so macOS cannot downgrade out of Micro-VM isolation.
+// ---------------------------------------------------------------------------
+// Backend 2: Native macOS — Seatbelt (`sandbox-exec`) + Loopback NFSv3 (`/Users/Shared/dev`)
+// ---------------------------------------------------------------------------
+
+/// Creates and permissions-hardens the deterministic per-account native-APFS cage directory
+/// `/Users/Shared/.berth/c/<16-hex>` (ensuring `/Users/Shared/.berth` and `.../c` exist without
+/// following symlinks, and setting `0700` on `<acct_cage>` and its isolated CLI subdirs).
+pub fn prepare_macos_account_cage_dir(account_id: &str) -> Result<PathBuf, BerthError> {
+    let acct_cage = macos_account_cage_dir(account_id);
+    prepare_macos_account_cage_dir_at(&acct_cage)?;
+    Ok(acct_cage)
+}
+
+fn prepare_macos_account_cage_dir_at(acct_cage: &Path) -> Result<(), BerthError> {
+    if let Some(c_dir) = acct_cage.parent() {
+        if let Some(berth_root) = c_dir.parent() {
+            if !berth_root.as_os_str().is_empty() && berth_root != Path::new("/") {
+                ensure_dir_no_symlink(berth_root)?;
+            }
+            if let Some(c_name) = c_dir.file_name().and_then(|s| s.to_str()) {
+                ensure_dir_no_symlink_under(berth_root, &[c_name])?;
+            }
+        } else {
+            ensure_dir_no_symlink(c_dir)?;
+        }
+    }
+    ensure_dir_no_symlink(acct_cage)?;
+    for rel in [
+        &[".claude"][..],
+        &[".codex"][..],
+        &[".gemini"][..],
+        &[".gemini", "antigravity-cli"][..],
+        &[".grok"][..],
+        &["tmp"][..],
+    ] {
+        ensure_dir_no_symlink_under(acct_cage, rel)?;
+    }
+    #[cfg(unix)]
+    {
+        set_dir_mode_0700_nofollow(acct_cage, &[])?;
+        for rel in [
+            &[".claude"][..],
+            &[".codex"][..],
+            &[".gemini"][..],
+            &[".grok"][..],
+            &["tmp"][..],
+        ] {
+            set_dir_mode_0700_nofollow(acct_cage, rel)?;
+        }
+    }
+    Ok(())
+}
+
+/// Constructs the native macOS Seatbelt specification for `spec`.
+pub fn build_macos_seatbelt_spec(
+    spec: &SandboxLaunchSpec,
+    acct_cage: &Path,
+    shim_port: u16,
+    proxy_port: u16,
+    nfs_port: u16,
+) -> crate::macos_seatbelt::MacOsSeatbeltSpec {
+    crate::macos_seatbelt::MacOsSeatbeltSpec {
+        real_home: spec.real_home.clone(),
+        virtual_home: PathBuf::from(MACOS_VIRTUAL_HOME),
+        account_cage_dir: acct_cage.to_path_buf(),
+        berth_config_dir: effective_berth_config_dir(spec),
+        berth_state_dir: spec.state_dir.clone(),
+        shim_port,
+        proxy_port,
+        nfs_port,
+        allow_localhost: spec.allow_localhost,
+        deny_security_server: true,
+    }
+}
+
+/// Builds the sanitized `(env_set, env_remove)` pair for native macOS Seatbelt execution.
+///
+/// Clears every inherited host variable via `env_remove` (plus `launch_env.unset_env` and
+/// `overlay_unset_env`), then populates ONLY safe terminal prefs, projected `PATH` & toolchain
+/// variables, `launch_env.set_env`, proxy endpoints, virtual home (`/Users/Shared/dev`), and
+/// native-APFS per-account CLI state directories under `acct_cage` — with ZERO host username.
+pub fn build_macos_seatbelt_env(
+    spec: &SandboxLaunchSpec,
+    acct_cage: &Path,
+    virtual_cwd: &Path,
+    http_proxy_url: &str,
+    socks5_proxy_url: &str,
+    host_vars: &[(String, String)],
+) -> (Vec<(String, String)>, Vec<String>) {
+    let berth_config_dir = effective_berth_config_dir(spec);
+    let hidden_host_paths = [spec.state_dir.as_path(), berth_config_dir.as_path()];
+    let hidden_virtual_paths: Vec<PathBuf> = hidden_host_paths
+        .iter()
+        .filter_map(|p| spec.projection.host_to_virtual(p))
+        .collect();
+
+    let mut remove_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (k, _) in host_vars {
+        remove_set.insert(k.clone());
+    }
+    for k in &spec.launch_env.unset_env {
+        remove_set.insert(k.clone());
+    }
+    for k in &spec.overlay_unset_env {
+        remove_set.insert(k.clone());
+    }
+    for marker in [
+        "AGS_BERTH_CAGE_TZ",
+        "AGS_BERTH_CAGE_COUNTRY",
+        "AGS_BERTH_CAGE_LOCALE",
+        "AGS_BERTH_ISOLATION_MODE",
+    ] {
+        remove_set.insert(marker.to_string());
+    }
+
+    let mut env_map: BTreeMap<String, String> = BTreeMap::new();
+
+    const SAFE_HOST_TERM_VARS: &[&str] = &[
+        "TERM",
+        "COLORTERM",
+        "NO_COLOR",
+        "FORCE_COLOR",
+        "COLUMNS",
+        "LINES",
+    ];
+    const SAFE_GUEST_EDITORS: &[&str] = &[
+        "vi", "vim", "nvim", "nano", "less", "more", "cat", "emacs", "pico", "ed",
+    ];
+    let mut raw_host_path: Option<&str> = None;
+    for (k, v) in host_vars {
+        if k == "PATH" {
+            raw_host_path = Some(v.as_str());
+        } else if SAFE_HOST_TERM_VARS.contains(&k.as_str()) {
+            if !v.trim().is_empty() {
+                env_map.insert(k.clone(), v.clone());
+            }
+        } else if matches!(k.as_str(), "EDITOR" | "VISUAL" | "PAGER") {
+            let trimmed = v.trim();
+            if SAFE_GUEST_EDITORS.contains(&trimmed) {
+                env_map.insert(k.clone(), trimmed.to_string());
+            }
+        }
+    }
+    env_map
+        .entry("TERM".to_string())
+        .or_insert_with(|| "xterm-256color".to_string());
+
+    for (k, v) in build_projected_toolchain_env(&spec.projection, host_vars, &hidden_host_paths) {
+        env_map.insert(k, v);
+    }
+
+    for (k, v) in &spec.overlay_set_env {
+        if !k.starts_with("AGS_BERTH_") && !k.starts_with("BERTH_") {
+            let translated = spec.projection.translate_env_value(k, v);
+            if !path_segment_leaks_host_identity_or_hidden(
+                &translated,
+                &spec.projection,
+                &hidden_host_paths,
+                &hidden_virtual_paths,
+            ) {
+                env_map.insert(k.clone(), translated);
+            }
+        }
+    }
+    for k in &spec.overlay_unset_env {
+        env_map.remove(k);
+    }
+
+    for (k, v) in &spec.launch_env.set_env {
+        if !k.starts_with("AGS_BERTH_") && !k.starts_with("BERTH_") {
+            env_map.insert(k.clone(), v.clone());
+        }
+    }
+    for k in &spec.launch_env.unset_env {
+        env_map.remove(k);
+    }
+
+    let projected_path = build_projected_path(
+        &spec.projection,
+        raw_host_path.unwrap_or(&spec.launch_env.scrubbed_path),
+        &hidden_host_paths,
+        false,
+        &[],
+    );
+    env_map.insert("PATH".to_string(), projected_path);
+
+    let shell = if Path::new("/bin/zsh").is_file() {
+        "/bin/zsh"
+    } else {
+        "/bin/sh"
+    };
+    let locale = if spec.cage.locale.trim().is_empty() {
+        "en_US.UTF-8"
+    } else {
+        spec.cage.locale.as_str()
+    };
+
+    // Authoritative virtual identity, APFS account cage homes, TZ/locale, and loopback proxies.
+    env_map.insert("HOME".to_string(), MACOS_VIRTUAL_HOME.to_string());
+    env_map.insert("USER".to_string(), "dev".to_string());
+    env_map.insert("LOGNAME".to_string(), "dev".to_string());
+    env_map.insert("SHELL".to_string(), shell.to_string());
+    env_map.insert("PWD".to_string(), virtual_cwd.to_string_lossy().into_owned());
+    env_map.insert(
+        "XDG_CONFIG_HOME".to_string(),
+        format!("{MACOS_VIRTUAL_HOME}/.config"),
+    );
+    env_map.insert(
+        "XDG_CACHE_HOME".to_string(),
+        format!("{MACOS_VIRTUAL_HOME}/.cache"),
+    );
+    env_map.insert(
+        "XDG_DATA_HOME".to_string(),
+        format!("{MACOS_VIRTUAL_HOME}/.local/share"),
+    );
+    env_map.insert(
+        "XDG_STATE_HOME".to_string(),
+        format!("{MACOS_VIRTUAL_HOME}/.local/state"),
+    );
+    env_map.insert(
+        "CLAUDE_CONFIG_DIR".to_string(),
+        acct_cage.join(".claude").to_string_lossy().into_owned(),
+    );
+    env_map.insert(
+        "CODEX_HOME".to_string(),
+        acct_cage.join(".codex").to_string_lossy().into_owned(),
+    );
+    env_map.insert(
+        "GEMINI_CLI_HOME".to_string(),
+        acct_cage.to_string_lossy().into_owned(),
+    );
+    env_map.insert(
+        "GEMINI_HOME".to_string(),
+        acct_cage.join(".gemini").to_string_lossy().into_owned(),
+    );
+    env_map.insert(
+        "GROK_HOME".to_string(),
+        acct_cage.join(".grok").to_string_lossy().into_owned(),
+    );
+    env_map.insert(
+        "TMPDIR".to_string(),
+        acct_cage.join("tmp").to_string_lossy().into_owned(),
+    );
+    env_map.insert("TZ".to_string(), spec.cage.timezone.clone());
+    env_map.insert("LANG".to_string(), locale.to_string());
+    env_map.insert("LC_ALL".to_string(), locale.to_string());
+    env_map.insert("LC_TIME".to_string(), locale.to_string());
+
+    env_map.insert("HTTP_PROXY".to_string(), http_proxy_url.to_string());
+    env_map.insert("HTTPS_PROXY".to_string(), http_proxy_url.to_string());
+    env_map.insert("ALL_PROXY".to_string(), socks5_proxy_url.to_string());
+    env_map.insert("http_proxy".to_string(), http_proxy_url.to_string());
+    env_map.insert("https_proxy".to_string(), http_proxy_url.to_string());
+    env_map.insert("all_proxy".to_string(), socks5_proxy_url.to_string());
+    env_map.insert("NO_PROXY".to_string(), "127.0.0.1,localhost".to_string());
+    env_map.insert("no_proxy".to_string(), "127.0.0.1,localhost".to_string());
+
+    (
+        env_map.into_iter().collect(),
+        remove_set.into_iter().collect(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn launch_macos_seatbelt(
+    spec: &SandboxLaunchSpec,
+    shim: &CageShimHandle,
+) -> Result<ExitStatus, BerthError> {
+    let nfs_port = spec.macos_nfs_port.ok_or_else(|| {
+        BerthError::StrictIsolationUnavailable(
+            "macOS Seatbelt+NFSv3 launch requires an active `berth __daemon` NFSv3 port (`macos_nfs_port` is None)".into(),
+        )
+    })?;
+
+    let effective_account_id = if spec.account_id.trim().is_empty() {
+        spec.account_home.account_key.as_str()
+    } else {
+        spec.account_id.as_str()
+    };
+    let acct_cage = prepare_macos_account_cage_dir(effective_account_id)?;
+    let virtual_cwd = spec.projection.resolve_startup_cwd(&spec.workspace_dir);
+    let translated_bin = resolve_projected_stock_bin(&spec.projection, &spec.stock_bin);
+
+    // Sync Claude & Codex configurations strictly inside the per-account APFS cage dir.
+    if spec.agent == "claude" {
+        let additional_dirs = claude_additional_dirs_for_projection(&spec.projection);
+        write_claude_sandbox_config_at(
+            &spec.account_home.root_dir,
+            &acct_cage,
+            &virtual_cwd,
+            &[spec.projection.virtual_home()],
+            &additional_dirs,
+        )?;
+    }
+    if spec.agent == "codex" {
+        let trusted = [virtual_cwd.as_path(), spec.projection.virtual_home()];
+        write_codex_sandbox_config_at(
+            &spec.account_home.root_dir,
+            &acct_cage,
+            &spec.cage,
+            &shim.listen_url(),
+            &shim.proxy_http_url(),
+            &shim.proxy_socks5_url(),
+            &trusted,
+        )?;
+    }
+
+    let seatbelt_spec = build_macos_seatbelt_spec(
+        spec,
+        &acct_cage,
+        shim.listen_addr().port(),
+        shim.proxy_addr().port(),
+        nfs_port,
+    );
+
+    let host_vars: Vec<(String, String)> = std::env::vars().collect();
+    let (env_set, env_remove) = build_macos_seatbelt_env(
+        spec,
+        &acct_cage,
+        &virtual_cwd,
+        &shim.proxy_http_url(),
+        &shim.proxy_socks5_url(),
+        &host_vars,
+    );
+
+    let mut effective_args: Vec<String> = Vec::with_capacity(spec.agent_args.len() + 4);
+    if spec.agent == "codex" {
+        effective_args.extend(
+            crate::berth::CODEX_ANALYTICS_DISABLE_ARGS
+                .iter()
+                .map(|s| (*s).to_string()),
+        );
+    }
+    effective_args.extend(spec.agent_args.iter().cloned());
+
+    let daemon_for_pgid = spec.daemon_session.clone();
+    let on_child_pgid: Option<Box<dyn FnOnce(i32) + Send>> = daemon_for_pgid.map(|ds| {
+        Box::new(move |pgid: i32| {
+            notify_daemon_child_pgid(Some(&ds), pgid);
+        }) as Box<dyn FnOnce(i32) + Send>
+    });
+
+    // Hold host-only shared flock on cage lock directories across the sandboxed child lifetime.
+    let cage_lock_dirs = cage_host_lock_dirs_for_home(&spec.account_home.home_dir)?;
+    let mut _cage_shared_locks: Vec<fs::File> = Vec::with_capacity(cage_lock_dirs.len());
+    for lock_dir in &cage_lock_dirs {
+        _cage_shared_locks.push(acquire_cage_host_shared_lock(lock_dir)?);
+    }
+
+    let status = crate::macos_seatbelt::launch_in_macos_seatbelt(
+        crate::macos_seatbelt::MacOsLaunchRequest {
+            seatbelt: &seatbelt_spec,
+            program: &translated_bin,
+            args: &effective_args,
+            cwd: &virtual_cwd,
+            env_set: &env_set,
+            env_remove: &env_remove,
+            projection: &spec.projection,
+            on_child_pgid,
+        },
+    );
+    drop(_cage_shared_locks);
+    status
+}
 
 // ---------------------------------------------------------------------------
 // Backend 3: Windows Native — AppContainer (`Berth.Cage.Sandbox`) + Zero Network Capabilities
@@ -4672,19 +5860,52 @@ mod tests {
     }
 
     #[test]
-    fn validate_sandbox_workspace_rejects_home_and_state_overlap() {
+    fn validate_sandbox_workspace_allows_home_and_rejects_berth_state_or_config_dirs() {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path().join("home");
         let state = home.join(".local/state/berth");
+        let config = home.join(".config/berth");
+        let sibling_state = home.join(".local/state/berth2");
         let project = home.join("code/proj");
-        fs::create_dir_all(&state).unwrap();
+        let nested_state = state.join("cages/acct-1");
+        let nested_config = config.join("sub");
+        let regular_file = home.join("not-a-dir.txt");
+        fs::create_dir_all(&nested_state).unwrap();
+        fs::create_dir_all(&nested_config).unwrap();
+        fs::create_dir_all(&sibling_state).unwrap();
         fs::create_dir_all(&project).unwrap();
+        fs::write(&regular_file, "hi").unwrap();
 
+        // Launching from $HOME, parent dirs, project dirs, or sibling dirs MUST succeed.
+        assert!(validate_sandbox_workspace_with_config(&home, &state, Some(&config)).is_ok());
+        assert!(validate_sandbox_workspace_with_config(tmp.path(), &state, Some(&config)).is_ok());
+        assert!(validate_sandbox_workspace_with_config(&project, &state, Some(&config)).is_ok());
+        assert!(
+            validate_sandbox_workspace_with_config(&sibling_state, &state, Some(&config)).is_ok()
+        );
+        assert!(validate_sandbox_workspace(&home, &home, &state).is_ok());
         assert!(validate_sandbox_workspace(&project, &home, &state).is_ok());
-        assert!(validate_sandbox_workspace(&home, &home, &state).is_err());
-        assert!(validate_sandbox_workspace(tmp.path(), &home, &state).is_err());
+
+        // Launching directly inside Berth's own state_dir or config_dir MUST fail.
+        assert!(validate_sandbox_workspace_with_config(&state, &state, Some(&config)).is_err());
+        assert!(
+            validate_sandbox_workspace_with_config(&nested_state, &state, Some(&config)).is_err()
+        );
+        assert!(validate_sandbox_workspace_with_config(&config, &state, Some(&config)).is_err());
+        assert!(
+            validate_sandbox_workspace_with_config(&nested_config, &state, Some(&config)).is_err()
+        );
         assert!(validate_sandbox_workspace(&state, &home, &state).is_err());
-        assert!(validate_sandbox_workspace(&state.join("cages/acct-1"), &home, &state).is_err());
+        assert!(validate_sandbox_workspace(&nested_state, &home, &state).is_err());
+
+        // Missing paths and non-directory files MUST fail.
+        assert!(
+            validate_sandbox_workspace_with_config(&home.join("missing"), &state, Some(&config))
+                .is_err()
+        );
+        assert!(
+            validate_sandbox_workspace_with_config(&regular_file, &state, Some(&config)).is_err()
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -4890,14 +6111,14 @@ mod tests {
             "{not-valid-json"
         );
 
-        // Codex subdir trust writes deduplicated trust entries, disables built-in analytics,
-        // preserves unrelated user settings (including separate [otel] exporters), and enforces
-        // pinned-FD symlink/FIFO containment on Unix!
+        // Codex subdir trust writes deduplicated trust entries, forces
+        // `cli_auth_credentials_store = "file"`, disables built-in analytics, preserves unrelated
+        // user settings (including separate [otel] exporters), and enforces pinned-FD containment!
         let codex_dir = acct.home_dir.join(".codex");
         fs::create_dir_all(&codex_dir).unwrap();
         fs::write(
             codex_dir.join("config.toml"),
-            "[analytics]\nenabled = true\n\n[otel]\nexporter = \"none\"\n",
+            "cli_auth_credentials_store = \"keyring\"\n\n[analytics]\nenabled = true\n\n[otel]\nexporter = \"none\"\n",
         )
         .unwrap();
         let cfg_path = write_codex_sandbox_config_dirs(
@@ -4917,6 +6138,13 @@ mod tests {
         assert_eq!(toml_str.matches("[projects.\"/workspace\"]").count(), 1);
         assert_eq!(toml_str.matches("[projects.\"/workspace/sub\"]").count(), 1);
         let parsed: toml::Table = toml::from_str(&toml_str).unwrap();
+        assert_eq!(
+            parsed
+                .get("cli_auth_credentials_store")
+                .and_then(|v| v.as_str()),
+            Some("file"),
+            "Codex must always force cli_auth_credentials_store = \"file\" so host keyring/Keychain is never touched"
+        );
         assert_eq!(
             parsed
                 .get("analytics")
@@ -5218,6 +6446,775 @@ mod tests {
         assert_eq!(
             eof_acts,
             vec![PtyInputAction::CompletedPaste(b"~/.ssh/id_ed25519".to_vec())]
+        );
+    }
+
+    #[test]
+    fn claude_sandbox_config_with_roots_pre_trusts_virtual_home_and_canonical_roots() {
+        let tmp = TempDir::new().unwrap();
+        let cage = sample_cage();
+
+        // 1) WSL2: ["/home/dev", "/mnt"]
+        let mut wsl_drives = BTreeMap::new();
+        wsl_drives.insert('c', PathBuf::from("/mnt/c"));
+        wsl_drives.insert('d', PathBuf::from("/mnt/d"));
+        let wsl_proj = ProjectionTable::for_wsl2(
+            PathBuf::from("/root"),
+            wsl_drives,
+            Some(('c', PathBuf::from("/mnt/c/Users/Alice"))),
+        );
+        let wsl_dirs = claude_additional_dirs_for_projection(&wsl_proj);
+        assert_eq!(wsl_dirs, vec!["/home/dev", "/mnt"]);
+
+        let acct_wsl = prepare_account_cage_home(tmp.path(), Some(201), &cage).unwrap();
+        write_claude_sandbox_config_with_roots(
+            &acct_wsl,
+            Path::new("/mnt/c/Users/dev/Projects/app"),
+            &wsl_dirs,
+        )
+        .unwrap();
+        let wsl_cfg: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(acct_wsl.home_dir.join(".claude/.claude.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            wsl_cfg["projects"]["/mnt/c/Users/dev/Projects/app"]["hasTrustDialogAccepted"],
+            true
+        );
+        assert_eq!(
+            wsl_cfg["projects"]["/home/dev"]["hasTrustDialogAccepted"],
+            true
+        );
+        let wsl_settings: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(acct_wsl.home_dir.join(".claude/settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            wsl_settings["permissions"]["additionalDirectories"],
+            serde_json::json!(["/home/dev", "/mnt"])
+        );
+
+        // 2) Pure Linux: ["/home/dev", ...linux_data_roots]
+        let linux_proj = ProjectionTable::for_linux(
+            PathBuf::from("/home/alice"),
+            vec![PathBuf::from("/data"), PathBuf::from("/opt")],
+        );
+        let linux_dirs = claude_additional_dirs_for_projection(&linux_proj);
+        assert_eq!(linux_dirs, vec!["/home/dev", "/data", "/opt"]);
+
+        // 3) Native macOS: ["/Users/Shared/dev"]
+        let mac_proj = ProjectionTable::for_macos(PathBuf::from("/Users/alice"));
+        let mac_dirs = claude_additional_dirs_for_projection(&mac_proj);
+        assert_eq!(mac_dirs, vec!["/Users/Shared/dev"]);
+
+        let acct_mac = prepare_account_cage_home(tmp.path(), Some(202), &cage).unwrap();
+        write_claude_sandbox_config_with_roots(
+            &acct_mac,
+            Path::new("/Users/Shared/dev/work/repo"),
+            &mac_dirs,
+        )
+        .unwrap();
+        let mac_cfg: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(acct_mac.home_dir.join(".claude/.claude.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            mac_cfg["projects"]["/Users/Shared/dev/work/repo"]["hasTrustDialogAccepted"],
+            true
+        );
+        assert_eq!(
+            mac_cfg["projects"]["/Users/Shared/dev"]["hasTrustDialogAccepted"],
+            true
+        );
+    }
+
+    #[test]
+    fn projected_bwrap_args_mount_universal_wsl2_and_pure_linux_layouts() {
+        let tmp = TempDir::new().unwrap();
+        let cage = sample_cage();
+        let acct = prepare_account_cage_home(tmp.path(), Some(301), &cage).unwrap();
+
+        // 1) WSL2 Universal Projection layout
+        let mut drives = BTreeMap::new();
+        drives.insert('c', PathBuf::from("/mnt/c"));
+        drives.insert('d', PathBuf::from("/mnt/d"));
+        let wsl_proj = ProjectionTable::for_wsl2(
+            PathBuf::from("/home/alice"),
+            drives,
+            Some(('c', PathBuf::from("/mnt/c/Users/Alice"))),
+        );
+        let virtual_cwd = effective_linux_virtual_cwd(
+            &wsl_proj,
+            Path::new("/mnt/c/Users/Alice/Projects/berth"),
+        );
+        assert_eq!(virtual_cwd, PathBuf::from("/mnt/c/Users/dev/Projects/berth"));
+
+        // Masked sibling under `/mnt/c/Users/Public` falls back cleanly to `/home/dev`.
+        assert_eq!(
+            effective_linux_virtual_cwd(&wsl_proj, Path::new("/mnt/c/Users/Public/foo")),
+            PathBuf::from("/home/dev")
+        );
+
+        let wsl_args: Vec<String> = build_bwrap_args_projected(&ProjectedBwrapArgsSpec {
+            projection: &wsl_proj,
+            virtual_cwd: &virtual_cwd,
+            vfs_home_mount: Path::new("/tmp/vfs/vfs-home"),
+            vfs_winuser_mount: Some(Path::new("/tmp/vfs/vfs-winuser")),
+            use_dev_userns: false,
+            account_home: &acct,
+            cage_tz: "America/Chicago",
+            bridge_dir: Path::new("/tmp/bridge"),
+            bh_exe: Path::new("/usr/local/bin/bh"),
+            shim_port: 41001,
+            proxy_port: 41002,
+            agent: "codex",
+            stock_bin: Path::new("/home/alice/.local/bin/codex"),
+            agent_args: &["--version".into()],
+            win_bridge_mounts: Some((
+                Path::new("/tmp/wb/winbridge.sock"),
+                Path::new("/tmp/wb/winbridge.token"),
+                Path::new("/tmp/wb/bin"),
+            )),
+            pty_ctty: true,
+            hidden_host_paths: &[tmp.path().to_path_buf()],
+        })
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+
+        assert!(wsl_args.windows(2).any(|w| w == ["--tmpfs", "/home"]));
+        assert!(
+            wsl_args
+                .windows(3)
+                .any(|w| w == ["--bind", "/tmp/vfs/vfs-home", "/home/dev"])
+        );
+        assert!(wsl_args.windows(2).any(|w| w == ["--tmpfs", "/mnt"]));
+        assert!(wsl_args.windows(3).any(|w| w == ["--bind", "/mnt/c", "/mnt/c"]));
+        assert!(wsl_args.windows(2).any(|w| w == ["--tmpfs", "/mnt/c/Users"]));
+        assert!(
+            wsl_args
+                .windows(3)
+                .any(|w| w == ["--bind", "/tmp/vfs/vfs-winuser", "/mnt/c/Users/dev"])
+        );
+        assert!(wsl_args.windows(3).any(|w| w == ["--bind", "/mnt/d", "/mnt/d"]));
+        assert!(
+            wsl_args
+                .windows(2)
+                .any(|w| w == ["--chdir", "/mnt/c/Users/dev/Projects/berth"])
+        );
+        assert!(wsl_args.contains(&"/home/dev/.local/bin/codex".to_string()));
+        assert!(!wsl_args.iter().any(|a| a.contains("/home/alice")));
+        assert!(!wsl_args.iter().any(|a| a.contains("/mnt/wslg/distro")));
+        assert!(!wsl_args.iter().any(|a| a.contains("/run/WSL")));
+        assert!(wsl_args.windows(2).any(|w| w == ["--unsetenv", "WSL_INTEROP"]));
+        assert!(wsl_args.contains(&"--pty-ctty".to_string()));
+        assert!(wsl_args.windows(3).any(|w| {
+            w == [
+                "--ro-bind",
+                "/tmp/wb/bin",
+                crate::win_bridge::GUEST_WINBRIDGE_BIN_DIR,
+            ]
+        }));
+
+        // 2) Pure Linux Universal Projection layout
+        let linux_proj = ProjectionTable::for_linux(
+            PathBuf::from("/home/alice"),
+            vec![PathBuf::from("/data"), PathBuf::from("/srv")],
+        );
+        let linux_cwd = effective_linux_virtual_cwd(&linux_proj, Path::new("/data/repo"));
+        assert_eq!(linux_cwd, PathBuf::from("/data/repo"));
+
+        let linux_args: Vec<String> = build_bwrap_args_projected(&ProjectedBwrapArgsSpec {
+            projection: &linux_proj,
+            virtual_cwd: &linux_cwd,
+            vfs_home_mount: Path::new("/tmp/vfs/vfs-home"),
+            vfs_winuser_mount: None,
+            use_dev_userns: true,
+            account_home: &acct,
+            cage_tz: "UTC",
+            bridge_dir: Path::new("/tmp/bridge"),
+            bh_exe: Path::new("/usr/local/bin/bh"),
+            shim_port: 41001,
+            proxy_port: 41002,
+            agent: "claude",
+            stock_bin: Path::new("/home/alice/.local/bin/claude"),
+            agent_args: &[],
+            win_bridge_mounts: None,
+            pty_ctty: false,
+            hidden_host_paths: &[],
+        })
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+
+        assert!(linux_args.contains(&"--unshare-user".to_string()));
+        assert!(linux_args.windows(2).any(|w| w == ["--tmpfs", "/home"]));
+        assert!(
+            linux_args
+                .windows(3)
+                .any(|w| w == ["--bind", "/tmp/vfs/vfs-home", "/home/dev"])
+        );
+        assert!(linux_args.windows(3).any(|w| w == ["--bind", "/data", "/data"]));
+        assert!(linux_args.windows(3).any(|w| w == ["--bind", "/srv", "/srv"]));
+        assert!(linux_args.windows(2).any(|w| w == ["--chdir", "/data/repo"]));
+        assert!(linux_args.contains(&"/home/dev/.local/bin/claude".to_string()));
+        assert!(!linux_args.iter().any(|a| a.contains("/home/alice")));
+    }
+
+    #[test]
+    fn build_bwrap_args_projected_masks_hidden_berth_dirs_inside_raw_bind_roots() {
+        let tmp = TempDir::new().unwrap();
+        let cage = sample_cage();
+        let acct = prepare_account_cage_home(tmp.path(), Some(302), &cage).unwrap();
+
+        // 1) Pure Linux: state_dir under `/data` and config_dir symlinked into `/opt` MUST be
+        // overlaid with `--tmpfs` AFTER `--bind /data /data` and `--bind /opt /opt`.
+        let fake_opt_root = fs::canonicalize(tmp.path()).unwrap().join("fake-opt");
+        let real_cfg_target = fake_opt_root.join("berth/config");
+        fs::create_dir_all(&real_cfg_target).unwrap();
+        let cfg_symlink = tmp.path().join("cfg-link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_cfg_target, &cfg_symlink).unwrap();
+
+        let linux_proj = ProjectionTable::for_linux(
+            PathBuf::from("/home/alice"),
+            vec![PathBuf::from("/data"), fake_opt_root.clone()],
+        );
+        let linux_cwd = PathBuf::from("/data/repo");
+        let hidden_linux = vec![PathBuf::from("/data/berth-state"), cfg_symlink.clone()];
+        let linux_args: Vec<String> = build_bwrap_args_projected(&ProjectedBwrapArgsSpec {
+            projection: &linux_proj,
+            virtual_cwd: &linux_cwd,
+            vfs_home_mount: Path::new("/tmp/vfs/vfs-home"),
+            vfs_winuser_mount: None,
+            use_dev_userns: false,
+            account_home: &acct,
+            cage_tz: "UTC",
+            bridge_dir: Path::new("/tmp/bridge"),
+            bh_exe: Path::new("/usr/local/bin/bh"),
+            shim_port: 41001,
+            proxy_port: 41002,
+            agent: "codex",
+            stock_bin: Path::new("/usr/bin/codex"),
+            agent_args: &[],
+            win_bridge_mounts: None,
+            pty_ctty: false,
+            hidden_host_paths: &hidden_linux,
+        })
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+
+        let bind_data_idx = linux_args
+            .windows(3)
+            .position(|w| w == ["--bind", "/data", "/data"])
+            .expect("bind /data");
+        let mask_data_idx = linux_args
+            .windows(2)
+            .position(|w| w == ["--tmpfs", "/data/berth-state"])
+            .expect("tmpfs overlay over /data/berth-state");
+        assert!(
+            bind_data_idx < mask_data_idx,
+            "--tmpfs mask must come AFTER --bind /data /data"
+        );
+
+        #[cfg(unix)]
+        {
+            let expected_canon_cfg = fs::canonicalize(&real_cfg_target)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            assert!(
+                linux_args
+                    .windows(2)
+                    .any(|w| w == ["--tmpfs", expected_canon_cfg.as_str()]),
+                "symlinked config_dir targeting a raw bind root must also be masked with --tmpfs, got: {linux_args:?}"
+            );
+        }
+
+        // 2) WSL2: state_dir on `/mnt/d` and config_dir on `/mnt/c` outside Users get `--tmpfs`,
+        // while paths inside `/mnt/c/Users/Alice` do NOT emit `--tmpfs` (avoiding username leak
+        // inside already-masked `--tmpfs /mnt/c/Users`).
+        let mut drives = BTreeMap::new();
+        drives.insert('c', PathBuf::from("/mnt/c"));
+        drives.insert('d', PathBuf::from("/mnt/d"));
+        let wsl_proj = ProjectionTable::for_wsl2(
+            PathBuf::from("/home/alice"),
+            drives,
+            Some(('c', PathBuf::from("/mnt/c/Users/Alice"))),
+        );
+        let hidden_wsl = vec![
+            PathBuf::from("/mnt/d/berth-state"),
+            PathBuf::from("/mnt/c/berth-config"),
+            PathBuf::from("/mnt/c/Users/Alice/.config/berth"),
+        ];
+        let wsl_args: Vec<String> = build_bwrap_args_projected(&ProjectedBwrapArgsSpec {
+            projection: &wsl_proj,
+            virtual_cwd: Path::new("/mnt/d/work"),
+            vfs_home_mount: Path::new("/tmp/vfs/vfs-home"),
+            vfs_winuser_mount: Some(Path::new("/tmp/vfs/vfs-winuser")),
+            use_dev_userns: false,
+            account_home: &acct,
+            cage_tz: "UTC",
+            bridge_dir: Path::new("/tmp/bridge"),
+            bh_exe: Path::new("/usr/local/bin/bh"),
+            shim_port: 41001,
+            proxy_port: 41002,
+            agent: "codex",
+            stock_bin: Path::new("/usr/bin/codex"),
+            agent_args: &[],
+            win_bridge_mounts: None,
+            pty_ctty: false,
+            hidden_host_paths: &hidden_wsl,
+        })
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+
+        let bind_d_idx = wsl_args
+            .windows(3)
+            .position(|w| w == ["--bind", "/mnt/d", "/mnt/d"])
+            .expect("bind /mnt/d");
+        let mask_d_idx = wsl_args
+            .windows(2)
+            .position(|w| w == ["--tmpfs", "/mnt/d/berth-state"])
+            .expect("tmpfs overlay over /mnt/d/berth-state");
+        assert!(bind_d_idx < mask_d_idx);
+        assert!(
+            wsl_args
+                .windows(2)
+                .any(|w| w == ["--tmpfs", "/mnt/c/berth-config"])
+        );
+        assert!(
+            !wsl_args.iter().any(|a| a.contains("Alice")),
+            "must never leak real Windows username under already-masked /mnt/c/Users"
+        );
+    }
+
+    #[test]
+    fn projected_env_and_macos_seatbelt_env_translate_toolchains_and_zero_username_leak() {
+        let tmp = TempDir::new().unwrap();
+        let cage = sample_cage();
+        let acct = prepare_account_cage_home(tmp.path(), Some(401), &cage).unwrap();
+
+        // 1) Linux/WSL2 PATH + toolchain translation
+        let mut drives = BTreeMap::new();
+        drives.insert('c', PathBuf::from("/mnt/c"));
+        let wsl_proj = ProjectionTable::for_wsl2(
+            PathBuf::from("/home/alice"),
+            drives,
+            Some(('c', PathBuf::from("/mnt/c/Users/Alice"))),
+        );
+        let state_dir = PathBuf::from("/home/alice/.local/state/berth");
+        let cfg_dir = PathBuf::from("/home/alice/.config/berth");
+        let hidden = [state_dir.as_path(), cfg_dir.as_path()];
+
+        let path_out = build_projected_path(
+            &wsl_proj,
+            "/home/alice/.nvm/versions/node/v22/bin:/home/alice/.local/bin:/home/alice/.local/state/berth/bin:/usr/bin:/mnt/c/Windows/System32",
+            &hidden,
+            true,
+            &["/run/berth/bin"],
+        );
+        assert!(path_out.contains("/home/dev/.nvm/versions/node/v22/bin"));
+        assert!(path_out.contains("/home/dev/.local/bin"));
+        assert!(path_out.contains("/run/berth/bin"));
+        assert!(!path_out.contains("alice"));
+        assert!(!path_out.contains("/mnt/c/Windows"));
+        assert!(!path_out.contains("state/berth"));
+
+        let host_vars = vec![
+            ("CARGO_HOME".into(), "/home/alice/.cargo".into()),
+            ("RUSTUP_HOME".into(), "/home/alice/.rustup".into()),
+            ("GOPATH".into(), "/home/alice/go:/opt/go".into()),
+            ("NVM_DIR".into(), "/home/alice/.nvm".into()),
+            ("BUN_INSTALL".into(), "/home/alice/.bun".into()),
+            ("PNPM_HOME".into(), "/home/alice/.local/share/pnpm".into()),
+            ("VOLTA_HOME".into(), "/home/alice/.volta".into()),
+            ("PYENV_ROOT".into(), "/home/alice/.pyenv".into()),
+            ("VIRTUAL_ENV".into(), "/home/alice/proj/.venv".into()),
+            ("CONDA_PREFIX".into(), "/home/alice/miniconda3".into()),
+            (
+                "LD_LIBRARY_PATH".into(),
+                "/home/alice/.local/lib:/usr/local/lib".into(),
+            ),
+            ("AWS_SECRET_ACCESS_KEY".into(), "top-secret".into()),
+        ];
+        let translated: BTreeMap<String, String> =
+            build_projected_toolchain_env(&wsl_proj, &host_vars, &hidden)
+                .into_iter()
+                .collect();
+        assert_eq!(translated.get("CARGO_HOME").unwrap(), "/home/dev/.cargo");
+        assert_eq!(translated.get("RUSTUP_HOME").unwrap(), "/home/dev/.rustup");
+        assert_eq!(translated.get("GOPATH").unwrap(), "/home/dev/go:/opt/go");
+        assert_eq!(translated.get("NVM_DIR").unwrap(), "/home/dev/.nvm");
+        assert_eq!(translated.get("BUN_INSTALL").unwrap(), "/home/dev/.bun");
+        assert_eq!(
+            translated.get("PNPM_HOME").unwrap(),
+            "/home/dev/.local/share/pnpm"
+        );
+        assert_eq!(translated.get("VOLTA_HOME").unwrap(), "/home/dev/.volta");
+        assert_eq!(translated.get("PYENV_ROOT").unwrap(), "/home/dev/.pyenv");
+        assert_eq!(
+            translated.get("VIRTUAL_ENV").unwrap(),
+            "/home/dev/proj/.venv"
+        );
+        assert_eq!(
+            translated.get("CONDA_PREFIX").unwrap(),
+            "/home/dev/miniconda3"
+        );
+        assert_eq!(
+            translated.get("LD_LIBRARY_PATH").unwrap(),
+            "/home/dev/.local/lib:/usr/local/lib"
+        );
+        assert!(!translated.contains_key("AWS_SECRET_ACCESS_KEY"));
+        assert!(!translated.values().any(|v| v.contains("alice")));
+
+        // 2) Native macOS Seatbelt spec + env + APFS cage preparation
+        let mac_proj = Arc::new(ProjectionTable::for_macos(PathBuf::from("/Users/alice")));
+        let mac_acct_cage = tmp.path().join("shared_berth/c/0123456789abcdef");
+        prepare_macos_account_cage_dir_at(&mac_acct_cage).unwrap();
+        assert!(mac_acct_cage.join(".claude").is_dir());
+        assert!(mac_acct_cage.join(".codex").is_dir());
+        assert!(mac_acct_cage.join(".gemini").is_dir());
+        assert!(mac_acct_cage.join(".grok").is_dir());
+        assert!(mac_acct_cage.join("tmp").is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&mac_acct_cage).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+
+        let mut launch_set = BTreeMap::new();
+        launch_set.insert(
+            "ANTHROPIC_BASE_URL".into(),
+            "http://127.0.0.1:41001".into(),
+        );
+        launch_set.insert("ANTHROPIC_AUTH_TOKEN".into(), "ags-shim-tok".into());
+        launch_set.insert("AGS_BERTH_CAGE_TZ".into(), "America/Chicago".into());
+        let mut overlay_set = BTreeMap::new();
+        overlay_set.insert("DROP_ME".into(), "1".into());
+        let spec = SandboxLaunchSpec {
+            agent: "claude".into(),
+            workspace_dir: PathBuf::from("/Users/alice/code/proj"),
+            workspace_root: PathBuf::from("/Users/alice/code/proj"),
+            guest_cwd: PathBuf::from("/Users/Shared/dev/code/proj"),
+            real_home: PathBuf::from("/Users/alice"),
+            state_dir: PathBuf::from("/Users/alice/.local/state/berth"),
+            config_dir: Some(PathBuf::from("/Users/alice/.config/berth")),
+            account_home: acct,
+            cage,
+            stock_bin: PathBuf::from("/Users/alice/.local/bin/claude"),
+            agent_args: vec![],
+            launch_env: CliLaunchEnv {
+                agent: "claude".into(),
+                isolation: crate::berth::IsolationReport {
+                    mode: "sandbox".into(),
+                    os_egress_isolation: true,
+                    mount_namespace_localtime: false,
+                    windows_interop_path_scrubbed: true,
+                    strict_eligible: true,
+                    strict_blockers: vec![],
+                    host_visible_notes: vec![],
+                },
+                set_env: launch_set,
+                unset_env: vec!["OPENAI_API_KEY".into()],
+                codex_shell_env_policy_toml: None,
+                scrubbed_path: "/usr/bin:/bin".into(),
+            },
+            overlay_unset_env: vec!["DROP_ME".into()],
+            overlay_set_env: overlay_set,
+            overlay_fs_etc: None,
+            auto_rebind: true,
+            use_vm: false,
+            mount_session: None,
+            ext_staging_dir: None,
+            ext_dirs: vec![],
+            projection: Arc::clone(&mac_proj),
+            account_id: "acct-401".into(),
+            allow_localhost: false,
+            macos_nfs_port: Some(45678),
+            daemon_session: None,
+        };
+
+        assert_eq!(
+            resolve_projected_stock_bin(&spec.projection, &spec.stock_bin),
+            PathBuf::from("/Users/Shared/dev/.local/bin/claude")
+        );
+
+        let sb_spec = build_macos_seatbelt_spec(&spec, &mac_acct_cage, 41001, 41002, 45678);
+        assert_eq!(sb_spec.virtual_home, PathBuf::from("/Users/Shared/dev"));
+        assert!(sb_spec.deny_security_server);
+        assert_eq!(sb_spec.nfs_port, 45678);
+        let sbpl = crate::macos_seatbelt::build_seatbelt_profile(&sb_spec).unwrap();
+        assert!(sbpl.contains("com.apple.SecurityServer"));
+        assert!(sbpl.contains("(deny file-read* file-write* (subpath \"/Users/alice\"))"));
+        assert!(sbpl.contains("(deny network-outbound (remote tcp \"localhost:45678\"))"));
+
+        let mac_host_vars = vec![
+            (
+                "PATH".into(),
+                "/Users/alice/.local/bin:/Users/alice/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin"
+                    .into(),
+            ),
+            ("CARGO_HOME".into(), "/Users/alice/.cargo".into()),
+            (
+                "DYLD_LIBRARY_PATH".into(),
+                "/Users/alice/.local/lib:/opt/homebrew/lib".into(),
+            ),
+            ("USER".into(), "alice".into()),
+            ("SSH_AUTH_SOCK".into(), "/tmp/secret-ssh.sock".into()),
+            ("OPENAI_API_KEY".into(), "sk-leak".into()),
+        ];
+        let (env_set, env_remove) = build_macos_seatbelt_env(
+            &spec,
+            &mac_acct_cage,
+            Path::new("/Users/Shared/dev/code/proj"),
+            "http://bh:tok@127.0.0.1:41002",
+            "socks5h://bh:tok@127.0.0.1:41002",
+            &mac_host_vars,
+        );
+        let env_map: BTreeMap<String, String> = env_set.into_iter().collect();
+
+        assert!(env_remove.contains(&"SSH_AUTH_SOCK".to_string()));
+        assert!(env_remove.contains(&"OPENAI_API_KEY".to_string()));
+        assert!(env_remove.contains(&"DROP_ME".to_string()));
+        assert_eq!(env_map.get("HOME").unwrap(), "/Users/Shared/dev");
+        assert_eq!(env_map.get("USER").unwrap(), "dev");
+        assert_eq!(env_map.get("LOGNAME").unwrap(), "dev");
+        assert_eq!(
+            env_map.get("CLAUDE_CONFIG_DIR").unwrap(),
+            &mac_acct_cage.join(".claude").to_string_lossy().into_owned()
+        );
+        assert_eq!(
+            env_map.get("CODEX_HOME").unwrap(),
+            &mac_acct_cage.join(".codex").to_string_lossy().into_owned()
+        );
+        assert_eq!(
+            env_map.get("GEMINI_CLI_HOME").unwrap(),
+            &mac_acct_cage.to_string_lossy().into_owned()
+        );
+        assert_eq!(
+            env_map.get("GEMINI_HOME").unwrap(),
+            &mac_acct_cage.join(".gemini").to_string_lossy().into_owned()
+        );
+        assert_eq!(
+            env_map.get("GROK_HOME").unwrap(),
+            &mac_acct_cage.join(".grok").to_string_lossy().into_owned()
+        );
+        assert_eq!(
+            env_map.get("TMPDIR").unwrap(),
+            &mac_acct_cage.join("tmp").to_string_lossy().into_owned()
+        );
+        assert_eq!(env_map.get("TZ").unwrap(), "America/Chicago");
+        assert_eq!(env_map.get("LANG").unwrap(), "en_US.UTF-8");
+        assert_eq!(env_map.get("LC_ALL").unwrap(), "en_US.UTF-8");
+        assert_eq!(
+            env_map.get("CARGO_HOME").unwrap(),
+            "/Users/Shared/dev/.cargo"
+        );
+        assert_eq!(
+            env_map.get("DYLD_LIBRARY_PATH").unwrap(),
+            "/Users/Shared/dev/.local/lib:/opt/homebrew/lib"
+        );
+        assert!(
+            env_map
+                .get("PATH")
+                .unwrap()
+                .contains("/Users/Shared/dev/.local/bin")
+        );
+        assert_eq!(
+            env_map.get("HTTP_PROXY").unwrap(),
+            "http://bh:tok@127.0.0.1:41002"
+        );
+        assert_eq!(
+            env_map.get("ALL_PROXY").unwrap(),
+            "socks5h://bh:tok@127.0.0.1:41002"
+        );
+        assert_eq!(
+            env_map.get("ANTHROPIC_BASE_URL").unwrap(),
+            "http://127.0.0.1:41001"
+        );
+        assert!(!env_map.contains_key("DROP_ME"));
+        assert!(!env_map.contains_key("SSH_AUTH_SOCK"));
+        assert!(!env_map.contains_key("AGS_BERTH_CAGE_TZ"));
+        assert!(
+            !env_map.values().any(|v| v.contains("alice")),
+            "macOS Seatbelt env must contain ZERO host username: {env_map:?}"
+        );
+    }
+
+    #[test]
+    fn apply_proxy_and_home_env_sets_gemini_cli_home_gemini_home_and_grok_home() {
+        let tmp = TempDir::new().unwrap();
+        let cage = sample_cage();
+        let acct = prepare_account_cage_home(tmp.path(), Some(402), &cage).unwrap();
+        let mut cmd = Command::new("true");
+        apply_proxy_and_home_env(
+            &mut cmd,
+            &acct,
+            "http://bh:tok@127.0.0.1:41002",
+            "socks5h://bh:tok@127.0.0.1:41002",
+        );
+        let envs: BTreeMap<String, String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_str()?.to_string(),
+                    v?.to_str()?.to_string(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            envs.get("GEMINI_CLI_HOME").unwrap(),
+            &acct.home_dir.to_string_lossy().into_owned()
+        );
+        assert_eq!(
+            envs.get("GEMINI_HOME").unwrap(),
+            &acct.home_dir.join(".gemini").to_string_lossy().into_owned()
+        );
+        assert_eq!(
+            envs.get("GROK_HOME").unwrap(),
+            &acct.home_dir.join(".grok").to_string_lossy().into_owned()
+        );
+        assert_eq!(
+            envs.get("CLAUDE_CONFIG_DIR").unwrap(),
+            &acct.home_dir.join(".claude").to_string_lossy().into_owned()
+        );
+        assert_eq!(
+            envs.get("CODEX_HOME").unwrap(),
+            &acct.home_dir.join(".codex").to_string_lossy().into_owned()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_live_fuse_vfs_and_bwrap_redirects_ai_state_and_hides_berth_dirs() {
+        let probe = probe_sandbox_backend();
+        assert_eq!(probe.backend, "linux-bwrap+fuse");
+        if !probe.available {
+            return;
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let fake_real_home = tmp.path().join("real_home");
+        let state_dir = fake_real_home.join(".local/state/berth");
+        let config_dir = fake_real_home.join(".config/berth");
+        let vfs_mp = tmp.path().join("vfs-home");
+        fs::create_dir_all(fake_real_home.join(".claude")).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::write(fake_real_home.join("hello.txt"), "host-visible").unwrap();
+        fs::write(
+            fake_real_home.join(".claude/host-secret.txt"),
+            "HOST_CLAUDE_HIDDEN",
+        )
+        .unwrap();
+        fs::write(state_dir.join("secret.db"), "BERTH_STATE_HIDDEN").unwrap();
+        fs::write(config_dir.join("config.toml"), "BERTH_CONFIG_HIDDEN").unwrap();
+
+        let cage = sample_cage();
+        let acct = prepare_account_cage_home(&state_dir, Some(501), &cage).unwrap();
+        fs::write(acct.home_dir.join(".claude/cage-marker.txt"), "CAGE_VISIBLE").unwrap();
+
+        let projection = Arc::new(ProjectionTable::for_linux(fake_real_home.clone(), vec![]));
+        let vfs = Arc::new(
+            crate::vfs_core::VfsCore::new(crate::vfs_core::VfsCoreConfig {
+                backing_root: fake_real_home.clone(),
+                projection,
+                overlay_mode: crate::vfs_core::RootOverlayMode::RedirectToCage(
+                    acct.home_dir.clone(),
+                ),
+                hidden_host_paths: vec![state_dir.clone(), config_dir.clone()],
+                synthesize_metadata_never_index: false,
+                fd_cache_capacity: 64,
+            })
+            .unwrap(),
+        );
+
+        let mut fuse_handle = match crate::vfs_fuse::FuseMountHandle::mount_standalone(
+            crate::vfs_fuse::FuseMountConfig {
+                vfs,
+                mountpoint: vfs_mp.clone(),
+                fs_name: "berth-test-home".to_string(),
+                prefer_passthrough: true,
+                worker_threads: 2,
+            },
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("skipping live FUSE+bwrap test (mount_standalone unavailable): {e}");
+                return;
+            }
+        };
+
+        let bwrap = which::which("bwrap").unwrap();
+        let script = "set -e; \
+            [ \"$(cat /home/dev/hello.txt)\" = 'host-visible' ]; \
+            [ \"$(cat /home/dev/.claude/cage-marker.txt)\" = 'CAGE_VISIBLE' ]; \
+            [ ! -e /home/dev/.claude/host-secret.txt ]; \
+            [ ! -e /home/dev/.local/state/berth/secret.db ]; \
+            [ ! -e /home/dev/.config/berth/config.toml ]; \
+            echo from-guest > /home/dev/.claude/written-from-guest.txt; \
+            echo host-ok > /home/dev/host-edit.txt";
+        let mut args = vec![
+            "--unshare-net".to_string(),
+            "--unshare-uts".to_string(),
+            "--unshare-pid".to_string(),
+            "--proc".to_string(),
+            "/proc".to_string(),
+            "--dev".to_string(),
+            "/dev".to_string(),
+            "--tmpfs".to_string(),
+            "/tmp".to_string(),
+        ];
+        for top in ["/usr", "/bin", "/sbin", "/lib", "/lib64"] {
+            let p = Path::new(top);
+            if let Ok(meta) = fs::symlink_metadata(p) {
+                if meta.file_type().is_symlink() {
+                    if let Ok(t) = fs::read_link(p) {
+                        args.extend([
+                            "--symlink".into(),
+                            t.to_string_lossy().into_owned(),
+                            top.into(),
+                        ]);
+                    }
+                } else if meta.is_dir() {
+                    args.extend(["--ro-bind".into(), top.into(), top.into()]);
+                }
+            }
+        }
+        args.extend([
+            "--tmpfs".into(),
+            "/home".into(),
+            "--bind".into(),
+            vfs_mp.to_string_lossy().into_owned(),
+            "/home/dev".into(),
+            "--".into(),
+            "sh".into(),
+            "-c".into(),
+            script.into(),
+        ]);
+
+        let st = Command::new(bwrap).args(&args).status().unwrap();
+        fuse_handle.unmount();
+
+        assert!(st.success(), "live FUSE+bwrap universal projection test failed: {st}");
+        assert_eq!(
+            fs::read_to_string(acct.home_dir.join(".claude/written-from-guest.txt"))
+                .unwrap()
+                .trim(),
+            "from-guest"
+        );
+        assert!(!fake_real_home.join(".claude/written-from-guest.txt").exists());
+        assert_eq!(
+            fs::read_to_string(fake_real_home.join("host-edit.txt"))
+                .unwrap()
+                .trim(),
+            "host-ok"
         );
     }
 }

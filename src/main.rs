@@ -114,7 +114,7 @@ enum BerthCommand {
         /// Logical zone preference (auto|cn_mainland|overseas|home_direct).
         #[arg(long, default_value = "auto")]
         zone: String,
-        /// Client isolation mode (auto|vm|sandbox|strict; macOS enforces `vm`, Linux/WSL enforces `bwrap` `sandbox`).
+        /// Client isolation mode (auto|sandbox|seatbelt|vm|strict; macOS defaults to native `seatbelt` + NFSv3 (`vm` optional); Linux/WSL uses `bwrap` + FUSE).
         #[arg(long, default_value = "auto")]
         isolation: String,
         /// Allow plaintext http:// central URL for local tests only.
@@ -178,15 +178,12 @@ enum BerthCommand {
         /// Optional comma-separated account preference queue.
         #[arg(long)]
         account: Option<String>,
-        /// Override isolation mode (auto|vm|sandbox|strict; macOS enforces `vm`, Linux/WSL enforces `bwrap` `sandbox`).
+        /// Override isolation mode (auto|sandbox|seatbelt|vm|strict; macOS defaults to native `seatbelt` + NFSv3 (`vm` optional); Linux/WSL uses `bwrap` + FUSE).
         #[arg(long)]
         isolation: Option<String>,
-        /// Mount an additional host directory read-write at `/mnt/ext/<alias>` (VM & Linux bwrap). Repeatable.
-        #[arg(long = "mount", value_name = "DIR")]
-        mount: Vec<PathBuf>,
-        /// Mount an additional host directory read-only at `/mnt/ext/<alias>` (VM & Linux bwrap). Repeatable.
-        #[arg(long = "ro-mount", value_name = "DIR")]
-        ro_mount: Vec<PathBuf>,
+        /// Allow sandboxed agent to access loopback services on localhost (excluding Berth internal NFSv3).
+        #[arg(long)]
+        allow_localhost: bool,
         /// Optional work session ID.
         #[arg(long)]
         session_id: Option<String>,
@@ -204,10 +201,10 @@ enum BerthCommand {
 
 #[derive(clap::Subcommand, Debug)]
 enum SandboxCommand {
-    /// Probe native sandbox & Apple Silicon Micro-VM capabilities (Linux/WSL2 bwrap, macOS Apple Silicon VZ Micro-VM, Windows AppContainer).
+    /// Probe native sandbox capabilities (macOS Seatbelt + NFSv3 & optional Micro-VM, Linux/WSL2 bwrap + FUSE).
     #[command(name = "check")]
     Check,
-    /// One-time setup on Apple Silicon macOS to initialize the hardware-isolated ARM64 Linux Micro-VM (`--isolation vm`).
+    /// One-time setup on Apple Silicon macOS to initialize the optional hardware-isolated ARM64 Linux Micro-VM (`--isolation vm`).
     #[command(name = "init-vm")]
     InitVm {
         /// Re-download and rebuild the ARM64 Linux Micro-VM image even if already initialized.
@@ -217,45 +214,20 @@ enum SandboxCommand {
         #[arg(long)]
         skip_agents: bool,
     },
-    /// One-time Administrator setup on native Windows to enable AppContainer loopback bridge.
+    /// Legacy Windows AppContainer setup command (native Windows is unsupported; run inside WSL2 Linux).
     #[command(name = "init-windows")]
     InitWindows,
 }
 
 #[derive(clap::Subcommand, Debug)]
-enum MountCommand {
-    /// Persist an authorized host directory (Linux/WSL or Windows `C:\...`) to auto-mount at `/mnt/ext/<alias>`.
-    Add {
-        /// Host directory path (e.g. `C:\Users\me\Docs`, `~/shared`, or `/mnt/d/data`).
-        path: String,
-        /// Mount read-write (default is read-only `--ro`).
-        #[arg(long, conflicts_with = "ro")]
-        rw: bool,
-        /// Mount read-only (default).
-        #[arg(long, conflicts_with = "rw")]
-        ro: bool,
-        /// Apply to all workspaces (default: current workspace only).
+enum DaemonCommand {
+    /// Show status of the background Berth supervisor daemon (`berth __daemon`).
+    Status,
+    /// Stop the running background Berth supervisor daemon.
+    Stop {
+        /// Force stop even if active monitored sessions remain.
         #[arg(long)]
-        global: bool,
-        /// Custom guest directory name under `/mnt/ext/<alias>`.
-        #[arg(long)]
-        alias: Option<String>,
-    },
-    /// List configured persistent mounts (current workspace + global, or `--all`).
-    #[command(alias = "list")]
-    Ls {
-        /// Show mounts across all workspaces as well as global mounts.
-        #[arg(short = 'a', long)]
-        all: bool,
-    },
-    /// Remove a persistent mount by alias or host path.
-    #[command(alias = "remove")]
-    Rm {
-        /// Mount alias or host path to remove.
-        target: String,
-        /// Remove from global mounts instead of the current workspace.
-        #[arg(long)]
-        global: bool,
+        force: bool,
     },
 }
 
@@ -329,15 +301,12 @@ struct AgentLaunchArgs {
     /// Override logical zone preference (auto|cn_mainland|overseas|home_direct).
     #[arg(long)]
     zone: Option<String>,
-    /// Override isolation mode (auto|vm|sandbox|strict; macOS enforces `vm`, Linux/WSL enforces `bwrap` `sandbox`).
+    /// Override isolation mode (auto|sandbox|seatbelt|vm|strict; macOS defaults to native `seatbelt` + NFSv3 (`vm` optional); Linux/WSL uses `bwrap` + FUSE).
     #[arg(long)]
     isolation: Option<String>,
-    /// Mount an additional host directory read-write at `/mnt/ext/<alias>` (VM & Linux bwrap). Repeatable.
-    #[arg(long = "mount", value_name = "DIR")]
-    mount: Vec<PathBuf>,
-    /// Mount an additional host directory read-only at `/mnt/ext/<alias>` (VM & Linux bwrap). Repeatable.
-    #[arg(long = "ro-mount", value_name = "DIR")]
-    ro_mount: Vec<PathBuf>,
+    /// Allow sandboxed agent to access loopback services on localhost (excluding Berth internal NFSv3).
+    #[arg(long)]
+    allow_localhost: bool,
     /// Optional Berth work session ID (renamed from --session-id to avoid confusion with Claude).
     #[arg(long = "work-session")]
     work_session: Option<String>,
@@ -375,7 +344,7 @@ enum Command {
         /// Logical zone preference (auto|cn_mainland|overseas|home_direct).
         #[arg(long)]
         zone: Option<String>,
-        /// Client isolation mode (auto|sandbox|vm|strict).
+        /// Client isolation mode (auto|sandbox|seatbelt|vm|strict; macOS defaults to native `seatbelt` + NFSv3 (`vm` optional); Linux/WSL uses `bwrap` + FUSE).
         #[arg(long)]
         isolation: Option<String>,
         /// Allow plaintext http:// central URL for local tests only.
@@ -406,7 +375,7 @@ enum Command {
         /// Logical zone preference (auto|cn_mainland|overseas|home_direct).
         #[arg(long, default_value = "auto")]
         zone: String,
-        /// Client isolation mode (auto|vm|sandbox|strict; macOS enforces `vm`, Linux/WSL enforces `bwrap` `sandbox`).
+        /// Client isolation mode (auto|sandbox|seatbelt|vm|strict; macOS defaults to native `seatbelt` + NFSv3 (`vm` optional); Linux/WSL uses `bwrap` + FUSE).
         #[arg(long, default_value = "auto")]
         isolation: String,
         /// Allow plaintext http:// central URL for local tests only.
@@ -460,17 +429,17 @@ enum Command {
         #[arg(long)]
         https: bool,
     },
-    /// Inspect or initialize the native cross-platform zero-VM sandbox (Linux/WSL2, macOS, Windows).
+    /// Inspect or initialize the native Berth sandbox (macOS Seatbelt + NFSv3 / optional VM, Linux/WSL2 bwrap + FUSE).
     #[command(name = "sandbox")]
     Sandbox {
         #[command(subcommand)]
         command: SandboxCommand,
     },
-    /// Manage persistent authorized host directories auto-mounted at `/mnt/ext/<alias>`.
-    #[command(name = "mount", alias = "mounts")]
-    Mount {
+    /// Inspect or stop the background Berth session supervisor daemon (`berth __daemon`).
+    #[command(name = "daemon")]
+    Daemon {
         #[command(subcommand)]
-        command: Option<MountCommand>,
+        command: DaemonCommand,
     },
     /// Internal trampoline executed inside Linux/WSL2 `--unshare-net` namespaces.
     #[command(name = "__sandbox-trampoline", hide = true)]
@@ -576,9 +545,12 @@ enum Command {
         /// Override logical zone preference.
         #[arg(long)]
         zone: Option<String>,
-        /// Override isolation mode (`auto`|`sandbox`|`vm`|`strict`).
+        /// Override isolation mode (`auto`|`sandbox`|`seatbelt`|`vm`|`strict`; macOS defaults to native `seatbelt` + NFSv3 (`vm` optional); Linux/WSL uses `bwrap` + FUSE).
         #[arg(long)]
         isolation: Option<String>,
+        /// Allow sandboxed agent to access loopback services on localhost (excluding Berth internal NFSv3).
+        #[arg(long)]
+        allow_localhost: bool,
         /// Print the resume/conversion plan without launching the agent.
         #[arg(long)]
         dry_run: bool,
@@ -611,6 +583,9 @@ enum Command {
         zone: Option<String>,
         #[arg(long)]
         isolation: Option<String>,
+        /// Allow sandboxed agent to access loopback services on localhost (excluding Berth internal NFSv3).
+        #[arg(long)]
+        allow_localhost: bool,
     },
     /// Delete (tombstone) a snapshot from Berth Cloud Vault or active store and reclaim quota.
     #[command(name = "delete")]
@@ -1078,7 +1053,7 @@ fn init_tracing(cli: &Cli) {
     } else if cli.verbose {
         EnvFilter::new("berth=debug")
     } else {
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"))
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn,fuser=off"))
     };
 
     tracing_subscriber::fmt()
@@ -1209,6 +1184,30 @@ fn main() -> ExitCode {
     #[cfg(unix)]
     if raw.get(1).is_some_and(|a| a == "__win-bridge-exec") {
         return berth::win_bridge::run_win_bridge_client(&raw[2..]);
+    }
+    #[cfg(unix)]
+    if raw.get(1).is_some_and(|a| a == "__linux-vfs-init") {
+        let mut args = Vec::with_capacity(raw.len().saturating_sub(2));
+        for a in &raw[2..] {
+            match a.to_str() {
+                Some(s) => args.push(s.to_string()),
+                None => {
+                    eprintln!("[berth] __linux-vfs-init received non-UTF-8 argument");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        return match berth::vfs_fuse::run_linux_vfs_init_helper(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("[berth] __linux-vfs-init failed: {err:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(unix)]
+    if raw.get(1).is_some_and(|a| a == "__daemon") {
+        return run_daemon_early_dispatch(&raw[2..]);
     }
     #[cfg(unix)]
     if raw.len() == 3 && raw[1] == "__internal-merge-codex-goal" {
@@ -1509,7 +1508,7 @@ fn main() -> ExitCode {
             https,
         } => cmd_berth_ping(node, ingress, all_ingress, https, cli.json),
         Command::Sandbox { command } => cmd_sandbox(command, cli.json),
-        Command::Mount { command } => cmd_mount(command, cli.json),
+        Command::Daemon { command } => cmd_daemon(command, cli.json),
         Command::SandboxTrampoline {
             shim_sock,
             proxy_sock,
@@ -1578,6 +1577,7 @@ fn main() -> ExitCode {
             account,
             zone,
             isolation,
+            allow_localhost,
             dry_run,
             auto_rebind,
         } => cmd_session_resume_native(
@@ -1590,6 +1590,7 @@ fn main() -> ExitCode {
             account.as_deref(),
             zone.as_deref(),
             isolation.as_deref(),
+            allow_localhost,
             dry_run,
             auto_rebind,
             &passthrough_args,
@@ -1605,6 +1606,7 @@ fn main() -> ExitCode {
             account,
             zone,
             isolation,
+            allow_localhost,
         } => cmd_restore_native(
             &vault_id,
             to.as_deref(),
@@ -1615,6 +1617,7 @@ fn main() -> ExitCode {
             account.as_deref(),
             zone.as_deref(),
             isolation.as_deref(),
+            allow_localhost,
             &passthrough_args,
             cli.json,
         ),
@@ -2192,7 +2195,7 @@ fn cmd_berth_login(
     let isolation_mode = match isolation.as_deref() {
         Some(raw) => {
             let parsed = berth::berth::IsolationMode::parse(raw)?;
-            // Reject unsupported/disabled modes (e.g. seatbelt / tz-overlay on macOS) before saving.
+            // Reject unsupported/disabled modes (e.g. tz-overlay, or strict on macOS) before saving.
             berth::berth::resolve_effective_isolation(None, Some(parsed), &paths.state_dir, false)?;
             parsed
         }
@@ -2909,7 +2912,7 @@ fn cmd_berth(command: BerthCommand, json_mode: bool) -> anyhow::Result<ExitCode>
         } => {
             let isolation_mode = berth::berth::IsolationMode::parse(&isolation)?;
             // Fail closed at init time if the requested mode is disallowed on this platform
-            // (e.g. `--isolation seatbelt` or `--isolation tz-overlay` on macOS).
+            // (e.g. `--isolation tz-overlay`, or `--isolation strict` on macOS).
             berth::berth::resolve_effective_isolation(
                 None,
                 Some(isolation_mode),
@@ -3214,7 +3217,7 @@ fn cmd_berth(command: BerthCommand, json_mode: bool) -> anyhow::Result<ExitCode>
                 None,
                 None,
                 &paths.state_dir,
-                cfg!(target_os = "macos"),
+                false,
             )?;
             let (exec_os, exec_os_version, exec_arch) =
                 detect_exec_os_identity(shim_iso, &paths.state_dir);
@@ -3268,8 +3271,7 @@ fn cmd_berth(command: BerthCommand, json_mode: bool) -> anyhow::Result<ExitCode>
             key,
             account,
             isolation,
-            mount,
-            ro_mount,
+            allow_localhost,
             session_id,
             dry_run,
             auto_rebind,
@@ -3281,8 +3283,7 @@ fn cmd_berth(command: BerthCommand, json_mode: bool) -> anyhow::Result<ExitCode>
             account.as_deref(),
             None,
             isolation.as_deref(),
-            &mount,
-            &ro_mount,
+            allow_localhost,
             session_id.as_deref(),
             dry_run,
             auto_rebind,
@@ -3306,8 +3307,7 @@ fn cmd_top_level_launch(
         args.account.as_deref(),
         args.zone.as_deref(),
         args.isolation.as_deref(),
-        &args.mount,
-        &args.ro_mount,
+        args.allow_localhost,
         args.work_session.as_deref(),
         args.dry_run,
         args.auto_rebind,
@@ -3473,6 +3473,7 @@ fn cmd_ls_native(
                 None,
                 false,
                 false,
+                false,
                 &[],
                 false,
             )
@@ -3596,21 +3597,29 @@ impl OwnedLeaseGuard {
         }
     }
 
-    fn release_now(&mut self) {
-        if !self.released {
-            self.released = true;
-            let _ = berth::berth::release_lease_with_token(
-                &self.config,
-                &self.bearer_token,
-                &self.lease_id,
-            );
+    /// Releases the Berth Central lease and returns `true` ONLY when `release_lease_with_token`
+    /// succeeded (`Ok(())`) or was already confirmed released.
+    fn release_now(&mut self) -> bool {
+        if self.released {
+            return true;
+        }
+        match berth::berth::release_lease_with_token(
+            &self.config,
+            &self.bearer_token,
+            &self.lease_id,
+        ) {
+            Ok(()) => {
+                self.released = true;
+                true
+            }
+            Err(_) => false,
         }
     }
 }
 
 impl Drop for OwnedLeaseGuard {
     fn drop(&mut self) {
-        self.release_now();
+        let _ = self.release_now();
     }
 }
 
@@ -3727,6 +3736,7 @@ fn cmd_session_resume_native(
     account: Option<&str>,
     zone: Option<&str>,
     isolation: Option<&str>,
+    allow_localhost: bool,
     dry_run: bool,
     auto_rebind: bool,
     passthrough_args: &[String],
@@ -3769,6 +3779,7 @@ fn cmd_session_resume_native(
                 "target_agent": target_agent,
                 "target_workspace": target_ws,
                 "isolation_mode": isolation_mode.to_string(),
+                "allow_localhost": allow_localhost,
                 "message_count": canonical.messages.len(),
                 "passthrough_args": passthrough_args,
             });
@@ -3797,8 +3808,7 @@ fn cmd_session_resume_native(
             account,
             zone,
             isolation,
-            &[],
-            &[],
+            allow_localhost,
             None,
             false,
             auto_rebind,
@@ -3880,6 +3890,7 @@ fn cmd_restore_native(
     account: Option<&str>,
     zone: Option<&str>,
     isolation: Option<&str>,
+    allow_localhost: bool,
     passthrough_args: &[String],
     json_mode: bool,
 ) -> anyhow::Result<ExitCode> {
@@ -3894,6 +3905,7 @@ fn cmd_restore_native(
             account,
             zone,
             isolation,
+            allow_localhost,
             false,
             false,
             passthrough_args,
@@ -4366,6 +4378,156 @@ fn read_lease_token_from_stdin_or_env() -> anyhow::Result<String> {
     )
 }
 
+#[cfg(unix)]
+fn run_daemon_early_dispatch(args: &[OsString]) -> ExitCode {
+    let mut state_dir: Option<PathBuf> = None;
+    let mut idle_grace_secs: u64 = berth::daemon::DEFAULT_IDLE_GRACE_SECS;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--state-dir" {
+            i += 1;
+            let Some(val) = args.get(i) else {
+                eprintln!("[berth] __daemon: missing value for --state-dir");
+                return ExitCode::FAILURE;
+            };
+            state_dir = Some(PathBuf::from(val));
+        } else if let Some(s) = arg.to_str() {
+            if let Some(val) = s.strip_prefix("--state-dir=") {
+                if val.is_empty() {
+                    eprintln!("[berth] __daemon: empty value for --state-dir");
+                    return ExitCode::FAILURE;
+                }
+                state_dir = Some(PathBuf::from(val));
+            } else if s == "--idle-grace-secs" {
+                i += 1;
+                let Some(val) = args.get(i).and_then(|v| v.to_str()) else {
+                    eprintln!("[berth] __daemon: missing or invalid value for --idle-grace-secs");
+                    return ExitCode::FAILURE;
+                };
+                match val.parse::<u64>() {
+                    Ok(secs) => idle_grace_secs = secs,
+                    Err(err) => {
+                        eprintln!("[berth] __daemon: invalid --idle-grace-secs `{val}`: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else if let Some(val) = s.strip_prefix("--idle-grace-secs=") {
+                match val.parse::<u64>() {
+                    Ok(secs) => idle_grace_secs = secs,
+                    Err(err) => {
+                        eprintln!("[berth] __daemon: invalid --idle-grace-secs `{val}`: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                eprintln!("[berth] __daemon: unknown argument `{s}`");
+                return ExitCode::FAILURE;
+            }
+        } else {
+            eprintln!("[berth] __daemon: unrecognized non-UTF-8 argument");
+            return ExitCode::FAILURE;
+        }
+        i += 1;
+    }
+
+    let resolved_state_dir =
+        state_dir.unwrap_or_else(|| berth::berth::BerthPaths::from_env().state_dir);
+    match berth::daemon::run_daemon_main(resolved_state_dir, idle_grace_secs) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("[berth] __daemon failed: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn projection_kind_label(kind: berth::projection::OsProjectionKind) -> &'static str {
+    match kind {
+        berth::projection::OsProjectionKind::Wsl2 => "wsl2",
+        berth::projection::OsProjectionKind::PureLinux => "pure-linux",
+        berth::projection::OsProjectionKind::MacOsNative => "macos-native",
+    }
+}
+
+fn rewrite_add_dir_args(
+    args: &[String],
+    projection: &berth::projection::ProjectionTable,
+    host_cwd: &Path,
+) -> anyhow::Result<Vec<String>> {
+    let translate_one = |raw: &str| -> anyhow::Result<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("--add-dir requires a non-empty directory path");
+        }
+        let expanded = if trimmed == "~" {
+            projection.real_home().to_path_buf()
+        } else if let Some(rest) = trimmed.strip_prefix("~/") {
+            projection.real_home().join(rest)
+        } else {
+            let p = Path::new(trimmed);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                host_cwd.join(p)
+            }
+        };
+        if let Some(virt) = projection.host_to_virtual(&expanded) {
+            Ok(virt.to_string_lossy().into_owned())
+        } else {
+            Ok(raw.to_string())
+        }
+    };
+
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            out.extend_from_slice(&args[i..]);
+            break;
+        }
+        if arg == "--add-dir" {
+            let Some(val) = args.get(i + 1) else {
+                anyhow::bail!("--add-dir requires a directory path argument");
+            };
+            out.push(arg.clone());
+            out.push(translate_one(val)?);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--add-dir=") {
+            let rewritten = translate_one(val)?;
+            out.push(format!("--add-dir={rewritten}"));
+            i += 1;
+            continue;
+        }
+        out.push(arg.clone());
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn finish_daemon_session_cleanly(
+    daemon_session: Option<std::sync::Arc<std::sync::Mutex<berth::daemon::DaemonSessionHandle>>>,
+    lease_released: bool,
+) {
+    let Some(daemon_arc) = daemon_session else {
+        return;
+    };
+    if lease_released
+        && let Ok(mut guard) = daemon_arc.lock()
+    {
+        let _ = guard.mark_lease_released();
+    }
+    if let Ok(mutex) = std::sync::Arc::try_unwrap(daemon_arc)
+        && let Ok(handle) = mutex.into_inner()
+    {
+        let _ = handle.finish_cleanly();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_berth_launch(
     paths: &berth::berth::BerthPaths,
@@ -4374,8 +4536,7 @@ fn cmd_berth_launch(
     account: Option<&str>,
     zone_override: Option<&str>,
     isolation_override: Option<&str>,
-    mounts: &[PathBuf],
-    ro_mounts: &[PathBuf],
+    allow_localhost: bool,
     session_id: Option<&str>,
     dry_run: bool,
     auto_rebind: bool,
@@ -4389,8 +4550,7 @@ fn cmd_berth_launch(
         account,
         zone_override,
         isolation_override,
-        mounts,
-        ro_mounts,
+        allow_localhost,
         session_id,
         dry_run,
         auto_rebind,
@@ -4408,8 +4568,7 @@ fn cmd_berth_launch_inner(
     account: Option<&str>,
     zone_override: Option<&str>,
     isolation_override: Option<&str>,
-    mounts: &[PathBuf],
-    ro_mounts: &[PathBuf],
+    allow_localhost: bool,
     session_id: Option<&str>,
     dry_run: bool,
     auto_rebind: bool,
@@ -4425,7 +4584,7 @@ fn cmd_berth_launch_inner(
     }
     let canonical_agent = berth::berth::validate_agent_name(agent)?;
     // Resolve effective isolation mode ONCE BEFORE auth/leasing (fails closed locally with
-    // zero network calls on macOS for non-VM modes, uninitialized VM, Rosetta 2, or strict).
+    // zero network calls for unsupported modes, uninitialized optional VM, or native Windows).
     let cli_iso = isolation_override
         .map(berth::berth::IsolationMode::parse)
         .transpose()?;
@@ -4441,22 +4600,10 @@ fn cmd_berth_launch_inner(
     let uses_isolated_cage_home = matches!(
         isolation_mode,
         berth::berth::IsolationMode::Sandbox
+            | berth::berth::IsolationMode::Seatbelt
             | berth::berth::IsolationMode::Vm
             | berth::berth::IsolationMode::Strict
     );
-    let uses_normalized_workspace = isolation_mode == berth::berth::IsolationMode::Vm
-        || (cfg!(target_os = "linux")
-            && matches!(
-                isolation_mode,
-                berth::berth::IsolationMode::Sandbox | berth::berth::IsolationMode::Strict
-            ));
-
-    if (!mounts.is_empty() || !ro_mounts.is_empty()) && !uses_normalized_workspace {
-        anyhow::bail!(
-            "`--mount` and `--ro-mount` are supported only in isolated workspace modes (Apple Silicon Micro-VM and Linux/WSL bwrap); current isolation mode is `{}`",
-            isolation_mode
-        );
-    }
 
     let workspace_dir = std::env::current_dir()?;
     let real_home = dirs::home_dir().unwrap_or_else(|| workspace_dir.clone());
@@ -4466,61 +4613,26 @@ fn cmd_berth_launch_inner(
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
 
-    // Prepare host-only MountSession & startup grants BEFORE leasing so invalid/protected
-    // host paths fail closed cleanly without consuming a Berth lease.
-    let _ext_staging_tmp: Option<tempfile::TempDir>;
-    let mount_session_arc: Option<std::sync::Arc<std::sync::Mutex<berth::host_mounts::MountSession>>>;
-    let ws_plan: Option<berth::host_mounts::WorkspacePlan>;
-    let initial_agent_args: Vec<String>;
-
-    if uses_normalized_workspace {
-        let staging_tmp = tempfile::Builder::new()
-            .prefix("berth-ext-files-")
-            .tempdir()?;
-        let mut ms = berth::host_mounts::MountSession::new(
-            &workspace_dir,
-            &real_home,
-            &paths.state_dir,
-            &config_dir,
-            staging_tmp.path().to_path_buf(),
-        )?;
-        if isolation_mode == berth::berth::IsolationMode::Vm
-            && (ms.workspace.host_root.to_str().is_none()
-                || ms.workspace.guest_cwd.to_str().is_none())
-        {
-            anyhow::bail!(
-                "non-UTF-8 workspace or guest cwd path is refused before leasing in Micro-VM mode"
-            );
-        }
-        for dir in mounts {
-            ms.grant_directory_os(dir, berth::host_mounts::MountAccess::Rw)?;
-        }
-        for dir in ro_mounts {
-            ms.grant_directory_os(dir, berth::host_mounts::MountAccess::Ro)?;
-        }
-        initial_agent_args = ms.rewrite_startup_add_dirs(canonical_agent, agent_args)?;
-        let saved_report =
-            berth::host_mounts::apply_saved_mounts_to_session(&mut ms, &config_dir);
-        if !json_mode {
-            for w in &saved_report.warnings {
-                eprintln!("[berth] warning: {w}");
-            }
-        }
-        if ms.workspace.has_external_gitdir && !json_mode {
-            eprintln!(
-                "[berth] notice: `{}` uses an external gitdir pointer (.git file); only the workspace tree is mounted at /workspace",
-                ms.workspace.host_root.display()
-            );
-        }
-        ws_plan = Some(ms.workspace.clone());
-        mount_session_arc = Some(std::sync::Arc::new(std::sync::Mutex::new(ms)));
-        _ext_staging_tmp = Some(staging_tmp);
+    let projection = std::sync::Arc::new(berth::projection::ProjectionTable::discover(&real_home));
+    let virtual_home = if isolation_mode == berth::berth::IsolationMode::Vm {
+        PathBuf::from(berth::projection::LINUX_VIRTUAL_HOME)
     } else {
-        _ext_staging_tmp = None;
-        mount_session_arc = None;
-        ws_plan = None;
-        initial_agent_args = agent_args.to_vec();
-    }
+        projection.virtual_home().to_path_buf()
+    };
+    let virtual_cwd = if isolation_mode == berth::berth::IsolationMode::Vm {
+        if workspace_dir.to_str().is_none() {
+            anyhow::bail!("non-UTF-8 workspace path is refused before leasing in Micro-VM mode");
+        }
+        PathBuf::from("/workspace")
+    } else {
+        projection.resolve_startup_cwd(&workspace_dir)
+    };
+
+    let initial_agent_args = if isolation_mode == berth::berth::IsolationMode::Vm {
+        agent_args.to_vec()
+    } else {
+        rewrite_add_dir_args(agent_args, &projection, &workspace_dir)?
+    };
 
     let accounts: Vec<String> = account
         .map(|csv| {
@@ -4563,6 +4675,11 @@ fn cmd_berth_launch_inner(
             lease.lease_id.clone(),
         );
         current_session_id = Some(lease.work_session_id.clone());
+        let account_id = lease
+            .account_id
+            .filter(|&id| id > 0)
+            .map(|id| format!("acct-{id}"))
+            .unwrap_or_else(|| lease.cage.cage_id.clone());
 
         let selected = berth::berth::select_best_ingress(&lease.zone.ingress_candidates)?;
         let rebind_dir = tempfile::Builder::new()
@@ -4640,33 +4757,22 @@ fn cmd_berth_launch_inner(
             }
         }
 
-        let account_home = berth::sandbox::prepare_account_cage_home_for_workspace_with_host_root(
+        let account_home = berth::sandbox::prepare_account_cage_home(
             &paths.state_dir,
             lease.account_id,
             &lease.cage,
-            ws_plan.as_ref().map(|p| p.workspace_id.as_str()),
-            ws_plan.as_ref().map(|p| p.host_root.as_path()),
         )?;
 
         // If launching via `bh resume` / `bh restore --launch`, hydrate the target session into
         // THIS exact owned lease's isolated cage home before launching the CLI!
         if let Some(pending) = pre_materialize.take() {
-            let visible_home = if uses_normalized_workspace {
-                PathBuf::from("/home/dev")
-            } else {
-                account_home.home_dir.clone()
-            };
-            let visible_ws = ws_plan
-                .as_ref()
-                .map(|p| p.guest_cwd.clone())
-                .unwrap_or_else(|| workspace_dir.clone());
             let prepared = match berth::session_hub::materialize_session_into_cage(
                 paths,
                 &pending.row,
                 pending.target_agent,
-                &visible_ws,
+                &virtual_cwd,
                 &account_home,
-                &visible_home,
+                &virtual_home,
                 &pending.decryption,
             ) {
                 Ok(p) => p,
@@ -4676,13 +4782,10 @@ fn cmd_berth_launch_inner(
                     return Err(e);
                 }
             };
-            let passthrough_rewritten = if let Some(ms_arc) = &mount_session_arc {
-                let mut guard = ms_arc
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("mount session mutex poisoned"))?;
-                guard.rewrite_startup_add_dirs(canonical_agent, &pending.passthrough_args)?
-            } else {
+            let passthrough_rewritten = if isolation_mode == berth::berth::IsolationMode::Vm {
                 pending.passthrough_args.clone()
+            } else {
+                rewrite_add_dir_args(&pending.passthrough_args, &projection, &workspace_dir)?
             };
             current_args = build_resumed_agent_args(
                 pending.target_agent,
@@ -4703,14 +4806,7 @@ fn cmd_berth_launch_inner(
             }
         }
         let sandbox_probe = berth::sandbox::probe_sandbox_backend();
-        let (ext_staging_dir, ext_dirs) = if let Some(ms_arc) = &mount_session_arc {
-            let guard = ms_arc
-                .lock()
-                .map_err(|_| anyhow::anyhow!("mount session mutex poisoned"))?;
-            (Some(guard.staging_dir.clone()), guard.live_dirs().to_vec())
-        } else {
-            (None, Vec::new())
-        };
+        let daemon_socket = berth::daemon::daemon_socket_path(&paths.state_dir);
 
         if dry_run {
             let mut redacted_env = launch_env.set_env.clone();
@@ -4738,15 +4834,20 @@ fn cmd_berth_launch_inner(
                 },
                 "lease_id": lease.lease_id,
                 "work_session_id": lease.work_session_id,
+                "account_id": account_id,
                 "selected_ingress": selected,
                 "shim_url": shim.listen_url(),
                 "proxy_addr": shim.proxy_addr().to_string(),
                 "cage": lease.cage,
                 "account_home": account_home.home_dir,
-                "workspace_root": ws_plan.as_ref().map(|p| &p.host_root).unwrap_or(&workspace_dir),
-                "guest_cwd": ws_plan.as_ref().map(|p| &p.guest_cwd).unwrap_or(&workspace_dir),
-                "workspace_id": ws_plan.as_ref().map(|p| p.workspace_id.as_str()),
-                "ext_mounts": ext_dirs,
+                "workspace_root": workspace_dir,
+                "guest_cwd": virtual_cwd,
+                "virtual_home": virtual_home,
+                "virtual_cwd": virtual_cwd,
+                "projection_kind": projection_kind_label(projection.kind()),
+                "isolation_mode": isolation_mode.to_string(),
+                "allow_localhost": allow_localhost,
+                "daemon_socket": daemon_socket,
                 "sandbox": sandbox_probe,
                 "isolation": launch_env.isolation,
                 "win_bridge": berth::win_bridge::is_live_wsl2_interop_available()
@@ -4764,50 +4865,40 @@ fn cmd_berth_launch_inner(
             } else {
                 println!("berth v2 dry-run ({canonical_agent})");
                 println!(
-                    "  auth        {} (platform={}, key={}, {})",
+                    "  auth            {} (platform={}, key={}, {})",
                     resolved_auth.source,
                     resolved_auth.platform,
                     resolved_auth.key_name.as_deref().unwrap_or("-"),
                     resolved_auth.token_fingerprint()
                 );
-                println!("  lease_id    {}", lease.lease_id);
+                println!("  lease_id        {}", lease.lease_id);
                 println!(
-                    "  ingress     {} ({})",
+                    "  ingress         {} ({})",
                     selected.candidate.node_id, selected.candidate.url
                 );
                 println!(
-                    "  cage        {} / {} / {}",
+                    "  cage            {} / {} / {}",
                     lease.cage.timezone, lease.cage.country_code, lease.cage.locale
                 );
                 println!(
-                    "  isolation   {} (backend={}, kernel_egress_blocked={})",
-                    launch_env.isolation.mode,
+                    "  isolation_mode  {} (backend={}, kernel_egress_blocked={}, allow_localhost={})",
+                    isolation_mode,
                     sandbox_probe.backend,
-                    sandbox_probe.kernel_egress_blocked
+                    sandbox_probe.kernel_egress_blocked,
+                    allow_localhost
                 );
+                println!("  projection_kind {}", projection_kind_label(projection.kind()));
+                println!("  virtual_home    {}", virtual_home.display());
+                println!("  virtual_cwd     {}", virtual_cwd.display());
+                println!("  daemon_socket   {}", daemon_socket.display());
                 if berth::win_bridge::is_live_wsl2_interop_available()
                     && isolation_mode != berth::berth::IsolationMode::Vm
                 {
-                    println!("  win_bridge  enabled (WSL2 AppContainer zero-net; guest command: winexec)");
+                    println!("  win_bridge      enabled (WSL2 AppContainer zero-net; guest command: winexec)");
                 }
-                if let Some(plan) = &ws_plan {
-                    println!(
-                        "  workspace   /workspace -> {} (cwd={})",
-                        plan.host_root.display(),
-                        plan.guest_cwd.display()
-                    );
-                }
-                for g in &ext_dirs {
-                    println!(
-                        "  ext_mount   /mnt/ext/{} ({}) -> {}",
-                        g.alias,
-                        g.access.as_str(),
-                        g.host_path.display()
-                    );
-                }
-                println!("  account_home {}", account_home.home_dir.display());
-                println!("  shim_url    {}", shim.listen_url());
-                println!("  proxy_addr  {}", shim.proxy_addr());
+                println!("  account_home    {}", account_home.home_dir.display());
+                println!("  shim_url        {}", shim.listen_url());
+                println!("  proxy_addr      {}", shim.proxy_addr());
             }
             return Ok(ExitCode::SUCCESS);
         }
@@ -4821,11 +4912,7 @@ fn cmd_berth_launch_inner(
                 Ok(bin) => bin,
                 Err(err) => {
                     shim.shutdown();
-                    let _ = berth::berth::release_lease_with_token(
-                        &config,
-                        &resolved_auth.bearer_token,
-                        &lease.lease_id,
-                    );
+                    lease_guard.release_now();
                     return Err(err.into());
                 }
             }
@@ -4844,11 +4931,7 @@ fn cmd_berth_launch_inner(
                     berth::rebind_continue::decide_continuation(canonical_agent, &detected);
                 eprintln!("[berth] rebind halted safely (no migration/relaunch): {}", decision.reason);
                 shim.shutdown();
-                let _ = berth::berth::release_lease_with_token(
-                    &config,
-                    &resolved_auth.bearer_token,
-                    &lease.lease_id,
-                );
+                lease_guard.release_now();
                 return Ok(ExitCode::from(75));
             }
             if let (Some(expected_acct), Some(bound_acct)) = (expected_target_account, lease.account_id) {
@@ -4858,11 +4941,7 @@ fn cmd_berth_launch_inner(
                         expected_acct, bound_acct
                     );
                     shim.shutdown();
-                    let _ = berth::berth::release_lease_with_token(
-                        &config,
-                        &resolved_auth.bearer_token,
-                        &lease.lease_id,
-                    );
+                    lease_guard.release_now();
                     return Ok(ExitCode::from(75));
                 }
             }
@@ -4881,11 +4960,7 @@ fn cmd_berth_launch_inner(
                             "[berth] aborting auto-continue to avoid leaking or dropping session state; resume manually once resolved"
                         );
                         shim.shutdown();
-                        let _ = berth::berth::release_lease_with_token(
-                            &config,
-                            &resolved_auth.bearer_token,
-                            &lease.lease_id,
-                        );
+                        lease_guard.release_now();
                         return Ok(ExitCode::from(75));
                     }
                 }
@@ -4953,51 +5028,102 @@ fn cmd_berth_launch_inner(
 
         if !json_mode && std::io::stderr().is_terminal() {
             if isolation_mode == berth::berth::IsolationMode::Vm {
-                if let Some(plan) = &ws_plan {
-                    eprintln!(
-                        "[berth-vm] ARM64 Linux Micro-VM active | /workspace -> {} (cwd: {}) | drag/paste host paths or press Ctrl+] to attach",
-                        plan.host_root.display(),
-                        plan.guest_cwd.display()
-                    );
-                }
-            } else if cfg!(target_os = "linux") && std::io::stdin().is_terminal() {
-                if let Some(plan) = &ws_plan {
-                    eprintln!(
-                        "[berth] /workspace -> {} (cwd: {}) | paste host paths or press Ctrl+] to attach",
-                        plan.host_root.display(),
-                        plan.guest_cwd.display()
-                    );
-                }
-            }
-            if !ext_dirs.is_empty() && (isolation_mode == berth::berth::IsolationMode::Vm || std::io::stdin().is_terminal()) {
-                let summary: Vec<String> = ext_dirs
-                    .iter()
-                    .map(|g| format!("/mnt/ext/{} ({})", g.alias, g.access.as_str()))
-                    .collect();
-                eprintln!("[berth] /mnt/ext: {}", summary.join(", "));
+                eprintln!(
+                    "[berth-vm] ARM64 Linux Micro-VM active | /workspace -> {} (cwd: {})",
+                    workspace_dir.display(),
+                    virtual_cwd.display()
+                );
+            } else if std::io::stdin().is_terminal() {
+                eprintln!(
+                    "[berth] {} projection active | home: {} | cwd: {}",
+                    projection_kind_label(projection.kind()),
+                    virtual_home.display(),
+                    virtual_cwd.display()
+                );
             }
         }
 
         // Every platform MUST execute inside a kernel/hypervisor-enforced network-isolated
-        // boundary (`bwrap --unshare-net` on Linux/WSL, Apple Silicon ARM64 Linux Micro-VM
-        // exclusively on macOS, AppContainer on Windows). Zero unisolated host launch path exists.
+        // boundary (macOS native Seatbelt + NFSv3 or optional Micro-VM; Linux/WSL2 bwrap + FUSE).
+        // Zero unisolated host launch path exists.
         if !uses_isolated_cage_home {
+            shim.shutdown();
+            lease_guard.release_now();
             return Err(anyhow::anyhow!(
                 "isolation mode `{}` is not permitted; kernel/VM sandbox isolation is mandatory",
                 isolation_mode
             ));
         }
+
+        // Connect or auto-spawn `berth __daemon` and register this supervised session.
+        // On macOS native Seatbelt, daemon registration & NFSv3 mount are mandatory (fail closed).
+        let needs_macos_nfs =
+            cfg!(target_os = "macos") && isolation_mode == berth::berth::IsolationMode::Seatbelt;
+        let daemon_handle: Option<berth::daemon::DaemonSessionHandle> = {
+            let reg = berth::daemon::SessionRegistration {
+                session_id: format!(
+                    "{}-{}",
+                    lease.work_session_id,
+                    uuid::Uuid::new_v4().simple()
+                ),
+                berth_pid: std::process::id(),
+                child_pgid: None,
+                lease_id: Some(lease.lease_id.clone()),
+                central_base_url: Some(config.central_url.clone()),
+                bearer_token: Some(resolved_auth.bearer_token.clone()),
+                cleanup_paths: vec![rebind_dir.path().to_path_buf()],
+                fuse_mountpoints: Vec::new(),
+                needs_macos_nfs,
+                real_home: Some(real_home.clone()),
+                berth_config_dir: Some(config_dir.clone()),
+            };
+            let connect_res = std::env::current_exe()
+                .map_err(|e| berth::berth::BerthError::Io(format!("resolve current exe: {e}")))
+                .and_then(|bh_exe| berth::daemon::connect_or_spawn(&paths.state_dir, &bh_exe))
+                .and_then(|client| client.register_session(reg));
+            match connect_res {
+                Ok(handle) => Some(handle),
+                Err(err) if needs_macos_nfs => {
+                    shim.shutdown();
+                    lease_guard.release_now();
+                    return Err(anyhow::anyhow!(
+                        "berth supervisor daemon failed to initialize macOS NFSv3 projection at {}: {err}",
+                        berth::projection::MACOS_VIRTUAL_HOME
+                    ));
+                }
+                Err(err) => {
+                    if !json_mode {
+                        eprintln!(
+                            "[berth] warning: background supervisor daemon unavailable ({err}); continuing without daemon supervision"
+                        );
+                    }
+                    None
+                }
+            }
+        };
+        let macos_nfs_port = daemon_handle.as_ref().and_then(|h| h.macos_nfs_port());
+        if needs_macos_nfs && macos_nfs_port.is_none() {
+            shim.shutdown();
+            let lease_released = lease_guard.release_now();
+            if let Some(mut handle) = daemon_handle {
+                if lease_released {
+                    let _ = handle.mark_lease_released();
+                }
+                let _ = handle.finish_cleanly();
+            }
+            return Err(anyhow::anyhow!(
+                "berth supervisor daemon did not provide a macOS NFSv3 loopback port for {}",
+                berth::projection::MACOS_VIRTUAL_HOME
+            ));
+        }
+        let daemon_session =
+            daemon_handle.map(|h| std::sync::Arc::new(std::sync::Mutex::new(h)));
+
         let spec = berth::sandbox::SandboxLaunchSpec {
             agent: canonical_agent.to_string(),
             workspace_dir: workspace_dir.clone(),
-            workspace_root: ws_plan
-                .as_ref()
-                .map(|p| p.host_root.clone())
-                .unwrap_or_else(|| workspace_dir.clone()),
-            guest_cwd: ws_plan
-                .as_ref()
-                .map(|p| p.guest_cwd.clone())
-                .unwrap_or_else(|| workspace_dir.clone()),
+            workspace_root: workspace_dir.clone(),
+            guest_cwd: virtual_cwd.clone(),
             real_home: real_home.clone(),
             state_dir: paths.state_dir.clone(),
             config_dir: Some(config_dir.clone()),
@@ -5019,9 +5145,14 @@ fn cmd_berth_launch_inner(
                 .map(|p| p.overlay_root.join("fs").join("etc")),
             auto_rebind,
             use_vm: isolation_mode == berth::berth::IsolationMode::Vm,
-            mount_session: mount_session_arc.clone(),
-            ext_staging_dir,
-            ext_dirs,
+            mount_session: None,
+            ext_staging_dir: None,
+            ext_dirs: Vec::new(),
+            projection: std::sync::Arc::clone(&projection),
+            account_id,
+            allow_localhost,
+            macos_nfs_port,
+            daemon_session: daemon_session.clone(),
         };
         let mut lease_renewer = match LeaseRenewalHandle::start(
             config.clone(),
@@ -5032,13 +5163,16 @@ fn cmd_berth_launch_inner(
         ) {
             Ok(h) => h,
             Err(err) => {
+                drop(spec);
                 shim.shutdown();
-                lease_guard.release_now();
+                let lease_released = lease_guard.release_now();
+                finish_daemon_session_cleanly(daemon_session, lease_released);
                 return Err(err);
             }
         };
         let status = berth::sandbox::launch_in_sandbox(&spec, &mut shim)
             .map_err(|e| std::io::Error::other(e.to_string()));
+        drop(spec);
         lease_renewer.stop();
         let rebind_signal: Option<berth::berth::RebindSignal> = if rebind_file.is_file() {
             std::fs::read_to_string(&rebind_file)
@@ -5049,16 +5183,14 @@ fn cmd_berth_launch_inner(
         };
 
         shim.shutdown();
-        lease_guard.release_now();
+        let lease_released = lease_guard.release_now();
+        finish_daemon_session_cleanly(daemon_session, lease_released);
 
         if let Some(signal) = rebind_signal {
             let has_target = !signal.recommended_cohort_tz.trim().is_empty()
                 || signal.recommended_account_id.is_some();
             if attempt < max_rebinds && has_target {
-                let rebind_visible_ws = ws_plan
-                    .as_ref()
-                    .map(|p| p.guest_cwd.as_path())
-                    .unwrap_or(&workspace_dir);
+                let rebind_visible_ws = virtual_cwd.as_path();
                 let grok_evidence = berth::rebind_continue::GrokLaunchEvidence {
                     explicit_resume_id: grok_explicit_resume_id,
                     expected_prompt: grok_expected_prompt,
@@ -5232,7 +5364,7 @@ fn cmd_sandbox(command: SandboxCommand, json_mode: bool) -> anyhow::Result<ExitC
                 println!("{}", serde_json::to_string_pretty(&status)?);
             } else {
                 println!("Apple Silicon ARM64 Linux Micro-VM ready at {}", status.vm_dir.display());
-                println!("Apple Silicon macOS enforces this Micro-VM exclusively: run `bh claude`, `bh codex`, or `bh agy`.");
+                println!("Optional Micro-VM ready: run with `--isolation vm` (macOS defaults to native `seatbelt` + NFSv3).");
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -5251,183 +5383,143 @@ fn cmd_sandbox(command: SandboxCommand, json_mode: bool) -> anyhow::Result<ExitC
     }
 }
 
-fn cmd_mount(command: Option<MountCommand>, json_mode: bool) -> anyhow::Result<ExitCode> {
+fn cmd_daemon(command: DaemonCommand, json_mode: bool) -> anyhow::Result<ExitCode> {
     let paths = berth::berth::BerthPaths::from_env();
-    let config_dir = paths
-        .config_file
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-    let cwd = std::env::current_dir()?;
-    let real_home = dirs::home_dir().unwrap_or_else(|| cwd.clone());
-    let guard = berth::host_mounts::SensitivePathGuard::new(
-        &real_home,
-        &paths.state_dir,
-        &config_dir,
-        &[],
-    );
+    let sock_path = berth::daemon::daemon_socket_path(&paths.state_dir);
 
-    match command.unwrap_or(MountCommand::Ls { all: false }) {
-        MountCommand::Add {
-            path,
-            rw,
-            ro: _,
-            global,
-            alias,
-        } => {
-            let access = if rw {
-                berth::host_mounts::MountAccess::Rw
-            } else {
-                berth::host_mounts::MountAccess::Ro
-            };
-            let ws_plan = if global {
-                None
-            } else {
-                Some(berth::host_mounts::resolve_workspace_plan(&cwd, &guard)?)
-            };
-            let saved = berth::host_mounts::add_saved_mount(
-                &config_dir,
-                &guard,
-                &cwd,
-                ws_plan.as_ref(),
-                &path,
-                access,
-                alias.as_deref(),
-            )?;
-            let guest_alias = saved.alias.as_deref().unwrap_or("ext");
-            let scope = if global { "global" } else { "workspace" };
-            if json_mode {
-                let payload = serde_json::json!({
-                    "scope": scope,
-                    "workspace_id": ws_plan.as_ref().map(|w| w.workspace_id.as_str()),
-                    "workspace_root": ws_plan.as_ref().map(|w| w.host_root.to_string_lossy().into_owned()),
-                    "guest_path": format!("{}/{guest_alias}", berth::host_mounts::GUEST_EXT_ROOT),
-                    "entry": saved,
-                });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
-            } else {
-                println!(
-                    "saved mount ({scope}, {}): {}/{guest_alias} -> {}",
-                    saved.access.as_str(),
-                    berth::host_mounts::GUEST_EXT_ROOT,
-                    saved.host_path
-                );
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-        MountCommand::Ls { all } => {
-            let cfg = berth::host_mounts::load_saved_mounts(&config_dir)?;
-            let ws_plan = berth::host_mounts::resolve_workspace_plan(&cwd, &guard).ok();
-            let cur_ws_entries = ws_plan
-                .as_ref()
-                .and_then(|w| cfg.workspaces.get(&w.workspace_id));
-            if json_mode {
-                let mut payload = serde_json::json!({
-                    "config_file": berth::host_mounts::saved_mounts_path(&config_dir),
-                    "current_workspace_id": ws_plan.as_ref().map(|w| w.workspace_id.as_str()),
-                    "current_workspace_root": ws_plan.as_ref().map(|w| w.host_root.to_string_lossy().into_owned()),
-                    "workspace": cur_ws_entries.map(|w| &w.mounts).cloned().unwrap_or_default(),
-                    "global": cfg.global,
-                });
-                if all {
-                    if let Some(obj) = payload.as_object_mut() {
-                        obj.insert("all_workspaces".into(), serde_json::to_value(&cfg.workspaces)?);
-                    }
-                }
-                println!("{}", serde_json::to_string_pretty(&payload)?);
-            } else {
-                let mut printed_any = false;
-                if let Some(ws) = &ws_plan {
-                    let mounts = cur_ws_entries.map(|w| w.mounts.as_slice()).unwrap_or(&[]);
-                    if !mounts.is_empty() {
-                        printed_any = true;
-                        println!("Workspace mounts ({}):", ws.host_root.display());
-                        for e in mounts {
-                            let alias = e.alias.as_deref().unwrap_or("(auto)");
-                            let missing = if Path::new(&e.host_path).is_dir() { "" } else { " [missing]" };
-                            println!(
-                                "  /mnt/ext/{alias:<20} ({})  -> {}{missing}",
-                                e.access.as_str(),
-                                e.host_path
-                            );
-                        }
-                    }
-                }
-                if !cfg.global.is_empty() {
-                    if printed_any {
-                        println!();
-                    }
-                    printed_any = true;
-                    println!("Global mounts (all workspaces):");
-                    for e in &cfg.global {
-                        let alias = e.alias.as_deref().unwrap_or("(auto)");
-                        let missing = if Path::new(&e.host_path).is_dir() { "" } else { " [missing]" };
+    match command {
+        DaemonCommand::Status => match berth::daemon::query_daemon_status(&paths.state_dir) {
+            Ok(st) => {
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "running": true,
+                            "socket_path": sock_path,
+                            "pid": st.pid,
+                            "started_at_unix": st.started_at_unix,
+                            "uptime_secs": st.uptime_secs,
+                            "active_sessions": st.active_sessions,
+                            "macos_nfs_mounted": st.macos_nfs_mounted,
+                            "macos_nfs_port": st.macos_nfs_port,
+                            "cleaned_orphans": st.cleaned_orphans,
+                            "cleaned_leases": st.cleaned_leases,
+                        }))?
+                    );
+                } else {
+                    println!("berth daemon: running");
+                    println!("  pid              {}", st.pid);
+                    println!("  uptime           {}s", st.uptime_secs);
+                    println!("  socket           {}", sock_path.display());
+                    println!("  active_sessions  {}", st.active_sessions.len());
+                    for s in &st.active_sessions {
                         println!(
-                            "  /mnt/ext/{alias:<20} ({})  -> {}{missing}",
-                            e.access.as_str(),
-                            e.host_path
+                            "    - {} (berth_pid={}, child_pgid={}, lease_id={}, lease_released={}, macos_nfs={})",
+                            s.session_id,
+                            s.berth_pid,
+                            s.child_pgid
+                                .map(|p| p.to_string())
+                                .unwrap_or_else(|| "-".to_string()),
+                            s.lease_id.as_deref().unwrap_or("-"),
+                            s.lease_released,
+                            s.needs_macos_nfs,
                         );
                     }
+                    println!(
+                        "  macos_nfs        mounted={}{}",
+                        st.macos_nfs_mounted,
+                        st.macos_nfs_port
+                            .map(|p| format!(" (port={p})"))
+                            .unwrap_or_default()
+                    );
+                    println!("  cleaned_orphans  {}", st.cleaned_orphans);
+                    println!("  cleaned_leases   {}", st.cleaned_leases);
                 }
-                if all {
-                    let cur_id = ws_plan.as_ref().map(|w| w.workspace_id.as_str());
-                    for (ws_id, ws_cfg) in &cfg.workspaces {
-                        if Some(ws_id.as_str()) == cur_id || ws_cfg.mounts.is_empty() {
-                            continue;
-                        }
-                        if printed_any {
-                            println!();
-                        }
-                        printed_any = true;
-                        let label = ws_cfg.host_workspace_root.as_deref().unwrap_or(ws_id);
-                        println!("Workspace mounts ({label}):");
-                        for e in &ws_cfg.mounts {
-                            let alias = e.alias.as_deref().unwrap_or("(auto)");
-                            let missing = if Path::new(&e.host_path).is_dir() { "" } else { " [missing]" };
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(_) => {
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "running": false,
+                            "socket_path": sock_path,
+                            "active_sessions": [],
+                            "macos_nfs_mounted": false,
+                            "macos_nfs_port": serde_json::Value::Null,
+                            "cleaned_orphans": 0,
+                            "cleaned_leases": 0,
+                        }))?
+                    );
+                } else {
+                    println!("berth daemon: not running");
+                    println!("  socket           {}", sock_path.display());
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+        DaemonCommand::Stop { force } => {
+            match berth::daemon::stop_daemon_with_reason(&paths.state_dir, force) {
+                Ok((true, _)) => {
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "running": false,
+                                "stopped": true,
+                                "force": force,
+                            }))?
+                        );
+                    } else {
+                        println!("berth daemon stopped");
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Ok((false, reason)) => {
+                    let detail = reason.unwrap_or_else(|| {
+                        "active sessions remain; re-run with --force to stop".to_string()
+                    });
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "running": true,
+                                "stopped": false,
+                                "force": force,
+                                "reason": detail,
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "berth daemon not stopped: {detail} (re-run with `bh daemon stop --force`)"
+                        );
+                    }
+                    Ok(ExitCode::from(1))
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    if !sock_path.exists()
+                        || msg.contains("Connection refused")
+                        || msg.contains("No such file")
+                    {
+                        if json_mode {
                             println!(
-                                "  /mnt/ext/{alias:<20} ({})  -> {}{missing}",
-                                e.access.as_str(),
-                                e.host_path
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "running": false,
+                                    "stopped": false,
+                                    "reason": "not running",
+                                }))?
                             );
+                        } else {
+                            println!("berth daemon is not running");
                         }
+                        Ok(ExitCode::SUCCESS)
+                    } else {
+                        Err(err.into())
                     }
                 }
-                if !printed_any {
-                    println!("No persistent mounts configured.");
-                    println!("  Add one: bh mount add <DIR> [--ro|--rw] [--global] [--alias <NAME>]");
-                }
             }
-            Ok(ExitCode::SUCCESS)
-        }
-        MountCommand::Rm { target, global } => {
-            let ws_plan = if global {
-                None
-            } else {
-                Some(berth::host_mounts::resolve_workspace_plan(&cwd, &guard)?)
-            };
-            let removed = berth::host_mounts::remove_saved_mount(
-                &config_dir,
-                &guard,
-                &cwd,
-                ws_plan.as_ref().map(|w| w.workspace_id.as_str()),
-                &target,
-            )?;
-            let scope = if global { "global" } else { "workspace" };
-            let guest_alias = removed.alias.as_deref().unwrap_or("ext");
-            if json_mode {
-                let payload = serde_json::json!({
-                    "removed": true,
-                    "scope": scope,
-                    "entry": removed,
-                });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
-            } else {
-                println!(
-                    "removed mount ({scope}): /mnt/ext/{guest_alias} -> {}",
-                    removed.host_path
-                );
-            }
-            Ok(ExitCode::SUCCESS)
         }
     }
 }
@@ -8141,5 +8233,61 @@ mod pool_account_tests {
             first.get("CODEXT_POOL_DEVICE_ID"),
             second.get("CODEXT_POOL_DEVICE_ID")
         );
+    }
+
+    #[test]
+    fn owned_lease_guard_release_now_returns_true_only_after_confirmed_ok() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock central");
+        let port = listener.local_addr().unwrap().port();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+
+        let srv = std::thread::spawn(move || {
+            for attempt in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf);
+                    calls_srv.fetch_add(1, Ordering::SeqCst);
+                    let resp = if attempt == 0 {
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy".as_slice()
+                    } else {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".as_slice()
+                    };
+                    let _ = stream.write_all(resp);
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let cfg = berth::berth::BerthConfig {
+            schema: berth::berth::BERTH_CONFIG_SCHEMA.to_string(),
+            central_url: format!("http://127.0.0.1:{port}"),
+            api_key: String::new(),
+            platform_keys: std::collections::BTreeMap::new(),
+            user_session: None,
+            mgmt_entries: Vec::new(),
+            zone_preference: "auto".to_string(),
+            isolation_mode: berth::berth::IsolationMode::Auto,
+            allow_insecure_http_for_tests: true,
+        };
+
+        let mut guard = OwnedLeaseGuard::new(cfg, "tok-test".into(), "lease-1".into());
+        // 1st call hits 503 -> must return false and NOT mark released!
+        assert!(!guard.release_now());
+        assert!(!guard.released);
+        // 2nd call hits 200 OK -> must return true and mark released!
+        assert!(guard.release_now());
+        assert!(guard.released);
+        // 3rd call (already released) -> returns true immediately without another HTTP request!
+        assert!(guard.release_now());
+
+        drop(guard);
+        srv.join().expect("server thread");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

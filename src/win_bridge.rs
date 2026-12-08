@@ -44,7 +44,9 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -989,6 +991,7 @@ fn is_ps_command_flag(arg: &str) -> bool {
     !flag.is_empty() && "command".starts_with(&flag)
 }
 
+#[cfg(target_os = "linux")]
 fn is_ps_file_flag(arg: &str) -> bool {
     let Some(flag) = normalize_ps_flag(arg) else {
         return false;

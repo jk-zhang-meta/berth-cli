@@ -323,13 +323,138 @@ fn has_other_active_launch_lock(lock_dir: &Path, agent_prefix: &str, self_path: 
     false
 }
 
+/// Canonical per-account cage home environment variables for all stock CLIs.
+/// - Claude: `CLAUDE_CONFIG_DIR = <cage_home>/.claude`
+/// - Codex: `CODEX_HOME = <cage_home>/.codex`
+/// - Gemini / Antigravity: `GEMINI_CLI_HOME = <cage_home>` (Gemini CLI appends `.gemini`)
+///   alongside `GEMINI_HOME = <cage_home>/.gemini`
+/// - Grok: `GROK_HOME = <cage_home>/.grok`
+pub fn cage_agent_home_env(cage_home: &Path) -> [(&'static str, PathBuf); 5] {
+    [
+        ("CLAUDE_CONFIG_DIR", cage_home.join(".claude")),
+        ("CODEX_HOME", cage_home.join(".codex")),
+        ("GEMINI_CLI_HOME", cage_home.to_path_buf()),
+        ("GEMINI_HOME", cage_home.join(".gemini")),
+        ("GROK_HOME", cage_home.join(".grok")),
+    ]
+}
+
+/// Normalizes a virtual or host workspace path into its canonical lexical form
+/// (collapsing `.` / redundant slashes, stripping trailing `/` except `"/"`, and
+/// collapsing macOS APFS firmlink/private prefixes `/System/Volumes/Data/Users/...`
+/// and `/private/Users/...` onto `/Users/...`, `/private/tmp/...` -> `/tmp/...`,
+/// `/private/var/...` -> `/var/...`).
+fn canonicalize_workspace_virtual_path(path: &Path) -> PathBuf {
+    let lex = crate::projection::normalize_lexical(path);
+    let raw = lex.to_string_lossy();
+    let trimmed = if raw.len() > 1 {
+        raw.trim_end_matches('/')
+    } else {
+        raw.as_ref()
+    };
+    if let Some(rest) = trimmed.strip_prefix("/System/Volumes/Data/Users/") {
+        return PathBuf::from(format!("/Users/{rest}"));
+    }
+    if trimmed == "/System/Volumes/Data/Users" {
+        return PathBuf::from("/Users");
+    }
+    if let Some(rest) = trimmed.strip_prefix("/private/Users/") {
+        return PathBuf::from(format!("/Users/{rest}"));
+    }
+    if trimmed == "/private/Users" {
+        return PathBuf::from("/Users");
+    }
+    if let Some(rest) = trimmed.strip_prefix("/private/tmp/") {
+        return PathBuf::from(format!("/tmp/{rest}"));
+    }
+    if trimmed == "/private/tmp" {
+        return PathBuf::from("/tmp");
+    }
+    if let Some(rest) = trimmed.strip_prefix("/private/var/") {
+        return PathBuf::from(format!("/var/{rest}"));
+    }
+    if trimmed == "/private/var" {
+        return PathBuf::from("/var");
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Returns the deduplicated list of exact equivalent workspace paths for Claude
+/// project-key lookup across canonical projected virtual directories
+/// (`/home/dev/...`, `/mnt/<letter>/Users/dev/...`, `/Users/Shared/dev/...`),
+/// legacy `/workspace/...`, and macOS APFS firmlink/private aliases.
+fn equivalent_workspace_paths(workspace: &Path) -> Vec<PathBuf> {
+    let canonical = canonicalize_workspace_virtual_path(workspace);
+    let mut out = vec![canonical.clone()];
+    let raw_lex = crate::projection::normalize_lexical(workspace);
+    if !out.contains(&raw_lex) {
+        out.push(raw_lex);
+    }
+    let s = canonical.to_string_lossy();
+    if let Some(rest) = s.strip_prefix("/Users/") {
+        for alias in [
+            PathBuf::from(format!("/private/Users/{rest}")),
+            PathBuf::from(format!("/System/Volumes/Data/Users/{rest}")),
+        ] {
+            if !out.contains(&alias) {
+                out.push(alias);
+            }
+        }
+    } else if let Some(rest) = s.strip_prefix("/tmp/") {
+        let alias = PathBuf::from(format!("/private/tmp/{rest}"));
+        if !out.contains(&alias) {
+            out.push(alias);
+        }
+    } else if let Some(rest) = s.strip_prefix("/var/") {
+        let alias = PathBuf::from(format!("/private/var/{rest}"));
+        if !out.contains(&alias) {
+            out.push(alias);
+        }
+    }
+    out
+}
+
+/// Returns `true` iff `candidate_cwd` matches `workspace` after canonical lexical
+/// normalization (supporting `/home/dev/...`, `/mnt/<letter>/Users/dev/...`,
+/// `/Users/Shared/dev/...`, backwards-compatible `/workspace/...`, and macOS APFS
+/// firmlink aliases while strictly rejecting sibling or nested directories).
+fn workspace_paths_match(candidate_cwd: &str, workspace: &Path) -> bool {
+    let trimmed = candidate_cwd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    canonicalize_workspace_virtual_path(Path::new(trimmed))
+        == canonicalize_workspace_virtual_path(workspace)
+}
+
+/// Resolves the Grok `sessions/` directory from either a cage home (`<cage_home>`)
+/// or a direct `GROK_HOME` path (`<cage_home>/.grok`).
+fn resolve_grok_sessions_dir(home_or_grok_home: &Path) -> PathBuf {
+    if home_or_grok_home.file_name() == Some(std::ffi::OsStr::new(".grok")) {
+        home_or_grok_home.join("sessions")
+    } else {
+        home_or_grok_home.join(".grok").join("sessions")
+    }
+}
+
+/// Resolves the Gemini/Antigravity `.gemini` directory from either `GEMINI_CLI_HOME`
+/// / cage home (`<cage_home>`) or a direct `GEMINI_HOME` path (`<cage_home>/.gemini`).
+fn resolve_gemini_dir(home_or_gemini_home: &Path) -> PathBuf {
+    if home_or_gemini_home.file_name() == Some(std::ffi::OsStr::new(".gemini")) {
+        home_or_gemini_home.to_path_buf()
+    } else {
+        home_or_gemini_home.join(".gemini")
+    }
+}
+
 /// Snapshots existing Grok session directory IDs under `<home_dir>/.grok/sessions/*/*`
-/// BEFORE a launch starts AND reports whether directory enumeration was indeterminate
-/// (`(session_ids, scan_indeterminate)`). Any non-`NotFound` read_dir / metadata / UTF-8
-/// error marks the scan indeterminate so callers fail CLOSED without explicit `--resume`!
+/// (or `$GROK_HOME/sessions/*/*`) BEFORE a launch starts AND reports whether directory
+/// enumeration was indeterminate (`(session_ids, scan_indeterminate)`). Any non-`NotFound`
+/// read_dir / metadata / UTF-8 error marks the scan indeterminate so callers fail CLOSED
+/// without explicit `--resume`!
 pub fn snapshot_grok_session_ids_checked(home_dir: &Path) -> (BTreeSet<String>, bool) {
     let mut out = BTreeSet::new();
-    let sessions_dir = home_dir.join(".grok").join("sessions");
+    let sessions_dir = resolve_grok_sessions_dir(home_dir);
     let ws_dirs = match fs::read_dir(&sessions_dir) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (out, false),
@@ -608,11 +733,13 @@ pub fn decide_continuation(agent: &str, detected: &DetectedCageSession) -> Conti
 }
 
 /// Copies ONLY pure session transcript artifacts (+ single-thread goal row)
-/// from `old_home` into `new_home`.
+/// from `old_home` into `new_home` (supporting both Linux/WSL2 cages and macOS
+/// native account cages under `/Users/Shared/.berth/c/<hash>`).
 ///
 /// Security guarantee: NEVER copies `.claude.json` (`userID`/`anonymousId`),
 /// `.codex/installation_id`, `.codex/auth.json`, `.codex/thread-writer-locks`,
-/// `.gemini/antigravity-cli/antigravity-oauth-token`, or `.grok` auth files.
+/// `.gemini/antigravity-cli/antigravity-oauth-token`, `.gemini/oauth_creds.json`,
+/// `.gemini/google_accounts.json`, or `.grok` auth files.
 pub fn migrate_session_for_rebind(
     agent: &str,
     old_home: &AccountCageHome,
@@ -814,13 +941,24 @@ fn inspect_claude_cage(
     min_mtime: Option<SystemTime>,
 ) -> DetectedCageSession {
     let projects = old_home.join(".claude").join("projects");
-    let ws_dir = projects.join(project_dir_key(workspace));
     // Strictly scope transcript lookup to direct `*.jsonl` files inside the launch
     // workspace directory (depth 1, never recursive subdirs or account-wide fallback)
     // so concurrent projects sharing an account can NEVER hijack each other on rebind!
-    let candidates = matching_direct_files(&ws_dir, min_mtime, |p| {
-        p.extension().and_then(|e| e.to_str()) == Some("jsonl")
-    });
+    // Supports canonical projected virtual paths (`/home/dev/...`, `/mnt/<letter>/Users/dev/...`,
+    // `/Users/Shared/dev/...`), backwards-compatible `/workspace/...`, and macOS APFS
+    // firmlink aliases of the exact same workspace.
+    let mut seen_keys = BTreeSet::new();
+    let mut candidates = Vec::new();
+    for ws_variant in equivalent_workspace_paths(workspace) {
+        let key = project_dir_key(&ws_variant);
+        if !seen_keys.insert(key.clone()) {
+            continue;
+        }
+        let ws_dir = projects.join(&key);
+        candidates.extend(matching_direct_files(&ws_dir, min_mtime, |p| {
+            p.extension().and_then(|e| e.to_str()) == Some("jsonl")
+        }));
+    }
     if candidates.len() > 1 {
         return DetectedCageSession {
             agent: "claude".into(),
@@ -1041,7 +1179,6 @@ fn inspect_codex_cage(
 ) -> DetectedCageSession {
     let codex_home = old_home.join(".codex");
     let sessions_dir = codex_home.join("sessions");
-    let ws_norm = workspace.to_string_lossy().trim_end_matches('/').to_string();
     let candidates = matching_files(&sessions_dir, min_mtime, |p| {
         if !p
             .file_name()
@@ -1055,8 +1192,7 @@ fn inspect_codex_cage(
         let Some(rollout_cwd) = extract_codex_rollout_cwd(old_home, p) else {
             return false;
         };
-        let norm = rollout_cwd.trim_end_matches('/');
-        norm == ws_norm
+        workspace_paths_match(&rollout_cwd, workspace)
     });
     if candidates.len() > 1 {
         return DetectedCageSession {
@@ -1323,7 +1459,7 @@ fn inspect_codex_cage(
     }
 }
 
-fn grok_session_matches_workspace(old_home: &Path, session_dir: &Path, ws_norm: &str) -> bool {
+fn grok_session_matches_workspace(old_home: &Path, session_dir: &Path, workspace: &Path) -> bool {
     let summary_path = session_dir.join("summary.json");
     if let Ok(Some(raw)) = crate::sandbox::read_optional_regular_file_under_anchor(
         old_home,
@@ -1332,7 +1468,7 @@ fn grok_session_matches_workspace(old_home: &Path, session_dir: &Path, ws_norm: 
     ) && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw)
         && let Some(cwd) = v.get("cwd").and_then(|c| c.as_str())
     {
-        return cwd.trim_end_matches('/') == ws_norm;
+        return workspace_paths_match(cwd, workspace);
     }
     // Fallback to Grok's documented percent-encoded `<cwd>` parent directory name:
     // `$GROK_HOME/sessions/<percent-encoded-cwd>/<session-uuid>/`.
@@ -1346,8 +1482,15 @@ fn grok_session_matches_workspace(old_home: &Path, session_dir: &Path, ws_norm: 
     let decoded = urlencoding::decode(ws_seg)
         .map(|s| s.into_owned())
         .unwrap_or_else(|_| ws_seg.to_string());
-    let norm = decoded.trim_end_matches('/');
-    norm == ws_norm || (!ws_norm.is_empty() && norm == Path::new(ws_norm).file_name().and_then(|n| n.to_str()).unwrap_or(""))
+    if workspace_paths_match(&decoded, workspace) {
+        return true;
+    }
+    let canonical_ws = canonicalize_workspace_virtual_path(workspace);
+    let ws_leaf = canonical_ws
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    !ws_leaf.is_empty() && decoded.trim_end_matches('/') == ws_leaf
 }
 
 fn grok_updates_contains_prompt_checked(
@@ -1476,7 +1619,7 @@ fn inspect_grok_cage(
         };
     }
 
-    let sessions_dir = old_home.join(".grok").join("sessions");
+    let sessions_dir = resolve_grok_sessions_dir(old_home);
     if evidence.explicit_resume_id.is_none() {
         // Also verify current `sessions_dir` tree is readable without partial I/O errors!
         let (_, cur_scan_indeterminate) = snapshot_grok_session_ids_checked(old_home);
@@ -1491,8 +1634,6 @@ fn inspect_grok_cage(
             };
         }
     }
-    let ws_norm = workspace.to_string_lossy();
-    let ws_norm = ws_norm.trim_end_matches('/');
 
     // Require positive ownership evidence tying any selected Grok session to the interrupted
     // launch:
@@ -1516,7 +1657,7 @@ fn inspect_grok_cage(
         if evidence.pre_launch_session_ids.contains(sid) {
             return false;
         }
-        grok_session_matches_workspace(old_home, sdir, ws_norm)
+        grok_session_matches_workspace(old_home, sdir, workspace)
     }) {
         Ok(c) => c,
         Err(err) => {
@@ -1880,7 +2021,9 @@ fn inspect_grok_cage(
 }
 
 fn inspect_agy_cage(old_home: &Path, min_mtime: Option<SystemTime>) -> DetectedCageSession {
-    let agy_root = old_home.join(".gemini").join("antigravity-cli");
+    // Both `GEMINI_CLI_HOME=<cage_home>` (appending `.gemini`) and `GEMINI_HOME=<cage_home>/.gemini`
+    // resolve to `<cage_home>/.gemini/antigravity-cli`.
+    let agy_root = resolve_gemini_dir(old_home).join("antigravity-cli");
     let conv_dir = agy_root.join("conversations");
     let brain_dir = agy_root.join("brain");
 
@@ -4433,7 +4576,7 @@ fn migrate_codex_goal_row(
     {
         let _ = (new_anchor, new_rel, payload, activation_withheld_reason);
         anyhow::bail!(
-            "refusing unpinned non-Unix destination goals_1.sqlite migration under {}; run inside WSL2 Linux bwrap or macOS Micro-VM",
+            "refusing unpinned non-Unix destination goals_1.sqlite migration under {}; run inside WSL2 Linux bwrap or macOS Seatbelt / Micro-VM",
             new_codex_home.display()
         )
     }
@@ -6435,5 +6578,447 @@ mod tests {
                 assert!(w_absent_del.is_some(), "conditional delete on already-absent row must report already absent");
             }
         }
+    }
+
+    #[test]
+    fn virtual_projected_workspaces_rebind_discovery_and_migration() {
+        let tmp = TempDir::new().unwrap();
+        let old_cage = prepare_account_cage_home(
+            tmp.path(),
+            Some(101),
+            &cage_profile("Asia/Singapore", "SG", "en_SG.UTF-8"),
+        )
+        .unwrap();
+        let new_cage = prepare_account_cage_home(
+            tmp.path(),
+            Some(102),
+            &cage_profile("America/Los_Angeles", "US", "en_US.UTF-8"),
+        )
+        .unwrap();
+
+        // Verify canonical agent home env mapping (including `GEMINI_CLI_HOME` alongside
+        // `GEMINI_HOME`, and `GROK_HOME`).
+        let envs: HashMap<&str, PathBuf> = cage_agent_home_env(&old_cage.home_dir)
+            .into_iter()
+            .collect();
+        assert_eq!(envs["CLAUDE_CONFIG_DIR"], old_cage.home_dir.join(".claude"));
+        assert_eq!(envs["CODEX_HOME"], old_cage.home_dir.join(".codex"));
+        assert_eq!(envs["GEMINI_CLI_HOME"], old_cage.home_dir);
+        assert_eq!(envs["GEMINI_HOME"], old_cage.home_dir.join(".gemini"));
+        assert_eq!(envs["GROK_HOME"], old_cage.home_dir.join(".grok"));
+
+        // Exercise canonical Linux/WSL2 projected virtual paths (`/home/dev/project`,
+        // `/mnt/c/Users/dev/project`) AND legacy `/workspace/legacy`.
+        for (idx, virt_ws) in [
+            "/home/dev/project",
+            "/mnt/c/Users/dev/project",
+            "/workspace/legacy",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let ws = PathBuf::from(virt_ws);
+            let ws_trailing = PathBuf::from(format!("{virt_ws}/"));
+
+            // 1. Claude: discovery (even with trailing slash) & clean migration without `.claude.json`.
+            fs::write(
+                old_cage.home_dir.join(".claude.json"),
+                r#"{"userID":"acct-101-secret"}"#,
+            )
+            .unwrap();
+            let c_sid = format!("claude-virt-{idx}");
+            let c_dir = old_cage
+                .home_dir
+                .join(".claude/projects")
+                .join(project_dir_key(&ws));
+            fs::create_dir_all(&c_dir).unwrap();
+            fs::write(
+                c_dir.join(format!("{c_sid}.jsonl")),
+                r#"{"type":"user","message":{"role":"user","content":"continue work"}}"#,
+            )
+            .unwrap();
+            // Plant sibling project that MUST NOT match!
+            let sibling_ws = PathBuf::from(format!("{virt_ws}-other"));
+            let sibling_dir = old_cage
+                .home_dir
+                .join(".claude/projects")
+                .join(project_dir_key(&sibling_ws));
+            fs::create_dir_all(&sibling_dir).unwrap();
+            fs::write(
+                sibling_dir.join("sibling.jsonl"),
+                r#"{"type":"user","message":{"role":"user","content":"other project"}}"#,
+            )
+            .unwrap();
+
+            let det_claude = inspect_cage_session(
+                "claude",
+                &old_cage.home_dir,
+                &ws_trailing,
+                None,
+                &PreLaunchCodexGoals::known_empty(),
+            );
+            assert_eq!(det_claude.session_id.as_deref(), Some(c_sid.as_str()));
+            assert!(matches!(
+                det_claude.state,
+                SessionInterruptState::PendingUserPromptPersisted { .. }
+            ));
+            let migrated =
+                migrate_session_for_rebind("claude", &old_cage, &new_cage, &det_claude)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(migrated, c_sid);
+            assert!(
+                new_cage
+                    .home_dir
+                    .join(".claude/projects")
+                    .join(project_dir_key(&ws))
+                    .join(format!("{c_sid}.jsonl"))
+                    .is_file()
+            );
+            assert!(!new_cage.home_dir.join(".claude.json").exists());
+
+            // 2. Codex: exact virtual cwd match + rollout migration.
+            let x_sid = format!("codex-virt-{idx}");
+            let rdir = old_cage.home_dir.join(".codex/sessions/2026/12/08");
+            fs::create_dir_all(&rdir).unwrap();
+            fs::write(
+                rdir.join(format!("rollout-2026-12-08T10-00-0{idx}-{x_sid}.jsonl")),
+                format!(
+                    "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{x_sid}\",\"cwd\":\"{virt_ws}\"}}}}\n\
+                     {{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"continue\"}}]}}}}\n"
+                ),
+            )
+            .unwrap();
+            let det_codex = inspect_cage_session(
+                "codex",
+                &old_cage.home_dir,
+                &ws_trailing,
+                None,
+                &PreLaunchCodexGoals::known_empty(),
+            );
+            assert_eq!(det_codex.session_id.as_deref(), Some(x_sid.as_str()));
+            let x_migrated =
+                migrate_session_for_rebind("codex", &old_cage, &new_cage, &det_codex)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(x_migrated, x_sid);
+            assert!(
+                new_cage
+                    .home_dir
+                    .join(".codex/sessions/2026/12/08")
+                    .join(format!("rollout-2026-12-08T10-00-0{idx}-{x_sid}.jsonl"))
+                    .is_file()
+            );
+
+            // 3. Grok: `$GROK_HOME/sessions/<percent-encoded-cwd>/<sid>` discovery & migration.
+            let g_sid = format!("grok-virt-{idx}");
+            let encoded = urlencoding::encode(virt_ws);
+            let g_dir = old_cage
+                .home_dir
+                .join(".grok/sessions")
+                .join(encoded.as_ref())
+                .join(&g_sid);
+            fs::create_dir_all(&g_dir).unwrap();
+            fs::write(
+                g_dir.join("summary.json"),
+                format!("{{\"cwd\":\"{virt_ws}\"}}"),
+            )
+            .unwrap();
+            fs::write(
+                g_dir.join("updates.jsonl"),
+                r#"{"params":{"update":{"sessionUpdate":"user_message_chunk","content":{"text":"ship it"}}}}"#,
+            )
+            .unwrap();
+            fs::write(old_cage.home_dir.join(".grok/auth.json"), r#"{"token":"secret"}"#)
+                .unwrap();
+
+            let det_grok = inspect_cage_session(
+                "grok",
+                &old_cage.home_dir,
+                &ws_trailing,
+                None,
+                &PreLaunchCodexGoals::known_empty(),
+            );
+            assert_eq!(det_grok.session_id.as_deref(), Some(g_sid.as_str()));
+            let g_migrated =
+                migrate_session_for_rebind("grok", &old_cage, &new_cage, &det_grok)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(g_migrated, g_sid);
+            assert!(
+                new_cage
+                    .home_dir
+                    .join(".grok/sessions")
+                    .join(encoded.as_ref())
+                    .join(&g_sid)
+                    .join("updates.jsonl")
+                    .is_file()
+            );
+            assert!(!new_cage.home_dir.join(".grok/auth.json").exists());
+        }
+    }
+
+    #[test]
+    fn macos_native_account_cage_rebind_migration_for_shared_dev_workspace() {
+        let tmp = TempDir::new().unwrap();
+        let hash_a = crate::projection::macos_account_cage_dir("account-a@example.com")
+            .file_name()
+            .unwrap()
+            .to_os_string();
+        let hash_b = crate::projection::macos_account_cage_dir("account-b@example.com")
+            .file_name()
+            .unwrap()
+            .to_os_string();
+        assert_ne!(hash_a, hash_b);
+
+        // Simulate macOS native account cages `/Users/Shared/.berth/c/<hash_a>` -> `<hash_b>`
+        // inside a private TempDir so tests never touch host `/Users/Shared`.
+        let cages_c = tmp.path().join("Users/Shared/.berth/c");
+        let cage_a_dir = cages_c.join(&hash_a);
+        let cage_b_dir = cages_c.join(&hash_b);
+        fs::create_dir_all(&cage_a_dir).unwrap();
+        fs::create_dir_all(&cage_b_dir).unwrap();
+
+        let base_a = prepare_account_cage_home(
+            tmp.path(),
+            Some(201),
+            &cage_profile("Asia/Tokyo", "JP", "ja_JP.UTF-8"),
+        )
+        .unwrap();
+        let base_b = prepare_account_cage_home(
+            tmp.path(),
+            Some(202),
+            &cage_profile("America/Los_Angeles", "US", "en_US.UTF-8"),
+        )
+        .unwrap();
+        let acct_a = AccountCageHome {
+            root_dir: cage_a_dir.clone(),
+            home_dir: cage_a_dir.clone(),
+            ..base_a
+        };
+        let acct_b = AccountCageHome {
+            root_dir: cage_b_dir.clone(),
+            home_dir: cage_b_dir.clone(),
+            ..base_b
+        };
+
+        let virt_ws = PathBuf::from("/Users/Shared/dev/project");
+
+        // 1. Claude: identical virtual path `/Users/Shared/dev/project` migrates Account A -> Account B.
+        fs::write(
+            acct_a.home_dir.join(".claude.json"),
+            r#"{"userID":"macos-acct-a-secret"}"#,
+        )
+        .unwrap();
+        let claude_sid = "macos-claude-sess-1";
+        let claude_proj = acct_a
+            .home_dir
+            .join(".claude/projects")
+            .join(project_dir_key(&virt_ws));
+        fs::create_dir_all(&claude_proj).unwrap();
+        fs::write(
+            claude_proj.join(format!("{claude_sid}.jsonl")),
+            r#"{"type":"attachment","attachment":{"type":"goal_status","met":false,"condition":"ship macOS seatbelt"}}"#,
+        )
+        .unwrap();
+
+        let det_claude = inspect_cage_session(
+            "claude",
+            &acct_a.home_dir,
+            &virt_ws,
+            None,
+            &PreLaunchCodexGoals::known_empty(),
+        );
+        assert_eq!(det_claude.session_id.as_deref(), Some(claude_sid));
+        assert!(matches!(
+            det_claude.state,
+            SessionInterruptState::ActiveGoal { .. }
+        ));
+        migrate_session_for_rebind("claude", &acct_a, &acct_b, &det_claude).unwrap();
+        assert!(
+            acct_b
+                .home_dir
+                .join(".claude/projects")
+                .join(project_dir_key(&virt_ws))
+                .join(format!("{claude_sid}.jsonl"))
+                .is_file()
+        );
+        assert!(!acct_b.home_dir.join(".claude.json").exists());
+
+        // 2. Codex: APFS firmlink alias `/System/Volumes/Data/Users/Shared/dev/project` matches
+        //    `/Users/Shared/dev/project`, migrates rollout + single-thread goal, never copies auth.
+        let codex_sid = "01a21abb-0000-7000-8000-000000000201";
+        let codex_rdir = acct_a.home_dir.join(".codex/sessions/2026/12/08");
+        fs::create_dir_all(&codex_rdir).unwrap();
+        fs::write(acct_a.home_dir.join(".codex/auth.json"), r#"{"token":"secret"}"#).unwrap();
+        fs::write(acct_a.home_dir.join(".codex/installation_id"), "acct-a-install").unwrap();
+        fs::write(
+            codex_rdir.join(format!("rollout-2026-12-08T11-00-00-{codex_sid}.jsonl")),
+            format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{codex_sid}\",\"cwd\":\"/System/Volumes/Data/Users/Shared/dev/project\"}}}}\n\
+                 {{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"finish seatbelt\"}}]}}}}\n"
+            ),
+        )
+        .unwrap();
+        let gdb = acct_a.home_dir.join(".codex/goals_1.sqlite");
+        let conn = Connection::open(&gdb).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE thread_goals (
+                thread_id TEXT PRIMARY KEY NOT NULL,
+                goal_id TEXT NOT NULL,
+                objective TEXT NOT NULL,
+                status TEXT NOT NULL,
+                token_budget INTEGER,
+                tokens_used INTEGER NOT NULL DEFAULT 0,
+                time_used_seconds INTEGER NOT NULL DEFAULT 0,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE thread_goal_continuation_deferrals (
+                thread_id TEXT PRIMARY KEY NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO thread_goals VALUES (?1,'g-mac','Ship macOS native projection','usage_limited',NULL,10,5,1,2)",
+            [codex_sid],
+        )
+        .unwrap();
+        drop(conn);
+
+        let det_codex = inspect_cage_session(
+            "codex",
+            &acct_a.home_dir,
+            &virt_ws,
+            None,
+            &PreLaunchCodexGoals::known_empty(),
+        );
+        assert_eq!(det_codex.session_id.as_deref(), Some(codex_sid));
+        assert!(matches!(
+            det_codex.state,
+            SessionInterruptState::ActiveGoal { .. }
+        ));
+        migrate_session_for_rebind("codex", &acct_a, &acct_b, &det_codex).unwrap();
+        assert!(
+            acct_b
+                .home_dir
+                .join(".codex/sessions/2026/12/08")
+                .join(format!("rollout-2026-12-08T11-00-00-{codex_sid}.jsonl"))
+                .is_file()
+        );
+        assert!(!acct_b.home_dir.join(".codex/auth.json").exists());
+        assert!(!acct_b.home_dir.join(".codex/installation_id").exists());
+        let dst_conn = Connection::open(acct_b.home_dir.join(".codex/goals_1.sqlite")).unwrap();
+        let dst_status: String = dst_conn
+            .query_row(
+                "SELECT status FROM thread_goals WHERE thread_id = ?1",
+                [codex_sid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dst_status, "active");
+
+        // 3. Grok: percent-encoded `/Users/Shared/dev/project` migrates Account A -> Account B.
+        let grok_sid = "macos-grok-sess-1";
+        let grok_enc = urlencoding::encode("/Users/Shared/dev/project");
+        let grok_dir = acct_a
+            .home_dir
+            .join(".grok/sessions")
+            .join(grok_enc.as_ref())
+            .join(grok_sid);
+        fs::create_dir_all(grok_dir.join("goal")).unwrap();
+        fs::write(
+            grok_dir.join("summary.json"),
+            r#"{"cwd":"/Users/Shared/dev/project"}"#,
+        )
+        .unwrap();
+        fs::write(grok_dir.join("updates.jsonl"), "{}\n").unwrap();
+        fs::write(
+            grok_dir.join("goal/state.json"),
+            r#"{"status":"infra_paused","objective":"verify nfs projection"}"#,
+        )
+        .unwrap();
+        fs::write(acct_a.home_dir.join(".grok/auth.json"), r#"{"key":"a"}"#).unwrap();
+
+        let det_grok = inspect_cage_session(
+            "grok",
+            &acct_a.home_dir,
+            &virt_ws,
+            None,
+            &PreLaunchCodexGoals::known_empty(),
+        );
+        assert_eq!(det_grok.session_id.as_deref(), Some(grok_sid));
+        migrate_session_for_rebind("grok", &acct_a, &acct_b, &det_grok).unwrap();
+        assert!(
+            acct_b
+                .home_dir
+                .join(".grok/sessions")
+                .join(grok_enc.as_ref())
+                .join(grok_sid)
+                .join("goal/state.json")
+                .is_file()
+        );
+        assert!(!acct_b.home_dir.join(".grok/auth.json").exists());
+
+        // 4. AGY / Gemini (`GEMINI_CLI_HOME = <cage>`, `GEMINI_HOME = <cage>/.gemini`):
+        //    migrates DB + brain cleanly while keeping OAuth tokens strictly isolated.
+        let agy_sid = "macos-agy-conv-1";
+        let conv_dir = acct_a.home_dir.join(".gemini/antigravity-cli/conversations");
+        let brain_logs = acct_a
+            .home_dir
+            .join(format!(".gemini/antigravity-cli/brain/{agy_sid}/.system_generated/logs"));
+        fs::create_dir_all(&conv_dir).unwrap();
+        fs::create_dir_all(&brain_logs).unwrap();
+        fs::write(conv_dir.join(format!("{agy_sid}.db")), b"sqlite-stub").unwrap();
+        fs::write(
+            brain_logs.join("transcript.jsonl"),
+            r#"{"source":"USER_EXPLICIT","content":"<USER_REQUEST>/goal complete macOS seatbelt</USER_REQUEST>"}"#,
+        )
+        .unwrap();
+        fs::write(
+            acct_a.home_dir.join(".gemini/antigravity-cli/antigravity-oauth-token"),
+            "secret-oauth-token",
+        )
+        .unwrap();
+        fs::write(
+            acct_a.home_dir.join(".gemini/oauth_creds.json"),
+            r#"{"access_token":"secret"}"#,
+        )
+        .unwrap();
+
+        let det_agy = inspect_cage_session(
+            "agy",
+            &acct_a.home_dir,
+            &virt_ws,
+            None,
+            &PreLaunchCodexGoals::known_empty(),
+        );
+        assert_eq!(det_agy.session_id.as_deref(), Some(agy_sid));
+        assert!(matches!(
+            det_agy.state,
+            SessionInterruptState::ActiveGoal { .. }
+        ));
+        migrate_session_for_rebind("agy", &acct_a, &acct_b, &det_agy).unwrap();
+        assert!(
+            acct_b
+                .home_dir
+                .join(format!(".gemini/antigravity-cli/conversations/{agy_sid}.db"))
+                .is_file()
+        );
+        assert!(
+            acct_b
+                .home_dir
+                .join(format!(
+                    ".gemini/antigravity-cli/brain/{agy_sid}/.system_generated/logs/transcript.jsonl"
+                ))
+                .is_file()
+        );
+        assert!(
+            !acct_b
+                .home_dir
+                .join(".gemini/antigravity-cli/antigravity-oauth-token")
+                .exists()
+        );
+        assert!(!acct_b.home_dir.join(".gemini/oauth_creds.json").exists());
     }
 }

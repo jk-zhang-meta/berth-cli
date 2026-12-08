@@ -3806,6 +3806,13 @@ mod tests {
             mount_session: None,
             ext_staging_dir: None,
             ext_dirs: vec![],
+            projection: std::sync::Arc::new(crate::projection::ProjectionTable::for_macos(
+                tmp.join("host_home"),
+            )),
+            account_id: "cage_vm_1".into(),
+            allow_localhost: false,
+            macos_nfs_port: None,
+            daemon_session: None,
         }
     }
 

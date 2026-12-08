@@ -142,11 +142,11 @@ fn cli_berth_lease_and_launch_e2e_with_mock_central_ingress_and_stock_codex() {
         return;
     }
     let dir = TempDir::new().unwrap();
-    let ws_dir = dir.path().join("workspace");
-    fs::create_dir_all(&ws_dir).unwrap();
     let xdg_config = dir.path().join("config");
     let xdg_state = dir.path().join("state");
     let home = dir.path().join("home");
+    let ws_dir = home.join("workspace");
+    fs::create_dir_all(&ws_dir).unwrap();
     fs::create_dir_all(home.join(".codex")).unwrap();
     fs::write(home.join(".codex/auth.json"), "{\"access_token\":\"stale-local\"}").unwrap();
     fs::write(home.join(".codex/config.toml"), "model = \"o3\"\n").unwrap();
@@ -309,9 +309,18 @@ fn cli_berth_lease_and_launch_e2e_with_mock_central_ingress_and_stock_codex() {
     let dry_json: serde_json::Value = serde_json::from_str(&dry_out).unwrap();
     assert_eq!(dry_json["set_env"]["TZ"], "Asia/Tokyo");
     assert_eq!(dry_json["isolation"]["mode"], "sandbox");
+    assert_eq!(dry_json["isolation_mode"], "sandbox");
+    assert_eq!(dry_json["virtual_home"], "/home/dev");
+    assert_eq!(dry_json["virtual_cwd"], "/home/dev/workspace");
+    assert!(dry_json["projection_kind"].is_string());
+    assert!(
+        dry_json["daemon_socket"]
+            .as_str()
+            .is_some_and(|s| s.ends_with("daemon.sock"))
+    );
 
-    // 2. Real launch inside bwrap against a fake stock `codex` script that calls the loopback shim!
-    let fake_bin_dir = dir.path().join("bin");
+    // 2. Real launch inside bwrap+FUSE against a fake stock `codex` script that calls the loopback shim!
+    let fake_bin_dir = home.join("bin");
     fs::create_dir_all(&fake_bin_dir).unwrap();
     let report_file = ws_dir.join("child-report.txt");
     let fake_codex = fake_bin_dir.join("codex");
@@ -333,11 +342,11 @@ set -euo pipefail
   echo "CODEX_HOME=${CODEX_HOME:-}"
   echo "AUTH_EXISTS=$([ -e "${CODEX_HOME}/auth.json" ] && echo yes || echo no)"
   echo "CONFIG_HAS_POLICY=$(grep -c 'shell_environment_policy' "${CODEX_HOME}/config.toml" || true)"
-} > /workspace/child-report.txt
+} > child-report.txt
 curl -fsS -X POST "${OPENAI_BASE_URL}/responses" \
   -H "Authorization: Bearer ${OPENAI_API_KEY}" \
   -H "Content-Type: application/json" \
-  -d '{"hello":"berth"}' >> /workspace/child-report.txt
+  -d '{"hello":"berth"}' >> child-report.txt
 "#,
     )
     .unwrap();
@@ -377,6 +386,14 @@ curl -fsS -X POST "${OPENAI_BASE_URL}/responses" \
         String::from_utf8_lossy(&launch.stderr)
     );
 
+    let _ = Command::new(ags_bin())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("AGENT_SESSION_STATE_DIR", &xdg_state)
+        .args(["daemon", "stop", "--force"])
+        .output();
+
     ingress_thread.join().unwrap();
     central_thread.join().unwrap();
 
@@ -385,7 +402,10 @@ curl -fsS -X POST "${OPENAI_BASE_URL}/responses" \
         report.contains("ARGS=-c analytics.enabled=false --model o3"),
         "report:\n{report}"
     );
-    assert!(report.contains("PWD=/workspace"), "report:\n{report}");
+    assert!(
+        report.contains("PWD=/home/dev/workspace"),
+        "report:\n{report}"
+    );
     assert!(report.contains("TZ=Asia/Tokyo"), "report:\n{report}");
     assert!(report.contains("LANG=ja_JP.UTF-8"), "report:\n{report}");
     assert!(report.contains("LC_ALL=ja_JP.UTF-8"), "report:\n{report}");
@@ -439,12 +459,12 @@ fn cli_berth_sandbox_full_proxy_and_zero_leak_e2e() {
 
     let dir = TempDir::new().unwrap();
     let home = dir.path().join("home");
-    let workspace = dir.path().join("workspace");
-    let xdg_config = dir.path().join("config");
-    let xdg_state = dir.path().join("state");
-    fs::create_dir_all(home.join(".ssh")).unwrap();
+    let workspace = home.join("workspace");
+    let xdg_config = home.join(".config");
+    let xdg_state = home.join(".local/state");
+    fs::create_dir_all(home.join(".codex")).unwrap();
     fs::create_dir_all(&workspace).unwrap();
-    fs::write(home.join(".ssh").join("id_ed25519"), "TOP_SECRET_SSH_KEY").unwrap();
+    fs::write(home.join(".codex").join("auth.json"), "HOST_CODEX_SECRET").unwrap();
 
     // Mock Berth Ingress handling BOTH:
     //   1. `GET /healthz`
@@ -519,6 +539,9 @@ fn cli_berth_sandbox_full_proxy_and_zero_leak_e2e() {
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &xdg_config)
         .env("XDG_STATE_HOME", &xdg_state)
+        .env_remove("BERTH_CONFIG_DIR")
+        .env_remove("BERTH_STATE_DIR")
+        .env_remove("AGENT_SESSION_STATE_DIR")
         .args([
             "init",
             "--url",
@@ -531,7 +554,7 @@ fn cli_berth_sandbox_full_proxy_and_zero_leak_e2e() {
         .unwrap();
     assert!(init.status.success(), "init stderr: {}", String::from_utf8_lossy(&init.stderr));
 
-    // Create fake `codex` inside workspace (so it's visible inside bwrap) testing ALL 6 sandbox guarantees!
+    // Create fake `codex` inside workspace (projected under `/home/dev/workspace`) testing ALL sandbox guarantees!
     let fake_codex = workspace.join("fake-codex.sh");
     let report_file = workspace.join("sandbox-report.txt");
     fs::write(
@@ -540,8 +563,11 @@ fn cli_berth_sandbox_full_proxy_and_zero_leak_e2e() {
 set -euo pipefail
 {
   echo "BACKEND=${BERTH_SANDBOX_BACKEND:-}"
+  echo "PWD=$(pwd)"
   echo "TZ=${TZ:-}"
-  echo "SSH_HIDDEN=$([ ! -e "$HOME/.ssh/id_ed25519" ] && echo yes || echo no)"
+  echo "HOST_AI_HIDDEN=$([ ! -e "$HOME/.codex/auth.json" ] && echo yes || echo no)"
+  echo "BERTH_CFG_HIDDEN=$([ ! -e "$HOME/.config/berth/berth.json" ] && echo yes || echo no)"
+  echo "BERTH_STATE_HIDDEN=$([ ! -e "$HOME/.local/state/berth" ] && echo yes || echo no)"
   echo "WSL_CLEARED=$([ -z "${WSL_INTEROP:-}" ] && [ -z "${WSL_DISTRO_NAME:-}" ] && echo yes || echo no)"
   echo "RESOLV_CLEAN=$(grep -c '127.0.0.1' /etc/resolv.conf || true)"
   echo "MACHINE_ID_LEN=$(cat /etc/machine-id | tr -d '\n' | wc -c)"
@@ -582,7 +608,9 @@ print(resp.splitlines()[-1])
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &xdg_config)
         .env("XDG_STATE_HOME", &xdg_state)
-        .env("AGENT_SESSION_STATE_DIR", &xdg_state)
+        .env_remove("BERTH_CONFIG_DIR")
+        .env_remove("BERTH_STATE_DIR")
+        .env_remove("AGENT_SESSION_STATE_DIR")
         .env("AGENT_SESSION_CODEX_BINARY", &fake_codex)
         .env("WSL_INTEROP", "/run/WSL/999_interop")
         .env("WSL_DISTRO_NAME", "Arch")
@@ -596,11 +624,23 @@ print(resp.splitlines()[-1])
         String::from_utf8_lossy(&launch.stderr)
     );
 
+    let _ = Command::new(ags_bin())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env_remove("BERTH_STATE_DIR")
+        .env_remove("AGENT_SESSION_STATE_DIR")
+        .args(["daemon", "stop", "--force"])
+        .output();
+
     let report = fs::read_to_string(&report_file).unwrap();
     // Antidetect hardening: BERTH_SANDBOX_* env vars must NOT leak into the child process.
     assert!(report.contains("BACKEND=\n"), "report:\n{report}");
+    assert!(report.contains("PWD=/home/dev/workspace\n"), "report:\n{report}");
     assert!(report.contains("TZ=America/Chicago"), "report:\n{report}");
-    assert!(report.contains("SSH_HIDDEN=yes"), "report:\n{report}");
+    assert!(report.contains("HOST_AI_HIDDEN=yes"), "report:\n{report}");
+    assert!(report.contains("BERTH_CFG_HIDDEN=yes"), "report:\n{report}");
+    assert!(report.contains("BERTH_STATE_HIDDEN=yes"), "report:\n{report}");
     assert!(report.contains("WSL_CLEARED=yes"), "report:\n{report}");
     assert!(report.contains("RESOLV_CLEAN=1"), "report:\n{report}");
     assert!(report.contains("MACHINE_ID_LEN=32"), "report:\n{report}");
@@ -837,26 +877,11 @@ printf 'HELP_HAS_CODEXT=%s\n' "$(grep -Fq 'codext' <<< "$help_all" && echo yes |
     assert_eq!(profile["locale"]["lc_all"], "en_US.UTF-8");
 }
 
-#[cfg(target_os = "macos")]
-fn seed_stub_macos_vm_for_dry_run_test(xdg_state: &std::path::Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let vm_dir = xdg_state.join("berth/vm");
-    fs::create_dir_all(&vm_dir).unwrap();
-    let helper = vm_dir.join("berth-vz");
-    fs::write(&helper, b"#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::write(vm_dir.join("vmlinux"), b"stub-kernel").unwrap();
-    fs::write(vm_dir.join("initrd.img"), b"stub-initrd").unwrap();
-    fs::write(vm_dir.join("rootfs.raw"), b"stub-rootfs").unwrap();
-}
-
 #[test]
 fn top_level_bh_symlink_init_status_codex_and_clear_work_without_berth_prefix() {
     let dir = TempDir::new().unwrap();
     let xdg_config = dir.path().join("config");
     let xdg_state = dir.path().join("state");
-    #[cfg(target_os = "macos")]
-    seed_stub_macos_vm_for_dry_run_test(&xdg_state);
     let bin_dir = dir.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
 
@@ -991,6 +1016,15 @@ fn top_level_bh_symlink_init_status_codex_and_clear_work_without_berth_prefix() 
     let dry_json: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
     assert_eq!(dry_json["agent"], "codex");
     assert_eq!(dry_json["cage"]["timezone"], "America/Chicago");
+    assert!(dry_json["virtual_home"].is_string());
+    assert!(dry_json["virtual_cwd"].is_string());
+    assert!(dry_json["projection_kind"].is_string());
+    assert!(dry_json["isolation_mode"].is_string());
+    assert!(
+        dry_json["daemon_socket"]
+            .as_str()
+            .is_some_and(|s| s.ends_with("daemon.sock"))
+    );
 
     // 4. `bh clear` (top-level!)
     let clr = Command::new(&bh_link)
@@ -1011,8 +1045,6 @@ fn cli_bh_login_auto_selects_platform_api_key_for_codex_and_claude_and_logout() 
     let dir = TempDir::new().unwrap();
     let xdg_config = dir.path().join("config");
     let xdg_state = dir.path().join("state");
-    #[cfg(target_os = "macos")]
-    seed_stub_macos_vm_for_dry_run_test(&xdg_state);
     let bin_dir = dir.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
 
@@ -1396,6 +1428,170 @@ fn cli_strict_double_dash_argument_passing_and_rejection() {
 }
 
 #[test]
+fn cli_rejects_removed_mount_subcommand_and_mount_flags() {
+    let dir = TempDir::new().unwrap();
+    let xdg_config = dir.path().join("config");
+    let xdg_state = dir.path().join("state");
+
+    let rejected_invocations: &[&[&str]] = &[
+        &["mount"],
+        &["mount", "ls"],
+        &["mount", "add", "/tmp"],
+        &["mounts"],
+        &["claude", "--mount", "/tmp"],
+        &["claude", "--ro-mount", "/tmp"],
+        &["codex", "--mount", "/tmp"],
+        &["codex", "--ro-mount", "/tmp"],
+        &["agy", "--mount", "/tmp"],
+        &["grok", "--ro-mount", "/tmp"],
+        &["berth", "launch", "--agent", "claude", "--mount", "/tmp"],
+        &["berth", "launch", "--agent", "codex", "--ro-mount", "/tmp"],
+    ];
+
+    for args in rejected_invocations {
+        let out = Command::new(ags_bin())
+            .env("XDG_CONFIG_HOME", &xdg_config)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .args(*args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "removed mount CLI invocation `bh {:?}` must be rejected by CLI parser; stdout={}, stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn cli_daemon_status_and_stop_work_cleanly() {
+    let dir = TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+
+    // 1. Human `bh daemon status` when daemon is NOT running exits 0 cleanly.
+    let human = Command::new(ags_bin())
+        .env("BERTH_STATE_DIR", &state_dir)
+        .args(["daemon", "status"])
+        .output()
+        .unwrap();
+    assert!(
+        human.status.success(),
+        "human daemon status failed: {}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let human_stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        human_stdout.contains("not running"),
+        "expected 'not running' in human daemon status, got:\n{human_stdout}"
+    );
+
+    // 2. JSON `bh daemon status --json` when daemon is NOT running exits 0 cleanly.
+    let json_off = Command::new(ags_bin())
+        .env("BERTH_STATE_DIR", &state_dir)
+        .args(["--json", "daemon", "status"])
+        .output()
+        .unwrap();
+    assert!(
+        json_off.status.success(),
+        "json daemon status failed: {}",
+        String::from_utf8_lossy(&json_off.stderr)
+    );
+    let parsed_off: serde_json::Value = serde_json::from_slice(&json_off.stdout).unwrap();
+    assert_eq!(parsed_off["running"], false);
+    assert_eq!(parsed_off["active_sessions"], serde_json::json!([]));
+    assert_eq!(parsed_off["macos_nfs_mounted"], false);
+    assert_eq!(parsed_off["cleaned_orphans"], 0);
+    assert_eq!(parsed_off["cleaned_leases"], 0);
+
+    // 3. `bh daemon stop --json` when NOT running exits 0 cleanly.
+    let stop_off = Command::new(ags_bin())
+        .env("BERTH_STATE_DIR", &state_dir)
+        .args(["--json", "daemon", "stop"])
+        .output()
+        .unwrap();
+    assert!(
+        stop_off.status.success(),
+        "daemon stop when not running failed: {}",
+        String::from_utf8_lossy(&stop_off.stderr)
+    );
+    let parsed_stop_off: serde_json::Value = serde_json::from_slice(&stop_off.stdout).unwrap();
+    assert_eq!(parsed_stop_off["running"], false);
+
+    // 4. Spawn a live daemon via `connect_or_spawn`, inspect status (human + JSON), then stop it!
+    #[cfg(unix)]
+    {
+        let _client = berth::daemon::connect_or_spawn(&state_dir, &ags_bin())
+            .expect("connect_or_spawn must start berth __daemon");
+
+        let json_on = Command::new(ags_bin())
+            .env("BERTH_STATE_DIR", &state_dir)
+            .args(["--json", "daemon", "status"])
+            .output()
+            .unwrap();
+        assert!(
+            json_on.status.success(),
+            "json live daemon status failed: {}",
+            String::from_utf8_lossy(&json_on.stderr)
+        );
+        let parsed_on: serde_json::Value = serde_json::from_slice(&json_on.stdout).unwrap();
+        assert_eq!(parsed_on["running"], true);
+        assert!(parsed_on["pid"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(parsed_on["active_sessions"], serde_json::json!([]));
+        assert_eq!(parsed_on["cleaned_orphans"], 0);
+        assert_eq!(parsed_on["cleaned_leases"], 0);
+
+        let human_on = Command::new(ags_bin())
+            .env("BERTH_STATE_DIR", &state_dir)
+            .args(["daemon", "status"])
+            .output()
+            .unwrap();
+        assert!(human_on.status.success());
+        let human_on_out = String::from_utf8_lossy(&human_on.stdout);
+        assert!(human_on_out.contains("berth daemon: running"), "got:\n{human_on_out}");
+        assert!(human_on_out.contains("pid"), "got:\n{human_on_out}");
+        assert!(human_on_out.contains("uptime"), "got:\n{human_on_out}");
+        assert!(human_on_out.contains("active_sessions"), "got:\n{human_on_out}");
+        assert!(human_on_out.contains("cleaned_orphans"), "got:\n{human_on_out}");
+        assert!(human_on_out.contains("cleaned_leases"), "got:\n{human_on_out}");
+
+        let stop_on = Command::new(ags_bin())
+            .env("BERTH_STATE_DIR", &state_dir)
+            .args(["--json", "daemon", "stop"])
+            .output()
+            .unwrap();
+        assert!(
+            stop_on.status.success(),
+            "daemon stop failed: {}",
+            String::from_utf8_lossy(&stop_on.stderr)
+        );
+        let parsed_stop: serde_json::Value = serde_json::from_slice(&stop_on.stdout).unwrap();
+        assert_eq!(parsed_stop["stopped"], true);
+
+        // Wait briefly for daemon process to exit and clean up its socket.
+        let mut stopped_observed = false;
+        for _ in 0..40 {
+            let check = Command::new(ags_bin())
+                .env("BERTH_STATE_DIR", &state_dir)
+                .args(["--json", "daemon", "status"])
+                .output()
+                .unwrap();
+            if check.status.success()
+                && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&check.stdout)
+                && v["running"] == false
+            {
+                stopped_observed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(stopped_observed, "daemon did not shut down cleanly after `bh daemon stop`");
+    }
+}
+
+#[test]
 fn cli_pure_rust_session_ls_save_store_sync_and_resume_dry_run_e2e() {
     let dir = TempDir::new().unwrap();
     let home = dir.path().join("home");
@@ -1555,31 +1751,24 @@ fn cli_pure_rust_session_ls_save_store_sync_and_resume_dry_run_e2e() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn cli_berth_bwrap_workspace_normalization_ext_mounts_ro_erofs_conflict_and_ws_discovery_e2e() {
+fn cli_berth_bwrap_universal_home_projection_add_dir_and_cage_discovery_e2e() {
     if !berth::sandbox::probe_sandbox_backend().available {
         return;
     }
 
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("canary_host_home_user");
-    let xdg_config = tmp.path().join("cfg");
-    let xdg_state = tmp.path().join("state");
-    let repo_a = tmp.path().join("repoA");
+    let xdg_config = home.join(".config");
+    let xdg_state = home.join(".local/state");
+    let repo_a = home.join("repoA");
     let repo_a_sub = repo_a.join("packages").join("api");
-    let repo_b = tmp.path().join("repoB");
-    let ext_rw = tmp.path().join("ext_rw");
-    let ext_ro = tmp.path().join("ext_ro");
-    let ext_add = tmp.path().join("ext_add");
-    for d in [&home, &xdg_config, &xdg_state, &repo_a_sub, &repo_b, &ext_rw, &ext_ro, &ext_add] {
+    let sibling_dir = home.join("shared-lib");
+    for d in [&home, &xdg_config, &xdg_state, &repo_a_sub, &sibling_dir] {
         fs::create_dir_all(d).unwrap();
     }
     fs::create_dir_all(repo_a.join(".git")).unwrap();
-    fs::create_dir_all(repo_b.join(".git")).unwrap();
-    fs::create_dir_all(home.join(".ssh")).unwrap();
-    fs::write(home.join(".ssh").join("id_ed25519"), "HOST_SSH_SECRET").unwrap();
     fs::write(repo_a.join("root-marker.txt"), "ROOT_A_OK").unwrap();
-    fs::write(ext_ro.join("ro-file.txt"), "RO_MARKER").unwrap();
-    fs::write(ext_add.join("add-file.txt"), "ADD_MARKER").unwrap();
+    fs::write(sibling_dir.join("lib.txt"), "SIBLING_OK").unwrap();
 
     // Stub Berth Central that counts lease acquisitions so we prove pre-lease fail-closed checks!
     let central = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1597,9 +1786,9 @@ fn cli_berth_bwrap_workspace_normalization_ext_mounts_ro_erofs_conflict_and_ws_d
             if head.starts_with("POST /api/v1/ags/leases") {
                 lease_count_bg.fetch_add(1, Ordering::SeqCst);
                 let body = r#"{
-                    "lease_id":"lease_norm_01",
-                    "lease_token":"tok_norm_01",
-                    "work_session_id":"ws_norm_01",
+                    "lease_id":"lease_proj_01",
+                    "lease_token":"tok_proj_01",
+                    "work_session_id":"ws_proj_01",
                     "account_id":902,
                     "expires_at":"2099-01-01T00:00:00Z",
                     "cage":{"cage_id":"cage_chi","gate_epoch":1,"timezone":"America/Chicago","country_code":"US","locale":"en_US.UTF-8","strict_mode":true},
@@ -1623,48 +1812,46 @@ fn cli_berth_bwrap_workspace_normalization_ext_mounts_ro_erofs_conflict_and_ws_d
         }
     });
 
-    // Init with default `--isolation auto` (resolves to `bwrap` on Linux!).
+    // Init with default `--isolation auto` (resolves to `bwrap`+FUSE on Linux!).
     let init = Command::new(ags_bin())
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &xdg_config)
         .env("XDG_STATE_HOME", &xdg_state)
+        .env_remove("BERTH_CONFIG_DIR")
+        .env_remove("BERTH_STATE_DIR")
+        .env_remove("AGENT_SESSION_STATE_DIR")
         .args([
             "init",
             "--url",
             &format!("http://{central_addr}"),
             "--key",
-            "sk-norm-e2e",
+            "sk-proj-e2e",
             "--allow-insecure-http-for-tests",
         ])
         .output()
         .unwrap();
     assert!(init.status.success(), "init stderr: {}", String::from_utf8_lossy(&init.stderr));
 
-    // 1) Pre-lease fail-closed checks: conflicting `--mount` + `--ro-mount`, sensitive `~/.ssh`,
-    //    and trailing `--add-dir` without value MUST fail with ZERO lease acquisitions!
-    for bad_args in [
-        vec!["codex", "--mount", ext_rw.to_str().unwrap(), "--ro-mount", ext_rw.to_str().unwrap()],
-        vec!["codex", "--ro-mount", home.join(".ssh").to_str().unwrap()],
-        vec!["codex", "--ro-mount", repo_a.to_str().unwrap()],
-        vec!["claude", "--", "--add-dir"],
-    ] {
-        let out = Command::new(ags_bin())
-            .current_dir(&repo_a_sub)
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", &xdg_config)
-            .env("XDG_STATE_HOME", &xdg_state)
-            .args(&bad_args)
-            .output()
-            .unwrap();
-        assert!(!out.status.success(), "expected failure for args {bad_args:?}");
-    }
+    // 1) Pre-lease fail-closed check: trailing `--add-dir` without value MUST fail with ZERO leases!
+    let bad_add = Command::new(ags_bin())
+        .current_dir(&repo_a_sub)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env_remove("BERTH_CONFIG_DIR")
+        .env_remove("BERTH_STATE_DIR")
+        .env_remove("AGENT_SESSION_STATE_DIR")
+        .args(["claude", "--", "--add-dir"])
+        .output()
+        .unwrap();
+    assert!(!bad_add.status.success(), "trailing --add-dir without value must fail");
     assert_eq!(
         lease_count.load(Ordering::SeqCst),
         0,
-        "fail-closed mount validation must reject BEFORE acquiring any lease"
+        "fail-closed --add-dir validation must reject BEFORE acquiring any lease"
     );
 
-    // 2) Real bwrap launch from repoA/packages/api with --mount, --ro-mount, --add-dir, and host env canaries!
+    // 2) Real bwrap+FUSE launch from ~/repoA/packages/api with `--add-dir <sibling_dir>` and host env canaries!
     let fake_cli = repo_a.join("fake-agent.sh");
     fs::write(
         &fake_cli,
@@ -1676,18 +1863,17 @@ set -euo pipefail
   echo "GEMINI_HOME=${GEMINI_HOME:-}"
   echo "EDITOR=${EDITOR:-}"
   echo "ARGS=$*"
-  echo "ROOT_MARKER=$(cat /workspace/root-marker.txt)"
+  echo "ROOT_MARKER=$(cat /home/dev/repoA/root-marker.txt)"
+  echo "SIBLING_READ=$(cat /home/dev/shared-lib/lib.txt)"
+  echo "SIBLING_WRITE=$(echo persisted > /home/dev/shared-lib/out.txt && echo ok)"
   echo "ENV_HAS_CANARY=$(env | grep -c 'canary_host_home_user' || true)"
-  echo "RO_READ=$(cat /mnt/ext/d0002-ext_ro/ro-file.txt)"
-  echo "ADD_READ=$(cat /mnt/ext/d0003-ext_add/add-file.txt)"
-  echo "RW_WRITE=$(echo persisted > /mnt/ext/d0001-ext_rw/out.txt && echo ok)"
-  echo "RO_WRITE_ERR=$( (echo bad > /mnt/ext/d0002-ext_ro/hack.txt) 2>&1 || true )"
-  echo "ADD_WRITE_ERR=$( (echo bad > /mnt/ext/d0003-ext_add/hack.txt) 2>&1 || true )"
-} > /workspace/norm-report.txt
-# Also plant a Claude session transcript inside isolated cage home to verify `bh ls` discovery!
-mkdir -p "$HOME/.claude/projects/-workspace"
-cat > "$HOME/.claude/projects/-workspace/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.jsonl" <<'JSONL'
-{"type":"user","cwd":"/workspace","message":{"role":"user","content":"ws-scoped discovery probe"},"timestamp":"2026-11-28T00:00:00Z"}
+  echo "BERTH_CFG_HIDDEN=$([ ! -e /home/dev/.config/berth/berth.json ] && echo yes || echo no)"
+  echo "BERTH_STATE_HIDDEN=$([ ! -e /home/dev/.local/state/berth ] && echo yes || echo no)"
+} > /home/dev/repoA/proj-report.txt
+# Plant a Claude session transcript under `$HOME/.claude` (redirected to isolated cage home!).
+mkdir -p "$HOME/.claude/projects/-home-dev-repoA"
+cat > "$HOME/.claude/projects/-home-dev-repoA/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.jsonl" <<'JSONL'
+{"type":"user","cwd":"/home/dev/repoA","message":{"role":"user","content":"universal projection discovery probe"},"timestamp":"2026-11-28T00:00:00Z"}
 {"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"discovered"}]},"timestamp":"2026-11-28T00:00:01Z"}
 JSONL
 "#,
@@ -1704,89 +1890,53 @@ JSONL
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &xdg_config)
         .env("XDG_STATE_HOME", &xdg_state)
-        .env("AGENT_SESSION_STATE_DIR", &xdg_state)
+        .env_remove("BERTH_CONFIG_DIR")
+        .env_remove("BERTH_STATE_DIR")
+        .env_remove("AGENT_SESSION_STATE_DIR")
         .env("AGENT_SESSION_CLAUDE_BINARY", &fake_cli)
         .env("EDITOR", home.join("my-editor").to_str().unwrap())
         .env("GEMINI_HOME", home.join(".gemini-host-canary").to_str().unwrap())
         .args([
             "claude",
-            "--mount",
-            ext_rw.to_str().unwrap(),
-            "--ro-mount",
-            ext_ro.to_str().unwrap(),
             "--",
             "--add-dir",
-            ext_add.to_str().unwrap(),
+            sibling_dir.to_str().unwrap(),
         ])
         .output()
         .unwrap();
     assert!(
         run_a.status.success(),
-        "bwrap run A failed:\nstdout={}\nstderr={}",
+        "bwrap+FUSE run failed:\nstdout={}\nstderr={}",
         String::from_utf8_lossy(&run_a.stdout),
         String::from_utf8_lossy(&run_a.stderr)
     );
 
-    let report = fs::read_to_string(repo_a.join("norm-report.txt")).unwrap();
-    assert!(report.contains("PWD=/workspace/packages/api\n"), "report:\n{report}");
+    let report = fs::read_to_string(repo_a.join("proj-report.txt")).unwrap();
+    assert!(report.contains("PWD=/home/dev/repoA/packages/api\n"), "report:\n{report}");
     assert!(report.contains("HOME=/home/dev\n"), "report:\n{report}");
     assert!(report.contains("GEMINI_HOME=/home/dev/.gemini\n"), "report:\n{report}");
-    assert!(report.contains("EDITOR=\n"), "host-path EDITOR must be scrubbed:\n{report}");
-    assert!(report.contains("ARGS=--add-dir /mnt/ext/d0003-ext_add\n"), "report:\n{report}");
+    assert!(report.contains("ARGS=--add-dir /home/dev/shared-lib\n"), "report:\n{report}");
     assert!(report.contains("ROOT_MARKER=ROOT_A_OK\n"), "report:\n{report}");
-    assert!(report.contains("ENV_HAS_CANARY=0\n"), "zero host path allowed in guest env:\n{report}");
-    assert!(report.contains("RO_READ=RO_MARKER\n"), "report:\n{report}");
-    assert!(report.contains("ADD_READ=ADD_MARKER\n"), "report:\n{report}");
-    assert!(report.contains("RW_WRITE=ok\n"), "report:\n{report}");
+    assert!(report.contains("SIBLING_READ=SIBLING_OK\n"), "report:\n{report}");
+    assert!(report.contains("SIBLING_WRITE=ok\n"), "report:\n{report}");
+    assert!(report.contains("ENV_HAS_CANARY=0\n"), "zero host username allowed in guest env:\n{report}");
+    assert!(report.contains("BERTH_CFG_HIDDEN=yes\n"), "report:\n{report}");
+    assert!(report.contains("BERTH_STATE_HIDDEN=yes\n"), "report:\n{report}");
+    assert_eq!(fs::read_to_string(sibling_dir.join("out.txt")).unwrap().trim(), "persisted");
+    // Host `~/.claude` MUST remain untouched (AI state redirected strictly to isolated cage!).
     assert!(
-        report
-            .lines()
-            .any(|l| l.starts_with("RO_WRITE_ERR=") && l.contains("Read-only file system")),
-        "expected kernel EROFS on --ro-mount:\n{report}"
+        !home.join(".claude").exists(),
+        "guest writes to $HOME/.claude must NEVER pollute host home"
     );
-    assert!(
-        report
-            .lines()
-            .any(|l| l.starts_with("ADD_WRITE_ERR=") && l.contains("Read-only file system")),
-        "expected kernel EROFS on --add-dir:\n{report}"
-    );
-    assert_eq!(fs::read_to_string(ext_rw.join("out.txt")).unwrap().trim(), "persisted");
-    assert!(!ext_ro.join("hack.txt").exists());
-    assert!(!ext_add.join("hack.txt").exists());
 
-    // 3) Launch repoB under the EXACT same account 902 -> verify distinct `ws-<id>` cage homes!
-    let fake_cli_b = repo_b.join("fake-b.sh");
-    fs::write(&fake_cli_b, "#!/usr/bin/env bash\necho ok > /workspace/b.txt\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&fake_cli_b, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let run_b = Command::new(ags_bin())
-        .current_dir(&repo_b)
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", &xdg_config)
-        .env("XDG_STATE_HOME", &xdg_state)
-        .env("AGENT_SESSION_STATE_DIR", &xdg_state)
-        .env("AGENT_SESSION_CLAUDE_BINARY", &fake_cli_b)
-        .args(["claude"])
-        .output()
-        .unwrap();
-    assert!(run_b.status.success(), "run B stderr: {}", String::from_utf8_lossy(&run_b.stderr));
-
-    let ws_dirs: Vec<_> = fs::read_dir(xdg_state.join("cages").join("acct-902"))
-        .unwrap()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with("ws-"))
-        .collect();
-    assert_eq!(ws_dirs.len(), 2, "repoA and repoB must get 2 distinct ws-<id> cage homes");
-
-    // 4) Verify `bh ls --all --json` discovers sessions inside the new `cages/acct-902/ws-<id>/home` layout (H11)!
+    // 3) Verify `bh ls --all --json` discovers the cage session under `cages/acct-902/home`!
     let ls_out = Command::new(ags_bin())
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &xdg_config)
         .env("XDG_STATE_HOME", &xdg_state)
-        .env("AGENT_SESSION_STATE_DIR", &xdg_state)
+        .env_remove("BERTH_CONFIG_DIR")
+        .env_remove("BERTH_STATE_DIR")
+        .env_remove("AGENT_SESSION_STATE_DIR")
         .args(["ls", "--all", "--json"])
         .output()
         .unwrap();
@@ -1794,18 +1944,27 @@ JSONL
     let ls_str = String::from_utf8_lossy(&ls_out.stdout);
     assert!(
         ls_str.contains("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"),
-        "bh ls must discover sessions inside cages/<acct>/ws-<id>/home; got:\n{ls_str}"
+        "bh ls must discover sessions inside cages/acct-902/home; got:\n{ls_str}"
     );
+
+    let _ = Command::new(ags_bin())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env_remove("BERTH_STATE_DIR")
+        .env_remove("AGENT_SESSION_STATE_DIR")
+        .args(["daemon", "stop", "--force"])
+        .output();
 }
 
 #[cfg(target_os = "macos")]
 #[test]
-fn cli_macos_rejects_seatbelt_tz_overlay_and_strict_modes() {
+fn cli_macos_accepts_seatbelt_and_rejects_tz_overlay_and_strict() {
     let dir = TempDir::new().unwrap();
     let xdg_config = dir.path().join("config");
     let xdg_state = dir.path().join("state");
 
-    for forbidden in ["seatbelt", "tz-overlay", "strict"] {
+    for forbidden in ["tz-overlay", "strict"] {
         let out = Command::new(ags_bin())
             .env("XDG_CONFIG_HOME", &xdg_config)
             .env("XDG_STATE_HOME", &xdg_state)
@@ -1827,27 +1986,54 @@ fn cli_macos_rejects_seatbelt_tz_overlay_and_strict_modes() {
         );
     }
 
-    // `auto` / `vm` still initializes cleanly (even before `bh sandbox init-vm`).
-    let ok = Command::new(ags_bin())
-        .env("XDG_CONFIG_HOME", &xdg_config)
-        .env("XDG_STATE_HOME", &xdg_state)
-        .args([
-            "berth",
-            "init",
-            "--url",
-            "https://berth.example.com",
-            "--key",
-            "sk-berth-test",
-            "--isolation",
-            "vm",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        ok.status.success(),
-        "macOS `bh berth init --isolation vm` failed: {}",
-        String::from_utf8_lossy(&ok.stderr)
-    );
+    // Native `seatbelt`, `auto`, and `sandbox` are accepted on macOS!
+    for allowed in ["seatbelt", "auto", "sandbox"] {
+        let ok = Command::new(ags_bin())
+            .env("XDG_CONFIG_HOME", &xdg_config)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .args([
+                "berth",
+                "init",
+                "--url",
+                "https://berth.example.com",
+                "--key",
+                "sk-berth-test",
+                "--isolation",
+                allowed,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            ok.status.success(),
+            "macOS `bh berth init --isolation {allowed}` failed: {}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+    }
+
+    // Opt-in `--isolation vm` remains accepted on Apple Silicon macOS.
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ok_vm = Command::new(ags_bin())
+            .env("XDG_CONFIG_HOME", &xdg_config)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .args([
+                "berth",
+                "init",
+                "--url",
+                "https://berth.example.com",
+                "--key",
+                "sk-berth-test",
+                "--isolation",
+                "vm",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            ok_vm.status.success(),
+            "Apple Silicon macOS `bh berth init --isolation vm` failed: {}",
+            String::from_utf8_lossy(&ok_vm.stderr)
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -2828,9 +3014,9 @@ fn cli_auto_update_detached_worker_is_nonblocking_and_supports_notify_mode() {
     srv.join().unwrap();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
-fn cli_berth_mount_persistent_workflow_and_codex_rw_discovery_e2e() {
+fn cli_berth_allow_localhost_flag_and_dry_run_projection_summary() {
     let probe = berth::sandbox::probe_sandbox_backend();
     if !probe.available {
         return;
@@ -2841,27 +3027,11 @@ fn cli_berth_mount_persistent_workflow_and_codex_rw_discovery_e2e() {
     let xdg_config = tmp.path().join("xdg-config");
     let xdg_state = tmp.path().join("xdg-state");
     let repo = home.join("projects/app");
-    let specs_ro = home.join("docs/specs");
-    let shared_rw = home.join("libs/shared");
-    let global_ro = home.join("common/global-docs");
-    let vanished = home.join("common/vanished");
-    for d in [
-        &home,
-        &xdg_config,
-        &xdg_state,
-        &repo.join(".git"),
-        &specs_ro,
-        &shared_rw,
-        &global_ro,
-        &vanished,
-    ] {
+    let extra_dir = home.join("libs/shared");
+    for d in [&home, &xdg_config, &xdg_state, &repo, &extra_dir] {
         fs::create_dir_all(d).unwrap();
     }
-    fs::write(specs_ro.join("arch.md"), "SPEC_OK\n").unwrap();
-    fs::write(shared_rw.join("lib.rs"), "pub fn ok() {}\n").unwrap();
-    fs::write(global_ro.join("guide.txt"), "GLOBAL_OK\n").unwrap();
 
-    // Start local mock Berth Central.
     let central = TcpListener::bind("127.0.0.1:0").unwrap();
     let central_addr = central.local_addr().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
@@ -2877,12 +3047,12 @@ fn cli_berth_mount_persistent_workflow_and_codex_rw_discovery_e2e() {
                     let head = String::from_utf8_lossy(&buf[..n]);
                     let body = if head.starts_with("POST /api/v1/ags/leases") {
                         r#"{
-                            "lease_id":"lease_mnt_01",
-                            "lease_token":"tok_mnt_01",
-                            "work_session_id":"ws_mnt_01",
+                            "lease_id":"lease_dry_01",
+                            "lease_token":"tok_dry_01",
+                            "work_session_id":"ws_dry_01",
                             "account_id":915,
                             "expires_at":"2099-01-01T00:00:00Z",
-                            "cage":{"cage_id":"cage_mnt","gate_epoch":1,"timezone":"America/Chicago","country_code":"US","locale":"en_US.UTF-8","strict_mode":true},
+                            "cage":{"cage_id":"cage_dry","gate_epoch":1,"timezone":"America/Chicago","country_code":"US","locale":"en_US.UTF-8","strict_mode":true},
                             "zone":{"zone_slug":"overseas","ingress_candidates":[{"node_id":"la-1","url":"http://127.0.0.1:9","weight":100}]}
                         }"#
                     } else {
@@ -2907,30 +3077,42 @@ fn cli_berth_mount_persistent_workflow_and_codex_rw_discovery_e2e() {
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &xdg_config)
         .env("XDG_STATE_HOME", &xdg_state)
+        .env_remove("BERTH_CONFIG_DIR")
+        .env_remove("BERTH_STATE_DIR")
+        .env_remove("AGENT_SESSION_STATE_DIR")
         .args([
             "init",
             "--url",
             &format!("http://{central_addr}"),
             "--key",
-            "sk-mnt-e2e",
+            "sk-dry-e2e",
             "--allow-insecure-http-for-tests",
         ])
         .output()
         .unwrap();
     assert!(init.status.success(), "init: {}", String::from_utf8_lossy(&init.stderr));
 
-    // 1) Persist workspace RO, workspace RW (custom alias), global RO, and a global dir we'll delete.
+    let expected_vhome = if cfg!(target_os = "macos") {
+        "/Users/Shared/dev"
+    } else {
+        "/home/dev"
+    };
+    let expected_vcwd = format!("{expected_vhome}/projects/app");
+    let expected_add_dir = format!("{expected_vhome}/libs/shared");
+
+    // 1) JSON dry-run with `--allow-localhost` and `-- --add-dir <host_path>` on top-level & berth launch.
     for args in [
-        vec!["mount", "add", specs_ro.to_str().unwrap()],
-        vec!["mount", "add", shared_rw.to_str().unwrap(), "--rw", "--alias", "shared"],
-        vec!["mount", "add", global_ro.to_str().unwrap(), "--global", "--alias", "global-docs"],
-        vec!["mount", "add", vanished.to_str().unwrap(), "--global", "--alias", "gone"],
+        vec!["--json", "claude", "--allow-localhost", "--dry-run", "--", "--add-dir", extra_dir.to_str().unwrap()],
+        vec!["--json", "codex", "--allow-localhost", "--dry-run", "--", "--add-dir", extra_dir.to_str().unwrap()],
+        vec!["--json", "berth", "launch", "--agent", "grok", "--allow-localhost", "--dry-run", "--", "--add-dir", extra_dir.to_str().unwrap()],
     ] {
         let out = Command::new(ags_bin())
             .current_dir(&repo)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", &xdg_config)
             .env("XDG_STATE_HOME", &xdg_state)
+            .env_remove("BERTH_STATE_DIR")
+            .env_remove("AGENT_SESSION_STATE_DIR")
             .args(&args)
             .output()
             .unwrap();
@@ -2939,103 +3121,57 @@ fn cli_berth_mount_persistent_workflow_and_codex_rw_discovery_e2e() {
             "bh {args:?} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-    }
-    fs::remove_dir(&vanished).unwrap();
-
-    // Verify `bh --json mount ls` lists workspace + global mounts cleanly.
-    let ls_json = Command::new(ags_bin())
-        .current_dir(&repo)
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", &xdg_config)
-        .env("XDG_STATE_HOME", &xdg_state)
-        .args(["--json", "mount", "ls"])
-        .output()
-        .unwrap();
-    assert!(ls_json.status.success());
-    let ls_str = String::from_utf8_lossy(&ls_json.stdout);
-    assert!(ls_str.contains("\"alias\": \"specs\""), "ls:\n{ls_str}");
-    assert!(ls_str.contains("\"alias\": \"shared\""), "ls:\n{ls_str}");
-    assert!(ls_str.contains("\"alias\": \"global-docs\""), "ls:\n{ls_str}");
-
-    // 2) Launch `bh codex` -> verify saved mounts auto-mounted, EROFS on RO, RW writes work,
-    //    Codex auto-receives `--add-dir /mnt/ext/shared` ONLY for RW, and missing `gone` warns cleanly!
-    let fake_codex = repo.join("fake-codex.sh");
-    fs::write(
-        &fake_codex,
-        r#"#!/usr/bin/env bash
-set -u
-{
-  echo "ARGS=$*"
-  echo "SPEC=$(cat /mnt/ext/specs/arch.md 2>&1)"
-  echo "GLOBAL=$(cat /mnt/ext/global-docs/guide.txt 2>&1)"
-  if echo "written" > /mnt/ext/shared/created.txt 2>&1; then
-    echo "RW_WRITE=ok"
-  else
-    echo "RW_WRITE=fail"
-  fi
-  RO_ERR=$( (echo "hack" > /mnt/ext/specs/hack.txt) 2>&1 || true )
-  echo "RO_ERR=$RO_ERR"
-} > /workspace/mnt-report.txt
-"#,
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["dry_run"], true);
+        assert_eq!(v["allow_localhost"], true);
+        assert_eq!(v["virtual_home"], expected_vhome);
+        assert_eq!(v["virtual_cwd"], expected_vcwd);
+        assert!(v["projection_kind"].is_string());
+        assert!(v["isolation_mode"].is_string());
+        assert!(
+            v["daemon_socket"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("daemon.sock"))
+        );
+        assert_eq!(
+            v["agent_args"],
+            serde_json::json!(["--add-dir", expected_add_dir])
+        );
     }
 
-    let run = Command::new(ags_bin())
+    // 2) Human dry-run shows virtual_home, virtual_cwd, projection_kind, isolation_mode, daemon_socket.
+    let human = Command::new(ags_bin())
         .current_dir(&repo)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &xdg_config)
         .env("XDG_STATE_HOME", &xdg_state)
-        .env("AGENT_SESSION_STATE_DIR", &xdg_state)
-        .env("AGENT_SESSION_CODEX_BINARY", &fake_codex)
-        .args(["codex"])
+        .env_remove("BERTH_STATE_DIR")
+        .env_remove("AGENT_SESSION_STATE_DIR")
+        .args(["agy", "--allow-localhost", "--dry-run"])
         .output()
         .unwrap();
-    let stderr = String::from_utf8_lossy(&run.stderr);
-    assert!(
-        run.status.success(),
-        "bh codex failed:\nstdout={}\nstderr={stderr}",
-        String::from_utf8_lossy(&run.stdout)
-    );
-    assert!(
-        stderr.contains("skipping missing global saved mount"),
-        "expected missing mount warning in stderr:\n{stderr}"
-    );
+    assert!(human.status.success(), "stderr: {}", String::from_utf8_lossy(&human.stderr));
+    let human_out = String::from_utf8_lossy(&human.stdout);
+    assert!(human_out.contains("virtual_home"), "got:\n{human_out}");
+    assert!(human_out.contains("virtual_cwd"), "got:\n{human_out}");
+    assert!(human_out.contains("projection_kind"), "got:\n{human_out}");
+    assert!(human_out.contains("isolation_mode"), "got:\n{human_out}");
+    assert!(human_out.contains("daemon_socket"), "got:\n{human_out}");
+    assert!(human_out.contains("allow_localhost=true"), "got:\n{human_out}");
 
-    let report = fs::read_to_string(repo.join("mnt-report.txt")).unwrap();
-    assert!(report.contains("--add-dir /mnt/ext/shared"), "codex must auto-receive RW --add-dir:\n{report}");
-    assert!(!report.contains("--add-dir /mnt/ext/specs"), "codex must NOT pass RO mount to --add-dir:\n{report}");
-    assert!(!report.contains("--add-dir /mnt/ext/global-docs"), "codex must NOT pass global RO mount to --add-dir:\n{report}");
-    assert!(report.contains("SPEC=SPEC_OK"), "report:\n{report}");
-    assert!(report.contains("GLOBAL=GLOBAL_OK"), "report:\n{report}");
-    assert!(report.contains("RW_WRITE=ok"), "report:\n{report}");
-    assert!(report.contains("Read-only file system"), "expected kernel EROFS:\n{report}");
-    assert_eq!(fs::read_to_string(shared_rw.join("created.txt")).unwrap().trim(), "written");
-    assert!(!specs_ro.join("hack.txt").exists());
-
-    // 3) Remove saved mounts cleanly via `bh mount rm`.
-    let rm_ws = Command::new(ags_bin())
-        .current_dir(&repo)
+    // Dry-run MUST NOT auto-spawn the background daemon!
+    let daemon_st = Command::new(ags_bin())
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &xdg_config)
         .env("XDG_STATE_HOME", &xdg_state)
-        .args(["mount", "rm", "shared"])
+        .env_remove("BERTH_STATE_DIR")
+        .env_remove("AGENT_SESSION_STATE_DIR")
+        .args(["--json", "daemon", "status"])
         .output()
         .unwrap();
-    assert!(rm_ws.status.success(), "rm stderr: {}", String::from_utf8_lossy(&rm_ws.stderr));
-
-    let rm_glob = Command::new(ags_bin())
-        .current_dir(&repo)
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", &xdg_config)
-        .env("XDG_STATE_HOME", &xdg_state)
-        .args(["mount", "rm", "--global", "gone"])
-        .output()
-        .unwrap();
-    assert!(rm_glob.status.success(), "rm global stderr: {}", String::from_utf8_lossy(&rm_glob.stderr));
+    assert!(daemon_st.status.success());
+    let daemon_v: serde_json::Value = serde_json::from_slice(&daemon_st.stdout).unwrap();
+    assert_eq!(daemon_v["running"], false, "dry-run must not spawn berth __daemon");
 
     stop.store(true, Ordering::Relaxed);
     central_thread.join().unwrap();
@@ -3055,13 +3191,11 @@ fn cli_berth_linux_pty_proxy_controlling_tty_and_paste_rewrite_e2e() {
     let xdg_state = tmp.path().join("xdg-state");
     let repo = home.join("projects/pty-demo");
     let desktop = home.join("Desktop");
-    let ssh_dir = home.join(".ssh");
-    for d in [&home, &xdg_config, &xdg_state, &repo.join(".git"), &desktop, &ssh_dir] {
+    for d in [&home, &xdg_config, &xdg_state, &repo.join(".git"), &desktop] {
         fs::create_dir_all(d).unwrap();
     }
     let ext_img = desktop.join("bug.png");
     fs::write(&ext_img, b"PNG_TEST_BYTES_123").unwrap();
-    fs::write(ssh_dir.join("id_ed25519"), b"TOP_SECRET_SSH_KEY").unwrap();
 
     // Start local mock Berth Central.
     let central = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3121,14 +3255,13 @@ fn cli_berth_linux_pty_proxy_controlling_tty_and_paste_rewrite_e2e() {
         .unwrap();
     assert!(init.status.success(), "init: {}", String::from_utf8_lossy(&init.stderr));
 
-    // Guest fake CLI: verifies controlling TTY (`/dev/tty`), prints `GUEST_READY`, reads 2 lines
-    // from stdin (stripping bracketed paste delimiters), reads the snapshotted file, verifies EROFS,
-    // and writes a report to `/workspace/pty-report.txt`.
+    // Phase 1: Controlling TTY, universal `/home/dev` projection (no `/workspace` island,
+    // no `Ctrl+]` mount prompt), `SIGWINCH` resize propagation, and bracketed-paste path rewriting.
     let fake_cli = repo.join("fake-pty-cli.py");
     fs::write(
         &fake_cli,
         r#"#!/usr/bin/env python3
-import os, sys
+import fcntl, os, struct, sys, termios
 
 is_tty = os.isatty(0)
 ctty_ok = False
@@ -3145,32 +3278,24 @@ sys.stdout.flush()
 line1 = sys.stdin.readline().replace("\x1b[200~", "").replace("\x1b[201~", "").strip()
 line2 = sys.stdin.readline().replace("\x1b[200~", "").replace("\x1b[201~", "").strip()
 
+rows, cols = struct.unpack("HH", fcntl.ioctl(0, termios.TIOCGWINSZ, b"\x00" * 8)[:4])
+
 guest_path = line1.split()[0] if line1 else ""
 file_body = ""
-write_errno = "NONE"
-sibling_errno = "NONE"
 if guest_path and os.path.exists(guest_path):
     with open(guest_path, "rb") as f:
         file_body = f.read().decode("utf-8", errors="replace")
-    try:
-        with open(guest_path, "ab") as f:
-            f.write(b"x")
-    except OSError as e:
-        write_errno = str(e.errno)
-    try:
-        with open("/mnt/ext/_files/hack.txt", "wb") as f:
-            f.write(b"x")
-    except OSError as e:
-        sibling_errno = str(e.errno)
 
-with open("/workspace/pty-report.txt", "w", encoding="utf-8") as out:
+with open("pty-report.txt", "w", encoding="utf-8") as out:
     out.write(f"ISATTY={is_tty}\n")
     out.write(f"CTTY_OK={ctty_ok}\n")
+    out.write(f"PWD={os.getcwd()}\n")
+    out.write(f"HOME={os.environ.get('HOME', '')}\n")
+    out.write(f"WORKSPACE_EXISTS={os.path.exists('/workspace')}\n")
+    out.write(f"WINSIZE={rows}x{cols}\n")
     out.write(f"LINE1={line1}\n")
     out.write(f"LINE2={line2}\n")
     out.write(f"FILE_BODY={file_body}\n")
-    out.write(f"WRITE_ERRNO={write_errno}\n")
-    out.write(f"SIBLING_ERRNO={sibling_errno}\n")
 "#,
     )
     .unwrap();
@@ -3179,7 +3304,6 @@ with open("/workspace/pty-report.txt", "w", encoding="utf-8") as out:
         fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    // Allocate an outer PTY pair so `bh claude` sees a real TTY on stdin/stdout/stderr!
     use rustix::pty::{OpenptFlags, ioctl_tiocgptpeer, openpt, unlockpt};
     let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
     let outer_master = openpt(flags).unwrap();
@@ -3204,12 +3328,11 @@ with open("/workspace/pty-report.txt", "w", encoding="utf-8") as out:
         .unwrap();
     drop(outer_slave);
 
-    // Put outer master non-blocking and drive the interactive PTY session!
     let cur_fl = rustix::fs::fcntl_getfl(&outer_master).unwrap();
     rustix::fs::fcntl_setfl(&outer_master, cur_fl | rustix::fs::OFlags::NONBLOCK).unwrap();
 
     let mut captured = Vec::new();
-    let mut sent_pastes = false;
+    let mut sent_inputs = false;
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let mut rbuf = [0u8; 4096];
     while std::time::Instant::now() < deadline {
@@ -3217,18 +3340,30 @@ with open("/workspace/pty-report.txt", "w", encoding="utf-8") as out:
             Ok(0) => break,
             Ok(n) => {
                 captured.extend_from_slice(&rbuf[..n]);
-                if !sent_pastes && String::from_utf8_lossy(&captured).contains("GUEST_READY") {
-                    sent_pastes = true;
-                    // Paste 1: mixed Chinese + external single file -> rewritten & snapshotted!
+                if !sent_inputs && String::from_utf8_lossy(&captured).contains("GUEST_READY") {
+                    sent_inputs = true;
+                    // Resize outer PTY and signal SIGWINCH to verify window-size propagation.
+                    let _ = rustix::termios::tcsetwinsize(
+                        &outer_master,
+                        rustix::termios::Winsize {
+                            ws_row: 42,
+                            ws_col: 132,
+                            ws_xpixel: 0,
+                            ws_ypixel: 0,
+                        },
+                    );
+                    if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
+                        let _ = rustix::process::kill_process(pid, rustix::process::Signal::WINCH);
+                    }
+                    thread::sleep(Duration::from_millis(120));
+
+                    // Paste 1: mixed Chinese + host home path -> rewritten to `/home/dev/Desktop/bug.png`!
                     let paste1 = format!("\x1b[200~{} 帮我看这个图\x1b[201~\r", ext_img.display());
                     let _ = rustix::io::write(&outer_master, paste1.as_bytes());
                     thread::sleep(Duration::from_millis(120));
-                    // Paste 2: blocked sensitive `~/.ssh/id_ed25519` -> MUST NOT reach guest!
-                    let paste2 = "\x1b[200~帮我看 ~/.ssh/id_ed25519\x1b[201~";
-                    let _ = rustix::io::write(&outer_master, paste2.as_bytes());
-                    thread::sleep(Duration::from_millis(120));
-                    // Line 2: clean marker so guest exits cleanly.
-                    let _ = rustix::io::write(&outer_master, b"DONE_MARKER\r");
+
+                    // Verify `Ctrl+]` does NOT open a legacy mount prompt (forwarded cleanly).
+                    let _ = rustix::io::write(&outer_master, b"\x1dDONE_MARKER\r");
                 }
             }
             Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {
@@ -3245,32 +3380,152 @@ with open("/workspace/pty-report.txt", "w", encoding="utf-8") as out:
     let transcript = String::from_utf8_lossy(&captured);
     assert!(st.success(), "bh claude PTY child failed ({st}):\n{transcript}");
     assert!(
-        transcript.contains("[berth] blocked host path:"),
-        "expected host-side block notice in PTY output:\n{transcript}"
+        !transcript.contains("press Ctrl+] to attach"),
+        "legacy Ctrl+] mount prompt must be removed:\n{transcript}"
     );
 
     let report = fs::read_to_string(repo.join("pty-report.txt")).unwrap();
     assert!(report.contains("ISATTY=True\n"), "report:\n{report}");
-    assert!(report.contains("CTTY_OK=True\n"), "controlling /dev/tty must work inside bwrap:\n{report}");
     assert!(
-        report.contains("LINE1=/mnt/ext/_files/f0001-bug.png 帮我看这个图\n"),
-        "mixed paste must rewrite host path to /mnt/ext/_files/...:\n{report}"
+        report.contains("CTTY_OK=True\n"),
+        "controlling /dev/tty must work inside bwrap:\n{report}"
     );
     assert!(
-        report.contains("LINE2=DONE_MARKER\n"),
-        "blocked ~/.ssh paste must never reach guest stdin:\n{report}"
+        report.contains("PWD=/home/dev/projects/pty-demo\n"),
+        "expected projected cwd under /home/dev:\n{report}"
     );
-    assert!(!report.contains(".ssh"), "zero .ssh path leak allowed:\n{report}");
-    assert!(!report.contains(home.to_str().unwrap()), "zero host home path leak allowed:\n{report}");
+    assert!(report.contains("HOME=/home/dev\n"), "report:\n{report}");
+    assert!(
+        report.contains("WORKSPACE_EXISTS=False\n"),
+        "no /workspace island should exist in universal /home/dev projection:\n{report}"
+    );
+    assert!(
+        report.contains("WINSIZE=42x132\n"),
+        "SIGWINCH resize must propagate to inner PTY:\n{report}"
+    );
+    assert!(
+        report.contains("LINE1=/home/dev/Desktop/bug.png 帮我看这个图\n"),
+        "mixed paste must rewrite host home path to /home/dev/Desktop/bug.png:\n{report}"
+    );
+    assert!(
+        report.contains("DONE_MARKER\n"),
+        "Ctrl+] must not hijack input into a mount prompt:\n{report}"
+    );
+    assert!(
+        !report.contains(home.to_str().unwrap()),
+        "zero host home path leak allowed:\n{report}"
+    );
     assert!(report.contains("FILE_BODY=PNG_TEST_BYTES_123\n"), "report:\n{report}");
+
+    // Phase 2: SIGTERM sent to `bh` while PTY proxy is in raw mode MUST restore host termios!
+    let sleeper_cli = repo.join("fake-pty-sleeper.py");
+    fs::write(
+        &sleeper_cli,
+        r#"#!/usr/bin/env python3
+import sys, time
+sys.stdout.write("TERM_READY\n")
+sys.stdout.flush()
+time.sleep(30)
+"#,
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&sleeper_cli, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let outer_master2 = openpt(flags).unwrap();
+    unlockpt(&outer_master2).unwrap();
+    let outer_slave2 = ioctl_tiocgptpeer(&outer_master2, flags).unwrap();
+    let before_termios = rustix::termios::tcgetattr(&outer_slave2).unwrap();
     assert!(
-        report.contains("WRITE_ERRNO=30\n") || report.contains("WRITE_ERRNO=13\n"),
-        "snapshot file must be unwritable (EROFS=30 or EACCES=13):\n{report}"
+        before_termios
+            .local_modes
+            .contains(rustix::termios::LocalModes::ICANON),
+        "fresh PTY slave should start in canonical mode"
+    );
+    let s2_in = rustix::io::dup(&outer_slave2).unwrap();
+    let s2_out = rustix::io::dup(&outer_slave2).unwrap();
+    let s2_err = rustix::io::dup(&outer_slave2).unwrap();
+
+    let mut child2 = Command::new(ags_bin())
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("AGENT_SESSION_STATE_DIR", &xdg_state)
+        .env("AGENT_SESSION_CLAUDE_BINARY", &sleeper_cli)
+        .args(["claude"])
+        .stdin(Stdio::from(s2_in))
+        .stdout(Stdio::from(s2_out))
+        .stderr(Stdio::from(s2_err))
+        .spawn()
+        .unwrap();
+
+    let cur_fl2 = rustix::fs::fcntl_getfl(&outer_master2).unwrap();
+    rustix::fs::fcntl_setfl(&outer_master2, cur_fl2 | rustix::fs::OFlags::NONBLOCK).unwrap();
+
+    let mut captured2 = Vec::new();
+    let mut ready_seen = false;
+    let ready_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < ready_deadline {
+        match rustix::io::read(&outer_master2, &mut rbuf) {
+            Ok(0) => break,
+            Ok(n) => {
+                captured2.extend_from_slice(&rbuf[..n]);
+                if String::from_utf8_lossy(&captured2).contains("TERM_READY") {
+                    ready_seen = true;
+                    break;
+                }
+            }
+            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {
+                if child2.try_wait().unwrap().is_some() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => break,
+        }
+    }
+    assert!(
+        ready_seen,
+        "sleeper guest did not reach TERM_READY:\n{}",
+        String::from_utf8_lossy(&captured2)
+    );
+    let during_termios = rustix::termios::tcgetattr(&outer_slave2).unwrap();
+    assert!(
+        !during_termios
+            .local_modes
+            .contains(rustix::termios::LocalModes::ICANON),
+        "bh PTY proxy must switch host PTY into raw mode while running"
+    );
+
+    if let Some(pid2) = rustix::process::Pid::from_raw(child2.id() as i32) {
+        rustix::process::kill_process(pid2, rustix::process::Signal::TERM).unwrap();
+    }
+    let _ = child2.wait().unwrap();
+
+    let after_termios = rustix::termios::tcgetattr(&outer_slave2).unwrap();
+    assert!(
+        after_termios
+            .local_modes
+            .contains(rustix::termios::LocalModes::ICANON),
+        "SIGTERM must cleanly restore host PTY ICANON mode"
     );
     assert!(
-        report.contains("SIBLING_ERRNO=30\n"),
-        "/mnt/ext/_files mount must reject new file creation with EROFS (30):\n{report}"
+        after_termios
+            .local_modes
+            .contains(rustix::termios::LocalModes::ECHO),
+        "SIGTERM must cleanly restore host PTY ECHO mode"
     );
+
+    let _ = Command::new(ags_bin())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("AGENT_SESSION_STATE_DIR", &xdg_state)
+        .args(["daemon", "stop", "--force"])
+        .output();
 
     stop.store(true, Ordering::Relaxed);
     central_thread.join().unwrap();
