@@ -1,6 +1,6 @@
 [package]
 name = "berth"
-version = "2.4.1"
+version = "2.5.0"
 edition = "2024"
 description = "Berth CLI (bh / berth) — Cage-isolated AI agent launcher and cross-agent session manager"
 license-file = "LICENSE"
@@ -61,6 +61,9 @@ zstd = "0.13"
 libc = "0.2"
 rustix = { version = "1", features = ["fs", "net", "process"] }
 signal-hook = "0.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["event", "pty", "termios"] }
 
 [dev-dependencies]
 assert_cmd = "2"

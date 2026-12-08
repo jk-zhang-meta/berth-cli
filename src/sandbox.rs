@@ -1062,6 +1062,9 @@ pub struct SandboxLaunchSpec {
     pub guest_cwd: PathBuf,
     pub real_home: PathBuf,
     pub state_dir: PathBuf,
+    /// Host Berth config directory (`~/.config/berth`), used by interactive `Ctrl+]`
+    /// on Linux/WSL2 to persist directory mounts into `mounts.json`.
+    pub config_dir: Option<PathBuf>,
     pub account_home: AccountCageHome,
     pub cage: LeaseCageProfile,
     pub stock_bin: PathBuf,
@@ -2214,6 +2217,214 @@ pub fn launch_in_sandbox(
 // Backend 1: Linux / WSL2 — bubblewrap (`bwrap --unshare-net`) + Unix Socket Trampoline
 // ---------------------------------------------------------------------------
 
+/// Returns automatic `--add-dir /mnt/ext/<alias>` arguments for Codex RW external directory grants
+/// that are not already present in `agent_args` (before any `--` separator).
+///
+/// NOTE: Only **RW** mounts are auto-passed to Codex `--add-dir` because Codex treats `--add-dir`
+/// as writable roots alongside `/workspace`; RO mounts remain readable directly via `/mnt/ext/<alias>`.
+/// Claude Code uses `permissions.additionalDirectories = ["/workspace", "/mnt/ext"]` in `settings.json`
+/// instead of `--add-dir` (which would auto-load untrusted `.claude/` plugins/hooks from external dirs).
+pub fn codex_auto_add_dir_args(ext_dirs: &[LiveDirGrant], agent_args: &[String]) -> Vec<String> {
+    let mut existing = std::collections::HashSet::new();
+    let mut i = 0usize;
+    while i < agent_args.len() {
+        let arg = &agent_args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "--add-dir" {
+            if let Some(val) = agent_args.get(i + 1) {
+                existing.insert(val.as_str());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--add-dir=") {
+            existing.insert(val);
+        }
+        i += 1;
+    }
+    let mut out = Vec::new();
+    for grant in ext_dirs {
+        if grant.access.is_read_only() {
+            continue;
+        }
+        let guest_path = format!("{GUEST_EXT_ROOT}/{}", grant.alias);
+        if !existing.contains(guest_path.as_str()) {
+            out.push("--add-dir".to_string());
+            out.push(guest_path);
+        }
+    }
+    out
+}
+
+pub const PASTE_START_SEQ: &[u8] = b"\x1b[200~";
+pub const PASTE_END_SEQ: &[u8] = b"\x1b[201~";
+pub const CTRL_RBRACKET_BYTE: u8 = 0x1d;
+pub const MAX_PTY_PASTE_BUFFER_BYTES: usize = 512 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PtyInputAction {
+    /// Raw bytes to forward directly to the PTY master.
+    Forward(Vec<u8>),
+    /// Complete bracketed paste payload (without `\x1b[200~` / `\x1b[201~` framing).
+    CompletedPaste(Vec<u8>),
+    /// User pressed `Ctrl+]` outside a bracketed paste frame; remaining bytes from the
+    /// current chunk are returned so no subsequent keystrokes are lost.
+    CtrlRBracket { remaining: Vec<u8> },
+}
+
+/// Pure, bounded-memory bracketed-paste & `Ctrl+]` state machine for the interactive Linux/WSL2 PTY proxy.
+#[derive(Debug, Default)]
+pub struct PtyPasteStateMachine {
+    pending_start: Vec<u8>,
+    in_paste: bool,
+    paste_passthrough: bool,
+    paste_buf: Vec<u8>,
+    pending_end: Vec<u8>,
+}
+
+impl PtyPasteStateMachine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn has_lone_esc(&self) -> bool {
+        !self.in_paste && self.pending_start.len() == 1
+    }
+
+    pub fn flush_lone_esc(&mut self) -> Option<Vec<u8>> {
+        if self.has_lone_esc() {
+            Some(std::mem::take(&mut self.pending_start))
+        } else {
+            None
+        }
+    }
+
+    pub fn feed(&mut self, chunk: &[u8]) -> Vec<PtyInputAction> {
+        let mut actions = Vec::new();
+        let mut forward = Vec::new();
+        let mut idx = 0usize;
+
+        while idx < chunk.len() {
+            let b = chunk[idx];
+            idx += 1;
+
+            if self.in_paste {
+                self.pending_end.push(b);
+                if self.pending_end == PASTE_END_SEQ {
+                    self.pending_end.clear();
+                    self.in_paste = false;
+                    if self.paste_passthrough {
+                        self.paste_passthrough = false;
+                        forward.extend_from_slice(PASTE_END_SEQ);
+                    } else {
+                        if !forward.is_empty() {
+                            actions.push(PtyInputAction::Forward(std::mem::take(&mut forward)));
+                        }
+                        actions.push(PtyInputAction::CompletedPaste(std::mem::take(
+                            &mut self.paste_buf,
+                        )));
+                    }
+                    continue;
+                }
+                while !self.pending_end.is_empty() && !PASTE_END_SEQ.starts_with(&self.pending_end)
+                {
+                    let drained = self.pending_end.remove(0);
+                    if self.paste_passthrough {
+                        forward.push(drained);
+                    } else {
+                        self.paste_buf.push(drained);
+                        if self.paste_buf.len() > MAX_PTY_PASTE_BUFFER_BYTES {
+                            self.paste_passthrough = true;
+                            forward.extend_from_slice(PASTE_START_SEQ);
+                            forward.extend_from_slice(&self.paste_buf);
+                            self.paste_buf.clear();
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if !self.pending_start.is_empty() {
+                self.pending_start.push(b);
+                if self.pending_start == PASTE_START_SEQ {
+                    self.pending_start.clear();
+                    self.in_paste = true;
+                    self.paste_passthrough = false;
+                    self.paste_buf.clear();
+                    self.pending_end.clear();
+                    continue;
+                }
+                while !self.pending_start.is_empty()
+                    && !PASTE_START_SEQ.starts_with(&self.pending_start)
+                {
+                    let popped = self.pending_start.remove(0);
+                    if popped == CTRL_RBRACKET_BYTE {
+                        if !forward.is_empty() {
+                            actions.push(PtyInputAction::Forward(std::mem::take(&mut forward)));
+                        }
+                        let mut rem = std::mem::take(&mut self.pending_start);
+                        rem.extend_from_slice(&chunk[idx..]);
+                        actions.push(PtyInputAction::CtrlRBracket { remaining: rem });
+                        return actions;
+                    }
+                    forward.push(popped);
+                }
+                continue;
+            }
+
+            if b == PASTE_START_SEQ[0] {
+                self.pending_start.push(b);
+            } else if b == CTRL_RBRACKET_BYTE {
+                if !forward.is_empty() {
+                    actions.push(PtyInputAction::Forward(std::mem::take(&mut forward)));
+                }
+                actions.push(PtyInputAction::CtrlRBracket {
+                    remaining: chunk[idx..].to_vec(),
+                });
+                return actions;
+            } else {
+                forward.push(b);
+            }
+        }
+
+        if !forward.is_empty() {
+            actions.push(PtyInputAction::Forward(forward));
+        }
+        actions
+    }
+
+    pub fn finish_on_eof(&mut self) -> Vec<PtyInputAction> {
+        let mut actions = Vec::new();
+        if !self.pending_start.is_empty() {
+            actions.push(PtyInputAction::Forward(std::mem::take(
+                &mut self.pending_start,
+            )));
+        }
+        if self.in_paste {
+            self.in_paste = false;
+            if self.paste_passthrough {
+                self.paste_passthrough = false;
+                if !self.pending_end.is_empty() {
+                    actions.push(PtyInputAction::Forward(std::mem::take(
+                        &mut self.pending_end,
+                    )));
+                }
+            } else {
+                self.paste_buf.extend_from_slice(&self.pending_end);
+                self.pending_end.clear();
+                if !self.paste_buf.is_empty() {
+                    actions.push(PtyInputAction::CompletedPaste(std::mem::take(
+                        &mut self.paste_buf,
+                    )));
+                }
+            }
+        }
+        actions
+    }
+}
+
 /// Builds the complete `bwrap` argv for a zero-leak Linux/WSL2 sandbox.
 /// Preserves exact `OsString` host paths (zero lossy UTF-8 conversion!) so non-UTF-8
 /// host directories can NEVER bind a replacement-character sibling directory.
@@ -2252,6 +2463,7 @@ pub fn build_bwrap_args(
         ext_dirs,
         &std::collections::HashMap::new(),
         None,
+        false,
     )
 }
 
@@ -2274,6 +2486,7 @@ fn build_bwrap_args_with_pinned_sources(
     ext_dirs: &[LiveDirGrant],
     pinned_ext_sources: &std::collections::HashMap<String, PathBuf>,
     win_bridge_mounts: Option<(&Path, &Path, &Path)>,
+    pty_ctty: bool,
 ) -> Vec<std::ffi::OsString> {
     use std::ffi::OsString;
     let mut args: Vec<OsString> = Vec::new();
@@ -2680,6 +2893,9 @@ fn build_bwrap_args_with_pinned_sources(
     args.push(OsString::from(proxy_port.to_string()));
     args.push("--agent".into());
     args.push(OsString::from(agent));
+    if pty_ctty {
+        args.push("--pty-ctty".into());
+    }
     args.push("--".into());
     let guest_stock_bin = stock_bin_in_ws
         .as_deref()
@@ -2690,6 +2906,11 @@ fn build_bwrap_args_with_pinned_sources(
         args.extend(
             crate::berth::CODEX_ANALYTICS_DISABLE_ARGS
                 .iter()
+                .map(OsString::from),
+        );
+        args.extend(
+            codex_auto_add_dir_args(ext_dirs, agent_args)
+                .into_iter()
                 .map(OsString::from),
         );
     }
@@ -2836,6 +3057,15 @@ fn launch_linux_bwrap(
         )
     });
 
+    let use_pty_proxy = {
+        use std::io::IsTerminal as _;
+        std::io::stdin().is_terminal()
+            && std::io::stdout().is_terminal()
+            && spec.mount_session.is_some()
+            && std::env::var_os("BERTH_NO_PTY_PROXY")
+                .is_none_or(|v| v.is_empty() || v == "0")
+    };
+
     let bwrap_args = build_bwrap_args_with_pinned_sources(
         effective_root,
         &ws_bind_source,
@@ -2854,6 +3084,7 @@ fn launch_linux_bwrap(
         &spec.ext_dirs,
         &pinned_ext_sources,
         win_bridge_mounts,
+        use_pty_proxy,
     );
 
     // Write Codex shell policy with the exact matching sandbox proxy URLs and `/workspace` + guest_cwd trust.
@@ -2946,10 +3177,30 @@ fn launch_linux_bwrap(
             ))
         })?;
     }
-    let spawned = cmd.spawn();
-    drop(args_fd_file);
-    drop(inherited_bwrap_fds);
-    let status = spawned.and_then(|child| wait_child_or_rebind(child, shim, spec.auto_rebind));
+    let status = if use_pty_proxy {
+        if let Some(ms_arc) = spec.mount_session.as_ref() {
+            run_linux_bwrap_with_pty(
+                cmd,
+                args_fd_file,
+                inherited_bwrap_fds,
+                ms_arc,
+                spec.config_dir.as_deref(),
+                &spec.workspace_dir,
+                shim,
+                spec.auto_rebind,
+            )
+        } else {
+            let spawned = cmd.spawn();
+            drop(args_fd_file);
+            drop(inherited_bwrap_fds);
+            spawned.and_then(|child| wait_child_or_rebind(child, shim, spec.auto_rebind))
+        }
+    } else {
+        let spawned = cmd.spawn();
+        drop(args_fd_file);
+        drop(inherited_bwrap_fds);
+        spawned.and_then(|child| wait_child_or_rebind(child, shim, spec.auto_rebind))
+    };
     drop(_cage_shared_locks);
     if let Some(wb) = win_bridge_handle.as_mut() {
         wb.stop();
@@ -2959,12 +3210,807 @@ fn launch_linux_bwrap(
     Ok(status?)
 }
 
+#[cfg(target_os = "linux")]
+struct RawTermiosGuard {
+    saved: rustix::termios::Termios,
+}
+
+#[cfg(target_os = "linux")]
+impl RawTermiosGuard {
+    fn enter_raw() -> std::io::Result<Self> {
+        let stdin = std::io::stdin();
+        let saved = rustix::termios::tcgetattr(&stdin)
+            .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+        let mut raw = saved.clone();
+        raw.make_raw();
+        rustix::termios::tcsetattr(&stdin, rustix::termios::OptionalActions::Now, &raw)
+            .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+        Ok(Self { saved })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for RawTermiosGuard {
+    fn drop(&mut self) {
+        let stdin = std::io::stdin();
+        let _ = rustix::termios::tcsetattr(&stdin, rustix::termios::OptionalActions::Now, &self.saved);
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct SigIdGuard(signal_hook::SigId);
+
+#[cfg(target_os = "linux")]
+impl Drop for SigIdGuard {
+    fn drop(&mut self) {
+        signal_hook::low_level::unregister(self.0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn allocate_linux_pty() -> std::io::Result<(rustix::fd::OwnedFd, rustix::fd::OwnedFd)> {
+    use rustix::pty::{OpenptFlags, grantpt, ioctl_tiocgptpeer, openpt, ptsname, unlockpt};
+
+    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+    let master = openpt(flags).map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+    unlockpt(&master).map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+    let slave = match ioctl_tiocgptpeer(&master, flags) {
+        Ok(fd) => fd,
+        Err(_) => {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            grantpt(&master).map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+            let name = ptsname(&master, Vec::new())
+                .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+            let path = PathBuf::from(name.to_string_lossy().into_owned());
+            let f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOCTTY | libc::O_CLOEXEC)
+                .open(path)?;
+            rustix::fd::OwnedFd::from(f)
+        }
+    };
+    Ok((master, slave))
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn run_linux_bwrap_with_pty(
+    mut cmd: Command,
+    args_fd_file: Option<fs::File>,
+    inherited_bwrap_fds: Vec<rustix::fd::OwnedFd>,
+    mount_session: &Arc<Mutex<MountSession>>,
+    config_dir: Option<&Path>,
+    workspace_dir: &Path,
+    shim: &CageShimHandle,
+    auto_rebind: bool,
+) -> std::io::Result<ExitStatus> {
+    use std::collections::VecDeque;
+    use std::io::IsTerminal as _;
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (master_fd, slave_fd) = allocate_linux_pty()?;
+    let host_stdin = std::io::stdin();
+    let mut host_stdout = std::io::stdout();
+    if let Ok(ws) = rustix::termios::tcgetwinsize(&host_stdin) {
+        let _ = rustix::termios::tcsetwinsize(&master_fd, ws);
+    }
+
+    // Attach freshly allocated PTY slave to bwrap stdin/stdout (and stderr only if host stderr
+    // is a terminal so `bh ... 2>err.log` still captures stderr cleanly!). Use CLOEXEC duplicates
+    // and drop `cmd` immediately after `spawn()` so the parent never retains open slave FDs!
+    let slave_in = rustix::io::fcntl_dupfd_cloexec(&slave_fd, 0)
+        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+    let slave_out = rustix::io::fcntl_dupfd_cloexec(&slave_fd, 0)
+        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+    cmd.stdin(Stdio::from(slave_in));
+    cmd.stdout(Stdio::from(slave_out));
+    if std::io::stderr().is_terminal() {
+        let slave_err = rustix::io::fcntl_dupfd_cloexec(&slave_fd, 0)
+            .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+        cmd.stderr(Stdio::from(slave_err));
+    }
+
+    let _raw_guard = RawTermiosGuard::enter_raw()?;
+    let winch_flag = Arc::new(AtomicBool::new(false));
+    let _winch_guard = signal_hook::flag::register(
+        signal_hook::consts::SIGWINCH,
+        Arc::clone(&winch_flag),
+    )
+    .ok()
+    .map(SigIdGuard);
+    let term_flag = Arc::new(AtomicBool::new(false));
+    let _sigterm_guard = signal_hook::flag::register(
+        signal_hook::consts::SIGTERM,
+        Arc::clone(&term_flag),
+    )
+    .ok()
+    .map(SigIdGuard);
+    let _sighup_guard = signal_hook::flag::register(
+        signal_hook::consts::SIGHUP,
+        Arc::clone(&term_flag),
+    )
+    .ok()
+    .map(SigIdGuard);
+
+    let mut child = cmd.spawn()?;
+    // Drop `cmd` AND `slave_fd` immediately after spawn so zero parent-held slave FDs remain
+    // (allowing `master_fd` to observe `EIO`/HUP as soon as every guest process exits!).
+    drop(cmd);
+    drop(slave_fd);
+    drop(args_fd_file);
+    drop(inherited_bwrap_fds);
+
+    // Put ONLY our freshly opened PTY master into O_NONBLOCK (never modify host stdin/stdout flags!).
+    let cur_flags = rustix::fs::fcntl_getfl(&master_fd)
+        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+    rustix::fs::fcntl_setfl(&master_fd, cur_flags | rustix::fs::OFlags::NONBLOCK)
+        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+
+    let mut parser = PtyPasteStateMachine::new();
+    let mut to_master: VecDeque<u8> = VecDeque::new();
+    let mut queued_stdin: Vec<u8> = Vec::new();
+    let mut stdin_eof = false;
+    let mut master_closed = false;
+    let mut lone_esc_since: Option<Instant> = None;
+    let mut rebind_seen_at: Option<Instant> = None;
+    let mut sigterm_sent_at: Option<Instant> = None;
+    let mut exit_status: Option<ExitStatus> = None;
+    let mut out_buf = [0u8; 16 * 1024];
+    let mut in_buf = [0u8; 4096];
+
+    loop {
+        if winch_flag.swap(false, Ordering::AcqRel) {
+            if let Ok(ws) = rustix::termios::tcgetwinsize(&host_stdin) {
+                let _ = rustix::termios::tcsetwinsize(&master_fd, ws);
+            }
+        }
+
+        // Flush lone Esc after 50ms ttimeoutlen (never splits multi-byte `\x1b[200~` openers).
+        if parser.has_lone_esc() {
+            let start = *lone_esc_since.get_or_insert_with(Instant::now);
+            if start.elapsed() >= Duration::from_millis(50) {
+                if let Some(esc) = parser.flush_lone_esc() {
+                    to_master.extend(esc);
+                }
+                lone_esc_since = None;
+            }
+        } else {
+            lone_esc_since = None;
+        }
+
+        // Handle SIGTERM / SIGHUP cleanly so `RawTermiosGuard::drop()` always restores the host
+        // terminal and reaps the child instead of exiting raw!
+        if exit_status.is_none() && term_flag.load(Ordering::Acquire) {
+            let _ = Command::new("kill")
+                .args(["-TERM", &child.id().to_string()])
+                .status();
+            let term_deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                if let Some(st) = child.try_wait()? {
+                    exit_status = Some(st);
+                    break;
+                }
+                if Instant::now() >= term_deadline {
+                    let _ = child.kill();
+                    exit_status = Some(child.wait()?);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        // Process any leftover bytes captured after a `Ctrl+]` prompt before polling again.
+        if exit_status.is_none() && !queued_stdin.is_empty() {
+            let batch = std::mem::take(&mut queued_stdin);
+            process_linux_pty_input_chunk(
+                &mut parser,
+                &batch,
+                mount_session,
+                config_dir,
+                workspace_dir,
+                &master_fd,
+                &mut to_master,
+                &mut queued_stdin,
+                &mut child,
+                &term_flag,
+                shim,
+                auto_rebind,
+            );
+            continue;
+        }
+
+        // Check child exit and `--auto-rebind` signal.
+        if exit_status.is_none() {
+            if let Some(st) = child.try_wait()? {
+                exit_status = Some(st);
+            } else if auto_rebind && shim.has_rebind_signal() {
+                let first_seen = *rebind_seen_at.get_or_insert_with(Instant::now);
+                if first_seen.elapsed() >= Duration::from_millis(350) {
+                    match sigterm_sent_at {
+                        None => {
+                            let _ = Command::new("kill")
+                                .args(["-TERM", &child.id().to_string()])
+                                .status();
+                            sigterm_sent_at = Some(Instant::now());
+                        }
+                        Some(t) if t.elapsed() >= Duration::from_secs(2) => {
+                            let _ = child.kill();
+                            exit_status = Some(child.wait()?);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if exit_status.is_some() {
+            // Drain any trailing output from PTY master cleanly before restoring terminal.
+            let drain_deadline = Instant::now() + Duration::from_millis(120);
+            while !master_closed && Instant::now() < drain_deadline {
+                match rustix::io::read(&master_fd, &mut out_buf) {
+                    Ok(0) | Err(rustix::io::Errno::IO) => {
+                        break;
+                    }
+                    Ok(n) => {
+                        let _ = host_stdout.write_all(&out_buf[..n]);
+                        let _ = host_stdout.flush();
+                    }
+                    Err(rustix::io::Errno::AGAIN) => {
+                        let ts = rustix::event::Timespec {
+                            tv_sec: 0,
+                            tv_nsec: 15_000_000,
+                        };
+                        let mut pfd = [rustix::event::PollFd::new(
+                            &master_fd,
+                            rustix::event::PollFlags::IN,
+                        )];
+                        match rustix::event::poll(&mut pfd, Some(&ts)) {
+                            Ok(0) => break,
+                            Ok(_) => {}
+                            Err(rustix::io::Errno::INTR) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(_) => break,
+                }
+            }
+            break;
+        }
+
+        let mut pollfds = Vec::with_capacity(2);
+        let stdin_idx = if !stdin_eof {
+            pollfds.push(rustix::event::PollFd::new(
+                &host_stdin,
+                rustix::event::PollFlags::IN,
+            ));
+            Some(0usize)
+        } else {
+            None
+        };
+        let master_idx = if !master_closed {
+            let mut mflags = rustix::event::PollFlags::IN;
+            if !to_master.is_empty() {
+                mflags |= rustix::event::PollFlags::OUT;
+            }
+            let idx = pollfds.len();
+            pollfds.push(rustix::event::PollFd::new(&master_fd, mflags));
+            Some(idx)
+        } else {
+            None
+        };
+
+        let timeout_ms: i64 = if parser.has_lone_esc() { 20 } else { 50 };
+        let ts = rustix::event::Timespec {
+            tv_sec: 0,
+            tv_nsec: timeout_ms * 1_000_000,
+        };
+        match rustix::event::poll(&mut pollfds, Some(&ts)) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(std::io::Error::from_raw_os_error(e.raw_os_error())),
+        }
+
+        if let Some(mi) = master_idx {
+            let revents = pollfds[mi].revents();
+            if revents.intersects(
+                rustix::event::PollFlags::IN
+                    | rustix::event::PollFlags::HUP
+                    | rustix::event::PollFlags::ERR,
+            ) {
+                loop {
+                    match rustix::io::read(&master_fd, &mut out_buf) {
+                        Ok(0) | Err(rustix::io::Errno::IO) => {
+                            master_closed = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            let _ = host_stdout.write_all(&out_buf[..n]);
+                            let _ = host_stdout.flush();
+                        }
+                        Err(rustix::io::Errno::AGAIN) => break,
+                        Err(rustix::io::Errno::INTR) => continue,
+                        Err(_) => {
+                            master_closed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !master_closed && revents.contains(rustix::event::PollFlags::OUT) {
+                drain_to_master(&master_fd, &mut to_master);
+            }
+        }
+
+        if let Some(si) = stdin_idx {
+            let revents = pollfds[si].revents();
+            if revents.intersects(
+                rustix::event::PollFlags::IN
+                    | rustix::event::PollFlags::HUP
+                    | rustix::event::PollFlags::ERR,
+            ) {
+                match rustix::io::read(&host_stdin, &mut in_buf) {
+                    Ok(0) => {
+                        stdin_eof = true;
+                        for action in parser.finish_on_eof() {
+                            match action {
+                                PtyInputAction::Forward(bytes) => to_master.extend(bytes),
+                                PtyInputAction::CompletedPaste(paste_bytes) => {
+                                    handle_linux_pty_paste(
+                                        mount_session,
+                                        &paste_bytes,
+                                        &mut to_master,
+                                    );
+                                }
+                                PtyInputAction::CtrlRBracket { .. } => {}
+                            }
+                        }
+                    }
+                    Ok(n) => {
+                        process_linux_pty_input_chunk(
+                            &mut parser,
+                            &in_buf[..n],
+                            mount_session,
+                            config_dir,
+                            workspace_dir,
+                            &master_fd,
+                            &mut to_master,
+                            &mut queued_stdin,
+                            &mut child,
+                            &term_flag,
+                            shim,
+                            auto_rebind,
+                        );
+                    }
+                    Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => {}
+                    Err(_) => {
+                        stdin_eof = true;
+                    }
+                }
+            }
+        }
+
+        // Eagerly flush any freshly queued bytes to master without waiting an extra poll cycle.
+        if !master_closed && !to_master.is_empty() {
+            drain_to_master(&master_fd, &mut to_master);
+        }
+    }
+
+    match exit_status {
+        Some(st) => Ok(st),
+        None => child.wait(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn drain_to_master(master_fd: &rustix::fd::OwnedFd, to_master: &mut std::collections::VecDeque<u8>) {
+    while !to_master.is_empty() {
+        let slice = to_master.as_slices().0;
+        if slice.is_empty() {
+            to_master.make_contiguous();
+            continue;
+        }
+        match rustix::io::write(master_fd, slice) {
+            Ok(0) => break,
+            Ok(n) => {
+                to_master.drain(..n);
+            }
+            Err(rustix::io::Errno::AGAIN) => break,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => {
+                to_master.clear();
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn process_linux_pty_input_chunk(
+    parser: &mut PtyPasteStateMachine,
+    chunk: &[u8],
+    mount_session: &Arc<Mutex<MountSession>>,
+    config_dir: Option<&Path>,
+    workspace_dir: &Path,
+    master_fd: &rustix::fd::OwnedFd,
+    to_master: &mut std::collections::VecDeque<u8>,
+    queued_stdin: &mut Vec<u8>,
+    child: &mut Child,
+    term_flag: &Arc<std::sync::atomic::AtomicBool>,
+    shim: &CageShimHandle,
+    auto_rebind: bool,
+) {
+    for action in parser.feed(chunk) {
+        match action {
+            PtyInputAction::Forward(bytes) => to_master.extend(bytes),
+            PtyInputAction::CompletedPaste(paste_bytes) => {
+                handle_linux_pty_paste(mount_session, &paste_bytes, to_master);
+            }
+            PtyInputAction::CtrlRBracket { remaining } => {
+                let leftover = handle_linux_pty_ctrl_rbracket(
+                    mount_session,
+                    config_dir,
+                    workspace_dir,
+                    master_fd,
+                    to_master,
+                    remaining,
+                    child,
+                    term_flag,
+                    shim,
+                    auto_rebind,
+                );
+                if !leftover.is_empty() {
+                    queued_stdin.extend(leftover);
+                }
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn handle_linux_pty_paste(
+    mount_session: &Arc<Mutex<MountSession>>,
+    paste_bytes: &[u8],
+    to_master: &mut std::collections::VecDeque<u8>,
+) {
+    let Ok(pasted_str) = std::str::from_utf8(paste_bytes) else {
+        let mut err = std::io::stderr();
+        let _ = write!(err, "\x07\r\n[berth] blocked paste: invalid UTF-8\r\n");
+        let _ = err.flush();
+        return;
+    };
+    let outcome = match mount_session.lock() {
+        Ok(mut guard) => guard.rewrite_host_paste_linux_bwrap(pasted_str),
+        Err(_) => crate::host_mounts::PasteRewriteOutcome::Blocked {
+            reason: "host mount session mutex poisoned".into(),
+        },
+    };
+    match outcome {
+        crate::host_mounts::PasteRewriteOutcome::Unchanged => {
+            to_master.extend(PASTE_START_SEQ);
+            to_master.extend(paste_bytes);
+            to_master.extend(PASTE_END_SEQ);
+        }
+        crate::host_mounts::PasteRewriteOutcome::Rewritten { text, .. } => {
+            to_master.extend(PASTE_START_SEQ);
+            to_master.extend(text.as_bytes());
+            to_master.extend(PASTE_END_SEQ);
+        }
+        crate::host_mounts::PasteRewriteOutcome::Blocked { reason } => {
+            let mut err = std::io::stderr();
+            let _ = write!(err, "\x07\r\n[berth] blocked host path: {reason}\r\n");
+            let _ = err.flush();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_prompt_line_raw(
+    prefill: Vec<u8>,
+    child: &mut Child,
+    term_flag: &Arc<std::sync::atomic::AtomicBool>,
+    shim: &CageShimHandle,
+    auto_rebind: bool,
+) -> (Option<String>, Vec<u8>) {
+    use std::sync::atomic::Ordering;
+
+    let stdin = std::io::stdin();
+    let mut err = std::io::stderr();
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut pending = std::collections::VecDeque::from(prefill);
+    let mut in_paste = false;
+    let mut esc_buf: Vec<u8> = Vec::new();
+    let mut end_buf: Vec<u8> = Vec::new();
+
+    let next_byte = |pending: &mut std::collections::VecDeque<u8>,
+                         timeout_ms: Option<i64>,
+                         child: &mut Child|
+     -> Option<u8> {
+        if let Some(b) = pending.pop_front() {
+            return Some(b);
+        }
+        if let Some(ms) = timeout_ms {
+            let ts = rustix::event::Timespec {
+                tv_sec: 0,
+                tv_nsec: ms * 1_000_000,
+            };
+            let mut pfd = [rustix::event::PollFd::new(&stdin, rustix::event::PollFlags::IN)];
+            match rustix::event::poll(&mut pfd, Some(&ts)) {
+                Ok(0) | Err(_) => return None,
+                Ok(_) => {}
+            }
+        } else {
+            // Poll in 100ms increments so child exit, SIGTERM/SIGHUP, or `--auto-rebind`
+            // immediately cancels the prompt instead of hanging indefinitely!
+            loop {
+                if term_flag.load(Ordering::Acquire)
+                    || (auto_rebind && shim.has_rebind_signal())
+                    || child.try_wait().ok().flatten().is_some()
+                {
+                    return None;
+                }
+                let ts = rustix::event::Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 100_000_000,
+                };
+                let mut pfd = [rustix::event::PollFd::new(&stdin, rustix::event::PollFlags::IN)];
+                match rustix::event::poll(&mut pfd, Some(&ts)) {
+                    Ok(0) => continue,
+                    Ok(_) => break,
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(_) => return None,
+                }
+            }
+        }
+        let mut single = [0u8; 1];
+        loop {
+            match rustix::io::read(&stdin, &mut single) {
+                Ok(1) => return Some(single[0]),
+                Ok(_) => return None,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => return None,
+            }
+        }
+    };
+
+    loop {
+        let Some(ch) = next_byte(&mut pending, None, child) else {
+            let _ = write!(err, "\r\n");
+            let _ = err.flush();
+            return (None, Vec::new());
+        };
+        if in_paste {
+            end_buf.push(ch);
+            if end_buf == PASTE_END_SEQ {
+                end_buf.clear();
+                in_paste = false;
+                continue;
+            }
+            while !end_buf.is_empty() && !PASTE_END_SEQ.starts_with(&end_buf) {
+                let b = end_buf.remove(0);
+                if b >= 0x20 && b != 0x7f && bytes.len() < 4096 {
+                    bytes.push(b);
+                    let _ = err.write_all(&[b]);
+                    let _ = err.flush();
+                }
+            }
+            continue;
+        }
+        if ch == 0x1b {
+            // Distinguish bare Esc (cancel!) from bracketed paste `\x1b[200~` pasted into prompt!
+            esc_buf.clear();
+            esc_buf.push(0x1b);
+            let mut started_paste = false;
+            while esc_buf.len() < PASTE_START_SEQ.len() {
+                if let Some(nb) = next_byte(&mut pending, Some(30), child) {
+                    esc_buf.push(nb);
+                    if esc_buf == PASTE_START_SEQ {
+                        started_paste = true;
+                        break;
+                    }
+                    if !PASTE_START_SEQ.starts_with(&esc_buf) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if started_paste {
+                in_paste = true;
+                end_buf.clear();
+                continue;
+            }
+            let _ = write!(err, "\r\n");
+            let _ = err.flush();
+            return (None, Vec::new());
+        }
+        if ch == 0x03 || ch == 0x04 {
+            let _ = write!(err, "\r\n");
+            let _ = err.flush();
+            return (None, Vec::new());
+        }
+        if ch == b'\r' || ch == b'\n' {
+            let _ = write!(err, "\r\n");
+            let _ = err.flush();
+            let leftover: Vec<u8> = pending.into_iter().collect();
+            return (String::from_utf8(bytes).ok(), leftover);
+        }
+        if ch == 0x7f || ch == 0x08 {
+            if !bytes.is_empty() {
+                // Pop full UTF-8 character so backspace handles CJK cleanly.
+                while let Some(last) = bytes.pop() {
+                    if (last & 0b1100_0000) != 0b1000_0000 {
+                        break;
+                    }
+                }
+                let _ = write!(err, "\x08 \x08");
+                let _ = err.flush();
+            }
+            continue;
+        }
+        if bytes.len() < 4096 && (ch >= 0x20 || ch >= 0x80) {
+            bytes.push(ch);
+            let _ = err.write_all(&[ch]);
+            let _ = err.flush();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn handle_linux_pty_ctrl_rbracket(
+    mount_session: &Arc<Mutex<MountSession>>,
+    config_dir: Option<&Path>,
+    workspace_dir: &Path,
+    master_fd: &rustix::fd::OwnedFd,
+    to_master: &mut std::collections::VecDeque<u8>,
+    prefill: Vec<u8>,
+    child: &mut Child,
+    term_flag: &Arc<std::sync::atomic::AtomicBool>,
+    shim: &CageShimHandle,
+    auto_rebind: bool,
+) -> Vec<u8> {
+    let mut err = std::io::stderr();
+    let _ = write!(
+        err,
+        "\r\n[berth attach] Host file (instant RO snapshot) or dir (save mount) [C:\\..., ~/..., /...; Esc/Enter to cancel]: "
+    );
+    let _ = err.flush();
+
+    let (line_opt, leftover) = read_prompt_line_raw(prefill, child, term_flag, shim, auto_rebind);
+    let raw_input = line_opt.as_deref().unwrap_or("").trim();
+    if raw_input.is_empty() {
+        let _ = write!(err, "[berth attach] cancelled\r\n");
+        let _ = err.flush();
+        if let Ok(ws) = rustix::termios::tcgetwinsize(std::io::stdin()) {
+            let _ = rustix::termios::tcsetwinsize(master_fd, ws);
+        }
+        return leftover;
+    }
+
+    // Strip matching outer quotes if the user pasted a quoted Windows/Unix path.
+    let unquoted = if raw_input.len() >= 2
+        && ((raw_input.starts_with('"') && raw_input.ends_with('"'))
+            || (raw_input.starts_with('\'') && raw_input.ends_with('\'')))
+    {
+        &raw_input[1..raw_input.len() - 1]
+    } else {
+        raw_input
+    };
+
+    let attach_res = match mount_session.lock() {
+        Ok(mut ms) => ms.attach_for_linux_bwrap(unquoted),
+        Err(_) => Err(BerthError::Io("host mount session mutex poisoned".into())),
+    };
+    match attach_res {
+        Ok(crate::host_mounts::LinuxAttachResult::AlreadyMounted { guest_path, access }) => {
+            let _ = write!(
+                err,
+                "[berth attach] ready -> {guest_path} [mounted ({})]\r\n",
+                access.as_str()
+            );
+            let _ = err.flush();
+            let quoted = crate::host_mounts::shell_quote_if_needed(&guest_path);
+            to_master.extend(quoted.as_bytes());
+            to_master.push_back(b' ');
+        }
+        Ok(crate::host_mounts::LinuxAttachResult::FileSnapshot { guest_path }) => {
+            let _ = write!(
+                err,
+                "[berth attach] ready -> {guest_path} [file snapshot (ro)]\r\n"
+            );
+            let _ = err.flush();
+            let quoted = crate::host_mounts::shell_quote_if_needed(&guest_path);
+            to_master.extend(quoted.as_bytes());
+            to_master.push_back(b' ');
+        }
+        Ok(crate::host_mounts::LinuxAttachResult::UnmountedDirectory { canonical_path }) => {
+            let _ = write!(
+                err,
+                "[berth attach] `{}` is not mounted in this running Linux/WSL sandbox.\r\n",
+                canonical_path.display()
+            );
+            if let Some(cfg_dir) = config_dir {
+                let _ = write!(
+                    err,
+                    "[berth attach] Save for future launches? [ro / rw / global-ro / global-rw / N]: "
+                );
+                let _ = err.flush();
+                let (ans_opt, _) =
+                    read_prompt_line_raw(Vec::new(), child, term_flag, shim, auto_rebind);
+                let ans = ans_opt.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+                let save_choice = match ans.as_str() {
+                    "ro" | "y" | "yes" => Some((false, crate::host_mounts::MountAccess::Ro)),
+                    "rw" => Some((false, crate::host_mounts::MountAccess::Rw)),
+                    "global-ro" | "gro" => Some((true, crate::host_mounts::MountAccess::Ro)),
+                    "global-rw" | "grw" => Some((true, crate::host_mounts::MountAccess::Rw)),
+                    _ => None,
+                };
+                if let Some((is_global, access)) = save_choice {
+                    let save_res = match mount_session.lock() {
+                        Ok(ms) => {
+                            let ws_opt = if is_global { None } else { Some(&ms.workspace) };
+                            crate::host_mounts::add_saved_mount(
+                                cfg_dir,
+                                ms.guard(),
+                                workspace_dir,
+                                ws_opt,
+                                &canonical_path.to_string_lossy(),
+                                access,
+                                None,
+                            )
+                        }
+                        Err(_) => Err(BerthError::Io("host mount session mutex poisoned".into())),
+                    };
+                    match save_res {
+                        Ok(entry) => {
+                            let scope = if is_global { "global" } else { "workspace" };
+                            let alias = entry.alias.as_deref().unwrap_or("ext");
+                            let _ = write!(
+                                err,
+                                "[berth attach] saved ({scope}, {}) -> /mnt/ext/{alias} (active on next launch / rebind)\r\n",
+                                entry.access.as_str()
+                            );
+                        }
+                        Err(e) => {
+                            let _ = write!(err, "[berth attach] error saving mount: {e}\r\n");
+                        }
+                    }
+                } else {
+                    let _ = write!(err, "[berth attach] cancelled\r\n");
+                }
+            } else {
+                let _ = write!(
+                    err,
+                    "[berth attach] tip: run `bh mount add \"{}\" --ro` (or `--rw`) before launching\r\n",
+                    canonical_path.display()
+                );
+            }
+            let _ = err.flush();
+        }
+        Err(e) => {
+            let _ = write!(err, "[berth attach] blocked: {e}\r\n");
+            let _ = err.flush();
+        }
+    }
+
+    if let Ok(ws) = rustix::termios::tcgetwinsize(std::io::stdin()) {
+        let _ = rustix::termios::tcsetwinsize(master_fd, ws);
+    }
+    leftover
+}
+
 /// Runs INSIDE the Linux/WSL2 `--unshare-net` namespace:
-/// 1. Binds `127.0.0.1:<shim_port>` and `127.0.0.1:<proxy_port>` on the isolated `lo` interface
+/// 1. Optionally creates a fresh session & acquires stdin PTY as controlling terminal (`pty_ctty`).
+/// 2. Binds `127.0.0.1:<shim_port>` and `127.0.0.1:<proxy_port>` on the isolated `lo` interface
 ///    (matching the host ports bit-for-bit so CageShim's Host-header control passes cleanly).
-/// 2. Bridges raw TCP streams over `/run/berth/shim.sock` & `/run/berth/proxy.sock` to the host.
-/// 3. Sets AI provider `BASE_URL` + `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` to those local ports.
-/// 4. Spawns the target CLI and propagates its exact exit code.
+/// 3. Bridges raw TCP streams over `/run/berth/shim.sock` & `/run/berth/proxy.sock` to the host.
+/// 4. Sets AI provider `BASE_URL` + `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` to those local ports.
+/// 5. Spawns the target CLI and propagates its exact exit code.
 #[cfg(unix)]
 pub fn run_sandbox_trampoline(
     shim_sock: &Path,
@@ -2974,11 +4020,52 @@ pub fn run_sandbox_trampoline(
     agent: &str,
     command: &[String],
 ) -> Result<ExitCode, BerthError> {
+    run_sandbox_trampoline_opts(
+        shim_sock,
+        proxy_sock,
+        shim_port,
+        proxy_port,
+        agent,
+        command,
+        false,
+    )
+}
+
+#[cfg(unix)]
+pub fn run_sandbox_trampoline_opts(
+    shim_sock: &Path,
+    proxy_sock: &Path,
+    shim_port: u16,
+    proxy_port: u16,
+    agent: &str,
+    command: &[String],
+    pty_ctty: bool,
+) -> Result<ExitCode, BerthError> {
     if command.is_empty() {
         return Err(BerthError::InvalidArgument(
             "__sandbox-trampoline requires a command after `--`".into(),
         ));
     }
+    // When launched under Berth's Linux/WSL2 PTY proxy, acquire a fresh session and bind the
+    // allocated PTY slave as controlling terminal BEFORE spawning bridge threads or the agent.
+    // Also register a caught SIGINT handler in the trampoline so `Ctrl+C` in cooked mode does
+    // not prematurely kill the TCP<->Unix bridge while POSIX `execve` resets SIGINT to SIG_DFL
+    // for the spawned agent!
+    #[cfg(target_os = "linux")]
+    let _trampoline_sigint_guard = if pty_ctty && rustix::termios::isatty(std::io::stdin()) {
+        let _ = rustix::process::setsid();
+        let _ = rustix::process::ioctl_tiocsctty(std::io::stdin());
+        signal_hook::flag::register(
+            signal_hook::consts::SIGINT,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .ok()
+        .map(SigIdGuard)
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let _ = pty_ctty;
     let shim_token = std::env::var(TRAMPOLINE_SHIM_TOKEN_ENV).unwrap_or_default();
     if let Ok(rt_dir) = std::env::var("XDG_RUNTIME_DIR") {
         let rt_path = Path::new(&rt_dir);
@@ -3060,12 +4147,33 @@ pub fn run_sandbox_trampoline(
 
 #[cfg(not(unix))]
 pub fn run_sandbox_trampoline(
+    shim_sock: &Path,
+    proxy_sock: &Path,
+    shim_port: u16,
+    proxy_port: u16,
+    agent: &str,
+    command: &[String],
+) -> Result<ExitCode, BerthError> {
+    run_sandbox_trampoline_opts(
+        shim_sock,
+        proxy_sock,
+        shim_port,
+        proxy_port,
+        agent,
+        command,
+        false,
+    )
+}
+
+#[cfg(not(unix))]
+pub fn run_sandbox_trampoline_opts(
     _shim_sock: &Path,
     _proxy_sock: &Path,
     _shim_port: u16,
     _proxy_port: u16,
     _agent: &str,
     _command: &[String],
+    _pty_ctty: bool,
 ) -> Result<ExitCode, BerthError> {
     Err(BerthError::InvalidArgument(
         "__sandbox-trampoline is only used on Unix namespaces".into(),
@@ -3518,6 +4626,7 @@ mod tests {
                 Path::new("/tmp/wb-meta/winbridge.token"),
                 Path::new("/tmp/wb-meta/bin"),
             )),
+            false,
         )
         .into_iter()
         .map(|a| a.to_string_lossy().into_owned())
@@ -3932,6 +5041,7 @@ mod tests {
             &ext_grants,
             &pinned_ext,
             None,
+            false,
         );
         let fd_strs: Vec<String> = fd_args
             .iter()
@@ -3952,6 +5062,162 @@ mod tests {
                 .windows(3)
                 .any(|w| w == ["--bind-fd", "12", "/mnt/ext/d0002-rw"]),
             "RW ext `/proc/self/fd/12` must emit `--bind-fd 12 /mnt/ext/d0002-rw`: {fd_strs:?}"
+        );
+    }
+
+    #[test]
+    fn codex_auto_add_dir_passes_only_rw_mounts_and_deduplicates() {
+        let grants = vec![
+            LiveDirGrant {
+                alias: "specs".into(),
+                host_path: PathBuf::from("/work/specs"),
+                access: crate::host_mounts::MountAccess::Ro,
+                generation: 1,
+                identity: crate::host_mounts::FileIdentity::default(),
+            },
+            LiveDirGrant {
+                alias: "shared".into(),
+                host_path: PathBuf::from("/work/shared"),
+                access: crate::host_mounts::MountAccess::Rw,
+                generation: 2,
+                identity: crate::host_mounts::FileIdentity::default(),
+            },
+            LiveDirGrant {
+                alias: "already".into(),
+                host_path: PathBuf::from("/work/already"),
+                access: crate::host_mounts::MountAccess::Rw,
+                generation: 3,
+                identity: crate::host_mounts::FileIdentity::default(),
+            },
+        ];
+        let user_args = vec![
+            "--add-dir".into(),
+            "/mnt/ext/already".into(),
+            "--".into(),
+            "--add-dir".into(),
+            "/mnt/ext/shared".into(),
+        ];
+        let auto = codex_auto_add_dir_args(&grants, &user_args);
+        assert_eq!(auto, vec!["--add-dir", "/mnt/ext/shared"]);
+
+        // Verify `build_bwrap_args` injects `--add-dir /mnt/ext/shared` for codex (not RO `specs`, not claude).
+        let tmp = TempDir::new().unwrap();
+        let cage = sample_cage();
+        let acct = prepare_account_cage_home(tmp.path(), Some(108), &cage).unwrap();
+        let codex_args: Vec<String> = build_bwrap_args(
+            Path::new("/work/proj"),
+            Path::new("/workspace"),
+            Path::new("/home/alice"),
+            &acct,
+            "UTC",
+            Path::new("/tmp/b"),
+            Path::new("/usr/bin/bh"),
+            41001,
+            41002,
+            "codex",
+            Path::new("/usr/bin/codex"),
+            &[],
+            None,
+            &grants[..2],
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert!(codex_args.windows(2).any(|w| w == ["--add-dir", "/mnt/ext/shared"]));
+        assert!(!codex_args.windows(2).any(|w| w == ["--add-dir", "/mnt/ext/specs"]));
+
+        let claude_args: Vec<String> = build_bwrap_args(
+            Path::new("/work/proj"),
+            Path::new("/workspace"),
+            Path::new("/home/alice"),
+            &acct,
+            "UTC",
+            Path::new("/tmp/b"),
+            Path::new("/usr/bin/bh"),
+            41001,
+            41002,
+            "claude",
+            Path::new("/usr/bin/claude"),
+            &[],
+            None,
+            &grants[..2],
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert!(!claude_args.iter().any(|a| a == "--add-dir"));
+    }
+
+    #[test]
+    fn pty_paste_state_machine_handles_chunked_framing_ctrl_rbracket_and_overflow() {
+        let mut sm = PtyPasteStateMachine::new();
+
+        // 1) Byte-by-byte split `\x1b[200~hello\x1dworld\x1b[201~` keeps Ctrl+] literal inside paste!
+        let framed = b"hi\x1b\x1b[200~hello\x1dworld\x1b[201~!";
+        let mut actions = Vec::new();
+        for &b in framed {
+            actions.extend(sm.feed(&[b]));
+        }
+        let mut forwarded = Vec::new();
+        let mut pastes = Vec::new();
+        for a in actions {
+            match a {
+                PtyInputAction::Forward(v) => forwarded.extend(v),
+                PtyInputAction::CompletedPaste(p) => pastes.push(p),
+                PtyInputAction::CtrlRBracket { .. } => panic!("Ctrl+] inside paste must not trigger menu"),
+            }
+        }
+        assert_eq!(forwarded, b"hi\x1b!");
+        assert_eq!(pastes, vec![b"hello\x1dworld".to_vec()]);
+
+        // 2) Lone Esc flushes only when 1 byte; multi-byte `\x1b[` prefix must NOT flush early!
+        assert!(sm.feed(b"\x1b").is_empty());
+        assert!(sm.has_lone_esc());
+        assert_eq!(sm.flush_lone_esc(), Some(b"\x1b".to_vec()));
+        assert!(sm.feed(b"\x1b[").is_empty());
+        assert!(!sm.has_lone_esc());
+        assert_eq!(sm.flush_lone_esc(), None);
+        assert_eq!(sm.feed(b"A"), vec![PtyInputAction::Forward(b"\x1b[A".to_vec())]);
+
+        // 3) Ctrl+] outside paste triggers CtrlRBracket preserving remaining bytes!
+        let acts = sm.feed(b"ab\x1dcd");
+        assert_eq!(
+            acts,
+            vec![
+                PtyInputAction::Forward(b"ab".to_vec()),
+                PtyInputAction::CtrlRBracket {
+                    remaining: b"cd".to_vec()
+                }
+            ]
+        );
+
+        // 4) Oversized paste (> 256 KiB) switches to passthrough cleanly and exits on `\x1b[201~`.
+        let mut big = Vec::with_capacity(MAX_PTY_PASTE_BUFFER_BYTES + 64);
+        big.extend_from_slice(PASTE_START_SEQ);
+        big.resize(PASTE_START_SEQ.len() + MAX_PTY_PASTE_BUFFER_BYTES + 16, b'x');
+        big.extend_from_slice(PASTE_END_SEQ);
+        big.extend_from_slice(b"after");
+        let big_acts = sm.feed(&big);
+        assert!(
+            !big_acts.iter().any(|a| matches!(a, PtyInputAction::CompletedPaste(_))),
+            "overflow paste must passthrough rather than buffer unboundedly"
+        );
+        let merged: Vec<u8> = big_acts
+            .into_iter()
+            .filter_map(|a| match a {
+                PtyInputAction::Forward(v) => Some(v),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(merged, big);
+
+        // 5) EOF mid-paste emits CompletedPaste (fail closed inspection!).
+        let _ = sm.feed(b"\x1b[200~~/.ssh/id_ed25519");
+        let eof_acts = sm.finish_on_eof();
+        assert_eq!(
+            eof_acts,
+            vec![PtyInputAction::CompletedPaste(b"~/.ssh/id_ed25519".to_vec())]
         );
     }
 }

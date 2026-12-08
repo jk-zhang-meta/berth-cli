@@ -344,6 +344,10 @@ pub fn build_vm_launch_config(
                 .iter()
                 .map(|s| (*s).to_string()),
         );
+        command.extend(crate::sandbox::codex_auto_add_dir_args(
+            &spec.ext_dirs,
+            &spec.agent_args,
+        ));
     }
     command.extend(spec.agent_args.iter().cloned());
 
@@ -3773,6 +3777,7 @@ mod tests {
             guest_cwd: PathBuf::from("/workspace/sub"),
             real_home: tmp.join("host_home"),
             state_dir: tmp.to_path_buf(),
+            config_dir: None,
             account_home: acct,
             cage,
             stock_bin: PathBuf::from("claude"),

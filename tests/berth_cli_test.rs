@@ -2827,3 +2827,451 @@ fn cli_auto_update_detached_worker_is_nonblocking_and_supports_notify_mode() {
     stop.store(true, Ordering::Relaxed);
     srv.join().unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_berth_mount_persistent_workflow_and_codex_rw_discovery_e2e() {
+    let probe = berth::sandbox::probe_sandbox_backend();
+    if !probe.available {
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let xdg_config = tmp.path().join("xdg-config");
+    let xdg_state = tmp.path().join("xdg-state");
+    let repo = home.join("projects/app");
+    let specs_ro = home.join("docs/specs");
+    let shared_rw = home.join("libs/shared");
+    let global_ro = home.join("common/global-docs");
+    let vanished = home.join("common/vanished");
+    for d in [
+        &home,
+        &xdg_config,
+        &xdg_state,
+        &repo.join(".git"),
+        &specs_ro,
+        &shared_rw,
+        &global_ro,
+        &vanished,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(specs_ro.join("arch.md"), "SPEC_OK\n").unwrap();
+    fs::write(shared_rw.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+    fs::write(global_ro.join("guide.txt"), "GLOBAL_OK\n").unwrap();
+
+    // Start local mock Berth Central.
+    let central = TcpListener::bind("127.0.0.1:0").unwrap();
+    let central_addr = central.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let central_thread = thread::spawn(move || {
+        let _ = central.set_nonblocking(true);
+        while !stop_bg.load(Ordering::Relaxed) {
+            match central.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let body = if head.starts_with("POST /api/v1/ags/leases") {
+                        r#"{
+                            "lease_id":"lease_mnt_01",
+                            "lease_token":"tok_mnt_01",
+                            "work_session_id":"ws_mnt_01",
+                            "account_id":915,
+                            "expires_at":"2099-01-01T00:00:00Z",
+                            "cage":{"cage_id":"cage_mnt","gate_epoch":1,"timezone":"America/Chicago","country_code":"US","locale":"en_US.UTF-8","strict_mode":true},
+                            "zone":{"zone_slug":"overseas","ingress_candidates":[{"node_id":"la-1","url":"http://127.0.0.1:9","weight":100}]}
+                        }"#
+                    } else {
+                        r#"{"released":true}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let init = Command::new(ags_bin())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .args([
+            "init",
+            "--url",
+            &format!("http://{central_addr}"),
+            "--key",
+            "sk-mnt-e2e",
+            "--allow-insecure-http-for-tests",
+        ])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "init: {}", String::from_utf8_lossy(&init.stderr));
+
+    // 1) Persist workspace RO, workspace RW (custom alias), global RO, and a global dir we'll delete.
+    for args in [
+        vec!["mount", "add", specs_ro.to_str().unwrap()],
+        vec!["mount", "add", shared_rw.to_str().unwrap(), "--rw", "--alias", "shared"],
+        vec!["mount", "add", global_ro.to_str().unwrap(), "--global", "--alias", "global-docs"],
+        vec!["mount", "add", vanished.to_str().unwrap(), "--global", "--alias", "gone"],
+    ] {
+        let out = Command::new(ags_bin())
+            .current_dir(&repo)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg_config)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "bh {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    fs::remove_dir(&vanished).unwrap();
+
+    // Verify `bh --json mount ls` lists workspace + global mounts cleanly.
+    let ls_json = Command::new(ags_bin())
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .args(["--json", "mount", "ls"])
+        .output()
+        .unwrap();
+    assert!(ls_json.status.success());
+    let ls_str = String::from_utf8_lossy(&ls_json.stdout);
+    assert!(ls_str.contains("\"alias\": \"specs\""), "ls:\n{ls_str}");
+    assert!(ls_str.contains("\"alias\": \"shared\""), "ls:\n{ls_str}");
+    assert!(ls_str.contains("\"alias\": \"global-docs\""), "ls:\n{ls_str}");
+
+    // 2) Launch `bh codex` -> verify saved mounts auto-mounted, EROFS on RO, RW writes work,
+    //    Codex auto-receives `--add-dir /mnt/ext/shared` ONLY for RW, and missing `gone` warns cleanly!
+    let fake_codex = repo.join("fake-codex.sh");
+    fs::write(
+        &fake_codex,
+        r#"#!/usr/bin/env bash
+set -u
+{
+  echo "ARGS=$*"
+  echo "SPEC=$(cat /mnt/ext/specs/arch.md 2>&1)"
+  echo "GLOBAL=$(cat /mnt/ext/global-docs/guide.txt 2>&1)"
+  if echo "written" > /mnt/ext/shared/created.txt 2>&1; then
+    echo "RW_WRITE=ok"
+  else
+    echo "RW_WRITE=fail"
+  fi
+  RO_ERR=$( (echo "hack" > /mnt/ext/specs/hack.txt) 2>&1 || true )
+  echo "RO_ERR=$RO_ERR"
+} > /workspace/mnt-report.txt
+"#,
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let run = Command::new(ags_bin())
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("AGENT_SESSION_STATE_DIR", &xdg_state)
+        .env("AGENT_SESSION_CODEX_BINARY", &fake_codex)
+        .args(["codex"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success(),
+        "bh codex failed:\nstdout={}\nstderr={stderr}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+    assert!(
+        stderr.contains("skipping missing global saved mount"),
+        "expected missing mount warning in stderr:\n{stderr}"
+    );
+
+    let report = fs::read_to_string(repo.join("mnt-report.txt")).unwrap();
+    assert!(report.contains("--add-dir /mnt/ext/shared"), "codex must auto-receive RW --add-dir:\n{report}");
+    assert!(!report.contains("--add-dir /mnt/ext/specs"), "codex must NOT pass RO mount to --add-dir:\n{report}");
+    assert!(!report.contains("--add-dir /mnt/ext/global-docs"), "codex must NOT pass global RO mount to --add-dir:\n{report}");
+    assert!(report.contains("SPEC=SPEC_OK"), "report:\n{report}");
+    assert!(report.contains("GLOBAL=GLOBAL_OK"), "report:\n{report}");
+    assert!(report.contains("RW_WRITE=ok"), "report:\n{report}");
+    assert!(report.contains("Read-only file system"), "expected kernel EROFS:\n{report}");
+    assert_eq!(fs::read_to_string(shared_rw.join("created.txt")).unwrap().trim(), "written");
+    assert!(!specs_ro.join("hack.txt").exists());
+
+    // 3) Remove saved mounts cleanly via `bh mount rm`.
+    let rm_ws = Command::new(ags_bin())
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .args(["mount", "rm", "shared"])
+        .output()
+        .unwrap();
+    assert!(rm_ws.status.success(), "rm stderr: {}", String::from_utf8_lossy(&rm_ws.stderr));
+
+    let rm_glob = Command::new(ags_bin())
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .args(["mount", "rm", "--global", "gone"])
+        .output()
+        .unwrap();
+    assert!(rm_glob.status.success(), "rm global stderr: {}", String::from_utf8_lossy(&rm_glob.stderr));
+
+    stop.store(true, Ordering::Relaxed);
+    central_thread.join().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_berth_linux_pty_proxy_controlling_tty_and_paste_rewrite_e2e() {
+    let probe = berth::sandbox::probe_sandbox_backend();
+    if !probe.available {
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let xdg_config = tmp.path().join("xdg-config");
+    let xdg_state = tmp.path().join("xdg-state");
+    let repo = home.join("projects/pty-demo");
+    let desktop = home.join("Desktop");
+    let ssh_dir = home.join(".ssh");
+    for d in [&home, &xdg_config, &xdg_state, &repo.join(".git"), &desktop, &ssh_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let ext_img = desktop.join("bug.png");
+    fs::write(&ext_img, b"PNG_TEST_BYTES_123").unwrap();
+    fs::write(ssh_dir.join("id_ed25519"), b"TOP_SECRET_SSH_KEY").unwrap();
+
+    // Start local mock Berth Central.
+    let central = TcpListener::bind("127.0.0.1:0").unwrap();
+    let central_addr = central.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let central_thread = thread::spawn(move || {
+        let _ = central.set_nonblocking(true);
+        while !stop_bg.load(Ordering::Relaxed) {
+            match central.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let body = if head.starts_with("POST /api/v1/ags/leases") {
+                        r#"{
+                            "lease_id":"lease_pty_01",
+                            "lease_token":"tok_pty_01",
+                            "work_session_id":"ws_pty_01",
+                            "account_id":916,
+                            "expires_at":"2099-01-01T00:00:00Z",
+                            "cage":{"cage_id":"cage_pty","gate_epoch":1,"timezone":"America/Chicago","country_code":"US","locale":"en_US.UTF-8","strict_mode":true},
+                            "zone":{"zone_slug":"overseas","ingress_candidates":[{"node_id":"la-1","url":"http://127.0.0.1:9","weight":100}]}
+                        }"#
+                    } else {
+                        r#"{"released":true}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let init = Command::new(ags_bin())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .args([
+            "init",
+            "--url",
+            &format!("http://{central_addr}"),
+            "--key",
+            "sk-pty-e2e",
+            "--allow-insecure-http-for-tests",
+        ])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "init: {}", String::from_utf8_lossy(&init.stderr));
+
+    // Guest fake CLI: verifies controlling TTY (`/dev/tty`), prints `GUEST_READY`, reads 2 lines
+    // from stdin (stripping bracketed paste delimiters), reads the snapshotted file, verifies EROFS,
+    // and writes a report to `/workspace/pty-report.txt`.
+    let fake_cli = repo.join("fake-pty-cli.py");
+    fs::write(
+        &fake_cli,
+        r#"#!/usr/bin/env python3
+import os, sys
+
+is_tty = os.isatty(0)
+ctty_ok = False
+try:
+    fd = os.open("/dev/tty", os.O_RDWR)
+    os.close(fd)
+    ctty_ok = True
+except Exception as e:
+    ctty_ok = f"ERR:{e}"
+
+sys.stdout.write("GUEST_READY\n")
+sys.stdout.flush()
+
+line1 = sys.stdin.readline().replace("\x1b[200~", "").replace("\x1b[201~", "").strip()
+line2 = sys.stdin.readline().replace("\x1b[200~", "").replace("\x1b[201~", "").strip()
+
+guest_path = line1.split()[0] if line1 else ""
+file_body = ""
+write_errno = "NONE"
+sibling_errno = "NONE"
+if guest_path and os.path.exists(guest_path):
+    with open(guest_path, "rb") as f:
+        file_body = f.read().decode("utf-8", errors="replace")
+    try:
+        with open(guest_path, "ab") as f:
+            f.write(b"x")
+    except OSError as e:
+        write_errno = str(e.errno)
+    try:
+        with open("/mnt/ext/_files/hack.txt", "wb") as f:
+            f.write(b"x")
+    except OSError as e:
+        sibling_errno = str(e.errno)
+
+with open("/workspace/pty-report.txt", "w", encoding="utf-8") as out:
+    out.write(f"ISATTY={is_tty}\n")
+    out.write(f"CTTY_OK={ctty_ok}\n")
+    out.write(f"LINE1={line1}\n")
+    out.write(f"LINE2={line2}\n")
+    out.write(f"FILE_BODY={file_body}\n")
+    out.write(f"WRITE_ERRNO={write_errno}\n")
+    out.write(f"SIBLING_ERRNO={sibling_errno}\n")
+"#,
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Allocate an outer PTY pair so `bh claude` sees a real TTY on stdin/stdout/stderr!
+    use rustix::pty::{OpenptFlags, ioctl_tiocgptpeer, openpt, unlockpt};
+    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+    let outer_master = openpt(flags).unwrap();
+    unlockpt(&outer_master).unwrap();
+    let outer_slave = ioctl_tiocgptpeer(&outer_master, flags).unwrap();
+    let s_in = rustix::io::dup(&outer_slave).unwrap();
+    let s_out = rustix::io::dup(&outer_slave).unwrap();
+    let s_err = rustix::io::dup(&outer_slave).unwrap();
+
+    let mut child = Command::new(ags_bin())
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("AGENT_SESSION_STATE_DIR", &xdg_state)
+        .env("AGENT_SESSION_CLAUDE_BINARY", &fake_cli)
+        .args(["claude"])
+        .stdin(Stdio::from(s_in))
+        .stdout(Stdio::from(s_out))
+        .stderr(Stdio::from(s_err))
+        .spawn()
+        .unwrap();
+    drop(outer_slave);
+
+    // Put outer master non-blocking and drive the interactive PTY session!
+    let cur_fl = rustix::fs::fcntl_getfl(&outer_master).unwrap();
+    rustix::fs::fcntl_setfl(&outer_master, cur_fl | rustix::fs::OFlags::NONBLOCK).unwrap();
+
+    let mut captured = Vec::new();
+    let mut sent_pastes = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut rbuf = [0u8; 4096];
+    while std::time::Instant::now() < deadline {
+        match rustix::io::read(&outer_master, &mut rbuf) {
+            Ok(0) => break,
+            Ok(n) => {
+                captured.extend_from_slice(&rbuf[..n]);
+                if !sent_pastes && String::from_utf8_lossy(&captured).contains("GUEST_READY") {
+                    sent_pastes = true;
+                    // Paste 1: mixed Chinese + external single file -> rewritten & snapshotted!
+                    let paste1 = format!("\x1b[200~{} 帮我看这个图\x1b[201~\r", ext_img.display());
+                    let _ = rustix::io::write(&outer_master, paste1.as_bytes());
+                    thread::sleep(Duration::from_millis(120));
+                    // Paste 2: blocked sensitive `~/.ssh/id_ed25519` -> MUST NOT reach guest!
+                    let paste2 = "\x1b[200~帮我看 ~/.ssh/id_ed25519\x1b[201~";
+                    let _ = rustix::io::write(&outer_master, paste2.as_bytes());
+                    thread::sleep(Duration::from_millis(120));
+                    // Line 2: clean marker so guest exits cleanly.
+                    let _ = rustix::io::write(&outer_master, b"DONE_MARKER\r");
+                }
+            }
+            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {
+                if let Some(_st) = child.try_wait().unwrap() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(rustix::io::Errno::IO) => break,
+            Err(e) => panic!("outer PTY read error: {e}"),
+        }
+    }
+    let st = child.wait().unwrap();
+    let transcript = String::from_utf8_lossy(&captured);
+    assert!(st.success(), "bh claude PTY child failed ({st}):\n{transcript}");
+    assert!(
+        transcript.contains("[berth] blocked host path:"),
+        "expected host-side block notice in PTY output:\n{transcript}"
+    );
+
+    let report = fs::read_to_string(repo.join("pty-report.txt")).unwrap();
+    assert!(report.contains("ISATTY=True\n"), "report:\n{report}");
+    assert!(report.contains("CTTY_OK=True\n"), "controlling /dev/tty must work inside bwrap:\n{report}");
+    assert!(
+        report.contains("LINE1=/mnt/ext/_files/f0001-bug.png 帮我看这个图\n"),
+        "mixed paste must rewrite host path to /mnt/ext/_files/...:\n{report}"
+    );
+    assert!(
+        report.contains("LINE2=DONE_MARKER\n"),
+        "blocked ~/.ssh paste must never reach guest stdin:\n{report}"
+    );
+    assert!(!report.contains(".ssh"), "zero .ssh path leak allowed:\n{report}");
+    assert!(!report.contains(home.to_str().unwrap()), "zero host home path leak allowed:\n{report}");
+    assert!(report.contains("FILE_BODY=PNG_TEST_BYTES_123\n"), "report:\n{report}");
+    assert!(
+        report.contains("WRITE_ERRNO=30\n") || report.contains("WRITE_ERRNO=13\n"),
+        "snapshot file must be unwritable (EROFS=30 or EACCES=13):\n{report}"
+    );
+    assert!(
+        report.contains("SIBLING_ERRNO=30\n"),
+        "/mnt/ext/_files mount must reject new file creation with EROFS (30):\n{report}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    central_thread.join().unwrap();
+}

@@ -223,6 +223,43 @@ enum SandboxCommand {
 }
 
 #[derive(clap::Subcommand, Debug)]
+enum MountCommand {
+    /// Persist an authorized host directory (Linux/WSL or Windows `C:\...`) to auto-mount at `/mnt/ext/<alias>`.
+    Add {
+        /// Host directory path (e.g. `C:\Users\me\Docs`, `~/shared`, or `/mnt/d/data`).
+        path: String,
+        /// Mount read-write (default is read-only `--ro`).
+        #[arg(long, conflicts_with = "ro")]
+        rw: bool,
+        /// Mount read-only (default).
+        #[arg(long, conflicts_with = "rw")]
+        ro: bool,
+        /// Apply to all workspaces (default: current workspace only).
+        #[arg(long)]
+        global: bool,
+        /// Custom guest directory name under `/mnt/ext/<alias>`.
+        #[arg(long)]
+        alias: Option<String>,
+    },
+    /// List configured persistent mounts (current workspace + global, or `--all`).
+    #[command(alias = "list")]
+    Ls {
+        /// Show mounts across all workspaces as well as global mounts.
+        #[arg(short = 'a', long)]
+        all: bool,
+    },
+    /// Remove a persistent mount by alias or host path.
+    #[command(alias = "remove")]
+    Rm {
+        /// Mount alias or host path to remove.
+        target: String,
+        /// Remove from global mounts instead of the current workspace.
+        #[arg(long)]
+        global: bool,
+    },
+}
+
+#[derive(clap::Subcommand, Debug)]
 enum StoreCommand {
     /// List configured sync stores (`*` marks the active store).
     List,
@@ -429,6 +466,12 @@ enum Command {
         #[command(subcommand)]
         command: SandboxCommand,
     },
+    /// Manage persistent authorized host directories auto-mounted at `/mnt/ext/<alias>`.
+    #[command(name = "mount", alias = "mounts")]
+    Mount {
+        #[command(subcommand)]
+        command: Option<MountCommand>,
+    },
     /// Internal trampoline executed inside Linux/WSL2 `--unshare-net` namespaces.
     #[command(name = "__sandbox-trampoline", hide = true)]
     SandboxTrampoline {
@@ -442,6 +485,8 @@ enum Command {
         proxy_port: u16,
         #[arg(long)]
         agent: String,
+        #[arg(long)]
+        pty_ctty: bool,
         #[arg(last = true, value_name = "CMD")]
         command: Vec<String>,
     },
@@ -1464,20 +1509,23 @@ fn main() -> ExitCode {
             https,
         } => cmd_berth_ping(node, ingress, all_ingress, https, cli.json),
         Command::Sandbox { command } => cmd_sandbox(command, cli.json),
+        Command::Mount { command } => cmd_mount(command, cli.json),
         Command::SandboxTrampoline {
             shim_sock,
             proxy_sock,
             shim_port,
             proxy_port,
             agent,
+            pty_ctty,
             command,
-        } => berth::sandbox::run_sandbox_trampoline(
+        } => berth::sandbox::run_sandbox_trampoline_opts(
             &shim_sock,
             &proxy_sock,
             shim_port,
             proxy_port,
             &agent,
             &command,
+            pty_ctty,
         )
         .map_err(anyhow::Error::from),
         Command::Codex(args) => cmd_top_level_launch("codex", args, &passthrough_args, cli.json),
@@ -4451,6 +4499,13 @@ fn cmd_berth_launch_inner(
             ms.grant_directory_os(dir, berth::host_mounts::MountAccess::Ro)?;
         }
         initial_agent_args = ms.rewrite_startup_add_dirs(canonical_agent, agent_args)?;
+        let saved_report =
+            berth::host_mounts::apply_saved_mounts_to_session(&mut ms, &config_dir);
+        if !json_mode {
+            for w in &saved_report.warnings {
+                eprintln!("[berth] warning: {w}");
+            }
+        }
         if ms.workspace.has_external_gitdir && !json_mode {
             eprintln!(
                 "[berth] notice: `{}` uses an external gitdir pointer (.git file); only the workspace tree is mounted at /workspace",
@@ -4896,16 +4951,30 @@ fn cmd_berth_launch_inner(
             (None, None)
         };
 
-        if isolation_mode == berth::berth::IsolationMode::Vm
-            && !json_mode
-            && std::io::stderr().is_terminal()
-        {
-            if let Some(plan) = &ws_plan {
-                eprintln!(
-                    "[berth-vm] ARM64 Linux Micro-VM active | /workspace -> {} (cwd: {}) | drag/paste host paths or press Ctrl+] to attach",
-                    plan.host_root.display(),
-                    plan.guest_cwd.display()
-                );
+        if !json_mode && std::io::stderr().is_terminal() {
+            if isolation_mode == berth::berth::IsolationMode::Vm {
+                if let Some(plan) = &ws_plan {
+                    eprintln!(
+                        "[berth-vm] ARM64 Linux Micro-VM active | /workspace -> {} (cwd: {}) | drag/paste host paths or press Ctrl+] to attach",
+                        plan.host_root.display(),
+                        plan.guest_cwd.display()
+                    );
+                }
+            } else if cfg!(target_os = "linux") && std::io::stdin().is_terminal() {
+                if let Some(plan) = &ws_plan {
+                    eprintln!(
+                        "[berth] /workspace -> {} (cwd: {}) | paste host paths or press Ctrl+] to attach",
+                        plan.host_root.display(),
+                        plan.guest_cwd.display()
+                    );
+                }
+            }
+            if !ext_dirs.is_empty() && (isolation_mode == berth::berth::IsolationMode::Vm || std::io::stdin().is_terminal()) {
+                let summary: Vec<String> = ext_dirs
+                    .iter()
+                    .map(|g| format!("/mnt/ext/{} ({})", g.alias, g.access.as_str()))
+                    .collect();
+                eprintln!("[berth] /mnt/ext: {}", summary.join(", "));
             }
         }
 
@@ -4931,6 +5000,7 @@ fn cmd_berth_launch_inner(
                 .unwrap_or_else(|| workspace_dir.clone()),
             real_home: real_home.clone(),
             state_dir: paths.state_dir.clone(),
+            config_dir: Some(config_dir.clone()),
             account_home: account_home.clone(),
             cage: lease.cage.clone(),
             stock_bin,
@@ -5174,6 +5244,187 @@ fn cmd_sandbox(command: SandboxCommand, json_mode: bool) -> anyhow::Result<ExitC
                 println!(
                     "Windows AppContainer `{}` initialized with loopback bridge.",
                     berth::sandbox::WINDOWS_APPCONTAINER_NAME
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn cmd_mount(command: Option<MountCommand>, json_mode: bool) -> anyhow::Result<ExitCode> {
+    let paths = berth::berth::BerthPaths::from_env();
+    let config_dir = paths
+        .config_file
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let cwd = std::env::current_dir()?;
+    let real_home = dirs::home_dir().unwrap_or_else(|| cwd.clone());
+    let guard = berth::host_mounts::SensitivePathGuard::new(
+        &real_home,
+        &paths.state_dir,
+        &config_dir,
+        &[],
+    );
+
+    match command.unwrap_or(MountCommand::Ls { all: false }) {
+        MountCommand::Add {
+            path,
+            rw,
+            ro: _,
+            global,
+            alias,
+        } => {
+            let access = if rw {
+                berth::host_mounts::MountAccess::Rw
+            } else {
+                berth::host_mounts::MountAccess::Ro
+            };
+            let ws_plan = if global {
+                None
+            } else {
+                Some(berth::host_mounts::resolve_workspace_plan(&cwd, &guard)?)
+            };
+            let saved = berth::host_mounts::add_saved_mount(
+                &config_dir,
+                &guard,
+                &cwd,
+                ws_plan.as_ref(),
+                &path,
+                access,
+                alias.as_deref(),
+            )?;
+            let guest_alias = saved.alias.as_deref().unwrap_or("ext");
+            let scope = if global { "global" } else { "workspace" };
+            if json_mode {
+                let payload = serde_json::json!({
+                    "scope": scope,
+                    "workspace_id": ws_plan.as_ref().map(|w| w.workspace_id.as_str()),
+                    "workspace_root": ws_plan.as_ref().map(|w| w.host_root.to_string_lossy().into_owned()),
+                    "guest_path": format!("{}/{guest_alias}", berth::host_mounts::GUEST_EXT_ROOT),
+                    "entry": saved,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!(
+                    "saved mount ({scope}, {}): {}/{guest_alias} -> {}",
+                    saved.access.as_str(),
+                    berth::host_mounts::GUEST_EXT_ROOT,
+                    saved.host_path
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        MountCommand::Ls { all } => {
+            let cfg = berth::host_mounts::load_saved_mounts(&config_dir)?;
+            let ws_plan = berth::host_mounts::resolve_workspace_plan(&cwd, &guard).ok();
+            let cur_ws_entries = ws_plan
+                .as_ref()
+                .and_then(|w| cfg.workspaces.get(&w.workspace_id));
+            if json_mode {
+                let mut payload = serde_json::json!({
+                    "config_file": berth::host_mounts::saved_mounts_path(&config_dir),
+                    "current_workspace_id": ws_plan.as_ref().map(|w| w.workspace_id.as_str()),
+                    "current_workspace_root": ws_plan.as_ref().map(|w| w.host_root.to_string_lossy().into_owned()),
+                    "workspace": cur_ws_entries.map(|w| &w.mounts).cloned().unwrap_or_default(),
+                    "global": cfg.global,
+                });
+                if all {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("all_workspaces".into(), serde_json::to_value(&cfg.workspaces)?);
+                    }
+                }
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                let mut printed_any = false;
+                if let Some(ws) = &ws_plan {
+                    let mounts = cur_ws_entries.map(|w| w.mounts.as_slice()).unwrap_or(&[]);
+                    if !mounts.is_empty() {
+                        printed_any = true;
+                        println!("Workspace mounts ({}):", ws.host_root.display());
+                        for e in mounts {
+                            let alias = e.alias.as_deref().unwrap_or("(auto)");
+                            let missing = if Path::new(&e.host_path).is_dir() { "" } else { " [missing]" };
+                            println!(
+                                "  /mnt/ext/{alias:<20} ({})  -> {}{missing}",
+                                e.access.as_str(),
+                                e.host_path
+                            );
+                        }
+                    }
+                }
+                if !cfg.global.is_empty() {
+                    if printed_any {
+                        println!();
+                    }
+                    printed_any = true;
+                    println!("Global mounts (all workspaces):");
+                    for e in &cfg.global {
+                        let alias = e.alias.as_deref().unwrap_or("(auto)");
+                        let missing = if Path::new(&e.host_path).is_dir() { "" } else { " [missing]" };
+                        println!(
+                            "  /mnt/ext/{alias:<20} ({})  -> {}{missing}",
+                            e.access.as_str(),
+                            e.host_path
+                        );
+                    }
+                }
+                if all {
+                    let cur_id = ws_plan.as_ref().map(|w| w.workspace_id.as_str());
+                    for (ws_id, ws_cfg) in &cfg.workspaces {
+                        if Some(ws_id.as_str()) == cur_id || ws_cfg.mounts.is_empty() {
+                            continue;
+                        }
+                        if printed_any {
+                            println!();
+                        }
+                        printed_any = true;
+                        let label = ws_cfg.host_workspace_root.as_deref().unwrap_or(ws_id);
+                        println!("Workspace mounts ({label}):");
+                        for e in &ws_cfg.mounts {
+                            let alias = e.alias.as_deref().unwrap_or("(auto)");
+                            let missing = if Path::new(&e.host_path).is_dir() { "" } else { " [missing]" };
+                            println!(
+                                "  /mnt/ext/{alias:<20} ({})  -> {}{missing}",
+                                e.access.as_str(),
+                                e.host_path
+                            );
+                        }
+                    }
+                }
+                if !printed_any {
+                    println!("No persistent mounts configured.");
+                    println!("  Add one: bh mount add <DIR> [--ro|--rw] [--global] [--alias <NAME>]");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        MountCommand::Rm { target, global } => {
+            let ws_plan = if global {
+                None
+            } else {
+                Some(berth::host_mounts::resolve_workspace_plan(&cwd, &guard)?)
+            };
+            let removed = berth::host_mounts::remove_saved_mount(
+                &config_dir,
+                &guard,
+                &cwd,
+                ws_plan.as_ref().map(|w| w.workspace_id.as_str()),
+                &target,
+            )?;
+            let scope = if global { "global" } else { "workspace" };
+            let guest_alias = removed.alias.as_deref().unwrap_or("ext");
+            if json_mode {
+                let payload = serde_json::json!({
+                    "removed": true,
+                    "scope": scope,
+                    "entry": removed,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!(
+                    "removed mount ({scope}): /mnt/ext/{guest_alias} -> {}",
+                    removed.host_path
                 );
             }
             Ok(ExitCode::SUCCESS)
