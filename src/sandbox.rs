@@ -2981,6 +2981,538 @@ impl PtyPasteStateMachine {
     }
 }
 
+/// Idle coalescing window for non-bracketed paste / drag-and-drop bursts on the PTY.
+/// Fast enough to stay imperceptible for interactive keystrokes (~12ms), yet long enough
+/// to coalesce multi-chunk terminal pastes and ConPTY 1-byte drip pastes.
+pub const PTY_RAW_BURST_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(12);
+
+/// Timeout before flushing a lone `ESC` byte (`0x1b`) to the guest TUI.
+pub const PTY_LONE_ESC_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnsiEscPassthroughState {
+    Normal,
+    EscAfter,
+    EscIntermediate,
+    Csi { had_params: bool },
+    CsiMouseBytes(u8),
+    Osc,
+    OscEsc,
+    StString,
+    StEsc,
+    Ss23,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawBurstMode {
+    Idle,
+    PrefixCandidate,
+    Accumulating,
+}
+
+/// Unified host-side PTY input rewriter shared by Linux/WSL2 (`sandbox.rs`) and macOS
+/// (`macos_seatbelt.rs`).
+///
+/// Rewrites host paths into virtual paths BEFORE bytes reach the sandboxed agent across:
+/// 1. Standard bracketed paste (`\x1b[200~ ... \x1b[201~`).
+/// 2. Non-bracketed drag-and-drop & unframed terminal/tmux/IDE paste bursts.
+/// 3. ConPTY / SSH 1-byte-at-a-time drip paste starting with a host path prefix.
+///
+/// Preserves zero-latency passthrough for ordinary keystrokes, CJK IME phrases without
+/// path separators, CSI arrow/mouse/Kitty-keyboard sequences (including X10 mouse),
+/// and arbitrary-length streaming OSC 10/11/52 / DCS replies.
+#[derive(Debug)]
+pub struct PtyInputRewriter {
+    paste_sm: PtyPasteStateMachine,
+    esc_state: AnsiEscPassthroughState,
+    burst_mode: RawBurstMode,
+    burst_buf: Vec<u8>,
+    pending_utf8: Vec<u8>,
+    burst_last_at: Option<std::time::Instant>,
+    lone_esc_since: Option<std::time::Instant>,
+}
+
+impl Default for PtyInputRewriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PtyInputRewriter {
+    pub fn new() -> Self {
+        Self {
+            paste_sm: PtyPasteStateMachine::new(),
+            esc_state: AnsiEscPassthroughState::Normal,
+            burst_mode: RawBurstMode::Idle,
+            burst_buf: Vec::new(),
+            pending_utf8: Vec::new(),
+            burst_last_at: None,
+            lone_esc_since: None,
+        }
+    }
+
+    /// Suggested `poll(2)` timeout in milliseconds based on active timers.
+    pub fn next_poll_timeout_ms(&self) -> i64 {
+        if !self.burst_buf.is_empty() {
+            5
+        } else if self.paste_sm.has_lone_esc() {
+            20
+        } else {
+            50
+        }
+    }
+
+    /// Feeds raw bytes read from host stdin into the rewriter. Returns an optional
+    /// user-facing warning message if an invalid UTF-8 paste payload was blocked fail-closed.
+    pub fn feed_at(
+        &mut self,
+        chunk: &[u8],
+        now: std::time::Instant,
+        projection: &ProjectionTable,
+        out: &mut std::collections::VecDeque<u8>,
+    ) -> Option<&'static str> {
+        let mut blocked_msg: Option<&'static str> = None;
+        let mut pending = chunk.to_vec();
+        while !pending.is_empty() {
+            let batch = std::mem::take(&mut pending);
+            for action in self.paste_sm.feed(&batch) {
+                match action {
+                    PtyInputAction::Forward(bytes) => {
+                        if let Some(msg) = self.feed_forward_bytes(&bytes, now, projection, out) {
+                            blocked_msg = Some(msg);
+                        }
+                    }
+                    PtyInputAction::CompletedPaste(paste_bytes) => {
+                        if let Some(msg) = self.flush_burst(projection, out, true) {
+                            blocked_msg = Some(msg);
+                        }
+                        self.flush_pending_utf8_raw(out);
+                        self.esc_state = AnsiEscPassthroughState::Normal;
+                        match projection.rewrite_pasted_bytes(&paste_bytes) {
+                            Ok(rewritten) => {
+                                out.extend(PASTE_START_SEQ);
+                                out.extend(rewritten);
+                                out.extend(PASTE_END_SEQ);
+                            }
+                            Err(()) => {
+                                blocked_msg = Some("\x07\r\n[berth] blocked paste: invalid UTF-8\r\n");
+                            }
+                        }
+                    }
+                    PtyInputAction::CtrlRBracket { remaining } => {
+                        if let Some(msg) = self.flush_burst(projection, out, true) {
+                            blocked_msg = Some(msg);
+                        }
+                        self.flush_pending_utf8_raw(out);
+                        self.esc_state = AnsiEscPassthroughState::Normal;
+                        out.push_back(CTRL_RBRACKET_BYTE);
+                        pending = remaining;
+                        break;
+                    }
+                }
+            }
+        }
+        if self.paste_sm.has_lone_esc() {
+            self.lone_esc_since.get_or_insert(now);
+        } else {
+            self.lone_esc_since = None;
+        }
+        blocked_msg
+    }
+
+    /// Advances idle timers for lone-ESC and non-bracketed paste burst flushing.
+    pub fn poll_timeouts_at(
+        &mut self,
+        now: std::time::Instant,
+        projection: &ProjectionTable,
+        out: &mut std::collections::VecDeque<u8>,
+    ) -> Option<&'static str> {
+        let mut blocked_msg: Option<&'static str> = None;
+
+        if let Some(last) = self.burst_last_at {
+            if now.saturating_duration_since(last) >= PTY_RAW_BURST_IDLE_TIMEOUT {
+                if let Some(msg) = self.flush_burst(projection, out, false) {
+                    blocked_msg = Some(msg);
+                }
+            }
+        }
+
+        if self.paste_sm.has_lone_esc() {
+            let start = *self.lone_esc_since.get_or_insert(now);
+            if now.saturating_duration_since(start) >= PTY_LONE_ESC_TIMEOUT {
+                if let Some(msg) = self.flush_burst(projection, out, true) {
+                    blocked_msg = Some(msg);
+                }
+                self.flush_pending_utf8_raw(out);
+                if let Some(esc) = self.paste_sm.flush_lone_esc() {
+                    if self.esc_state != AnsiEscPassthroughState::Normal {
+                        // Preserve in-progress OSC/DCS string framing if ST (`ESC \`) was split
+                        // across the 50ms lone-ESC deadline.
+                        for b in esc {
+                            out.push_back(b);
+                            self.esc_state = advance_ansi_esc_state(self.esc_state, b);
+                        }
+                    } else {
+                        out.extend(esc);
+                    }
+                }
+                self.lone_esc_since = None;
+            }
+        } else {
+            self.lone_esc_since = None;
+        }
+
+        blocked_msg
+    }
+
+    /// Flushes all buffered bracketed-paste and burst state on host stdin EOF.
+    pub fn finish_on_eof(
+        &mut self,
+        projection: &ProjectionTable,
+        out: &mut std::collections::VecDeque<u8>,
+    ) -> Option<&'static str> {
+        let mut blocked_msg: Option<&'static str> = None;
+        let now = std::time::Instant::now();
+        for action in self.paste_sm.finish_on_eof() {
+            match action {
+                PtyInputAction::Forward(bytes) => {
+                    if let Some(msg) = self.feed_forward_bytes(&bytes, now, projection, out) {
+                        blocked_msg = Some(msg);
+                    }
+                }
+                PtyInputAction::CompletedPaste(paste_bytes) => {
+                    if let Some(msg) = self.flush_burst(projection, out, true) {
+                        blocked_msg = Some(msg);
+                    }
+                    self.flush_pending_utf8_raw(out);
+                    match projection.rewrite_pasted_bytes(&paste_bytes) {
+                        Ok(rewritten) => {
+                            out.extend(PASTE_START_SEQ);
+                            out.extend(rewritten);
+                            out.extend(PASTE_END_SEQ);
+                        }
+                        Err(()) => {
+                            blocked_msg = Some("\x07\r\n[berth] blocked paste: invalid UTF-8\r\n");
+                        }
+                    }
+                }
+                PtyInputAction::CtrlRBracket { .. } => {
+                    if let Some(msg) = self.flush_burst(projection, out, true) {
+                        blocked_msg = Some(msg);
+                    }
+                    self.flush_pending_utf8_raw(out);
+                    out.push_back(CTRL_RBRACKET_BYTE);
+                }
+            }
+        }
+        if let Some(msg) = self.flush_burst(projection, out, true) {
+            blocked_msg = Some(msg);
+        }
+        self.flush_pending_utf8_raw(out);
+        self.lone_esc_since = None;
+        blocked_msg
+    }
+
+    fn flush_pending_utf8_raw(&mut self, out: &mut std::collections::VecDeque<u8>) {
+        if !self.pending_utf8.is_empty() {
+            out.extend(std::mem::take(&mut self.pending_utf8));
+        }
+    }
+
+    fn feed_forward_bytes(
+        &mut self,
+        bytes: &[u8],
+        now: std::time::Instant,
+        projection: &ProjectionTable,
+        out: &mut std::collections::VecDeque<u8>,
+    ) -> Option<&'static str> {
+        let mut blocked_msg: Option<&'static str> = None;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if self.esc_state != AnsiEscPassthroughState::Normal {
+                let b = bytes[i];
+                i += 1;
+                out.push_back(b);
+                self.esc_state = advance_ansi_esc_state(self.esc_state, b);
+                continue;
+            }
+
+            let b = bytes[i];
+            if b == 0x1b {
+                if let Some(msg) = self.flush_burst(projection, out, true) {
+                    blocked_msg = Some(msg);
+                }
+                self.flush_pending_utf8_raw(out);
+                out.push_back(b);
+                self.esc_state = AnsiEscPassthroughState::EscAfter;
+                i += 1;
+                continue;
+            }
+            if is_non_text_control_byte(b) {
+                if let Some(msg) = self.flush_burst(projection, out, true) {
+                    blocked_msg = Some(msg);
+                }
+                self.flush_pending_utf8_raw(out);
+                out.push_back(b);
+                i += 1;
+                continue;
+            }
+
+            // Collect maximal contiguous plain-text run (printable ASCII, UTF-8, `\t`, `\r`, `\n`).
+            let run_start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != 0x1b && !is_non_text_control_byte(bytes[i]) {
+                i += 1;
+            }
+            let run = &bytes[run_start..i];
+            if let Some(msg) = self.feed_plain_run(run, now, projection, out) {
+                blocked_msg = Some(msg);
+            }
+        }
+        blocked_msg
+    }
+
+    fn feed_plain_run(
+        &mut self,
+        raw_run: &[u8],
+        now: std::time::Instant,
+        projection: &ProjectionTable,
+        out: &mut std::collections::VecDeque<u8>,
+    ) -> Option<&'static str> {
+        let combined: std::borrow::Cow<'_, [u8]> = if self.pending_utf8.is_empty() {
+            std::borrow::Cow::Borrowed(raw_run)
+        } else {
+            let mut v = std::mem::take(&mut self.pending_utf8);
+            v.extend_from_slice(raw_run);
+            std::borrow::Cow::Owned(v)
+        };
+        let run: &[u8] = &combined;
+
+        // Interactive single-key Enter/LF/Tab arriving while a burst is buffered flushes the
+        // burst immediately before forwarding the submit/tab key (zero submit lag).
+        if self.burst_mode != RawBurstMode::Idle
+            && run.len() == 1
+            && matches!(run[0], b'\r' | b'\n' | b'\t')
+        {
+            let msg = self.flush_burst(projection, out, true);
+            self.flush_pending_utf8_raw(out);
+            out.push_back(run[0]);
+            return msg;
+        }
+
+        match self.burst_mode {
+            RawBurstMode::Accumulating => {
+                self.burst_buf.extend_from_slice(run);
+                self.burst_last_at = Some(now);
+                if self.burst_buf.len() >= MAX_PTY_PASTE_BUFFER_BYTES {
+                    return self.flush_burst(projection, out, false);
+                }
+                None
+            }
+            RawBurstMode::PrefixCandidate => {
+                self.burst_buf.extend_from_slice(run);
+                if projection.has_confirmed_host_path_prefix(&self.burst_buf)
+                    || is_multi_char_path_hint(run, projection)
+                {
+                    self.burst_mode = RawBurstMode::Accumulating;
+                    self.burst_last_at = Some(now);
+                    if self.burst_buf.len() >= MAX_PTY_PASTE_BUFFER_BYTES {
+                        return self.flush_burst(projection, out, false);
+                    }
+                    None
+                } else if self.burst_buf.len() <= 64
+                    && !self.burst_buf.contains(&b'\r')
+                    && !self.burst_buf.contains(&b'\n')
+                    && projection.could_be_host_path_prefix(&self.burst_buf)
+                {
+                    self.burst_last_at = Some(now);
+                    None
+                } else {
+                    // Not a host path prefix (e.g. fast-typed `/h`, `cd`, `from`, `"hi`):
+                    // flush immediately with zero further wait.
+                    self.flush_burst(projection, out, false)
+                }
+            }
+            RawBurstMode::Idle => {
+                if run.len() == 1 {
+                    let b = run[0];
+                    if projection.is_host_path_starter_byte(b) {
+                        self.burst_buf.push(b);
+                        self.burst_mode = RawBurstMode::PrefixCandidate;
+                        self.burst_last_at = Some(now);
+                    } else {
+                        out.push_back(b);
+                    }
+                    return None;
+                }
+                if is_single_utf8_char(run) {
+                    out.extend(run);
+                    return None;
+                }
+                if is_multi_char_path_hint(run, projection)
+                    || projection.could_be_host_path_prefix(run)
+                    || run
+                        .last()
+                        .is_some_and(|&b| projection.is_host_path_starter_byte(b))
+                {
+                    self.burst_buf.extend_from_slice(run);
+                    self.burst_mode = RawBurstMode::Accumulating;
+                    self.burst_last_at = Some(now);
+                    if self.burst_buf.len() >= MAX_PTY_PASTE_BUFFER_BYTES {
+                        return self.flush_burst(projection, out, false);
+                    }
+                } else {
+                    out.extend(run);
+                }
+                None
+            }
+        }
+    }
+
+    fn flush_burst(
+        &mut self,
+        projection: &ProjectionTable,
+        out: &mut std::collections::VecDeque<u8>,
+        at_eof: bool,
+    ) -> Option<&'static str> {
+        let buf = std::mem::take(&mut self.burst_buf);
+        self.burst_mode = RawBurstMode::Idle;
+        self.burst_last_at = None;
+        if buf.is_empty() {
+            return None;
+        }
+        match std::str::from_utf8(&buf) {
+            Ok(text) => {
+                out.extend(projection.rewrite_pasted_text(text).as_bytes());
+                None
+            }
+            Err(err) if !at_eof && err.error_len().is_none() => {
+                // Incomplete trailing UTF-8 codepoint split across PTY reads: rewrite and emit
+                // the valid prefix cleanly and retain only the 1-3 trailing lead/continuation bytes.
+                let valid = err.valid_up_to();
+                if valid > 0 {
+                    if let Ok(prefix_text) = std::str::from_utf8(&buf[..valid]) {
+                        out.extend(projection.rewrite_pasted_text(prefix_text).as_bytes());
+                    }
+                }
+                self.pending_utf8.extend_from_slice(&buf[valid..]);
+                None
+            }
+            Err(_) => {
+                // Fail-closed if invalid UTF-8 bytes contain any host-path prefix;
+                // otherwise forward verbatim so non-UTF-8 raw terminal bytes aren't dropped.
+                let lossy = String::from_utf8_lossy(&buf);
+                if projection.rewrite_pasted_text(&lossy) != lossy {
+                    Some("\x07\r\n[berth] blocked paste: invalid UTF-8\r\n")
+                } else {
+                    out.extend(buf);
+                    None
+                }
+            }
+        }
+    }
+}
+
+fn is_non_text_control_byte(b: u8) -> bool {
+    (b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n')) || b == 0x7f
+}
+
+fn is_single_utf8_char(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > 4 {
+        return false;
+    }
+    std::str::from_utf8(bytes).is_ok_and(|s| s.chars().count() == 1)
+}
+
+fn is_multi_char_path_hint(run: &[u8], projection: &ProjectionTable) -> bool {
+    if run.len() < 2 || is_single_utf8_char(run) {
+        return false;
+    }
+    if run.contains(&b'/') || run.contains(&b':') {
+        return true;
+    }
+    projection.kind() == crate::projection::OsProjectionKind::Wsl2 && run.contains(&b'\\')
+}
+
+fn advance_ansi_esc_state(state: AnsiEscPassthroughState, b: u8) -> AnsiEscPassthroughState {
+    // ECMA-48 CAN (0x18) and SUB (0x1a) cancel any in-progress control sequence immediately.
+    if b == 0x18 || b == 0x1a {
+        return AnsiEscPassthroughState::Normal;
+    }
+    match state {
+        AnsiEscPassthroughState::Normal => AnsiEscPassthroughState::Normal,
+        AnsiEscPassthroughState::EscAfter => match b {
+            b'[' => AnsiEscPassthroughState::Csi { had_params: false },
+            b']' => AnsiEscPassthroughState::Osc,
+            b'P' | b'_' | b'^' | b'X' => AnsiEscPassthroughState::StString,
+            b'O' | b'N' => AnsiEscPassthroughState::Ss23,
+            0x20..=0x2f => AnsiEscPassthroughState::EscIntermediate,
+            _ => AnsiEscPassthroughState::Normal,
+        },
+        AnsiEscPassthroughState::EscIntermediate => {
+            if (0x30..=0x7e).contains(&b) {
+                AnsiEscPassthroughState::Normal
+            } else {
+                AnsiEscPassthroughState::EscIntermediate
+            }
+        }
+        AnsiEscPassthroughState::Csi { had_params } => {
+            if (0x40..=0x7e).contains(&b) {
+                if !had_params && b == b'M' {
+                    // X10 legacy mouse report: `ESC [ M` followed by 3 raw payload bytes.
+                    AnsiEscPassthroughState::CsiMouseBytes(3)
+                } else {
+                    AnsiEscPassthroughState::Normal
+                }
+            } else {
+                AnsiEscPassthroughState::Csi { had_params: true }
+            }
+        }
+        AnsiEscPassthroughState::CsiMouseBytes(rem) => {
+            if rem <= 1 {
+                AnsiEscPassthroughState::Normal
+            } else {
+                AnsiEscPassthroughState::CsiMouseBytes(rem - 1)
+            }
+        }
+        AnsiEscPassthroughState::Osc => {
+            if b == 0x07 {
+                AnsiEscPassthroughState::Normal
+            } else if b == 0x1b {
+                AnsiEscPassthroughState::OscEsc
+            } else {
+                AnsiEscPassthroughState::Osc
+            }
+        }
+        AnsiEscPassthroughState::OscEsc => {
+            if b == b'\\' {
+                AnsiEscPassthroughState::Normal
+            } else if b == 0x1b {
+                AnsiEscPassthroughState::OscEsc
+            } else {
+                AnsiEscPassthroughState::Osc
+            }
+        }
+        AnsiEscPassthroughState::StString => {
+            if b == 0x1b {
+                AnsiEscPassthroughState::StEsc
+            } else {
+                AnsiEscPassthroughState::StString
+            }
+        }
+        AnsiEscPassthroughState::StEsc => {
+            if b == b'\\' {
+                AnsiEscPassthroughState::Normal
+            } else if b == 0x1b {
+                AnsiEscPassthroughState::StEsc
+            } else {
+                AnsiEscPassthroughState::StString
+            }
+        }
+        AnsiEscPassthroughState::Ss23 => AnsiEscPassthroughState::Normal,
+    }
+}
+
 /// Parameters for building a Universal-Projection Linux/WSL2 `bwrap` command line.
 pub struct ProjectedBwrapArgsSpec<'a> {
     pub projection: &'a ProjectionTable,
@@ -4539,11 +5071,10 @@ fn run_linux_bwrap_with_pty(
     rustix::fs::fcntl_setfl(&master_fd, cur_flags | rustix::fs::OFlags::NONBLOCK)
         .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
 
-    let mut parser = PtyPasteStateMachine::new();
+    let mut rewriter = PtyInputRewriter::new();
     let mut to_master: VecDeque<u8> = VecDeque::new();
     let mut stdin_eof = false;
     let mut master_closed = false;
-    let mut lone_esc_since: Option<Instant> = None;
     let mut rebind_seen_at: Option<Instant> = None;
     let mut sigterm_sent_at: Option<Instant> = None;
     let mut exit_status: Option<ExitStatus> = None;
@@ -4557,17 +5088,11 @@ fn run_linux_bwrap_with_pty(
             }
         }
 
-        // Flush lone Esc after 50ms ttimeoutlen (never splits multi-byte `\x1b[200~` openers).
-        if parser.has_lone_esc() {
-            let start = *lone_esc_since.get_or_insert_with(Instant::now);
-            if start.elapsed() >= Duration::from_millis(50) {
-                if let Some(esc) = parser.flush_lone_esc() {
-                    to_master.extend(esc);
-                }
-                lone_esc_since = None;
-            }
-        } else {
-            lone_esc_since = None;
+        // Flush lone Esc (50ms) and non-bracketed paste bursts (12ms idle).
+        if let Some(warn) = rewriter.poll_timeouts_at(Instant::now(), projection, &mut to_master) {
+            let mut err = std::io::stderr();
+            let _ = err.write_all(warn.as_bytes());
+            let _ = err.flush();
         }
 
         // Handle SIGTERM / SIGHUP cleanly so `RawTermiosGuard::drop()` always restores the host
@@ -4670,7 +5195,7 @@ fn run_linux_bwrap_with_pty(
             None
         };
 
-        let timeout_ms: i64 = if parser.has_lone_esc() { 20 } else { 50 };
+        let timeout_ms: i64 = rewriter.next_poll_timeout_ms();
         let ts = rustix::event::Timespec {
             tv_sec: 0,
             tv_nsec: timeout_ms * 1_000_000,
@@ -4722,17 +5247,23 @@ fn run_linux_bwrap_with_pty(
                 match rustix::io::read(&host_stdin, &mut in_buf) {
                     Ok(0) => {
                         stdin_eof = true;
-                        for action in parser.finish_on_eof() {
-                            handle_linux_pty_action(action, projection, &mut to_master);
+                        if let Some(warn) = rewriter.finish_on_eof(projection, &mut to_master) {
+                            let mut err = std::io::stderr();
+                            let _ = err.write_all(warn.as_bytes());
+                            let _ = err.flush();
                         }
                     }
                     Ok(n) => {
-                        feed_linux_pty_input_chunk(
-                            &mut parser,
+                        if let Some(warn) = rewriter.feed_at(
                             &in_buf[..n],
+                            Instant::now(),
                             projection,
                             &mut to_master,
-                        );
+                        ) {
+                            let mut err = std::io::stderr();
+                            let _ = err.write_all(warn.as_bytes());
+                            let _ = err.flush();
+                        }
                     }
                     Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => {}
                     Err(_) => {
@@ -4774,59 +5305,6 @@ fn drain_to_master(master_fd: &rustix::fd::OwnedFd, to_master: &mut std::collect
                 to_master.clear();
                 break;
             }
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn feed_linux_pty_input_chunk(
-    parser: &mut PtyPasteStateMachine,
-    chunk: &[u8],
-    projection: &ProjectionTable,
-    to_master: &mut std::collections::VecDeque<u8>,
-) {
-    let mut pending = chunk.to_vec();
-    while !pending.is_empty() {
-        let batch = std::mem::take(&mut pending);
-        for action in parser.feed(&batch) {
-            match action {
-                PtyInputAction::CtrlRBracket { remaining } => {
-                    // Universal projection removes the obsolete Ctrl+] interactive mount prompt;
-                    // forward 0x1d verbatim to the guest application.
-                    to_master.push_back(CTRL_RBRACKET_BYTE);
-                    pending = remaining;
-                    break;
-                }
-                other => handle_linux_pty_action(other, projection, to_master),
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn handle_linux_pty_action(
-    action: PtyInputAction,
-    projection: &ProjectionTable,
-    to_master: &mut std::collections::VecDeque<u8>,
-) {
-    match action {
-        PtyInputAction::Forward(bytes) => to_master.extend(bytes),
-        PtyInputAction::CompletedPaste(paste_bytes) => {
-            match projection.rewrite_pasted_bytes(&paste_bytes) {
-                Ok(rewritten) => {
-                    to_master.extend(PASTE_START_SEQ);
-                    to_master.extend(rewritten);
-                    to_master.extend(PASTE_END_SEQ);
-                }
-                Err(()) => {
-                    let mut err = std::io::stderr();
-                    let _ = write!(err, "\x07\r\n[berth] blocked paste: invalid UTF-8\r\n");
-                    let _ = err.flush();
-                }
-            }
-        }
-        PtyInputAction::CtrlRBracket { .. } => {
-            to_master.push_back(CTRL_RBRACKET_BYTE);
         }
     }
 }
@@ -7216,5 +7694,176 @@ mod tests {
                 .trim(),
             "host-ok"
         );
+    }
+
+    #[test]
+    fn pty_input_rewriter_handles_drag_drop_drip_paste_and_preserves_ansi_and_typing() {
+        use std::collections::{BTreeMap, VecDeque};
+        use std::time::{Duration, Instant};
+
+        let mut drives = BTreeMap::new();
+        drives.insert('c', PathBuf::from("/mnt/c"));
+        let wsl_proj = ProjectionTable::for_wsl2(
+            PathBuf::from("/root"),
+            drives,
+            Some(('c', PathBuf::from("/mnt/c/Users/Alice"))),
+        )
+        .with_wsl_distro_name("Ubuntu");
+        let mac_proj = ProjectionTable::for_macos(PathBuf::from("/Users/alice"));
+
+        let t0 = Instant::now();
+
+        // 1) Non-bracketed macOS Finder drag-and-drop single chunk
+        let mut rw = PtyInputRewriter::new();
+        let mut out = VecDeque::new();
+        rw.feed_at(b"/Users/alice/My\\ Work/shot.png ", t0, &mac_proj, &mut out);
+        assert!(out.is_empty(), "burst should coalesce briefly for split chunks");
+        rw.poll_timeouts_at(t0 + Duration::from_millis(15), &mac_proj, &mut out);
+        assert_eq!(
+            out.make_contiguous(),
+            b"/Users/Shared/dev/My\\ Work/shot.png "
+        );
+
+        // 2) Non-bracketed multi-chunk split right mid-username & right after drive letter
+        out.clear();
+        rw.feed_at("请看下 /Users/ali".as_bytes(), t0, &mac_proj, &mut out);
+        rw.feed_at(
+            b"ce/Desktop/bug.png",
+            t0 + Duration::from_millis(2),
+            &mac_proj,
+            &mut out,
+        );
+        rw.poll_timeouts_at(t0 + Duration::from_millis(20), &mac_proj, &mut out);
+        assert_eq!(
+            String::from_utf8_lossy(out.make_contiguous()),
+            "请看下 /Users/Shared/dev/Desktop/bug.png"
+        );
+
+        out.clear();
+        rw.feed_at("请看下 C".as_bytes(), t0, &wsl_proj, &mut out);
+        rw.feed_at(
+            br":\Users\Alice\Desktop\bug.png",
+            t0 + Duration::from_millis(1),
+            &wsl_proj,
+            &mut out,
+        );
+        rw.poll_timeouts_at(t0 + Duration::from_millis(20), &wsl_proj, &mut out);
+        assert_eq!(
+            String::from_utf8_lossy(out.make_contiguous()),
+            "请看下 /mnt/c/Users/dev/Desktop/bug.png"
+        );
+
+        // 3) ConPTY 1-byte-at-a-time drip paste (`C:\Users\Alice\a.png` and `\\wsl.localhost\Ubuntu\root\a.rs`)
+        out.clear();
+        let mut ts = t0;
+        for &b in br"C:\Users\Alice\Desktop\a.png" {
+            rw.feed_at(&[b], ts, &wsl_proj, &mut out);
+            ts += Duration::from_millis(1);
+        }
+        assert!(out.is_empty());
+        rw.poll_timeouts_at(ts + Duration::from_millis(15), &wsl_proj, &mut out);
+        assert_eq!(out.make_contiguous(), b"/mnt/c/Users/dev/Desktop/a.png");
+
+        out.clear();
+        ts = t0;
+        for &b in br"\\wsl.localhost\Ubuntu\root\proj\a.rs" {
+            rw.feed_at(&[b], ts, &wsl_proj, &mut out);
+            ts += Duration::from_millis(1);
+        }
+        rw.poll_timeouts_at(ts + Duration::from_millis(15), &wsl_proj, &mut out);
+        assert_eq!(out.make_contiguous(), b"/home/dev/proj/a.rs");
+
+        // 4) Fast typing non-path commands & Chinese IME flush immediately (0ms wait!)
+        out.clear();
+        rw.feed_at(b"/", t0, &mac_proj, &mut out);
+        rw.feed_at(b"h", t0 + Duration::from_millis(1), &mac_proj, &mut out);
+        assert_eq!(out.make_contiguous(), b"/h");
+
+        out.clear();
+        rw.feed_at(b"c", t0, &wsl_proj, &mut out);
+        rw.feed_at(b"d", t0 + Duration::from_millis(1), &wsl_proj, &mut out);
+        assert_eq!(out.make_contiguous(), b"cd");
+
+        out.clear();
+        rw.feed_at("帮我看看这个问题".as_bytes(), t0, &mac_proj, &mut out);
+        assert_eq!(
+            String::from_utf8_lossy(out.make_contiguous()),
+            "帮我看看这个问题"
+        );
+
+        // 5) Terminal escape sequences (arrow, Kitty CSI u, SGR mouse, OSC 11 color reply with `/` & `:`)
+        //    must pass through IMMEDIATELY with 0ms delay and zero corruption!
+        for seq in [
+            b"\x1b[A".as_slice(),
+            b"\x1b[97;5u".as_slice(),
+            b"\x1b[<35;10;20M".as_slice(),
+            b"\x1b]11;rgb:1e1e/1e1e/2e2e\x07".as_slice(),
+            b"\x1b]11;rgb:1e1e/1e1e/2e2e\x1b\\".as_slice(),
+        ] {
+            out.clear();
+            rw.feed_at(seq, t0, &mac_proj, &mut out);
+            assert_eq!(out.make_contiguous(), seq);
+        }
+
+        // Split OSC 11 reply across 2 chunks (chunk 2 contains `/` and `:`)
+        out.clear();
+        rw.feed_at(b"\x1b]11;rgb:1e1e", t0, &mac_proj, &mut out);
+        rw.feed_at(b"/1e1e/2e2e\x07", t0 + Duration::from_millis(1), &mac_proj, &mut out);
+        assert_eq!(out.make_contiguous(), b"\x1b]11;rgb:1e1e/1e1e/2e2e\x07");
+
+        // 6) Control byte arriving while burst pending flushes & rewrites burst FIRST in strict order
+        out.clear();
+        rw.feed_at(b"/Users/alice/a.rs", t0, &mac_proj, &mut out);
+        rw.feed_at(b"\x03", t0 + Duration::from_millis(1), &mac_proj, &mut out);
+        assert_eq!(out.make_contiguous(), b"/Users/Shared/dev/a.rs\x03");
+
+        // 7) EOF flushes pending burst cleanly
+        out.clear();
+        rw.feed_at(b"/Users/alice/eof.rs", t0, &mac_proj, &mut out);
+        rw.finish_on_eof(&mac_proj, &mut out);
+        assert_eq!(out.make_contiguous(), b"/Users/Shared/dev/eof.rs");
+
+        // 8) Split UTF-8 character across burst timeout preserves BOTH the rewritten path AND the UTF-8 char!
+        out.clear();
+        rw.feed_at(b"/Users/alice/a\xe4", t0, &mac_proj, &mut out);
+        rw.poll_timeouts_at(t0 + Duration::from_millis(20), &mac_proj, &mut out);
+        rw.feed_at(b"\xb8\xad", t0 + Duration::from_millis(25), &mac_proj, &mut out);
+        rw.poll_timeouts_at(t0 + Duration::from_millis(50), &mac_proj, &mut out);
+        assert_eq!(
+            String::from_utf8_lossy(out.make_contiguous()),
+            "/Users/Shared/dev/a中"
+        );
+
+        // 9) Arbitrary-length OSC 52 (> 5000 bytes) with `/AAA` tail passes through untouched with 0ms delay!
+        out.clear();
+        let mut osc52 = Vec::from(&b"\x1b]52;c;"[..]);
+        osc52.extend(std::iter::repeat_n(b'A', 5000));
+        osc52.extend_from_slice(b"/AAA");
+        rw.feed_at(&osc52, t0, &mac_proj, &mut out);
+        rw.feed_at(b"\x07", t0 + Duration::from_millis(1), &mac_proj, &mut out);
+        let mut expected_osc52 = osc52.clone();
+        expected_osc52.push(0x07);
+        assert_eq!(out.make_contiguous(), expected_osc52.as_slice());
+
+        // 10) Split OSC ST (`ESC \`) across > 50ms lone-ESC timeout keeps OscEsc and doesn't hold `\` on WSL!
+        out.clear();
+        rw.feed_at(b"\x1b]11;rgb:1e1e/1e1e/2e2e\x1b", t0, &wsl_proj, &mut out);
+        rw.poll_timeouts_at(t0 + Duration::from_millis(60), &wsl_proj, &mut out);
+        rw.feed_at(b"\\", t0 + Duration::from_millis(65), &wsl_proj, &mut out);
+        assert_eq!(
+            out.make_contiguous(),
+            b"\x1b]11;rgb:1e1e/1e1e/2e2e\x1b\\"
+        );
+
+        // 11) X10 legacy mouse `ESC [ M` + 3 raw bytes passes through immediately with 0ms delay!
+        out.clear();
+        rw.feed_at(b"\x1b[M //", t0, &mac_proj, &mut out);
+        assert_eq!(out.make_contiguous(), b"\x1b[M //");
+
+        // 12) Single interactive CR / TAB flushes pending burst immediately (0ms extra submit lag!)
+        out.clear();
+        rw.feed_at(b"topic:", t0, &mac_proj, &mut out);
+        rw.feed_at(b"\r", t0 + Duration::from_millis(1), &mac_proj, &mut out);
+        assert_eq!(out.make_contiguous(), b"topic:\r");
     }
 }

@@ -428,9 +428,7 @@ mod macos_pty {
     use std::time::{Duration, Instant};
 
     use crate::projection::ProjectionTable;
-    use crate::sandbox::{
-        CTRL_RBRACKET_BYTE, PASTE_END_SEQ, PASTE_START_SEQ, PtyInputAction, PtyPasteStateMachine,
-    };
+    use crate::sandbox::PtyInputRewriter;
 
     struct RawTermiosGuard {
         saved: rustix::termios::Termios,
@@ -647,11 +645,10 @@ mod macos_pty {
         rustix::fs::fcntl_setfl(&master_fd, cur_flags | rustix::fs::OFlags::NONBLOCK)
             .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
 
-        let mut parser = PtyPasteStateMachine::new();
+        let mut rewriter = PtyInputRewriter::new();
         let mut to_master: VecDeque<u8> = VecDeque::new();
         let mut stdin_eof = false;
         let mut master_closed = false;
-        let mut lone_esc_since: Option<Instant> = None;
         let mut exit_status: Option<ExitStatus> = None;
         let mut out_buf = [0u8; 16 * 1024];
         let mut in_buf = [0u8; 4096];
@@ -663,16 +660,11 @@ mod macos_pty {
                 }
             }
 
-            if parser.has_lone_esc() {
-                let start = *lone_esc_since.get_or_insert_with(Instant::now);
-                if start.elapsed() >= Duration::from_millis(50) {
-                    if let Some(esc) = parser.flush_lone_esc() {
-                        to_master.extend(esc);
-                    }
-                    lone_esc_since = None;
-                }
-            } else {
-                lone_esc_since = None;
+            if let Some(warn) = rewriter.poll_timeouts_at(Instant::now(), projection, &mut to_master)
+            {
+                let mut err = io::stderr();
+                let _ = err.write_all(warn.as_bytes());
+                let _ = err.flush();
             }
 
             if exit_status.is_none() && term_flag.load(Ordering::Acquire) {
@@ -744,7 +736,7 @@ mod macos_pty {
                 None
             };
 
-            let timeout_ms: i64 = if parser.has_lone_esc() { 20 } else { 50 };
+            let timeout_ms: i64 = rewriter.next_poll_timeout_ms();
             let ts = rustix::event::Timespec {
                 tv_sec: 0,
                 tv_nsec: timeout_ms * 1_000_000,
@@ -796,12 +788,23 @@ mod macos_pty {
                     match rustix::io::read(&host_stdin, &mut in_buf) {
                         Ok(0) => {
                             stdin_eof = true;
-                            for action in parser.finish_on_eof() {
-                                handle_pty_action(action, projection, &mut to_master);
+                            if let Some(warn) = rewriter.finish_on_eof(projection, &mut to_master) {
+                                let mut err = io::stderr();
+                                let _ = err.write_all(warn.as_bytes());
+                                let _ = err.flush();
                             }
                         }
                         Ok(n) => {
-                            feed_input_chunk(&mut parser, &in_buf[..n], projection, &mut to_master);
+                            if let Some(warn) = rewriter.feed_at(
+                                &in_buf[..n],
+                                Instant::now(),
+                                projection,
+                                &mut to_master,
+                            ) {
+                                let mut err = io::stderr();
+                                let _ = err.write_all(warn.as_bytes());
+                                let _ = err.flush();
+                            }
                         }
                         Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => {}
                         Err(_) => {
@@ -820,55 +823,6 @@ mod macos_pty {
         match exit_status {
             Some(st) => Ok(st),
             None => child.wait(),
-        }
-    }
-
-    fn feed_input_chunk(
-        parser: &mut PtyPasteStateMachine,
-        chunk: &[u8],
-        projection: &ProjectionTable,
-        to_master: &mut VecDeque<u8>,
-    ) {
-        let mut pending = chunk.to_vec();
-        while !pending.is_empty() {
-            let batch = std::mem::take(&mut pending);
-            for action in parser.feed(&batch) {
-                match action {
-                    PtyInputAction::CtrlRBracket { remaining } => {
-                        to_master.push_back(CTRL_RBRACKET_BYTE);
-                        pending = remaining;
-                        break;
-                    }
-                    other => handle_pty_action(other, projection, to_master),
-                }
-            }
-        }
-    }
-
-    fn handle_pty_action(
-        action: PtyInputAction,
-        projection: &ProjectionTable,
-        to_master: &mut VecDeque<u8>,
-    ) {
-        match action {
-            PtyInputAction::Forward(bytes) => to_master.extend(bytes),
-            PtyInputAction::CompletedPaste(paste_bytes) => {
-                match projection.rewrite_pasted_bytes(&paste_bytes) {
-                    Ok(rewritten) => {
-                        to_master.extend(PASTE_START_SEQ);
-                        to_master.extend(rewritten);
-                        to_master.extend(PASTE_END_SEQ);
-                    }
-                    Err(()) => {
-                        let mut err = io::stderr();
-                        let _ = write!(err, "\x07\r\n[berth] blocked paste: invalid UTF-8\r\n");
-                        let _ = err.flush();
-                    }
-                }
-            }
-            PtyInputAction::CtrlRBracket { .. } => {
-                to_master.push_back(CTRL_RBRACKET_BYTE);
-            }
         }
     }
 

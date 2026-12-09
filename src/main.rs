@@ -441,6 +441,24 @@ enum Command {
         #[command(subcommand)]
         command: DaemonCommand,
     },
+    /// Translate a path (or text snippet) between host and projected virtual paths (host-side utility).
+    #[command(name = "path")]
+    Path {
+        /// Path or text to translate (pass `-` with `--text` to read from stdin).
+        input: String,
+        /// Force host -> virtual translation.
+        #[arg(long, conflicts_with = "to_host")]
+        to_virtual: bool,
+        /// Force virtual -> host translation.
+        #[arg(long, conflicts_with = "to_virtual")]
+        to_host: bool,
+        /// On WSL2, format a host path under a mounted Windows drive as `C:\...`.
+        #[arg(long, conflicts_with_all = ["to_virtual", "text"])]
+        win: bool,
+        /// Rewrite all embedded host paths inside an arbitrary text snippet or log.
+        #[arg(long, conflicts_with = "to_host")]
+        text: bool,
+    },
     /// Internal trampoline executed inside Linux/WSL2 `--unshare-net` namespaces.
     #[command(name = "__sandbox-trampoline", hide = true)]
     SandboxTrampoline {
@@ -1509,6 +1527,13 @@ fn main() -> ExitCode {
         } => cmd_berth_ping(node, ingress, all_ingress, https, cli.json),
         Command::Sandbox { command } => cmd_sandbox(command, cli.json),
         Command::Daemon { command } => cmd_daemon(command, cli.json),
+        Command::Path {
+            input,
+            to_virtual,
+            to_host,
+            win,
+            text,
+        } => cmd_path(&input, to_virtual, to_host, win, text, cli.json),
         Command::SandboxTrampoline {
             shim_sock,
             proxy_sock,
@@ -4451,59 +4476,244 @@ fn projection_kind_label(kind: berth::projection::OsProjectionKind) -> &'static 
     }
 }
 
-fn rewrite_add_dir_args(
+fn rewrite_json_value_paths(
+    val: &mut serde_json::Value,
+    projection: &berth::projection::ProjectionTable,
+) {
+    match val {
+        serde_json::Value::String(s) => {
+            *s = projection.rewrite_pasted_text(s);
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                rewrite_json_value_paths(item, projection);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values_mut() {
+                rewrite_json_value_paths(v, projection);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_json_or_text(raw: &str, projection: &berth::projection::ProjectionTable) -> String {
+    if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(raw) {
+        rewrite_json_value_paths(&mut parsed, projection);
+        if let Ok(encoded) = serde_json::to_string(&parsed) {
+            return encoded;
+        }
+    }
+    projection.rewrite_pasted_text(raw)
+}
+
+fn rewrite_agent_launch_args(
+    agent: &str,
     args: &[String],
     projection: &berth::projection::ProjectionTable,
     host_cwd: &Path,
 ) -> anyhow::Result<Vec<String>> {
-    let translate_one = |raw: &str| -> anyhow::Result<String> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            anyhow::bail!("--add-dir requires a non-empty directory path");
-        }
-        let expanded = if trimmed == "~" {
-            projection.real_home().to_path_buf()
-        } else if let Some(rest) = trimmed.strip_prefix("~/") {
-            projection.real_home().join(rest)
-        } else {
-            let p = Path::new(trimmed);
-            if p.is_absolute() {
-                p.to_path_buf()
+    let translate_path_value =
+        |raw: &str, require_non_empty: bool, flag_name: &str| -> anyhow::Result<String> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                if require_non_empty {
+                    anyhow::bail!("{flag_name} requires a non-empty path");
+                }
+                return Ok(raw.to_string());
+            }
+            // Preserve inline JSON values (e.g. Claude `--settings '{...}'` / `--mcp-config '{...}'`)
+            // by decoding JSON escapes (including `\/`) before rewriting host path leaves.
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                return Ok(rewrite_json_or_text(raw, projection));
+            }
+            if let Some(virt) = projection.translate_single_path_to_virtual(raw, Some(host_cwd)) {
+                Ok(virt.to_string_lossy().into_owned())
             } else {
-                host_cwd.join(p)
+                Ok(projection.rewrite_pasted_text(raw))
             }
         };
-        if let Some(virt) = projection.host_to_virtual(&expanded) {
-            Ok(virt.to_string_lossy().into_owned())
-        } else {
-            Ok(raw.to_string())
+
+    let translate_comma_path_list = |raw: &str, flag_name: &str| -> anyhow::Result<String> {
+        let mut parts = Vec::new();
+        for part in raw.split(',') {
+            parts.push(translate_path_value(part, false, flag_name)?);
         }
+        Ok(parts.join(","))
     };
+
+    let is_codex = agent == "codex";
+    let is_claude = agent == "claude";
+    let is_gemini = matches!(agent, "gemini" | "agy");
+    let is_grok = agent == "grok";
 
     let mut out = Vec::with_capacity(args.len());
     let mut i = 0usize;
     while i < args.len() {
         let arg = &args[i];
         if arg == "--" {
-            out.extend_from_slice(&args[i..]);
+            out.push(arg.clone());
+            for tail in &args[i + 1..] {
+                out.push(projection.rewrite_pasted_text(tail));
+            }
             break;
         }
+
+        // `--add-dir <PATH>` / `--add-dir=<PATH>` (fail-closed on missing/empty value or `--`)
         if arg == "--add-dir" {
             let Some(val) = args.get(i + 1) else {
                 anyhow::bail!("--add-dir requires a directory path argument");
             };
+            if val == "--" {
+                anyhow::bail!("--add-dir requires a directory path argument before `--`");
+            }
             out.push(arg.clone());
-            out.push(translate_one(val)?);
+            out.push(translate_path_value(val, true, "--add-dir")?);
             i += 2;
             continue;
         }
         if let Some(val) = arg.strip_prefix("--add-dir=") {
-            let rewritten = translate_one(val)?;
+            let rewritten = translate_path_value(val, true, "--add-dir=")?;
             out.push(format!("--add-dir={rewritten}"));
             i += 1;
             continue;
         }
-        out.push(arg.clone());
+
+        // Explicit Codex path flags (`-C`, `--cd`, `-i`, `--image`, `-o`, `--output-last-message`, `--output-schema`,
+        // including attached short forms `-C<PATH>`, `-i<PATH>`, `-o<PATH>`).
+        if is_codex {
+            if matches!(arg.as_str(), "-C" | "--cd" | "-o" | "--output-last-message" | "--output-schema") {
+                if let Some(val) = args.get(i + 1).filter(|v| v.as_str() != "--") {
+                    out.push(arg.clone());
+                    out.push(translate_path_value(val, false, arg)?);
+                    i += 2;
+                    continue;
+                }
+            }
+            if matches!(arg.as_str(), "-i" | "--image") {
+                if let Some(val) = args.get(i + 1).filter(|v| v.as_str() != "--") {
+                    out.push(arg.clone());
+                    out.push(translate_comma_path_list(val, arg)?);
+                    i += 2;
+                    continue;
+                }
+            }
+            if let Some(val) = arg.strip_prefix("-C").filter(|v| !v.is_empty()) {
+                out.push(format!("-C{}", translate_path_value(val, false, "-C")?));
+                i += 1;
+                continue;
+            }
+            if let Some(val) = arg.strip_prefix("-o").filter(|v| !v.is_empty()) {
+                out.push(format!("-o{}", translate_path_value(val, false, "-o")?));
+                i += 1;
+                continue;
+            }
+            if let Some(val) = arg.strip_prefix("-i").filter(|v| !v.is_empty()) {
+                out.push(format!("-i{}", translate_comma_path_list(val, "-i")?));
+                i += 1;
+                continue;
+            }
+            if let Some(val) = arg.strip_prefix("--image=") {
+                out.push(format!("--image={}", translate_comma_path_list(val, "--image=")?));
+                i += 1;
+                continue;
+            }
+            let mut matched_eq = false;
+            for prefix in ["--cd=", "--output-last-message=", "--output-schema="] {
+                if let Some(val) = arg.strip_prefix(prefix) {
+                    let rewritten = translate_path_value(val, false, prefix)?;
+                    out.push(format!("{prefix}{rewritten}"));
+                    matched_eq = true;
+                    break;
+                }
+            }
+            if matched_eq {
+                i += 1;
+                continue;
+            }
+        }
+
+        // Explicit Claude path flags (`--system-prompt-file`, `--append-system-prompt-file`, `--settings`, `--mcp-config`)
+        if is_claude {
+            if matches!(
+                arg.as_str(),
+                "--system-prompt-file"
+                    | "--append-system-prompt-file"
+                    | "--settings"
+                    | "--mcp-config"
+            ) {
+                if let Some(val) = args.get(i + 1).filter(|v| v.as_str() != "--") {
+                    out.push(arg.clone());
+                    out.push(translate_path_value(val, false, arg)?);
+                    i += 2;
+                    continue;
+                }
+            }
+            let mut matched_eq = false;
+            for prefix in [
+                "--system-prompt-file=",
+                "--append-system-prompt-file=",
+                "--settings=",
+                "--mcp-config=",
+            ] {
+                if let Some(val) = arg.strip_prefix(prefix) {
+                    let rewritten = translate_path_value(val, false, prefix)?;
+                    out.push(format!("{prefix}{rewritten}"));
+                    matched_eq = true;
+                    break;
+                }
+            }
+            if matched_eq {
+                i += 1;
+                continue;
+            }
+        }
+
+        // Explicit Gemini (`agy`/`gemini`) path flags (`--include-directories`, `--include-directories=`)
+        if is_gemini {
+            if arg == "--include-directories" {
+                if let Some(val) = args.get(i + 1).filter(|v| v.as_str() != "--") {
+                    out.push(arg.clone());
+                    out.push(translate_comma_path_list(val, "--include-directories")?);
+                    i += 2;
+                    continue;
+                }
+            }
+            if let Some(val) = arg.strip_prefix("--include-directories=") {
+                out.push(format!(
+                    "--include-directories={}",
+                    translate_comma_path_list(val, "--include-directories=")?
+                ));
+                i += 1;
+                continue;
+            }
+        }
+
+        // Explicit Grok path flags (`--cwd`, `--cwd=`)
+        if is_grok {
+            if arg == "--cwd" {
+                if let Some(val) = args.get(i + 1).filter(|v| v.as_str() != "--") {
+                    out.push(arg.clone());
+                    out.push(translate_path_value(val, false, "--cwd")?);
+                    i += 2;
+                    continue;
+                }
+            }
+            if let Some(val) = arg.strip_prefix("--cwd=") {
+                out.push(format!("--cwd={}", translate_path_value(val, false, "--cwd=")?));
+                i += 1;
+                continue;
+            }
+        }
+
+        // Any other argument (prompt strings like `-p "..."`, `exec "..."`, positional prompts,
+        // inline JSON, or `--flag=<value>`): transparently rewrite all embedded host paths before launch.
+        if arg.trim().starts_with('{') {
+            out.push(rewrite_json_or_text(arg, projection));
+        } else {
+            out.push(projection.rewrite_pasted_text(arg));
+        }
         i += 1;
     }
     Ok(out)
@@ -4631,7 +4841,7 @@ fn cmd_berth_launch_inner(
     let initial_agent_args = if isolation_mode == berth::berth::IsolationMode::Vm {
         agent_args.to_vec()
     } else {
-        rewrite_add_dir_args(agent_args, &projection, &workspace_dir)?
+        rewrite_agent_launch_args(canonical_agent, agent_args, &projection, &workspace_dir)?
     };
 
     let accounts: Vec<String> = account
@@ -4785,7 +4995,12 @@ fn cmd_berth_launch_inner(
             let passthrough_rewritten = if isolation_mode == berth::berth::IsolationMode::Vm {
                 pending.passthrough_args.clone()
             } else {
-                rewrite_add_dir_args(&pending.passthrough_args, &projection, &workspace_dir)?
+                rewrite_agent_launch_args(
+                    pending.target_agent,
+                    &pending.passthrough_args,
+                    &projection,
+                    &workspace_dir,
+                )?
             };
             current_args = build_resumed_agent_args(
                 pending.target_agent,
@@ -5522,6 +5737,118 @@ fn cmd_daemon(command: DaemonCommand, json_mode: bool) -> anyhow::Result<ExitCod
             }
         }
     }
+}
+
+fn cmd_path(
+    input: &str,
+    to_virtual: bool,
+    to_host: bool,
+    win: bool,
+    text: bool,
+    json_mode: bool,
+) -> anyhow::Result<ExitCode> {
+    let host_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let real_home = dirs::home_dir().unwrap_or_else(|| host_cwd.clone());
+    let projection = berth::projection::ProjectionTable::discover(&real_home);
+
+    if text {
+        let from_stdin = input == "-";
+        let raw_text = if from_stdin {
+            use std::io::Read as _;
+            let mut buf = String::new();
+            std::io::stdin().read_to_string(&mut buf)?;
+            buf
+        } else {
+            input.to_string()
+        };
+        let rewritten = projection.rewrite_pasted_text(&raw_text);
+        if json_mode {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "direction": "text-to-virtual",
+                    "output": rewritten,
+                }))?
+            );
+        } else if from_stdin {
+            // Act as an exact filter when reading stdin (do not inject extra trailing newlines).
+            use std::io::Write as _;
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(rewritten.as_bytes())?;
+            stdout.flush()?;
+        } else {
+            println!("{rewritten}");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let force_host = to_host || (win && !to_virtual);
+    let (direction, output) = if force_host {
+        let host = projection
+            .virtual_to_host(Path::new(input))
+            .unwrap_or_else(|| PathBuf::from(input));
+        let formatted = if win {
+            projection
+                .host_to_windows_path(&host)
+                .unwrap_or_else(|| host.to_string_lossy().into_owned())
+        } else {
+            host.to_string_lossy().into_owned()
+        };
+        ("virtual-to-host", formatted)
+    } else if to_virtual {
+        let virt = projection
+            .translate_single_path_to_virtual(input, Some(&host_cwd))
+            .unwrap_or_else(|| PathBuf::from(input));
+        ("host-to-virtual", virt.to_string_lossy().into_owned())
+    } else if let Some(host) = projection.virtual_to_host(Path::new(input)) {
+        // Distinguish real virtual path (where virtual_to_host maps to a DIFFERENT host path,
+        // or starts with virtual_home) from an unprojected/host path.
+        let looks_virtual =
+            host != Path::new(input) || Path::new(input).starts_with(projection.virtual_home());
+        if looks_virtual {
+            let formatted = if win {
+                projection
+                    .host_to_windows_path(&host)
+                    .unwrap_or_else(|| host.to_string_lossy().into_owned())
+            } else {
+                host.to_string_lossy().into_owned()
+            };
+            ("virtual-to-host", formatted)
+        } else if let Some(virt) =
+            projection.translate_single_path_to_virtual(input, Some(&host_cwd))
+        {
+            ("host-to-virtual", virt.to_string_lossy().into_owned())
+        } else {
+            ("unchanged", input.to_string())
+        }
+    } else if let Some(virt) = projection.translate_single_path_to_virtual(input, Some(&host_cwd)) {
+        ("host-to-virtual", virt.to_string_lossy().into_owned())
+    } else {
+        ("unchanged", input.to_string())
+    };
+
+    if json_mode {
+        // Omit raw `input` when virtualizing so JSON output never leaks real host usernames.
+        let payload = if direction == "host-to-virtual" {
+            serde_json::json!({
+                "ok": true,
+                "direction": direction,
+                "output": output,
+            })
+        } else {
+            serde_json::json!({
+                "ok": true,
+                "direction": direction,
+                "input": input,
+                "output": output,
+            })
+        };
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!("{output}");
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 #[allow(dead_code)]
@@ -8289,5 +8616,141 @@ mod pool_account_tests {
         drop(guard);
         srv.join().expect("server thread");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn rewrite_agent_launch_args_translates_prompts_flags_and_preserves_json() {
+        use std::collections::BTreeMap;
+
+        let mut drives = BTreeMap::new();
+        drives.insert('c', PathBuf::from("/mnt/c"));
+        let wsl = berth::projection::ProjectionTable::for_wsl2(
+            PathBuf::from("/root"),
+            drives,
+            Some(('c', PathBuf::from("/mnt/c/Users/Alice"))),
+        )
+        .with_wsl_distro_name("Ubuntu");
+
+        let codex_args: Vec<String> = vec![
+            "-C",
+            "/root/proj",
+            "--cd=~/other",
+            "-i",
+            r"C:\Users\Alice\Desktop\a.png,C:\Users\Alice\Desktop\b.png",
+            "--add-dir",
+            r"\\wsl.localhost\Ubuntu\root\shared",
+            "exec",
+            r"请修复 C:\Users\Alice\app\main.rs 和 /root/proj/lib.rs",
+            "--",
+            "tail /root/tail.txt",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let rewritten =
+            rewrite_agent_launch_args("codex", &codex_args, &wsl, Path::new("/root/proj")).unwrap();
+        assert_eq!(
+            rewritten,
+            vec![
+                "-C",
+                "/home/dev/proj",
+                "--cd=/home/dev/other",
+                "-i",
+                "/mnt/c/Users/dev/Desktop/a.png,/mnt/c/Users/dev/Desktop/b.png",
+                "--add-dir",
+                "/home/dev/shared",
+                "exec",
+                "请修复 /mnt/c/Users/dev/app/main.rs 和 /home/dev/proj/lib.rs",
+                "--",
+                "tail /home/dev/tail.txt",
+            ]
+        );
+
+        let mac = berth::projection::ProjectionTable::for_macos(PathBuf::from("/Users/alice"));
+        let claude_args: Vec<String> = vec![
+            "-p",
+            "分析 /Users/alice/Desktop/bug.png 和 file:///Users/alice/spec.md",
+            "--settings",
+            r#"{"extraPath":"/Users/alice/cfg.json"}"#,
+            "--append-system-prompt-file=/Users/alice/prompt.md",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let claude_rewritten =
+            rewrite_agent_launch_args("claude", &claude_args, &mac, Path::new("/Users/alice/repo"))
+                .unwrap();
+        assert_eq!(
+            claude_rewritten,
+            vec![
+                "-p",
+                "分析 /Users/Shared/dev/Desktop/bug.png 和 file:///Users/Shared/dev/spec.md",
+                "--settings",
+                r#"{"extraPath":"/Users/Shared/dev/cfg.json"}"#,
+                "--append-system-prompt-file=/Users/Shared/dev/prompt.md",
+            ]
+        );
+
+        // Missing, empty, or `--`-separated `--add-dir` MUST still fail closed.
+        assert!(
+            rewrite_agent_launch_args("claude", &["--add-dir".into()], &mac, Path::new("/Users/alice"))
+                .is_err()
+        );
+        assert!(
+            rewrite_agent_launch_args("claude", &["--add-dir=".into()], &mac, Path::new("/Users/alice"))
+                .is_err()
+        );
+        assert!(
+            rewrite_agent_launch_args(
+                "claude",
+                &["--add-dir".into(), "--".into(), "-prompt".into()],
+                &mac,
+                Path::new("/Users/alice")
+            )
+            .is_err()
+        );
+
+        // Codex attached short flags (`-C<path>`, `-i<paths>`, `-o<path>`)
+        let codex_attached: Vec<String> = vec![
+            "-C/root/repo",
+            r"-iC:\Users\Alice\a.png,C:\Users\Alice\b.png",
+            "-o/root/out.txt",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            rewrite_agent_launch_args("codex", &codex_attached, &wsl, Path::new("/root")).unwrap(),
+            vec![
+                "-C/home/dev/repo",
+                "-i/mnt/c/Users/dev/a.png,/mnt/c/Users/dev/b.png",
+                "-o/home/dev/out.txt",
+            ]
+        );
+
+        // Claude JSON-escaped `\/` in `--mcp-config`
+        let mcp_args = vec![
+            "--mcp-config".to_string(),
+            r#"{"mcpServers":{"demo":{"command":"\/Users\/alice\/demo"}}}"#.to_string(),
+        ];
+        let mcp_out =
+            rewrite_agent_launch_args("claude", &mcp_args, &mac, Path::new("/Users/alice")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&mcp_out[1]).unwrap();
+        assert_eq!(parsed["mcpServers"]["demo"]["command"], "/Users/Shared/dev/demo");
+
+        // Gemini (`agy`) `--include-directories` & Grok `--cwd` translate `file://` URIs into paths
+        let gem_args = vec![
+            "--include-directories".to_string(),
+            "file:///Users/alice/a,/Users/alice/b".to_string(),
+        ];
+        assert_eq!(
+            rewrite_agent_launch_args("agy", &gem_args, &mac, Path::new("/Users/alice")).unwrap(),
+            vec!["--include-directories", "/Users/Shared/dev/a,/Users/Shared/dev/b"]
+        );
+        let grok_args = vec!["--cwd".to_string(), "file:///Users/alice/work".to_string()];
+        assert_eq!(
+            rewrite_agent_launch_args("grok", &grok_args, &mac, Path::new("/Users/alice")).unwrap(),
+            vec!["--cwd", "/Users/Shared/dev/work"]
+        );
     }
 }
