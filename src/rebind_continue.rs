@@ -345,7 +345,7 @@ pub fn cage_agent_home_env(cage_home: &Path) -> [(&'static str, PathBuf); 5] {
 /// and `/private/Users/...` onto `/Users/...`, `/private/tmp/...` -> `/tmp/...`,
 /// `/private/var/...` -> `/var/...`).
 fn canonicalize_workspace_virtual_path(path: &Path) -> PathBuf {
-    let lex = crate::projection::normalize_lexical(path);
+    let lex = crate::sandbox::normalize_lexical(path);
     let raw = lex.to_string_lossy();
     let trimmed = if raw.len() > 1 {
         raw.trim_end_matches('/')
@@ -386,7 +386,7 @@ fn canonicalize_workspace_virtual_path(path: &Path) -> PathBuf {
 fn equivalent_workspace_paths(workspace: &Path) -> Vec<PathBuf> {
     let canonical = canonicalize_workspace_virtual_path(workspace);
     let mut out = vec![canonical.clone()];
-    let raw_lex = crate::projection::normalize_lexical(workspace);
+    let raw_lex = crate::sandbox::normalize_lexical(workspace);
     if !out.contains(&raw_lex) {
         out.push(raw_lex);
     }
@@ -6761,48 +6761,40 @@ mod tests {
     #[test]
     fn macos_native_account_cage_rebind_migration_for_shared_dev_workspace() {
         let tmp = TempDir::new().unwrap();
-        let hash_a = crate::projection::macos_account_cage_dir("account-a@example.com")
-            .file_name()
-            .unwrap()
-            .to_os_string();
-        let hash_b = crate::projection::macos_account_cage_dir("account-b@example.com")
-            .file_name()
-            .unwrap()
-            .to_os_string();
-        assert_ne!(hash_a, hash_b);
-
-        // Simulate macOS native account cages `/Users/Shared/.berth/c/<hash_a>` -> `<hash_b>`
-        // inside a private TempDir so tests never touch host `/Users/Shared`.
-        let cages_c = tmp.path().join("Users/Shared/.berth/c");
-        let cage_a_dir = cages_c.join(&hash_a);
-        let cage_b_dir = cages_c.join(&hash_b);
-        fs::create_dir_all(&cage_a_dir).unwrap();
-        fs::create_dir_all(&cage_b_dir).unwrap();
-
-        let base_a = prepare_account_cage_home(
+        // Exercise migration between two `<state_dir>/cages/<account_key>/home` dirs while
+        // verifying macOS APFS `/private/Users` and `/System/Volumes/Data/Users` alias equivalence.
+        let acct_a = prepare_account_cage_home(
             tmp.path(),
             Some(201),
             &cage_profile("Asia/Tokyo", "JP", "ja_JP.UTF-8"),
         )
         .unwrap();
-        let base_b = prepare_account_cage_home(
+        let acct_b = prepare_account_cage_home(
             tmp.path(),
             Some(202),
             &cage_profile("America/Los_Angeles", "US", "en_US.UTF-8"),
         )
         .unwrap();
-        let acct_a = AccountCageHome {
-            root_dir: cage_a_dir.clone(),
-            home_dir: cage_a_dir.clone(),
-            ..base_a
-        };
-        let acct_b = AccountCageHome {
-            root_dir: cage_b_dir.clone(),
-            home_dir: cage_b_dir.clone(),
-            ..base_b
-        };
+        assert_ne!(acct_a.home_dir, acct_b.home_dir);
+        assert!(acct_a.home_dir.ends_with("home"));
+        assert!(acct_b.home_dir.ends_with("home"));
 
         let virt_ws = PathBuf::from("/Users/Shared/dev/project");
+        let aliases = equivalent_workspace_paths(&virt_ws);
+        assert!(aliases.contains(&PathBuf::from("/private/Users/Shared/dev/project")));
+        assert!(aliases.contains(&PathBuf::from(
+            "/System/Volumes/Data/Users/Shared/dev/project"
+        )));
+        assert_eq!(
+            canonicalize_workspace_virtual_path(Path::new("/private/Users/Shared/dev/project")),
+            virt_ws
+        );
+        assert_eq!(
+            canonicalize_workspace_virtual_path(Path::new(
+                "/System/Volumes/Data/Users/Shared/dev/project"
+            )),
+            virt_ws
+        );
 
         // 1. Claude: identical virtual path `/Users/Shared/dev/project` migrates Account A -> Account B.
         fs::write(

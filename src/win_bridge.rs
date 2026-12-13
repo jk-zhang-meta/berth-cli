@@ -257,10 +257,43 @@ fn normalize_unicode_dashes_and_quotes(input: &str) -> String {
     s
 }
 
+fn normalize_real_workspace_root(real_ws: Option<&str>) -> Option<&str> {
+    let trimmed = real_ws?.trim().trim_end_matches('/');
+    if trimmed.len() <= 1
+        || !trimmed.starts_with('/')
+        || trimmed == GUEST_WORKSPACE_ROOT
+        || trimmed.contains('\0')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.split('/').any(|seg| seg == "..")
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn is_path_prefix_match(path: &str, prefix: &str) -> bool {
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// Validates a guest path strictly under `/workspace` and returns its clean relative
 /// path segments (rejecting `..`, `\`, `:`, wildcards `*?<>|"`, trailing dots/spaces,
 /// control chars, and Windows reserved device names).
 pub fn validate_guest_cwd_rel(guest_cwd: &str) -> Result<Vec<String>, PolicyDenial> {
+    validate_guest_cwd_rel_for_workspace(guest_cwd, None)
+}
+
+/// Validates a guest path strictly under either the configured real `workspace_root`
+/// (Route A) or `/workspace` and returns its clean relative path segments (rejecting
+/// `..`, `\`, `:`, wildcards `*?<>|"`, trailing dots/spaces, control chars, and
+/// Windows reserved device names).
+pub fn validate_guest_cwd_rel_for_workspace(
+    guest_cwd: &str,
+    real_workspace_root: Option<&str>,
+) -> Result<Vec<String>, PolicyDenial> {
     if guest_cwd.is_empty()
         || guest_cwd.contains('\0')
         || guest_cwd.contains('\r')
@@ -274,15 +307,31 @@ pub fn validate_guest_cwd_rel(guest_cwd: &str) -> Result<Vec<String>, PolicyDeni
         });
     }
     let normalized = guest_cwd.trim_end_matches('/');
-    let rest = if normalized == GUEST_WORKSPACE_ROOT {
-        ""
-    } else if let Some(r) = normalized.strip_prefix("/workspace/") {
-        r
+    let real_ws = normalize_real_workspace_root(real_workspace_root);
+    let rest = if let Some(ws_root) = real_ws {
+        if normalized == ws_root {
+            Some("")
+        } else {
+            normalized
+                .strip_prefix(ws_root)
+                .and_then(|r| r.strip_prefix('/'))
+        }
     } else {
-        return Err(PolicyDenial {
-            category: "path",
-            reason: format!("cwd `{guest_cwd}` must stay inside `/workspace`"),
-        });
+        None
+    };
+    let rest = match rest {
+        Some(r) => r,
+        None if normalized == GUEST_WORKSPACE_ROOT => "",
+        None => match normalized.strip_prefix("/workspace/") {
+            Some(r) => r,
+            None => {
+                let allowed = real_ws.unwrap_or(GUEST_WORKSPACE_ROOT);
+                return Err(PolicyDenial {
+                    category: "path",
+                    reason: format!("cwd `{guest_cwd}` must stay inside `{allowed}`"),
+                });
+            }
+        },
     };
     let mut segs = Vec::new();
     for seg in rest.split('/').filter(|s| !s.is_empty()) {
@@ -1064,7 +1113,65 @@ fn validate_program_colon_syntax(program: &str) -> Result<(), PolicyDenial> {
     Ok(())
 }
 
-fn inspect_text_view(view: &str) -> Result<(), PolicyDenial> {
+/// Replaces exact path-boundary occurrences of the configured real workspace prefix
+/// (lowercased, forward-slashed) with `/workspace` so downstream `HOST_LINUX_RE` and
+/// `/workspace` traversal/ADS checks apply uniformly without allowing sibling or
+/// parent paths outside the workspace.
+fn canonicalize_real_workspace_in_view(
+    slash_view: &str,
+    real_ws_lower: &str,
+) -> Result<String, PolicyDenial> {
+    if real_ws_lower.is_empty() || !slash_view.contains(real_ws_lower) {
+        return Ok(slash_view.to_string());
+    }
+    let mut out = String::with_capacity(slash_view.len());
+    let mut cursor = 0usize;
+    while let Some(rel_idx) = slash_view[cursor..].find(real_ws_lower) {
+        let start = cursor + rel_idx;
+        let end = start + real_ws_lower.len();
+        let prev_ok = match slash_view[..start].chars().next_back() {
+            None => true,
+            Some(c) => {
+                c.is_whitespace() || matches!(c, '\'' | '"' | '=' | '(' | ',' | ':' | ';')
+            }
+        };
+        if prev_ok {
+            if let Some(&next_b) = slash_view.as_bytes().get(end) {
+                if next_b == b':' {
+                    return Err(PolicyDenial {
+                        category: "path",
+                        reason: format!(
+                            "NTFS Alternate Data Stream (`:`) in `{}` is blocked",
+                            &slash_view[start..]
+                        ),
+                    });
+                }
+                let next_ok = next_b == b'/'
+                    || !(next_b.is_ascii_alphanumeric() || matches!(next_b, b'_' | b'-' | b'.'));
+                if next_ok {
+                    out.push_str(&slash_view[cursor..start]);
+                    out.push_str(GUEST_WORKSPACE_ROOT);
+                    cursor = end;
+                    continue;
+                }
+            } else {
+                out.push_str(&slash_view[cursor..start]);
+                out.push_str(GUEST_WORKSPACE_ROOT);
+                cursor = end;
+                continue;
+            }
+        }
+        out.push_str(&slash_view[cursor..end]);
+        cursor = end;
+    }
+    out.push_str(&slash_view[cursor..]);
+    Ok(out)
+}
+
+fn inspect_text_view_with_workspace(
+    view: &str,
+    real_ws_lower: Option<&str>,
+) -> Result<(), PolicyDenial> {
     let slash_view = view.replace('\\', "/");
 
     if has_unc_or_device_path(view) {
@@ -1184,12 +1291,17 @@ fn inspect_text_view(view: &str) -> Result<(), PolicyDenial> {
         }
     }
 
+    let ws_checked_view = match real_ws_lower {
+        Some(ws_lower) => canonicalize_real_workspace_in_view(&slash_view, ws_lower)?,
+        None => slash_view,
+    };
+
     static HOST_LINUX_RE: OnceLock<Regex> = OnceLock::new();
     let host_linux_re = HOST_LINUX_RE.get_or_init(|| {
         Regex::new(r#"(?:^|[\s'"=(,:;])(/(?:mnt|root|run/wsl|etc/shadow|proc)(?:/|$|\s|['"]))"#)
             .unwrap()
     });
-    if let Some(m) = host_linux_re.captures(&slash_view) {
+    if let Some(m) = host_linux_re.captures(&ws_checked_view) {
         return Err(PolicyDenial {
             category: "path",
             reason: format!(
@@ -1203,10 +1315,16 @@ fn inspect_text_view(view: &str) -> Result<(), PolicyDenial> {
     static WS_PATH_RE: OnceLock<Regex> = OnceLock::new();
     let ws_path_re =
         WS_PATH_RE.get_or_init(|| Regex::new(r#"/workspace(?:/[^\r\n'"`;&|()<>]*)?"#).unwrap());
-    for m in ws_path_re.find_iter(&slash_view) {
+    for m in ws_path_re.find_iter(&ws_checked_view) {
         let end = m.end();
-        if end < slash_view.len() {
-            let next_b = slash_view.as_bytes()[end];
+        if end < ws_checked_view.len() {
+            let next_b = ws_checked_view.as_bytes()[end];
+            if next_b == b':' {
+                return Err(PolicyDenial {
+                    category: "path",
+                    reason: format!("NTFS Alternate Data Stream (`:`) in `{}` is blocked", m.as_str()),
+                });
+            }
             if next_b.is_ascii_alphanumeric() || matches!(next_b, b'_' | b'-' | b'.') {
                 continue;
             }
@@ -1376,6 +1494,19 @@ pub fn inspect_command_policy(
     args: &[String],
     cwd: &str,
 ) -> Result<(), PolicyDenial> {
+    inspect_command_policy_for_workspace(program, args, cwd, None)
+}
+
+/// Gate 1 entry point accepting either `/workspace` or the configured real `workspace_root`
+/// (Route A) while preserving all traversal, ADS, symlink, and host-path checks.
+pub fn inspect_command_policy_for_workspace(
+    program: &str,
+    args: &[String],
+    cwd: &str,
+    real_workspace_root: Option<&str>,
+) -> Result<(), PolicyDenial> {
+    let real_ws = normalize_real_workspace_root(real_workspace_root);
+    let real_ws_lower = real_ws.map(str::to_ascii_lowercase);
     if program.trim().is_empty()
         || program.contains('\0')
         || program.contains('\r')
@@ -1405,8 +1536,10 @@ pub fn inspect_command_policy(
             reason: format!("reserved Windows device name `{program}` is blocked"),
         });
     }
+    let is_under_workspace = is_path_prefix_match(program, GUEST_WORKSPACE_ROOT)
+        || real_ws.is_some_and(|ws| is_path_prefix_match(program, ws));
     if (program.contains('\\') || program.contains('/'))
-        && !program.starts_with("/workspace")
+        && !is_under_workspace
         && (program.contains("..") || program.starts_with('\\'))
     {
         return Err(PolicyDenial {
@@ -1429,7 +1562,7 @@ pub fn inspect_command_policy(
             });
         }
     }
-    let _ = validate_guest_cwd_rel(cwd)?;
+    let _ = validate_guest_cwd_rel_for_workspace(cwd, real_ws)?;
 
     let prog_views = [
         program.to_ascii_lowercase(),
@@ -1444,7 +1577,7 @@ pub fn inspect_command_policy(
                 reason: format!("blocked command `{head}`: {msg}"),
             });
         }
-        inspect_text_view(pv)?;
+        inspect_text_view_with_workspace(pv, real_ws_lower.as_deref())?;
     }
 
     let canonical_prog = normalize_command_name(program);
@@ -1506,7 +1639,7 @@ pub fn inspect_command_policy(
             deobfuscate_cmd(arg),
         ];
         for v in &views {
-            inspect_text_view(v)?;
+            inspect_text_view_with_workspace(v, real_ws_lower.as_deref())?;
             if is_ps || is_cmd || is_batch {
                 inspect_shell_segments(v)?;
             }
@@ -1520,7 +1653,7 @@ pub fn inspect_command_policy(
                 deobfuscate_powershell(&payload),
                 deobfuscate_cmd(&payload),
             ] {
-                inspect_text_view(&v)?;
+                inspect_text_view_with_workspace(&v, real_ws_lower.as_deref())?;
                 inspect_shell_segments(&v)?;
             }
         }
@@ -1533,7 +1666,7 @@ pub fn inspect_command_policy(
                 deobfuscate_powershell(&tail),
                 deobfuscate_cmd(&tail),
             ] {
-                inspect_text_view(&v)?;
+                inspect_text_view_with_workspace(&v, real_ws_lower.as_deref())?;
                 inspect_shell_segments(&v)?;
             }
         }
@@ -1612,6 +1745,16 @@ pub fn decode_script_bytes_fail_closed(raw: &[u8], label: &str) -> Result<String
 /// Scans a small workspace `.ps1`/`.bat`/`.cmd` script file (comment lines stripped)
 /// before direct execution via `-File` / positional script / `cmd /c script.bat`.
 pub fn inspect_script_content(content: &str, ext_lower: &str) -> Result<(), PolicyDenial> {
+    inspect_script_content_for_workspace(content, ext_lower, None)
+}
+
+fn inspect_script_content_for_workspace(
+    content: &str,
+    ext_lower: &str,
+    real_workspace_root: Option<&str>,
+) -> Result<(), PolicyDenial> {
+    let real_ws_lower =
+        normalize_real_workspace_root(real_workspace_root).map(str::to_ascii_lowercase);
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -1631,7 +1774,7 @@ pub fn inspect_script_content(content: &str, ext_lower: &str) -> Result<(), Poli
             deobfuscate_powershell(trimmed),
             deobfuscate_cmd(trimmed),
         ] {
-            inspect_text_view(&v)?;
+            inspect_text_view_with_workspace(&v, real_ws_lower.as_deref())?;
             inspect_shell_segments(&v)?;
         }
     }
@@ -1639,15 +1782,16 @@ pub fn inspect_script_content(content: &str, ext_lower: &str) -> Result<(), Poli
 }
 
 // ---------------------------------------------------------------------------
-// Workspace Path Mapping (`/workspace/...` -> Windows NTFS path)
+// Workspace Path Mapping (`/workspace/...` or real `workspace_root` -> Windows NTFS path)
 // ---------------------------------------------------------------------------
 
-fn validate_and_map_workspace_rel(
+fn validate_and_map_workspace_rel_with_prefix(
     matched: &str,
+    prefix: &str,
     win_base: &str,
     #[cfg(unix)] pinned_ws_fd: Option<&rustix::fd::OwnedFd>,
 ) -> Result<String, PolicyDenial> {
-    let rel = matched.strip_prefix("/workspace").unwrap_or("");
+    let rel = matched.strip_prefix(prefix).unwrap_or("");
     let mut clean_segs: Vec<&str> = Vec::new();
     for seg in rel.split('/').filter(|s| !s.is_empty()) {
         if seg == "." {
@@ -1657,7 +1801,7 @@ fn validate_and_map_workspace_rel(
             if clean_segs.pop().is_none() {
                 return Err(PolicyDenial {
                     category: "path",
-                    reason: format!("path `{matched}` escapes `/workspace`"),
+                    reason: format!("path `{matched}` escapes `{prefix}`"),
                 });
             }
             continue;
@@ -1684,21 +1828,87 @@ fn validate_and_map_workspace_rel(
     Ok(mapped)
 }
 
+fn translate_embedded_workspace_prefix(
+    input: &str,
+    prefix: &str,
+    re: &Regex,
+    win_base: &str,
+    #[cfg(unix)] pinned_ws_fd: Option<&rustix::fd::OwnedFd>,
+) -> Result<String, PolicyDenial> {
+    let mut result = String::with_capacity(input.len());
+    let mut last_end = 0usize;
+    for m in re.find_iter(input) {
+        if m.start() > 0 {
+            let prev = input.as_bytes()[m.start() - 1];
+            if prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'-' | b'.' | b'/') {
+                continue;
+            }
+        }
+        if m.end() < input.len() {
+            let next = input.as_bytes()[m.end()];
+            if next == b':' {
+                return Err(PolicyDenial {
+                    category: "path",
+                    reason: format!("NTFS Alternate Data Stream (`:`) in `{}` is blocked", m.as_str()),
+                });
+            }
+            if next.is_ascii_alphanumeric() || matches!(next, b'_' | b'-' | b'.') {
+                continue;
+            }
+        }
+        let mapped = validate_and_map_workspace_rel_with_prefix(
+            m.as_str(),
+            prefix,
+            win_base,
+            #[cfg(unix)]
+            pinned_ws_fd,
+        )?;
+        result.push_str(&input[last_end..m.start()]);
+        result.push_str(&mapped);
+        last_end = m.end();
+    }
+    result.push_str(&input[last_end..]);
+    Ok(result)
+}
+
 pub fn translate_guest_arg_paths(
     arg: &str,
     win_ws_root: &str,
     #[cfg(unix)] pinned_ws_fd: Option<&rustix::fd::OwnedFd>,
+    #[cfg(not(unix))] pinned_ws_fd: Option<&()>,
+) -> Result<String, PolicyDenial> {
+    translate_guest_arg_paths_for_workspace(arg, win_ws_root, None, pinned_ws_fd)
+}
+
+pub fn translate_guest_arg_paths_for_workspace(
+    arg: &str,
+    win_ws_root: &str,
+    real_workspace_root: Option<&str>,
+    #[cfg(unix)] pinned_ws_fd: Option<&rustix::fd::OwnedFd>,
     #[cfg(not(unix))] _pinned_ws_fd: Option<&()>,
 ) -> Result<String, PolicyDenial> {
     let win_base = win_ws_root.trim_end_matches(['\\', '/']);
+    let real_ws = normalize_real_workspace_root(real_workspace_root);
 
-    if arg == GUEST_WORKSPACE_ROOT || arg.starts_with("/workspace/") {
-        if !arg
-            .chars()
-            .any(|c| matches!(c, '\r' | '\n' | ';' | '&' | '|' | '`'))
-        {
-            return validate_and_map_workspace_rel(
+    let no_shell_meta = !arg
+        .chars()
+        .any(|c| matches!(c, '\r' | '\n' | ';' | '&' | '|' | '`'));
+    if no_shell_meta {
+        if let Some(ws_root) = real_ws {
+            if is_path_prefix_match(arg, ws_root) {
+                return validate_and_map_workspace_rel_with_prefix(
+                    arg,
+                    ws_root,
+                    win_base,
+                    #[cfg(unix)]
+                    pinned_ws_fd,
+                );
+            }
+        }
+        if is_path_prefix_match(arg, GUEST_WORKSPACE_ROOT) {
+            return validate_and_map_workspace_rel_with_prefix(
                 arg,
+                GUEST_WORKSPACE_ROOT,
                 win_base,
                 #[cfg(unix)]
                 pinned_ws_fd,
@@ -1706,36 +1916,38 @@ pub fn translate_guest_arg_paths(
         }
     }
 
+    let step1 = if let Some(ws_root) = real_ws {
+        if arg.contains(ws_root) {
+            let pat = format!(r#"{}(?:/[^\s'"`;&|()<>]*)?"#, regex::escape(ws_root));
+            if let Ok(real_re) = Regex::new(&pat) {
+                translate_embedded_workspace_prefix(
+                    arg,
+                    ws_root,
+                    &real_re,
+                    win_base,
+                    #[cfg(unix)]
+                    pinned_ws_fd,
+                )?
+            } else {
+                arg.to_string()
+            }
+        } else {
+            arg.to_string()
+        }
+    } else {
+        arg.to_string()
+    };
+
     static WS_ARG_RE: OnceLock<Regex> = OnceLock::new();
     let re = WS_ARG_RE.get_or_init(|| Regex::new(r#"/workspace(?:/[^\s'"`;&|()<>]*)?"#).unwrap());
-
-    let mut result = String::with_capacity(arg.len());
-    let mut last_end = 0usize;
-    for m in re.find_iter(arg) {
-        if m.start() > 0 {
-            let prev = arg.as_bytes()[m.start() - 1];
-            if prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'-' | b'.' | b'/') {
-                continue;
-            }
-        }
-        if m.end() < arg.len() {
-            let next = arg.as_bytes()[m.end()];
-            if next.is_ascii_alphanumeric() || matches!(next, b'_' | b'-' | b'.') {
-                continue;
-            }
-        }
-        let mapped = validate_and_map_workspace_rel(
-            m.as_str(),
-            win_base,
-            #[cfg(unix)]
-            pinned_ws_fd,
-        )?;
-        result.push_str(&arg[last_end..m.start()]);
-        result.push_str(&mapped);
-        last_end = m.end();
-    }
-    result.push_str(&arg[last_end..]);
-    Ok(result)
+    translate_embedded_workspace_prefix(
+        &step1,
+        GUEST_WORKSPACE_ROOT,
+        re,
+        win_base,
+        #[cfg(unix)]
+        pinned_ws_fd,
+    )
 }
 
 #[cfg(unix)]
@@ -1801,6 +2013,7 @@ pub struct WinOutputSanitizer {
     ascii_ac: Option<AhoCorasick>,
     ascii_replacements: Vec<String>,
     non_ascii_rules: Vec<(Regex, String)>,
+    rewritten_slash_re: Regex,
     bare_username_re: Option<Regex>,
     bare_computername_re: Option<Regex>,
     cage_hostname: String,
@@ -1809,6 +2022,31 @@ pub struct WinOutputSanitizer {
 
 impl WinOutputSanitizer {
     pub fn new(facts: &WinHostFacts) -> Self {
+        Self::with_guest_paths(facts, GUEST_WORKSPACE_ROOT, "/home/dev")
+    }
+
+    /// Builds a Gate 3 sanitizer targeting `guest_ws_root` (e.g. real Route A workspace
+    /// `/mnt/c/Users/...` or `/root/...`, or legacy `/workspace`) and `guest_home` (e.g.
+    /// real `linux_real_home`, or legacy `/home/dev`).
+    pub fn with_guest_paths(
+        facts: &WinHostFacts,
+        guest_ws_root: &str,
+        guest_home: &str,
+    ) -> Self {
+        let guest_ws = {
+            let t = guest_ws_root.trim().trim_end_matches('/');
+            if t.is_empty() {
+                GUEST_WORKSPACE_ROOT
+            } else {
+                t
+            }
+        };
+        let guest_home = {
+            let t = guest_home.trim().trim_end_matches('/');
+            if t.is_empty() { "/home/dev" } else { t }
+        };
+        let win_cache_dir = format!("{guest_home}/.cache/win");
+
         let mut ascii_pairs: Vec<(String, String)> = Vec::new();
         let mut non_ascii_pairs: Vec<(String, String)> = Vec::new();
 
@@ -1869,16 +2107,16 @@ impl WinOutputSanitizer {
             }
         };
 
-        push_path_variants(&facts.win_ws_root, GUEST_WORKSPACE_ROOT);
+        push_path_variants(&facts.win_ws_root, guest_ws);
         if !facts.win_ws_short.is_empty()
             && !facts.win_ws_short.eq_ignore_ascii_case(&facts.win_ws_root)
         {
-            push_path_variants(&facts.win_ws_short, GUEST_WORKSPACE_ROOT);
+            push_path_variants(&facts.win_ws_short, guest_ws);
         }
-        push_path_variants(&facts.win_ac_folder, "/home/dev/.cache/win");
+        push_path_variants(&facts.win_ac_folder, &win_cache_dir);
         // Windows 11 AppContainer automatically redirects `%TEMP%`/`%LOCALAPPDATA%` under
         // `%USERPROFILE%\AppData\Local\Packages\...` into `<AC>\AppData\Local\Packages\<moniker>\AC\...`.
-        // Register the doubled form so LeftmostLongest collapses it cleanly to `/home/dev/.cache/win`!
+        // Register the doubled form so LeftmostLongest collapses it cleanly to `<guest_home>/.cache/win`!
         if let Some(idx) = facts
             .win_ac_folder
             .to_ascii_lowercase()
@@ -1886,14 +2124,14 @@ impl WinOutputSanitizer {
         {
             let ac_trim = facts.win_ac_folder.trim_end_matches(['\\', '/']);
             let doubled_ac = format!("{ac_trim}{}", &facts.win_ac_folder[idx..]);
-            push_path_variants(&doubled_ac, "/home/dev/.cache/win");
+            push_path_variants(&doubled_ac, &win_cache_dir);
             if facts
                 .win_ws_root
                 .to_ascii_lowercase()
                 .starts_with(&format!("{}\\", ac_trim.to_ascii_lowercase()))
             {
                 let doubled_ws = format!("{ac_trim}{}", &facts.win_ws_root[idx..]);
-                push_path_variants(&doubled_ws, GUEST_WORKSPACE_ROOT);
+                push_path_variants(&doubled_ws, guest_ws);
             }
         }
         if !facts.win_ac_folder_short.is_empty() {
@@ -1909,25 +2147,26 @@ impl WinOutputSanitizer {
                     facts.win_ac_folder_short.trim_end_matches(['\\', '/']),
                     rel_suffix
                 );
-                push_path_variants(&short_ws, GUEST_WORKSPACE_ROOT);
+                push_path_variants(&short_ws, guest_ws);
             }
-            push_path_variants(&facts.win_ac_folder_short, "/home/dev/.cache/win");
+            push_path_variants(&facts.win_ac_folder_short, &win_cache_dir);
         }
-        push_path_variants(&facts.win_userprofile, "/home/dev");
+        push_path_variants(&facts.win_userprofile, guest_home);
         if !facts.win_userprofile.trim().is_empty() {
             push_path_variants(
                 &format!(
                     r"{}\AppData\Local\Packages",
                     facts.win_userprofile.trim().trim_end_matches(['\\', '/'])
                 ),
-                "/home/dev/.cache/win",
+                &win_cache_dir,
             );
         }
         if !facts.win_userprofile_short.is_empty() {
-            push_path_variants(&facts.win_userprofile_short, "/home/dev");
+            push_path_variants(&facts.win_userprofile_short, guest_home);
         }
-        if !facts.linux_real_home.is_empty() && facts.linux_real_home != "/home/dev" {
-            push_path_variants(&facts.linux_real_home, "/home/dev");
+        let real_home_trim = facts.linux_real_home.trim().trim_end_matches('/');
+        if !real_home_trim.is_empty() && real_home_trim != guest_home {
+            push_path_variants(real_home_trim, guest_home);
         }
 
         if !facts.wsl_distro_name.trim().is_empty() {
@@ -1983,13 +2222,24 @@ impl WinOutputSanitizer {
         }
 
         let uname = facts.win_username.trim();
-        if !uname.is_empty() && !uname.eq_ignore_ascii_case("dev") {
+        let guest_ws_lower = guest_ws.to_ascii_lowercase();
+        let guest_home_lower = guest_home.to_ascii_lowercase();
+        let uname_lower = uname.to_ascii_lowercase();
+        let guest_paths_contain_uname = !uname.is_empty()
+            && (guest_ws_lower
+                .split('/')
+                .any(|seg| seg == uname_lower)
+                || guest_home_lower
+                    .split('/')
+                    .any(|seg| seg == uname_lower));
+        if !uname.is_empty() && !uname.eq_ignore_ascii_case("dev") && !guest_paths_contain_uname {
+            let guest_home_rel = guest_home.trim_start_matches('/');
             for pat in [
                 format!(r"users\{uname}"),
                 format!("users/{uname}"),
                 format!(r"users\\{uname}"),
             ] {
-                push_literal(&pat, "home/dev");
+                push_literal(&pat, guest_home_rel);
             }
         }
 
@@ -2031,16 +2281,18 @@ impl WinOutputSanitizer {
         } else {
             facts.cage_hostname.trim().to_string()
         };
-        let bare_username_re =
-            (!uname.is_empty() && uname.len() >= 3 && !uname.eq_ignore_ascii_case("dev"))
-                .then(|| {
-                    Regex::new(&format!(
-                        r"(?i)(^|[^A-Za-z0-9_]){}($|[^A-Za-z0-9_])",
-                        regex::escape(uname)
-                    ))
-                    .ok()
-                })
-                .flatten();
+        let bare_username_re = (!uname.is_empty()
+            && uname.len() >= 3
+            && !uname.eq_ignore_ascii_case("dev")
+            && !guest_paths_contain_uname)
+            .then(|| {
+                Regex::new(&format!(
+                    r"(?i)(^|[^A-Za-z0-9_]){}($|[^A-Za-z0-9_])",
+                    regex::escape(uname)
+                ))
+                .ok()
+            })
+            .flatten();
 
         let cname = facts.win_computername.trim();
         let bare_computername_re =
@@ -2054,6 +2306,23 @@ impl WinOutputSanitizer {
                 })
                 .flatten();
 
+        let mut slash_prefixes = vec![
+            win_cache_dir,
+            guest_ws.to_string(),
+            guest_home.to_string(),
+            GUEST_WORKSPACE_ROOT.to_string(),
+        ];
+        slash_prefixes.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        slash_prefixes.dedup();
+        let alt = slash_prefixes
+            .iter()
+            .map(|p| regex::escape(p))
+            .collect::<Vec<_>>()
+            .join("|");
+        let rewritten_slash_re =
+            Regex::new(&format!(r"((?:{alt}))(\\[A-Za-z0-9_.\-\\]+)"))
+                .expect("valid rewritten slash regex");
+
         let berth_cfg = crate::berth::load_config(&crate::berth::BerthPaths::from_env())
             .ok()
             .flatten();
@@ -2063,6 +2332,7 @@ impl WinOutputSanitizer {
             ascii_ac,
             ascii_replacements,
             non_ascii_rules,
+            rewritten_slash_re,
             bare_username_re,
             bare_computername_re,
             cage_hostname,
@@ -2102,7 +2372,7 @@ impl WinOutputSanitizer {
         out = sid_re.replace_all(&out, "[REDACTED_SID]").into_owned();
 
         // Escape-aware slash normalization (never corrupts JSON escapes like `\nnext`, `\r`, `\t`, `\"`, `\\`).
-        out = normalize_rewritten_posix_slashes(&out);
+        out = normalize_rewritten_posix_slashes(&out, &self.rewritten_slash_re);
 
         if let Some(re) = &self.bare_computername_re {
             out = replace_word_regex(&out, re, &self.cage_hostname);
@@ -2213,11 +2483,7 @@ fn offset_in_ranges(ranges: &[(usize, usize)], pos: usize) -> bool {
         .is_ok()
 }
 
-fn normalize_rewritten_posix_slashes(text: &str) -> String {
-    static REWRITTEN_RE: OnceLock<Regex> = OnceLock::new();
-    let re = REWRITTEN_RE.get_or_init(|| {
-        Regex::new(r"(/(?:workspace|home/dev(?:/\.cache/win)?))(\\[A-Za-z0-9_.\-\\]+)").unwrap()
-    });
+fn normalize_rewritten_posix_slashes(text: &str, re: &Regex) -> String {
     let json_ranges = find_json_string_value_ranges(text);
     let mut out = String::with_capacity(text.len());
     let mut last = 0usize;
@@ -5975,8 +6241,9 @@ mod host_server {
     fn resolve_and_validate_linux_cwd(
         pinned_ws_fd: &rustix::fd::OwnedFd,
         guest_cwd: &str,
+        real_workspace_root: Option<&str>,
     ) -> Result<Vec<String>, PolicyDenial> {
-        let rel_segs = validate_guest_cwd_rel(guest_cwd)?;
+        let rel_segs = validate_guest_cwd_rel_for_workspace(guest_cwd, real_workspace_root)?;
         use rustix::fs::{Mode, OFlags, openat};
         let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mut owned_cur: Option<rustix::fd::OwnedFd> = None;
@@ -5986,7 +6253,7 @@ mod host_server {
                 PolicyDenial {
                     category: "path",
                     reason: format!(
-                        "cwd component `{seg}` does not exist or is a symlink inside `/workspace`: {e}"
+                        "cwd component `{seg}` does not exist or is a symlink inside workspace: {e}"
                     ),
                 }
             })?;
@@ -6077,9 +6344,23 @@ mod host_server {
         Ok(Some(raw))
     }
 
+    fn strip_real_ws_prefix_ascii_ci<'a>(path: &'a str, ws_root: &str) -> Option<&'a str> {
+        let len = ws_root.len();
+        if path.len() > len
+            && path.is_char_boundary(len)
+            && path[..len].eq_ignore_ascii_case(ws_root)
+            && path.as_bytes()[len] == b'/'
+        {
+            Some(&path[len + 1..])
+        } else {
+            None
+        }
+    }
+
     fn normalize_candidate_script_rel(
         cand: &str,
         cwd_segs: &[String],
+        real_workspace_root: Option<&str>,
     ) -> Result<Option<Vec<String>>, PolicyDenial> {
         let cleaned = cand
             .trim()
@@ -6088,7 +6369,14 @@ mod host_server {
         if cleaned.is_empty() {
             return Ok(None);
         }
-        let mut segs: Vec<String> = if let Some(rest) = cleaned.strip_prefix("/workspace/") {
+        let real_ws_rest = normalize_real_workspace_root(real_workspace_root)
+            .and_then(|ws| strip_real_ws_prefix_ascii_ci(&cleaned, ws));
+        let mut segs: Vec<String> = if let Some(rest) = real_ws_rest {
+            rest.split('/')
+                .filter(|x| !x.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        } else if let Some(rest) = cleaned.strip_prefix("/workspace/") {
             rest.split('/')
                 .filter(|x| !x.is_empty())
                 .map(ToString::to_string)
@@ -6292,11 +6580,22 @@ mod host_server {
     /// `"my script.bat"`, and caret-deobfuscated `cmd /c` payloads) under the pinned workspace FD,
     /// returning `(win_rel_path_lower, sha256_hex)` pairs for `FILE_SHARE_READ` + SHA-256 pinning
     /// right before `CreateProcessW` on Windows!
+    #[cfg(test)]
     pub(super) fn maybe_scan_workspace_script(
         pinned_ws_fd: &rustix::fd::OwnedFd,
         cwd_segs: &[String],
         program: &str,
         args: &[String],
+    ) -> Result<Vec<(String, String)>, PolicyDenial> {
+        maybe_scan_workspace_script_for_workspace(pinned_ws_fd, cwd_segs, program, args, None)
+    }
+
+    pub(super) fn maybe_scan_workspace_script_for_workspace(
+        pinned_ws_fd: &rustix::fd::OwnedFd,
+        cwd_segs: &[String],
+        program: &str,
+        args: &[String],
+        real_workspace_root: Option<&str>,
     ) -> Result<Vec<(String, String)>, PolicyDenial> {
         let mut candidate_paths: Vec<String> = Vec::new();
         let prog_trimmed = program.trim().trim_matches(|c| matches!(c, '"' | '\''));
@@ -6490,12 +6789,14 @@ mod host_server {
             if !matches!(ext.as_str(), "ps1" | "bat" | "cmd") {
                 continue;
             }
-            let Some(rel_segs) = normalize_candidate_script_rel(&cand, cwd_segs)? else {
+            let Some(rel_segs) =
+                normalize_candidate_script_rel(&cand, cwd_segs, real_workspace_root)?
+            else {
                 continue;
             };
             if let Some(bytes) = read_script_fail_closed_under_fd(pinned_ws_fd, &rel_segs)? {
                 let text = decode_script_bytes_fail_closed(&bytes, &cand)?;
-                inspect_script_content(&text, &ext)?;
+                inspect_script_content_for_workspace(&text, &ext, real_workspace_root)?;
                 let win_rel_lower = rel_segs.join("\\").to_ascii_lowercase();
                 approved.insert(win_rel_lower, sha256_hex_bytes(&bytes));
             }
@@ -6587,14 +6888,28 @@ mod host_server {
     /// - `referenced_paths`: superset including bare relative `program` (plus `.bat`/`.cmd`/`.exe`)
     ///   and relative arg tokens, checked against `colliding_lower` and `too_long_lower` so
     ///   ambiguous case-colliding targets fail closed even when invoked as bare names.
+    #[cfg(test)]
     pub(super) fn extract_workspace_references(
         cwd_segs: &[String],
         program: &str,
         args: &[String],
     ) -> (Vec<Vec<String>>, Vec<Vec<String>>) {
+        extract_workspace_references_for_workspace(cwd_segs, program, args, None)
+    }
+
+    pub(super) fn extract_workspace_references_for_workspace(
+        cwd_segs: &[String],
+        program: &str,
+        args: &[String],
+        real_workspace_root: Option<&str>,
+    ) -> (Vec<Vec<String>>, Vec<Vec<String>>) {
         static WS_REF_RE: OnceLock<Regex> = OnceLock::new();
         let ws_re =
             WS_REF_RE.get_or_init(|| Regex::new(r#"/workspace(?:/[^\s'"`;&|()<>]*)?"#).unwrap());
+        let real_ws = normalize_real_workspace_root(real_workspace_root);
+        let real_ws_re = real_ws.and_then(|ws| {
+            Regex::new(&format!(r#"{}(?:/[^\s'"`;&|()<>]*)?"#, regex::escape(ws))).ok()
+        });
 
         let mut included_prefixes: Vec<Vec<String>> = Vec::new();
         let mut referenced_paths: Vec<Vec<String>> = Vec::new();
@@ -6640,6 +6955,28 @@ mod host_server {
         }
 
         for text in std::iter::once(program).chain(args.iter().map(String::as_str)) {
+            if let (Some(ws_root), Some(re)) = (real_ws, real_ws_re.as_ref()) {
+                for m in re.find_iter(text) {
+                    if m.start() > 0 {
+                        let prev = text.as_bytes()[m.start() - 1];
+                        if prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'-' | b'.' | b'/')
+                        {
+                            continue;
+                        }
+                    }
+                    if m.end() < text.len() {
+                        let next = text.as_bytes()[m.end()];
+                        if next.is_ascii_alphanumeric() || matches!(next, b'_' | b'-' | b'.') {
+                            continue;
+                        }
+                    }
+                    let rel = m.as_str().strip_prefix(ws_root).unwrap_or("");
+                    if let Some(segs) = normalize_rel(rel, &[]) {
+                        included_prefixes.push(segs.clone());
+                        referenced_paths.push(segs);
+                    }
+                }
+            }
             for m in ws_re.find_iter(text) {
                 let rel = m.as_str().strip_prefix("/workspace").unwrap_or("");
                 if let Some(segs) = normalize_rel(rel, &[]) {
@@ -9426,7 +9763,17 @@ mod host_server {
             host_macs,
             extra_secrets,
         };
-        WinOutputSanitizer::new(&facts)
+        let guest_ws = state
+            .canon_ws
+            .to_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(GUEST_WORKSPACE_ROOT);
+        let guest_home = state
+            .real_home
+            .to_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("/home/dev");
+        WinOutputSanitizer::with_guest_paths(&facts, guest_ws, guest_home)
     }
 
     fn initialize_windows_env(
@@ -9921,9 +10268,13 @@ mod host_server {
             };
         }
 
+        let real_ws_str = state.canon_ws.to_str();
+
         // Fast Gate 1 checks BEFORE lazy Windows initialization (blocks bad probes in <1ms
         // without creating any AppContainer profile!).
-        if let Err(denial) = inspect_command_policy(&req.program, &req.args, &req.cwd) {
+        if let Err(denial) =
+            inspect_command_policy_for_workspace(&req.program, &req.args, &req.cwd, real_ws_str)
+        {
             return WinBridgeResponse {
                 ok: false,
                 exit_code: 126,
@@ -9935,7 +10286,11 @@ mod host_server {
             };
         }
 
-        let cwd_segs = match resolve_and_validate_linux_cwd(&state.pinned_ws_fd, &req.cwd) {
+        let cwd_segs = match resolve_and_validate_linux_cwd(
+            &state.pinned_ws_fd,
+            &req.cwd,
+            real_ws_str,
+        ) {
             Ok(s) => s,
             Err(denial) => {
                 return WinBridgeResponse {
@@ -9950,11 +10305,12 @@ mod host_server {
             }
         };
 
-        let mut approved_scripts = match maybe_scan_workspace_script(
+        let mut approved_scripts = match maybe_scan_workspace_script_for_workspace(
             &state.pinned_ws_fd,
             &cwd_segs,
             &req.program,
             &req.args,
+            real_ws_str,
         ) {
             Ok(scripts) => scripts,
             Err(denial) => {
@@ -9970,11 +10326,14 @@ mod host_server {
             }
         };
 
-        // Pre-validate guest `/workspace/...` args against `pinned_ws_fd` (blocks symlinks/escapes
+        // Pre-validate guest workspace args against `pinned_ws_fd` (blocks symlinks/escapes
         // BEFORE lazy Windows init!).
-        if let Err(denial) =
-            translate_guest_arg_paths(&req.program, r"C:\__precheck__", Some(&state.pinned_ws_fd))
-        {
+        if let Err(denial) = translate_guest_arg_paths_for_workspace(
+            &req.program,
+            r"C:\__precheck__",
+            real_ws_str,
+            Some(&state.pinned_ws_fd),
+        ) {
             return WinBridgeResponse {
                 ok: false,
                 exit_code: 126,
@@ -9986,9 +10345,12 @@ mod host_server {
             };
         }
         for a in &req.args {
-            if let Err(denial) =
-                translate_guest_arg_paths(a, r"C:\__precheck__", Some(&state.pinned_ws_fd))
-            {
+            if let Err(denial) = translate_guest_arg_paths_for_workspace(
+                a,
+                r"C:\__precheck__",
+                real_ws_str,
+                Some(&state.pinned_ws_fd),
+            ) {
                 return WinBridgeResponse {
                     ok: false,
                     exit_code: 126,
@@ -10021,9 +10383,10 @@ mod host_server {
             }
         };
 
-        let mapped_program = match translate_guest_arg_paths(
+        let mapped_program = match translate_guest_arg_paths_for_workspace(
             &req.program,
             &env.win_ws_root,
+            real_ws_str,
             Some(&state.pinned_ws_fd),
         ) {
             Ok(p) => p,
@@ -10041,7 +10404,12 @@ mod host_server {
         };
         let mut mapped_args = Vec::with_capacity(req.args.len());
         for a in &req.args {
-            match translate_guest_arg_paths(a, &env.win_ws_root, Some(&state.pinned_ws_fd)) {
+            match translate_guest_arg_paths_for_workspace(
+                a,
+                &env.win_ws_root,
+                real_ws_str,
+                Some(&state.pinned_ws_fd),
+            ) {
                 Ok(ma) => mapped_args.push(ma),
                 Err(denial) => {
                     return WinBridgeResponse {
@@ -10180,8 +10548,12 @@ mod host_server {
                 staged.needs_reparse_audit = false;
             }
 
-            let (included_prefixes, referenced_paths) =
-                extract_workspace_references(&cwd_segs, &req.program, &req.args);
+            let (included_prefixes, referenced_paths) = extract_workspace_references_for_workspace(
+                &cwd_segs,
+                &req.program,
+                &req.args,
+                real_ws_str,
+            );
             let snap = match sync_staged_in(
                 &state.pinned_ws_fd,
                 staged,
@@ -10209,11 +10581,12 @@ mod host_server {
 
             // Re-scan scripts strictly under `staged.ac_work_fd` (which the bwrap guest cannot
             // access or race!) so `approved_scripts` SHA-256 digests match `AC\Work` bit-for-bit!
-            approved_scripts = match maybe_scan_workspace_script(
+            approved_scripts = match maybe_scan_workspace_script_for_workspace(
                 &staged.ac_work_fd,
                 &cwd_segs,
                 &req.program,
                 &req.args,
+                real_ws_str,
             ) {
                 Ok(scripts) => scripts,
                 Err(denial) => {
@@ -10228,7 +10601,9 @@ mod host_server {
                     };
                 }
             };
-            if let Err(denial) = resolve_and_validate_linux_cwd(&staged.ac_work_fd, &req.cwd) {
+            if let Err(denial) =
+                resolve_and_validate_linux_cwd(&staged.ac_work_fd, &req.cwd, real_ws_str)
+            {
                 return WinBridgeResponse {
                     ok: false,
                     exit_code: 126,
@@ -11304,7 +11679,6 @@ pub fn run_win_bridge_client(args: &[OsString]) -> ExitCode {
         std::env::current_dir()
             .ok()
             .and_then(|p| p.to_str().map(ToString::to_string))
-            .filter(|s| s.starts_with(GUEST_WORKSPACE_ROOT))
             .unwrap_or_else(|| GUEST_WORKSPACE_ROOT.to_string())
     });
 
@@ -13165,5 +13539,204 @@ mod tests {
                 "PRECIOUS_ORIGINAL"
             );
         }
+    }
+
+    #[test]
+    fn route_a_real_workspace_cwd_policy_and_translation_preserve_security_guards() {
+        let ntfs_ws = "/mnt/c/Users/Alice/repo";
+        let ext4_ws = "/root/myproj";
+
+        // 1. CWD validation accepts real workspace root, subdirs, AND legacy `/workspace`.
+        assert!(
+            validate_guest_cwd_rel_for_workspace(ntfs_ws, Some(ntfs_ws))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            validate_guest_cwd_rel_for_workspace("/mnt/c/Users/Alice/repo/sub/dir", Some(ntfs_ws))
+                .unwrap(),
+            svec(&["sub", "dir"])
+        );
+        assert_eq!(
+            validate_guest_cwd_rel_for_workspace("/workspace/sub", Some(ntfs_ws)).unwrap(),
+            svec(&["sub"])
+        );
+        assert_eq!(
+            validate_guest_cwd_rel_for_workspace("/root/myproj/pkg", Some(ext4_ws)).unwrap(),
+            svec(&["pkg"])
+        );
+        for bad in [
+            "/mnt/c/Users/Alice/repo2",
+            "/mnt/c/Users/Alice/other",
+            "/mnt/c/Users/Alice/repo/../other",
+            "/mnt/c/Users/Alice/repo/a:b",
+            "/mnt/c/Users/Alice/repo/CON",
+            "/root/other",
+            "/etc",
+        ] {
+            assert!(
+                validate_guest_cwd_rel_for_workspace(bad, Some(ntfs_ws)).is_err(),
+                "expected bad cwd `{bad}` to be rejected"
+            );
+        }
+
+        // 2. Gate 1 policy allows real workspace paths while blocking sibling/parent/ADS/sensitive paths.
+        assert!(
+            inspect_command_policy_for_workspace(
+                "powershell.exe",
+                &svec(&["-Command", "Get-Content /mnt/c/Users/Alice/repo/src/main.rs"]),
+                "/mnt/c/Users/Alice/repo/src",
+                Some(ntfs_ws),
+            )
+            .is_ok()
+        );
+        assert!(
+            inspect_command_policy_for_workspace(
+                "cmd.exe",
+                &svec(&["/c", "type /root/myproj/README.md"]),
+                ext4_ws,
+                Some(ext4_ws),
+            )
+            .is_ok()
+        );
+        for (prog, args) in [
+            ("cmd.exe", vec!["/c", "type /mnt/c/Users/Alice/repo2/secret.txt"]),
+            ("cmd.exe", vec!["/c", "type /mnt/c/Users/Alice/other/secret.txt"]),
+            (
+                "cmd.exe",
+                vec!["/c", "type /mnt/c/Users/Alice/repo/../../Windows/win.ini"],
+            ),
+            ("cmd.exe", vec!["/c", "type /mnt/c/Users/Alice/repo/a.exe:ads"]),
+            ("cmd.exe", vec!["/c", "type /mnt/c/Users/Alice/repo:ads"]),
+            ("cmd.exe", vec!["/c", "type /mnt/c/Users/Alice/repo/.ssh/id_rsa"]),
+            ("/mnt/c/Users/Alice/repo/a.exe:ads", vec![]),
+            ("cmd.exe", vec!["/c", "type /etc/shadow"]),
+        ] {
+            assert!(
+                inspect_command_policy_for_workspace(prog, &svec(&args), ntfs_ws, Some(ntfs_ws))
+                    .is_err(),
+                "expected blocked command: {prog} {args:?}"
+            );
+        }
+
+        // 3. Path translation maps both real workspace paths (including spaces) and `/workspace`.
+        assert_eq!(
+            translate_guest_arg_paths_for_workspace(
+                "/mnt/c/Users/Alice/repo/my dir/a.txt",
+                r"C:\Users\Alice\repo",
+                Some(ntfs_ws),
+                None,
+            )
+            .unwrap(),
+            r"C:\Users\Alice\repo\my dir\a.txt"
+        );
+        assert_eq!(
+            translate_guest_arg_paths_for_workspace(
+                "Get-Content /mnt/c/Users/Alice/repo/src/main.rs",
+                r"C:\Users\Alice\repo",
+                Some(ntfs_ws),
+                None,
+            )
+            .unwrap(),
+            r"Get-Content C:\Users\Alice\repo\src\main.rs"
+        );
+        assert_eq!(
+            translate_guest_arg_paths_for_workspace(
+                "echo /mnt/c/Users/Alice/repo2/foo",
+                r"C:\Users\Alice\repo",
+                Some(ntfs_ws),
+                None,
+            )
+            .unwrap(),
+            "echo /mnt/c/Users/Alice/repo2/foo"
+        );
+        assert!(
+            translate_guest_arg_paths_for_workspace(
+                "/mnt/c/Users/Alice/repo/../../secret",
+                r"C:\Users\Alice\repo",
+                Some(ntfs_ws),
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            translate_guest_arg_paths_for_workspace(
+                "/mnt/c/Users/Alice/repo/a.exe:ads",
+                r"C:\Users\Alice\repo",
+                Some(ntfs_ws),
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn route_a_gate3_sanitizer_uses_real_workspace_and_home_without_hardcoding_home_dev() {
+        let profile = "Berth.WinBridge.ZeroNet.abc123.00112233445566778899aabbccddeeff";
+        let ac = format!(r"C:\Users\Alice\AppData\Local\Packages\{profile}\AC");
+
+        // Case 1: DirectNtfs real workspace `/mnt/c/Users/Alice/repo` and real home `/home/alice`
+        let ntfs_facts = WinHostFacts {
+            win_ws_root: r"C:\Users\Alice\repo".into(),
+            win_ac_folder: ac.clone(),
+            win_userprofile: r"C:\Users\Alice".into(),
+            win_username: "Alice".into(),
+            win_computername: "WORKSTATION-99".into(),
+            win_user_sid: "S-1-5-21-123456789-987654321-111111111-1001".into(),
+            linux_real_home: "/home/alice".into(),
+            cage_hostname: "dev-a1b2c3".into(),
+            extra_secrets: vec![profile.into()],
+            ..Default::default()
+        };
+        let san = WinOutputSanitizer::with_guest_paths(
+            &ntfs_facts,
+            "/mnt/c/Users/Alice/repo",
+            "/home/alice",
+        );
+        let raw = format!(
+            "ws=C:\\Users\\Alice\\repo\\src\\main.rs\ntmp={ac}\\Temp\\x.tmp\njson={{\"p\":\"C:\\\\Users\\\\Alice\\\\repo\\nnext\"}}\nbare={profile}\n"
+        );
+        let clean = san.sanitize(&raw);
+        assert!(
+            clean.contains("ws=/mnt/c/Users/Alice/repo/src/main.rs"),
+            "clean={clean}"
+        );
+        assert!(
+            clean.contains("tmp=/home/alice/.cache/win/Temp/x.tmp"),
+            "clean={clean}"
+        );
+        assert!(
+            clean.contains(r#"json={"p":"/mnt/c/Users/Alice/repo\nnext"}"#),
+            "clean={clean}"
+        );
+        assert!(clean.contains("bare=[REDACTED_SECRET]"), "clean={clean}");
+        assert!(!clean.contains("/home/dev"), "clean={clean}");
+        assert!(!clean.contains(profile), "clean={clean}");
+
+        // Case 2: StagedExt4 real workspace `/root/myproj` and real home `/root`
+        let work = format!(r"{ac}\Work");
+        let ext4_facts = WinHostFacts {
+            win_ws_root: work.clone(),
+            win_ac_folder: ac.clone(),
+            win_userprofile: r"C:\Users\Alice".into(),
+            win_username: "Alice".into(),
+            linux_real_home: "/root".into(),
+            extra_secrets: vec![profile.into()],
+            ..Default::default()
+        };
+        let san_ext4 = WinOutputSanitizer::with_guest_paths(&ext4_facts, "/root/myproj", "/root");
+        let raw_ext4 = format!("cwd={work}\\src\\lib.rs\ntmp={ac}\\Temp\\y.tmp\nuser=Alice\n");
+        let clean_ext4 = san_ext4.sanitize(&raw_ext4);
+        assert!(
+            clean_ext4.contains("cwd=/root/myproj/src/lib.rs"),
+            "clean_ext4={clean_ext4}"
+        );
+        assert!(
+            clean_ext4.contains("tmp=/root/.cache/win/Temp/y.tmp"),
+            "clean_ext4={clean_ext4}"
+        );
+        assert!(!clean_ext4.contains("/home/dev"), "clean_ext4={clean_ext4}");
+        assert!(!clean_ext4.contains("Alice"), "clean_ext4={clean_ext4}");
+        assert!(!clean_ext4.contains(profile), "clean_ext4={clean_ext4}");
     }
 }

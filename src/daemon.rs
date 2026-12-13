@@ -1,4 +1,4 @@
-//! Unified cross-platform background session supervisor (`berth __daemon`) and macOS NFSv3 host.
+//! Unified cross-platform background session supervisor (`berth __daemon`).
 //!
 //! Guarantees that exiting or abruptly killing `bh` (`SIGKILL`, `SIGHUP`, terminal close,
 //! panic, OOM) NEVER leaves behind orphaned agent subtrees (`codex app-server`, MCP servers,
@@ -15,16 +15,16 @@
 //! - Each active `bh` session holds one persistent UDS connection open to a lightweight
 //!   monitor thread in the daemon. The kernel immediately delivers EOF if `bh` dies for ANY
 //!   reason, triggering immediate process-group teardown (`SIGTERM` -> 300ms -> `SIGKILL`),
-//!   in-RAM Berth Central lease release, ephemeral path cleanup, and FUSE/NFS refcount release.
-//! - Automatically unmounts macOS NFSv3 (`sync` + `umount`) and exits with code 0 after
-//!   `idle_grace_secs` (default 60s) of zero active sessions.
+//!   in-RAM Berth Central lease release, and ephemeral path cleanup.
+//! - Automatically exits with code 0 after `idle_grace_secs` (default 60s) of zero active
+//!   sessions.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
@@ -39,23 +39,15 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::berth::{
-    BERTH_CONFIG_SCHEMA, BerthConfig, BerthError, IsolationMode, release_lease_with_token,
+    BERTH_CONFIG_SCHEMA, BerthConfig, BerthError, BerthPaths, IsolationMode,
+    release_lease_with_token,
 };
 
-#[cfg(any(target_os = "macos", test))]
-use crate::projection::MACOS_VIRTUAL_HOME;
-#[cfg(target_os = "macos")]
-use crate::projection::ProjectionTable;
-#[cfg(target_os = "macos")]
-use crate::vfs_core::{RootOverlayMode, VfsCore, VfsCoreConfig};
-#[cfg(target_os = "macos")]
-use crate::vfs_nfsv3::{MacOsNfsMount, NfsServerConfig};
-
-/// Socket filename under `state_dir`.
-pub const DAEMON_SOCK_NAME: &str = "daemon.sock";
+/// Socket filename under `state_dir` (v2 protocol for Route A — avoids colliding with pre-v2.7 daemons).
+pub const DAEMON_SOCK_NAME: &str = "daemon-v2.sock";
 
 /// PID + `flock` lock filename under `state_dir`.
-pub const DAEMON_PID_NAME: &str = "daemon.pid";
+pub const DAEMON_PID_NAME: &str = "daemon-v2.pid";
 
 /// Default idle auto-exit timeout in seconds.
 pub const DEFAULT_IDLE_GRACE_SECS: u64 = 60;
@@ -101,14 +93,6 @@ pub struct SessionRegistration {
     pub bearer_token: Option<String>,
     #[serde(default)]
     pub cleanup_paths: Vec<PathBuf>,
-    #[serde(default)]
-    pub fuse_mountpoints: Vec<PathBuf>,
-    #[serde(default)]
-    pub needs_macos_nfs: bool,
-    #[serde(default)]
-    pub real_home: Option<PathBuf>,
-    #[serde(default)]
-    pub berth_config_dir: Option<PathBuf>,
 }
 
 impl fmt::Debug for SessionRegistration {
@@ -124,10 +108,6 @@ impl fmt::Debug for SessionRegistration {
                 &self.bearer_token.as_ref().map(|_| "<redacted>"),
             )
             .field("cleanup_paths", &self.cleanup_paths)
-            .field("fuse_mountpoints", &self.fuse_mountpoints)
-            .field("needs_macos_nfs", &self.needs_macos_nfs)
-            .field("real_home", &self.real_home)
-            .field("berth_config_dir", &self.berth_config_dir)
             .finish()
     }
 }
@@ -140,7 +120,6 @@ pub struct ActiveSessionSummary {
     pub child_pgid: Option<i32>,
     pub lease_id: Option<String>,
     pub lease_released: bool,
-    pub needs_macos_nfs: bool,
     pub registered_at_unix: u64,
 }
 
@@ -151,8 +130,6 @@ pub struct DaemonStatus {
     pub started_at_unix: u64,
     pub uptime_secs: u64,
     pub active_sessions: Vec<ActiveSessionSummary>,
-    pub macos_nfs_mounted: bool,
-    pub macos_nfs_port: Option<u16>,
     pub cleaned_orphans: u64,
     pub cleaned_leases: u64,
 }
@@ -165,9 +142,8 @@ enum DaemonRequest {
         session_id: String,
         child_pgid: i32,
     },
-    RegisterMounts {
+    RegisterCleanupPaths {
         session_id: String,
-        fuse_mountpoints: Vec<PathBuf>,
         cleanup_paths: Vec<PathBuf>,
     },
     MarkLeaseReleased {
@@ -187,7 +163,6 @@ enum DaemonRequest {
 enum DaemonResponse {
     RegisterAck {
         session_id: String,
-        macos_nfs_port: Option<u16>,
     },
     Ack,
     Status(DaemonStatus),
@@ -267,10 +242,7 @@ impl DaemonClient {
         write_json_line(&mut write_stream, &DaemonRequest::RegisterSession(reg))?;
 
         match read_json_line::<DaemonResponse>(&mut reader)? {
-            Some(DaemonResponse::RegisterAck {
-                session_id,
-                macos_nfs_port,
-            }) => Ok(DaemonSessionHandle {
+            Some(DaemonResponse::RegisterAck { session_id }) => Ok(DaemonSessionHandle {
                 write_stream: Some(write_stream),
                 reader: Some(reader),
                 session_id: if session_id.is_empty() {
@@ -278,7 +250,6 @@ impl DaemonClient {
                 } else {
                     session_id
                 },
-                macos_nfs_port,
                 finished: false,
             }),
             Some(DaemonResponse::Error { message }) => Err(BerthError::Transport(format!(
@@ -317,7 +288,7 @@ impl DaemonClient {
     }
 
     /// Requests the daemon to stop cleanly. Returns `Ok(true)` if stopping, `Ok(false)` if
-    /// refused because active sessions remain or macOS NFS is busy and `force == false`.
+    /// refused because active sessions remain and `force == false`.
     pub fn stop(&self, force: bool) -> Result<bool, BerthError> {
         self.stop_with_reason(force).map(|(stopped, _)| stopped)
     }
@@ -349,14 +320,13 @@ impl DaemonClient {
 /// Persistent supervision lease held by an active `bh` invocation.
 ///
 /// While this handle lives, the underlying UDS connection stays open. If the process crashes,
-/// receives `SIGKILL`, or unwinds without calling [`Self::finish_cleanly`], the closed UDS
-/// stream immediately triggers process-group cleanup, lease release, and ephemeral path removal
-/// in `berth __daemon`.
+/// receives `SIGKILL`, or unwinds without calling [`Self::end_session`] / [`Self::finish_cleanly`],
+/// the closed UDS stream immediately triggers process-group cleanup, lease release, and ephemeral
+/// path removal in `berth __daemon`.
 pub struct DaemonSessionHandle {
     write_stream: Option<UnixStream>,
     reader: Option<BufReader<UnixStream>>,
     session_id: String,
-    macos_nfs_port: Option<u16>,
     finished: bool,
 }
 
@@ -364,7 +334,6 @@ impl fmt::Debug for DaemonSessionHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DaemonSessionHandle")
             .field("session_id", &self.session_id)
-            .field("macos_nfs_port", &self.macos_nfs_port)
             .field("finished", &self.finished)
             .finish()
     }
@@ -376,11 +345,6 @@ impl DaemonSessionHandle {
         &self.session_id
     }
 
-    /// Returns the loopback NFSv3 TCP port assigned on macOS (if requested).
-    pub fn macos_nfs_port(&self) -> Option<u16> {
-        self.macos_nfs_port
-    }
-
     /// Reports the spawned child process group ID to the daemon immediately after spawn.
     pub fn update_child_pgid(&mut self, child_pgid: i32) -> Result<(), BerthError> {
         self.send_and_expect_ack(&DaemonRequest::UpdateChildPgid {
@@ -389,16 +353,14 @@ impl DaemonSessionHandle {
         })
     }
 
-    /// Registers FUSE mountpoints and ephemeral cleanup paths right after mounting so even an
-    /// abrupt `SIGKILL` of `bh` detaches those FUSE mounts before removing temporary directories.
-    pub fn register_mounts(
+    /// Registers additional ephemeral cleanup paths (e.g. bridge socket directories, temp files)
+    /// so even an abrupt `SIGKILL` of `bh` cleans them up on session teardown.
+    pub fn register_cleanup_paths(
         &mut self,
-        fuse_mountpoints: Vec<PathBuf>,
         cleanup_paths: Vec<PathBuf>,
     ) -> Result<(), BerthError> {
-        self.send_and_expect_ack(&DaemonRequest::RegisterMounts {
+        self.send_and_expect_ack(&DaemonRequest::RegisterCleanupPaths {
             session_id: self.session_id.clone(),
-            fuse_mountpoints,
             cleanup_paths,
         })
     }
@@ -409,6 +371,11 @@ impl DaemonSessionHandle {
         self.send_and_expect_ack(&DaemonRequest::MarkLeaseReleased {
             session_id: self.session_id.clone(),
         })
+    }
+
+    /// Signals a clean session exit (`SessionEnd`), waits for daemon `Ack`, and closes the stream.
+    pub fn end_session(self) -> Result<(), BerthError> {
+        self.finish_cleanly()
     }
 
     /// Signals a clean session exit (`SessionEnd`), waits for daemon `Ack`, and closes the stream.
@@ -529,7 +496,7 @@ pub fn query_daemon_status(state_dir: &Path) -> Result<DaemonStatus, BerthError>
 /// Stops a running `berth __daemon` at `state_dir`.
 ///
 /// Returns `Ok(true)` if the daemon accepted shutdown, or `Ok(false)` if active sessions remain
-/// or the macOS NFS mount is busy and `force` is `false`.
+/// and `force` is `false`.
 pub fn stop_daemon(state_dir: &Path, force: bool) -> Result<bool, BerthError> {
     stop_daemon_with_reason(state_dir, force).map(|(stopped, _)| stopped)
 }
@@ -543,14 +510,59 @@ pub fn stop_daemon_with_reason(
     client.stop_with_reason(force)
 }
 
+/// Raises the soft `RLIMIT_NOFILE` limit toward `target` (clamped by the hard limit),
+/// returning the resulting soft limit.
+fn raise_nofile_soft_limit(target: u64) -> u64 {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+    let rlim = getrlimit(Resource::Nofile);
+    let Some(cur) = rlim.current else {
+        return u64::MAX;
+    };
+    let desired = match rlim.maximum {
+        Some(hard) => target.min(hard),
+        None => target,
+    };
+    if desired <= cur {
+        return cur;
+    }
+
+    let updated = Rlimit {
+        current: Some(desired),
+        maximum: rlim.maximum,
+    };
+    if setrlimit(Resource::Nofile, updated).is_ok() {
+        return getrlimit(Resource::Nofile).current.unwrap_or(desired);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        // macOS can reject `setrlimit(RLIMIT_NOFILE)` above `OPEN_MAX` (10240)
+        // when the hard limit is `RLIM_INFINITY`.
+        const MACOS_OPEN_MAX_FALLBACK: u64 = 10_240;
+        let fallback = desired.min(MACOS_OPEN_MAX_FALLBACK);
+        if fallback > cur {
+            let fb = Rlimit {
+                current: Some(fallback),
+                maximum: rlim.maximum,
+            };
+            if setrlimit(Resource::Nofile, fb).is_ok() {
+                return getrlimit(Resource::Nofile).current.unwrap_or(fallback);
+            }
+        }
+    }
+
+    cur
+}
+
 /// Entrypoint for `berth __daemon --state-dir <state_dir> --idle-grace-secs <secs>`.
 ///
 /// Enforces single-instance locking via `flock` on `<state_dir>/daemon.pid`, listens on
 /// `<state_dir>/daemon.sock` (mode `0600`), monitors active sessions, cleans orphans and
-/// leases on abrupt disconnect, hosts the singleton macOS NFSv3 mount when requested, and
-/// exits cleanly after `idle_grace_secs` of inactivity or upon `SIGTERM`/`SIGINT`/`Stop`.
+/// leases on abrupt disconnect, and exits cleanly after `idle_grace_secs` of inactivity
+/// or upon `SIGTERM`/`SIGINT`/`Stop`.
 pub fn run_daemon_main(state_dir: PathBuf, idle_grace_secs: u64) -> anyhow::Result<()> {
-    let _ = crate::vfs_core::raise_nofile_soft_limit(16384);
+    let _ = raise_nofile_soft_limit(16384);
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let _sigterm =
@@ -581,10 +593,7 @@ struct MonitoredSession {
     bearer_token: Option<String>,
     lease_released: bool,
     cleanup_paths: Vec<PathBuf>,
-    fuse_mountpoints: Vec<PathBuf>,
-    needs_macos_nfs: bool,
     registered_at_unix: u64,
-    berth_config_dir: Option<PathBuf>,
 }
 
 impl MonitoredSession {
@@ -595,249 +604,18 @@ impl MonitoredSession {
             child_pgid: self.child_pgid,
             lease_id: self.lease_id.clone(),
             lease_released: self.lease_released,
-            needs_macos_nfs: self.needs_macos_nfs,
             registered_at_unix: self.registered_at_unix,
         }
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn build_macos_nfs_hidden_host_paths(
-    resolved_home: &Path,
-    berth_config_dir: Option<&Path>,
-    state_dir: &Path,
-) -> Vec<PathBuf> {
-    let mut hidden_host_paths = vec![
-        state_dir.to_path_buf(),
-        resolved_home.join(".config/berth"),
-        resolved_home.join(".local/state/berth"),
-        resolved_home.join(".local/share/berth"),
-        resolved_home.join("Library/Application Support/berth"),
-        resolved_home.join("Library/Caches/berth"),
-        resolved_home.join("Library/Keychains"),
-    ];
-    if let Some(cfg_dir) = berth_config_dir.filter(|p| !p.as_os_str().is_empty()) {
-        hidden_host_paths.push(cfg_dir.to_path_buf());
-    }
-    hidden_host_paths.retain(|p| !p.as_os_str().is_empty());
-    hidden_host_paths.sort();
-    hidden_host_paths.dedup();
-    hidden_host_paths
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn clamp_fd_cache_for_limit(desired: usize, soft_limit: Option<u64>) -> usize {
-    match soft_limit {
-        Some(limit) => {
-            let headroom_cap = limit.saturating_sub(32) as usize;
-            let quarter_budget = (limit / 4) as usize;
-            desired.min(quarter_budget.max(16).min(headroom_cap))
-        }
-        None => desired,
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn clamp_fd_cache_capacity(desired: usize) -> usize {
-    let soft_limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
-    clamp_fd_cache_for_limit(desired, soft_limit)
-}
-
-struct MacOsNfsSupervisor {
-    refcount: usize,
-    #[cfg(target_os = "macos")]
-    mount: Option<MacOsNfsMount>,
-    #[cfg(test)]
-    test_simulate_busy: bool,
-    #[cfg(test)]
-    test_force_unmounted: bool,
-}
-
-impl MacOsNfsSupervisor {
-    fn new() -> Self {
-        Self {
-            refcount: 0,
-            #[cfg(target_os = "macos")]
-            mount: None,
-            #[cfg(test)]
-            test_simulate_busy: false,
-            #[cfg(test)]
-            test_force_unmounted: false,
-        }
-    }
-
-    fn status(&self) -> (bool, Option<u16>) {
-        #[cfg(target_os = "macos")]
-        {
-            match &self.mount {
-                Some(m) => (true, Some(m.nfs_port())),
-                None => (false, None),
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            (false, None)
-        }
-    }
-
-    fn acquire(
-        &mut self,
-        real_home: Option<&Path>,
-        berth_config_dir: Option<&Path>,
-        state_dir: &Path,
-    ) -> Result<u16, BerthError> {
-        #[cfg(target_os = "macos")]
-        {
-            if let Some(ref existing) = self.mount {
-                if existing.is_healthy() {
-                    self.refcount += 1;
-                    return Ok(existing.nfs_port());
-                }
-            }
-            if let Some(mut stale) = self.mount.take() {
-                let _ = stale.unmount_graceful();
-            }
-
-            let resolved_home = real_home
-                .map(Path::to_path_buf)
-                .or_else(dirs::home_dir)
-                .ok_or_else(|| {
-                    BerthError::InvalidArgument(
-                        "cannot start macOS NFSv3 mount without real_home".into(),
-                    )
-                })?;
-
-            let hidden_host_paths =
-                build_macos_nfs_hidden_host_paths(&resolved_home, berth_config_dir, state_dir);
-            let fd_cache_capacity = clamp_fd_cache_capacity(512);
-
-            let projection = Arc::new(ProjectionTable::for_macos(resolved_home.clone()));
-            let vfs_core = Arc::new(
-                VfsCore::new(VfsCoreConfig {
-                    backing_root: resolved_home,
-                    projection,
-                    overlay_mode: RootOverlayMode::HideAllAiState,
-                    hidden_host_paths,
-                    synthesize_metadata_never_index: true,
-                    fd_cache_capacity,
-                })
-                .map_err(|e| BerthError::Io(format!("initialize macOS VfsCore: {e}")))?,
-            );
-
-            let nfs_config = NfsServerConfig {
-                vfs: vfs_core,
-                owner_uid: rustix::process::getuid().as_raw(),
-                owner_gid: rustix::process::getgid().as_raw(),
-                max_inflight_rpcs: 128,
-                max_inflight_bytes: 32 * 1024 * 1024,
-                worker_threads: 8,
-            };
-
-            let mountpoint = Path::new(MACOS_VIRTUAL_HOME);
-            let mount = MacOsNfsMount::mount_rootless(mountpoint, nfs_config).map_err(|e| {
-                BerthError::Io(format!(
-                    "mount macOS NFSv3 at {}: {e}",
-                    mountpoint.display()
-                ))
-            })?;
-            let port = mount.nfs_port();
-            self.mount = Some(mount);
-            self.refcount += 1;
-            Ok(port)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (real_home, berth_config_dir, state_dir);
-            Err(BerthError::StrictIsolationUnavailable(
-                "macOS NFSv3 host is only available on macOS".into(),
-            ))
-        }
-    }
-
-    fn release(&mut self) {
-        self.refcount = self.refcount.saturating_sub(1);
-    }
-
-    /// Attempts a graceful unmount during idle auto-exit. Returns `false` if the mountpoint is
-    /// still busy (`ResourceBusy`) so the daemon stays alive instead of stranding a live NFS mount.
-    fn try_unmount_for_idle(&mut self) -> bool {
-        if self.refcount > 0 {
-            return false;
-        }
-        #[cfg(test)]
-        if self.test_simulate_busy {
-            return false;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            if let Some(ref mut mount) = self.mount {
-                if mount.unmount_graceful().is_err() {
-                    return false;
-                }
-                self.mount = None;
-            }
-        }
-        true
-    }
-
-    /// Attempts a graceful unmount for `Stop { force: false }`. On `Err` (e.g. `ResourceBusy`),
-    /// keeps the mount & NFS server alive and returns the refusal reason.
-    fn try_unmount_graceful_for_stop(&mut self) -> Result<(), String> {
-        #[cfg(test)]
-        if self.test_simulate_busy {
-            return Err(format!("macOS NFS mount {} is busy", MACOS_VIRTUAL_HOME));
-        }
-        #[cfg(target_os = "macos")]
-        {
-            if let Some(ref mut mount) = self.mount {
-                if mount.unmount_graceful().is_err() {
-                    return Err(format!("macOS NFS mount {} is busy", MACOS_VIRTUAL_HOME));
-                }
-                self.mount = None;
-            }
-        }
-        self.refcount = 0;
-        Ok(())
-    }
-
-    /// Force-unmounts the macOS NFSv3 mount for `Stop { force: true }` before shutting down.
-    fn unmount_force_if_mounted(&mut self) {
-        #[cfg(test)]
-        {
-            self.test_simulate_busy = false;
-            self.test_force_unmounted = true;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            if let Some(mut mount) = self.mount.take() {
-                let _ = mount.unmount_force();
-                drop(mount);
-            }
-        }
-        self.refcount = 0;
-    }
-
-    fn unmount_if_mounted(&mut self) {
-        #[cfg(target_os = "macos")]
-        {
-            if let Some(mut mount) = self.mount.take() {
-                let _ = mount.unmount_graceful();
-                drop(mount);
-            }
-        }
-        self.refcount = 0;
-    }
-}
-
 struct DaemonState {
-    state_dir: PathBuf,
     pid: u32,
     daemon_pgid: i32,
     started_at: Instant,
     started_at_unix: u64,
     sessions: Mutex<HashMap<String, MonitoredSession>>,
     last_active_at: Mutex<Instant>,
-    macos_nfs: Mutex<MacOsNfsSupervisor>,
     pending_lease_releases: Mutex<Vec<thread::JoinHandle<()>>>,
     cleaned_orphans: AtomicU64,
     cleaned_leases: AtomicU64,
@@ -853,19 +631,11 @@ impl DaemonState {
             .unwrap_or_default();
         active_sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
 
-        let (macos_nfs_mounted, macos_nfs_port) = self
-            .macos_nfs
-            .lock()
-            .map(|guard| guard.status())
-            .unwrap_or((false, None));
-
         DaemonStatus {
             pid: self.pid,
             started_at_unix: self.started_at_unix,
             uptime_secs: self.started_at.elapsed().as_secs(),
             active_sessions,
-            macos_nfs_mounted,
-            macos_nfs_port,
             cleaned_orphans: self.cleaned_orphans.load(Ordering::Acquire),
             cleaned_leases: self.cleaned_leases.load(Ordering::Acquire),
         }
@@ -886,7 +656,7 @@ fn run_daemon_server(
     shutdown: Arc<AtomicBool>,
     ready_tx: Option<mpsc::Sender<()>>,
 ) -> anyhow::Result<()> {
-    let _ = crate::vfs_core::raise_nofile_soft_limit(16384);
+    let _ = raise_nofile_soft_limit(16384);
 
     ensure_private_dir_0700(&state_dir)
         .map_err(|e| anyhow::anyhow!("prepare daemon state dir {}: {e}", state_dir.display()))?;
@@ -950,14 +720,12 @@ fn run_daemon_server(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let state = Arc::new(DaemonState {
-        state_dir: state_dir.clone(),
         pid,
         daemon_pgid: rustix::process::getpgrp().as_raw_pid(),
         started_at: Instant::now(),
         started_at_unix: now_unix,
         sessions: Mutex::new(HashMap::new()),
         last_active_at: Mutex::new(Instant::now()),
-        macos_nfs: Mutex::new(MacOsNfsSupervisor::new()),
         pending_lease_releases: Mutex::new(Vec::new()),
         cleaned_orphans: AtomicU64::new(0),
         cleaned_leases: AtomicU64::new(0),
@@ -992,24 +760,7 @@ fn run_daemon_server(
                             .lock()
                             .map(|g| g.elapsed())
                             .unwrap_or(Duration::ZERO);
-                        if idle_elapsed < idle_grace {
-                            false
-                        } else {
-                            let unmounted = watchdog_state
-                                .macos_nfs
-                                .lock()
-                                .map(|mut nfs| nfs.try_unmount_for_idle())
-                                .unwrap_or(true);
-                            if !unmounted {
-                                // Mountpoint is still busy (e.g., open shell CWD); defer exit
-                                // instead of leaving a stranded macOS NFS mount.
-                                drop(sessions_guard);
-                                watchdog_state.touch_activity();
-                                false
-                            } else {
-                                true
-                            }
-                        }
+                        idle_elapsed >= idle_grace
                     }
                 };
                 if should_shutdown {
@@ -1064,11 +815,6 @@ fn run_daemon_server(
     // for any spawned background lease-release threads to complete.
     drain_pending_lease_releases(&state, LEASE_RELEASE_DRAIN_TIMEOUT);
 
-    // Gracefully unmount macOS NFSv3 (sync + umount) before exiting if still mounted.
-    if let Ok(mut nfs) = state.macos_nfs.lock() {
-        nfs.unmount_if_mounted();
-    }
-
     // Remove socket & PID files right before releasing the exclusive flock.
     let _ = fs::remove_file(&sock_path);
     let _ = fs::remove_file(&pid_path);
@@ -1116,10 +862,7 @@ fn handle_connection(mut write_stream: UnixStream, state: Arc<DaemonState>) {
                                 "{active_count} active session(s) still running; pass force=true to stop"
                             ))
                         } else {
-                            match state.macos_nfs.lock() {
-                                Ok(mut nfs) => nfs.try_unmount_graceful_for_stop(),
-                                Err(_) => Ok(()),
-                            }
+                            Ok(())
                         }
                     }
                     Err(_) => Ok(()),
@@ -1147,10 +890,6 @@ fn handle_connection(mut write_stream: UnixStream, state: Arc<DaemonState>) {
                     }
                 }
             } else {
-                // Force stop: force-unmount macOS NFSv3 FIRST before shutting down the daemon.
-                if let Ok(mut nfs) = state.macos_nfs.lock() {
-                    nfs.unmount_force_if_mounted();
-                }
                 state.shutdown.store(true, Ordering::Release);
                 let _ = write_json_line(
                     &mut write_stream,
@@ -1165,7 +904,7 @@ fn handle_connection(mut write_stream: UnixStream, state: Arc<DaemonState>) {
             handle_registered_session(reg, &mut write_stream, &mut reader, state);
         }
         DaemonRequest::UpdateChildPgid { .. }
-        | DaemonRequest::RegisterMounts { .. }
+        | DaemonRequest::RegisterCleanupPaths { .. }
         | DaemonRequest::MarkLeaseReleased { .. }
         | DaemonRequest::SessionEnd { .. } => {
             let _ = write_json_line(
@@ -1195,38 +934,6 @@ fn handle_registered_session(
         return;
     }
 
-    let macos_nfs_port = if reg.needs_macos_nfs {
-        match state.macos_nfs.lock() {
-            Ok(mut nfs) => match nfs.acquire(
-                reg.real_home.as_deref(),
-                reg.berth_config_dir.as_deref(),
-                &state.state_dir,
-            ) {
-                Ok(port) => Some(port),
-                Err(err) => {
-                    let _ = write_json_line(
-                        write_stream,
-                        &DaemonResponse::Error {
-                            message: err.to_string(),
-                        },
-                    );
-                    return;
-                }
-            },
-            Err(_) => {
-                let _ = write_json_line(
-                    write_stream,
-                    &DaemonResponse::Error {
-                        message: "macOS NFSv3 supervisor mutex poisoned".into(),
-                    },
-                );
-                return;
-            }
-        }
-    } else {
-        None
-    };
-
     let session_id = reg.session_id.clone();
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1242,19 +949,11 @@ fn handle_registered_session(
         bearer_token: reg.bearer_token,
         lease_released: false,
         cleanup_paths: reg.cleanup_paths,
-        fuse_mountpoints: reg.fuse_mountpoints,
-        needs_macos_nfs: reg.needs_macos_nfs,
         registered_at_unix: now_unix,
-        berth_config_dir: reg.berth_config_dir,
     };
 
     if let Ok(mut guard) = state.sessions.lock() {
         if guard.contains_key(&session_id) {
-            if reg.needs_macos_nfs
-                && let Ok(mut nfs) = state.macos_nfs.lock()
-            {
-                nfs.release();
-            }
             let _ = write_json_line(
                 write_stream,
                 &DaemonResponse::Error {
@@ -1271,7 +970,6 @@ fn handle_registered_session(
         write_stream,
         &DaemonResponse::RegisterAck {
             session_id: session_id.clone(),
-            macos_nfs_port,
         },
     )
     .is_err()
@@ -1323,16 +1021,15 @@ fn handle_registered_session(
                     state.touch_activity();
                     let _ = write_json_line(write_stream, &DaemonResponse::Ack);
                 }
-                DaemonRequest::RegisterMounts {
+                DaemonRequest::RegisterCleanupPaths {
                     session_id: req_id,
-                    fuse_mountpoints,
                     cleanup_paths,
                 } => {
                     if req_id != session_id {
                         let _ = write_json_line(
                             write_stream,
                             &DaemonResponse::Error {
-                                message: "session_id mismatch on RegisterMounts".into(),
+                                message: "session_id mismatch on RegisterCleanupPaths".into(),
                             },
                         );
                         continue;
@@ -1340,11 +1037,6 @@ fn handle_registered_session(
                     if let Ok(mut guard) = state.sessions.lock()
                         && let Some(s) = guard.get_mut(&session_id)
                     {
-                        for mp in fuse_mountpoints {
-                            if !s.fuse_mountpoints.contains(&mp) {
-                                s.fuse_mountpoints.push(mp);
-                            }
-                        }
                         for cp in cleanup_paths {
                             if !s.cleanup_paths.contains(&cp) {
                                 s.cleanup_paths.push(cp);
@@ -1443,11 +1135,10 @@ fn teardown_session(session: MonitoredSession, _clean_exit: bool, state: &Arc<Da
         )
     {
         let cleaned_leases = Arc::clone(state);
-        let berth_config_dir = session.berth_config_dir;
         if let Ok(handle) = thread::Builder::new()
             .name("berth-daemon-lease-release".into())
             .spawn(move || {
-                let cfg = build_lease_release_config(&central_url, berth_config_dir.as_deref());
+                let cfg = build_lease_release_config(&central_url);
                 if release_lease_with_token(&cfg, &token, &lease_id).is_ok() {
                     cleaned_leases
                         .cleaned_leases
@@ -1461,32 +1152,10 @@ fn teardown_session(session: MonitoredSession, _clean_exit: bool, state: &Arc<Da
         }
     }
 
-    // 3. ALWAYS detach any still-mounted FUSE mountpoints FIRST (in reverse order) before
-    //    recursively removing `cleanup_paths`, so `remove_dir_all` can NEVER hit EBUSY or
-    //    traverse into a live FUSE mount backed by user files!
-    for mp in session.fuse_mountpoints.iter().rev() {
-        lazy_unmount_fuse_mountpoint(mp);
-    }
-    let still_mounted: Vec<&PathBuf> = session
-        .fuse_mountpoints
-        .iter()
-        .filter(|mp| is_path_still_mounted(mp))
-        .collect();
-
-    // 4. Clean up ephemeral paths (bridge socket dirs, temp dirs/files — guarded against
-    //    system/home roots and skipping any ancestor of a still-mounted mountpoint).
+    // 3. Clean up ephemeral paths (bridge socket dirs, temp dirs/files — guarded against
+    //    system/home roots).
     for path in &session.cleanup_paths {
-        if still_mounted.iter().any(|mp| mp.starts_with(path)) {
-            continue;
-        }
         safe_cleanup_path(path);
-    }
-
-    // 5. Decrement macOS NFSv3 refcount.
-    if session.needs_macos_nfs
-        && let Ok(mut nfs) = state.macos_nfs.lock()
-    {
-        nfs.release();
     }
 }
 
@@ -1525,31 +1194,19 @@ fn drain_pending_lease_releases(state: &DaemonState, timeout: Duration) {
     }
 }
 
-/// Returns `true` if `path` currently appears to be an active mountpoint (its `st_dev` differs
-/// from its parent directory's `st_dev`).
-fn is_path_still_mounted(path: &Path) -> bool {
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    let (Ok(meta), Ok(parent_meta)) = (fs::symlink_metadata(path), fs::symlink_metadata(parent))
-    else {
-        return false;
-    };
-    meta.is_dir() && meta.dev() != parent_meta.dev()
-}
-
-fn build_lease_release_config(
-    central_base_url: &str,
-    berth_config_dir: Option<&Path>,
-) -> BerthConfig {
-    let mgmt_entries = berth_config_dir
-        .and_then(|dir| fs::read_to_string(dir.join("berth.json")).ok())
-        .and_then(|raw| serde_json::from_str::<BerthConfig>(&raw).ok())
-        .map(|cfg| cfg.mgmt_entries)
-        .unwrap_or_default();
-
+fn build_lease_release_config(central_base_url: &str) -> BerthConfig {
     let allow_insecure_http_for_tests = central_base_url.starts_with("http://127.0.0.1")
         || central_base_url.starts_with("http://localhost");
+
+    let mgmt_entries = if allow_insecure_http_for_tests {
+        Vec::new()
+    } else {
+        fs::read_to_string(BerthPaths::from_env().config_file)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<BerthConfig>(&raw).ok())
+            .map(|cfg| cfg.mgmt_entries)
+            .unwrap_or_default()
+    };
 
     BerthConfig {
         schema: BERTH_CONFIG_SCHEMA.to_string(),
@@ -1640,43 +1297,6 @@ fn is_safe_ephemeral_cleanup_path(path: &Path) -> bool {
         return false;
     }
     true
-}
-
-/// Lazily detaches a FUSE mountpoint if it is still mounted.
-fn lazy_unmount_fuse_mountpoint(mountpoint: &Path) {
-    if !mountpoint.is_absolute() || !mountpoint.exists() {
-        return;
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        if rustix::mount::unmount(mountpoint, rustix::mount::UnmountFlags::DETACH).is_ok() {
-            return;
-        }
-        for bin in ["fusermount3", "fusermount"] {
-            if let Ok(status) = Command::new(bin)
-                .args(["-u", "-z"])
-                .arg(mountpoint)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                && status.success()
-            {
-                return;
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("/sbin/umount")
-            .arg(mountpoint)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
 }
 
 fn ensure_private_dir_0700(dir: &Path) -> Result<(), BerthError> {
@@ -1895,10 +1515,6 @@ mod tests {
                 central_base_url: None,
                 bearer_token: None,
                 cleanup_paths: vec![ephem_dir.clone(), ephem_file.clone()],
-                fuse_mountpoints: Vec::new(),
-                needs_macos_nfs: false,
-                real_home: None,
-                berth_config_dir: None,
             })
             .expect("register session");
         handle
@@ -1986,10 +1602,6 @@ mod tests {
             central_base_url: Some(format!("http://127.0.0.1:{port}")),
             bearer_token: Some(secret_token.into()),
             cleanup_paths: Vec::new(),
-            fuse_mountpoints: Vec::new(),
-            needs_macos_nfs: false,
-            real_home: None,
-            berth_config_dir: None,
         };
         assert!(
             !format!("{reg:?}").contains(secret_token),
@@ -2057,10 +1669,6 @@ mod tests {
                 central_base_url: Some("http://127.0.0.1:9".into()),
                 bearer_token: Some("tok-clean".into()),
                 cleanup_paths: vec![ephem_file.clone()],
-                fuse_mountpoints: Vec::new(),
-                needs_macos_nfs: false,
-                real_home: None,
-                berth_config_dir: None,
             })
             .expect("register");
 
@@ -2076,7 +1684,7 @@ mod tests {
         let mid = query_daemon_status(daemon.state_dir()).expect("mid status");
         assert!(mid.active_sessions[0].lease_released);
 
-        handle.finish_cleanly().expect("finish cleanly");
+        handle.end_session().expect("end session cleanly");
 
         let after = query_daemon_status(daemon.state_dir()).expect("after clean end");
         assert!(after.active_sessions.is_empty());
@@ -2179,77 +1787,40 @@ mod tests {
     }
 
     #[test]
-    fn macos_nfs_hidden_paths_always_cover_default_berth_dirs_even_with_custom_state_dir() {
-        let home = Path::new("/Users/alice");
-        let custom_state = Path::new("/tmp/custom-berth-state");
-        let custom_cfg = Path::new("/tmp/custom-berth-config");
-
-        let hidden = build_macos_nfs_hidden_host_paths(home, Some(custom_cfg), custom_state);
-        for expected in [
-            custom_state.to_path_buf(),
-            custom_cfg.to_path_buf(),
-            home.join(".config/berth"),
-            home.join(".local/state/berth"),
-            home.join(".local/share/berth"),
-            home.join("Library/Application Support/berth"),
-            home.join("Library/Caches/berth"),
-            home.join("Library/Keychains"),
-        ] {
-            assert!(
-                hidden.contains(&expected),
-                "missing hidden macOS NFS host path: {}",
-                expected.display()
-            );
-        }
-    }
-
-    #[test]
-    fn fd_cache_capacity_clamps_safely_against_rlimit_nofile() {
-        assert_eq!(clamp_fd_cache_for_limit(512, Some(16384)), 512);
-        assert_eq!(clamp_fd_cache_for_limit(512, Some(256)), 64);
-        assert_eq!(clamp_fd_cache_for_limit(512, Some(128)), 32);
-        assert_eq!(clamp_fd_cache_for_limit(512, Some(32)), 0);
-        assert_eq!(clamp_fd_cache_for_limit(512, None), 512);
-    }
-
-    #[test]
-    fn register_mounts_adds_mountpoints_and_cleans_temp_dirs_on_abrupt_drop() {
+    fn register_cleanup_paths_removes_temp_dirs_on_abrupt_drop() {
         let daemon = TestDaemon::start(60);
-        let vfs_tmp = daemon.state_dir().join("vfs-tmp-test");
-        let mp_home = vfs_tmp.join("vfs-home");
-        fs::create_dir_all(&mp_home).expect("create mock vfs-home dir");
+        let ephem_tmp = daemon.state_dir().join("ephem-tmp-test");
+        let inner = ephem_tmp.join("bridge.sock");
+        fs::create_dir_all(&ephem_tmp).expect("create ephem tmp dir");
+        fs::write(&inner, b"dummy").expect("write inner file");
 
         let client = DaemonClient::connect(daemon.state_dir()).expect("connect");
         let mut handle = client
             .register_session(SessionRegistration {
-                session_id: "sess-reg-mounts".into(),
+                session_id: "sess-reg-cleanup".into(),
                 berth_pid: std::process::id(),
                 child_pgid: None,
                 lease_id: None,
                 central_base_url: None,
                 bearer_token: None,
                 cleanup_paths: Vec::new(),
-                fuse_mountpoints: Vec::new(),
-                needs_macos_nfs: false,
-                real_home: None,
-                berth_config_dir: None,
             })
             .expect("register session");
 
         handle
-            .register_mounts(vec![mp_home.clone()], vec![vfs_tmp.clone()])
-            .expect("register_mounts ack");
+            .register_cleanup_paths(vec![ephem_tmp.clone()])
+            .expect("register_cleanup_paths ack");
 
-        // Simulate abrupt SIGKILL/drop without finish_cleanly: daemon must detach then delete vfs_tmp.
+        // Simulate abrupt SIGKILL/drop without end_session: daemon must remove ephem_tmp.
         drop(handle);
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        while vfs_tmp.exists() && Instant::now() < deadline {
+        while ephem_tmp.exists() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(
-            !vfs_tmp.exists(),
-            "registered cleanup_paths must be removed after detaching fuse_mountpoints"
+            !ephem_tmp.exists(),
+            "registered cleanup_paths must be removed on abrupt drop"
         );
         daemon.join().expect("shutdown");
     }
@@ -2287,10 +1858,6 @@ mod tests {
                 central_base_url: Some(format!("http://127.0.0.1:{port}")),
                 bearer_token: Some("tok-retry-7".into()),
                 cleanup_paths: Vec::new(),
-                fuse_mountpoints: Vec::new(),
-                needs_macos_nfs: false,
-                real_home: None,
-                berth_config_dir: None,
             })
             .expect("register session");
 
@@ -2305,74 +1872,5 @@ mod tests {
             "daemon must wait for in-flight lease release before exiting"
         );
         let _ = server_thread.join();
-    }
-
-    #[test]
-    fn stop_refuses_when_macos_nfs_is_busy_unless_forced() {
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let mut nfs = MacOsNfsSupervisor::new();
-        nfs.test_simulate_busy = true;
-
-        let state = Arc::new(DaemonState {
-            state_dir: PathBuf::from("/tmp/test-nfs-busy"),
-            pid: std::process::id(),
-            daemon_pgid: rustix::process::getpgrp().as_raw_pid(),
-            started_at: Instant::now(),
-            started_at_unix: 0,
-            sessions: Mutex::new(HashMap::new()),
-            last_active_at: Mutex::new(Instant::now()),
-            macos_nfs: Mutex::new(nfs),
-            pending_lease_releases: Mutex::new(Vec::new()),
-            cleaned_orphans: AtomicU64::new(0),
-            cleaned_leases: AtomicU64::new(0),
-            shutdown: Arc::clone(&shutdown),
-        });
-
-        // 1) Non-forced Stop must fail with EBUSY reason and keep daemon alive.
-        let (mut client_stream, server_stream) = UnixStream::pair().expect("uds pair");
-        let st1 = Arc::clone(&state);
-        let srv1 = thread::spawn(move || handle_connection(server_stream, st1));
-        write_json_line(&mut client_stream, &DaemonRequest::Stop { force: false }).expect("send");
-        let mut reader = BufReader::new(client_stream);
-        let resp = read_json_line::<DaemonResponse>(&mut reader)
-            .expect("read stop ack")
-            .expect("some stop ack");
-        srv1.join().expect("srv1 join");
-
-        match resp {
-            DaemonResponse::StopAck { stopped, reason } => {
-                assert!(!stopped, "non-forced stop must refuse while macOS NFS is busy");
-                assert_eq!(
-                    reason.as_deref(),
-                    Some("macOS NFS mount /Users/Shared/dev is busy")
-                );
-            }
-            other => panic!("unexpected response: {other:?}"),
-        }
-        assert!(
-            !shutdown.load(Ordering::Acquire),
-            "daemon must stay alive when non-forced stop hits busy macOS NFS"
-        );
-
-        // 2) Forced Stop must call unmount_force_if_mounted and shut down cleanly.
-        let (mut client_stream2, server_stream2) = UnixStream::pair().expect("uds pair 2");
-        let st2 = Arc::clone(&state);
-        let srv2 = thread::spawn(move || handle_connection(server_stream2, st2));
-        write_json_line(&mut client_stream2, &DaemonRequest::Stop { force: true }).expect("send");
-        let mut reader2 = BufReader::new(client_stream2);
-        let resp2 = read_json_line::<DaemonResponse>(&mut reader2)
-            .expect("read force stop ack")
-            .expect("some force stop ack");
-        srv2.join().expect("srv2 join");
-
-        match resp2 {
-            DaemonResponse::StopAck { stopped, reason } => {
-                assert!(stopped, "forced stop must succeed");
-                assert!(reason.is_none());
-            }
-            other => panic!("unexpected response: {other:?}"),
-        }
-        assert!(shutdown.load(Ordering::Acquire));
-        assert!(state.macos_nfs.lock().unwrap().test_force_unmounted);
     }
 }

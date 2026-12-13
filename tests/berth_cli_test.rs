@@ -306,20 +306,24 @@ fn cli_berth_lease_and_launch_e2e_with_mock_central_ingress_and_stock_codex() {
     );
     let dry_out = String::from_utf8_lossy(&dry.stdout);
     assert!(!dry_out.contains("bst_real_live_lease_token"));
+    let canonical_ws = fs::canonicalize(&ws_dir).unwrap_or_else(|_| ws_dir.clone());
     let dry_json: serde_json::Value = serde_json::from_str(&dry_out).unwrap();
     assert_eq!(dry_json["set_env"]["TZ"], "Asia/Tokyo");
     assert_eq!(dry_json["isolation"]["mode"], "sandbox");
     assert_eq!(dry_json["isolation_mode"], "sandbox");
-    assert_eq!(dry_json["virtual_home"], "/home/dev");
-    assert_eq!(dry_json["virtual_cwd"], "/home/dev/workspace");
-    assert!(dry_json["projection_kind"].is_string());
+    assert_eq!(dry_json["real_home"], home.to_string_lossy().as_ref());
+    assert_eq!(dry_json["workspace_dir"], canonical_ws.to_string_lossy().as_ref());
+    assert!(dry_json["cage_home"].is_string());
+    assert!(dry_json.get("projection_kind").is_none());
+    assert!(dry_json.get("virtual_home").is_none());
+    assert!(dry_json.get("virtual_cwd").is_none());
     assert!(
         dry_json["daemon_socket"]
             .as_str()
-            .is_some_and(|s| s.ends_with("daemon.sock"))
+            .is_some_and(|s| s.ends_with("daemon-v2.sock"))
     );
 
-    // 2. Real launch inside bwrap+FUSE against a fake stock `codex` script that calls the loopback shim!
+    // 2. Real launch inside bwrap against a fake stock `codex` script that calls the loopback shim!
     let fake_bin_dir = home.join("bin");
     fs::create_dir_all(&fake_bin_dir).unwrap();
     let report_file = ws_dir.join("child-report.txt");
@@ -403,7 +407,7 @@ curl -fsS -X POST "${OPENAI_BASE_URL}/responses" \
         "report:\n{report}"
     );
     assert!(
-        report.contains("PWD=/home/dev/workspace"),
+        report.contains(&format!("PWD={}", canonical_ws.display())),
         "report:\n{report}"
     );
     assert!(report.contains("TZ=Asia/Tokyo"), "report:\n{report}");
@@ -415,7 +419,12 @@ curl -fsS -X POST "${OPENAI_BASE_URL}/responses" \
     assert!(report.contains("HTTPS_PROXY=http://bh:ags-shim-"), "report:\n{report}");
     assert!(report.contains("@127.0.0.1:"), "report:\n{report}");
     assert!(report.contains("NO_PROXY=127.0.0.1,localhost"), "report:\n{report}");
-    assert!(report.contains("CODEX_HOME=/home/dev/.codex"), "report:\n{report}");
+    assert!(
+        report.contains(&format!("CODEX_HOME={}/.codex", home.display()))
+            || report.contains("CODEX_HOME=/tmp/.session-home/.codex"),
+        "report:\n{report}"
+    );
+    assert!(!report.contains("/state/cages/"), "berth state path leaked:\n{report}");
     assert!(!report.contains("/mnt/c/"), "report:\n{report}");
     assert!(report.contains("AUTH_EXISTS=no"), "report:\n{report}");
     assert!(report.contains("CONFIG_HAS_POLICY=1") || report.contains("CONFIG_HAS_POLICY=2"), "report:\n{report}");
@@ -554,7 +563,7 @@ fn cli_berth_sandbox_full_proxy_and_zero_leak_e2e() {
         .unwrap();
     assert!(init.status.success(), "init stderr: {}", String::from_utf8_lossy(&init.stderr));
 
-    // Create fake `codex` inside workspace (projected under `/home/dev/workspace`) testing ALL sandbox guarantees!
+    // Create fake `codex` inside workspace (real-path Route A isolation) testing ALL sandbox guarantees!
     let fake_codex = workspace.join("fake-codex.sh");
     let report_file = workspace.join("sandbox-report.txt");
     fs::write(
@@ -567,7 +576,7 @@ set -euo pipefail
   echo "TZ=${TZ:-}"
   echo "HOST_AI_HIDDEN=$([ ! -e "$HOME/.codex/auth.json" ] && echo yes || echo no)"
   echo "BERTH_CFG_HIDDEN=$([ ! -e "$HOME/.config/berth/berth.json" ] && echo yes || echo no)"
-  echo "BERTH_STATE_HIDDEN=$([ ! -e "$HOME/.local/state/berth" ] && echo yes || echo no)"
+  echo "BERTH_STATE_HIDDEN=$([ -z "$(ls -A "$HOME/.local/state/berth" 2>/dev/null)" ] && echo yes || echo no)"
   echo "WSL_CLEARED=$([ -z "${WSL_INTEROP:-}" ] && [ -z "${WSL_DISTRO_NAME:-}" ] && echo yes || echo no)"
   echo "RESOLV_CLEAN=$(grep -c '127.0.0.1' /etc/resolv.conf || true)"
   echo "MACHINE_ID_LEN=$(cat /etc/machine-id | tr -d '\n' | wc -c)"
@@ -633,10 +642,14 @@ print(resp.splitlines()[-1])
         .args(["daemon", "stop", "--force"])
         .output();
 
+    let canonical_ws = fs::canonicalize(&workspace).unwrap_or_else(|_| workspace.clone());
     let report = fs::read_to_string(&report_file).unwrap();
     // Antidetect hardening: BERTH_SANDBOX_* env vars must NOT leak into the child process.
     assert!(report.contains("BACKEND=\n"), "report:\n{report}");
-    assert!(report.contains("PWD=/home/dev/workspace\n"), "report:\n{report}");
+    assert!(
+        report.contains(&format!("PWD={}\n", canonical_ws.display())),
+        "report:\n{report}"
+    );
     assert!(report.contains("TZ=America/Chicago"), "report:\n{report}");
     assert!(report.contains("HOST_AI_HIDDEN=yes"), "report:\n{report}");
     assert!(report.contains("BERTH_CFG_HIDDEN=yes"), "report:\n{report}");
@@ -1016,14 +1029,17 @@ fn top_level_bh_symlink_init_status_codex_and_clear_work_without_berth_prefix() 
     let dry_json: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
     assert_eq!(dry_json["agent"], "codex");
     assert_eq!(dry_json["cage"]["timezone"], "America/Chicago");
-    assert!(dry_json["virtual_home"].is_string());
-    assert!(dry_json["virtual_cwd"].is_string());
-    assert!(dry_json["projection_kind"].is_string());
+    assert!(dry_json["real_home"].is_string());
+    assert!(dry_json["workspace_dir"].is_string());
+    assert!(dry_json["cage_home"].is_string());
+    assert!(dry_json.get("projection_kind").is_none());
+    assert!(dry_json.get("virtual_home").is_none());
+    assert!(dry_json.get("virtual_cwd").is_none());
     assert!(dry_json["isolation_mode"].is_string());
     assert!(
         dry_json["daemon_socket"]
             .as_str()
-            .is_some_and(|s| s.ends_with("daemon.sock"))
+            .is_some_and(|s| s.ends_with("daemon-v2.sock"))
     );
 
     // 4. `bh clear` (top-level!)
@@ -1502,7 +1518,8 @@ fn cli_daemon_status_and_stop_work_cleanly() {
     let parsed_off: serde_json::Value = serde_json::from_slice(&json_off.stdout).unwrap();
     assert_eq!(parsed_off["running"], false);
     assert_eq!(parsed_off["active_sessions"], serde_json::json!([]));
-    assert_eq!(parsed_off["macos_nfs_mounted"], false);
+    assert!(parsed_off.get("macos_nfs_mounted").is_none());
+    assert!(parsed_off.get("macos_nfs_port").is_none());
     assert_eq!(parsed_off["cleaned_orphans"], 0);
     assert_eq!(parsed_off["cleaned_leases"], 0);
 
@@ -1540,6 +1557,8 @@ fn cli_daemon_status_and_stop_work_cleanly() {
         assert_eq!(parsed_on["running"], true);
         assert!(parsed_on["pid"].as_u64().unwrap_or(0) > 0);
         assert_eq!(parsed_on["active_sessions"], serde_json::json!([]));
+        assert!(parsed_on.get("macos_nfs_mounted").is_none());
+        assert!(parsed_on.get("macos_nfs_port").is_none());
         assert_eq!(parsed_on["cleaned_orphans"], 0);
         assert_eq!(parsed_on["cleaned_leases"], 0);
 
@@ -1554,6 +1573,7 @@ fn cli_daemon_status_and_stop_work_cleanly() {
         assert!(human_on_out.contains("pid"), "got:\n{human_on_out}");
         assert!(human_on_out.contains("uptime"), "got:\n{human_on_out}");
         assert!(human_on_out.contains("active_sessions"), "got:\n{human_on_out}");
+        assert!(!human_on_out.contains("macos_nfs"), "got:\n{human_on_out}");
         assert!(human_on_out.contains("cleaned_orphans"), "got:\n{human_on_out}");
         assert!(human_on_out.contains("cleaned_leases"), "got:\n{human_on_out}");
 
@@ -1751,7 +1771,7 @@ fn cli_pure_rust_session_ls_save_store_sync_and_resume_dry_run_e2e() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn cli_berth_bwrap_universal_home_projection_add_dir_and_cage_discovery_e2e() {
+fn cli_berth_bwrap_real_path_isolation_and_cage_discovery_e2e() {
     if !berth::sandbox::probe_sandbox_backend().available {
         return;
     }
@@ -1767,14 +1787,14 @@ fn cli_berth_bwrap_universal_home_projection_add_dir_and_cage_discovery_e2e() {
         fs::create_dir_all(d).unwrap();
     }
     fs::create_dir_all(repo_a.join(".git")).unwrap();
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::write(home.join(".claude/host-secret.txt"), "HOST_CLAUDE_ONLY").unwrap();
     fs::write(repo_a.join("root-marker.txt"), "ROOT_A_OK").unwrap();
     fs::write(sibling_dir.join("lib.txt"), "SIBLING_OK").unwrap();
 
-    // Stub Berth Central that counts lease acquisitions so we prove pre-lease fail-closed checks!
+    // Stub Berth Central answering lease acquire + release.
     let central = TcpListener::bind("127.0.0.1:0").unwrap();
     let central_addr = central.local_addr().unwrap();
-    let lease_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let lease_count_bg = Arc::clone(&lease_count);
     let _central_srv = thread::spawn(move || {
         use std::io::{Read as _, Write as _};
         for stream in central.incoming() {
@@ -1784,7 +1804,6 @@ fn cli_berth_bwrap_universal_home_projection_add_dir_and_cage_discovery_e2e() {
             let n = s.read(&mut buf).unwrap_or(0);
             let head = String::from_utf8_lossy(&buf[..n]).into_owned();
             if head.starts_with("POST /api/v1/ags/leases") {
-                lease_count_bg.fetch_add(1, Ordering::SeqCst);
                 let body = r#"{
                     "lease_id":"lease_proj_01",
                     "lease_token":"tok_proj_01",
@@ -1812,7 +1831,7 @@ fn cli_berth_bwrap_universal_home_projection_add_dir_and_cage_discovery_e2e() {
         }
     });
 
-    // Init with default `--isolation auto` (resolves to `bwrap`+FUSE on Linux!).
+    // Init with default `--isolation auto` (resolves to native `bwrap` on Linux).
     let init = Command::new(ags_bin())
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &xdg_config)
@@ -1832,51 +1851,35 @@ fn cli_berth_bwrap_universal_home_projection_add_dir_and_cage_discovery_e2e() {
         .unwrap();
     assert!(init.status.success(), "init stderr: {}", String::from_utf8_lossy(&init.stderr));
 
-    // 1) Pre-lease fail-closed check: trailing `--add-dir` without value MUST fail with ZERO leases!
-    let bad_add = Command::new(ags_bin())
-        .current_dir(&repo_a_sub)
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", &xdg_config)
-        .env("XDG_STATE_HOME", &xdg_state)
-        .env_remove("BERTH_CONFIG_DIR")
-        .env_remove("BERTH_STATE_DIR")
-        .env_remove("AGENT_SESSION_STATE_DIR")
-        .args(["claude", "--", "--add-dir"])
-        .output()
-        .unwrap();
-    assert!(!bad_add.status.success(), "trailing --add-dir without value must fail");
-    assert_eq!(
-        lease_count.load(Ordering::SeqCst),
-        0,
-        "fail-closed --add-dir validation must reject BEFORE acquiring any lease"
-    );
-
-    // 2) Real bwrap+FUSE launch from ~/repoA/packages/api with `--add-dir <sibling_dir>` and host env canaries!
+    // 1) Real bwrap launch from ~/repoA/packages/api with unmodified `--add-dir <sibling_dir>`!
     let fake_cli = repo_a.join("fake-agent.sh");
     fs::write(
         &fake_cli,
-        r#"#!/usr/bin/env bash
+        format!(
+            r#"#!/usr/bin/env bash
 set -euo pipefail
-{
+{{
   echo "PWD=$(pwd)"
   echo "HOME=$HOME"
-  echo "GEMINI_HOME=${GEMINI_HOME:-}"
-  echo "EDITOR=${EDITOR:-}"
+  echo "GEMINI_HOME=${{GEMINI_HOME:-}}"
   echo "ARGS=$*"
-  echo "ROOT_MARKER=$(cat /home/dev/repoA/root-marker.txt)"
-  echo "SIBLING_READ=$(cat /home/dev/shared-lib/lib.txt)"
-  echo "SIBLING_WRITE=$(echo persisted > /home/dev/shared-lib/out.txt && echo ok)"
-  echo "ENV_HAS_CANARY=$(env | grep -c 'canary_host_home_user' || true)"
-  echo "BERTH_CFG_HIDDEN=$([ ! -e /home/dev/.config/berth/berth.json ] && echo yes || echo no)"
-  echo "BERTH_STATE_HIDDEN=$([ ! -e /home/dev/.local/state/berth ] && echo yes || echo no)"
-} > /home/dev/repoA/proj-report.txt
+  echo "ROOT_MARKER=$(cat "{repo_a}/root-marker.txt")"
+  echo "SIBLING_READ=$(cat "{sibling_dir}/lib.txt")"
+  echo "SIBLING_WRITE=$(echo persisted > "{sibling_dir}/out.txt" && echo ok)"
+  echo "HOST_CLAUDE_HIDDEN=$([ ! -e "$HOME/.claude/host-secret.txt" ] && echo yes || echo no)"
+  echo "BERTH_CFG_HIDDEN=$([ ! -e "$HOME/.config/berth/berth.json" ] && echo yes || echo no)"
+  echo "BERTH_STATE_HIDDEN=$([ -z "$(ls -A "$HOME/.local/state/berth" 2>/dev/null)" ] && echo yes || echo no)"
+}} > "{repo_a}/proj-report.txt"
 # Plant a Claude session transcript under `$HOME/.claude` (redirected to isolated cage home!).
-mkdir -p "$HOME/.claude/projects/-home-dev-repoA"
-cat > "$HOME/.claude/projects/-home-dev-repoA/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.jsonl" <<'JSONL'
-{"type":"user","cwd":"/home/dev/repoA","message":{"role":"user","content":"universal projection discovery probe"},"timestamp":"2026-11-28T00:00:00Z"}
-{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"discovered"}]},"timestamp":"2026-11-28T00:00:01Z"}
+mkdir -p "$HOME/.claude/projects/-tmp-repoA"
+cat > "$HOME/.claude/projects/-tmp-repoA/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.jsonl" <<'JSONL'
+{{"type":"user","cwd":"{repo_a}","message":{{"role":"user","content":"route-a real-path cage discovery probe"}},"timestamp":"2026-11-28T00:00:00Z"}}
+{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"discovered"}}]}},"timestamp":"2026-11-28T00:00:01Z"}}
 JSONL
 "#,
+            repo_a = repo_a.display(),
+            sibling_dir = sibling_dir.display(),
+        ),
     )
     .unwrap();
     #[cfg(unix)]
@@ -1894,7 +1897,6 @@ JSONL
         .env_remove("BERTH_STATE_DIR")
         .env_remove("AGENT_SESSION_STATE_DIR")
         .env("AGENT_SESSION_CLAUDE_BINARY", &fake_cli)
-        .env("EDITOR", home.join("my-editor").to_str().unwrap())
         .env("GEMINI_HOME", home.join(".gemini-host-canary").to_str().unwrap())
         .args([
             "claude",
@@ -1906,30 +1908,49 @@ JSONL
         .unwrap();
     assert!(
         run_a.status.success(),
-        "bwrap+FUSE run failed:\nstdout={}\nstderr={}",
+        "bwrap run failed:\nstdout={}\nstderr={}",
         String::from_utf8_lossy(&run_a.stdout),
         String::from_utf8_lossy(&run_a.stderr)
     );
 
+    let canonical_sub = fs::canonicalize(&repo_a_sub).unwrap_or_else(|_| repo_a_sub.clone());
     let report = fs::read_to_string(repo_a.join("proj-report.txt")).unwrap();
-    assert!(report.contains("PWD=/home/dev/repoA/packages/api\n"), "report:\n{report}");
-    assert!(report.contains("HOME=/home/dev\n"), "report:\n{report}");
-    assert!(report.contains("GEMINI_HOME=/home/dev/.gemini\n"), "report:\n{report}");
-    assert!(report.contains("ARGS=--add-dir /home/dev/shared-lib\n"), "report:\n{report}");
+    assert!(
+        report.contains(&format!("PWD={}\n", canonical_sub.display())),
+        "report:\n{report}"
+    );
+    assert!(
+        report.contains(&format!("HOME={}\n", home.display())),
+        "report:\n{report}"
+    );
+    assert!(
+        report.contains(&format!("GEMINI_HOME={}/.gemini\n", home.display()))
+            || report.contains("GEMINI_HOME=/tmp/.session-home/.gemini\n"),
+        "report:\n{report}"
+    );
+    assert!(!report.contains(".local/state/berth/cages/"), "berth state path leaked:\n{report}");
+    assert!(
+        report.contains(&format!("ARGS=--add-dir {}\n", sibling_dir.display())),
+        "report:\n{report}"
+    );
     assert!(report.contains("ROOT_MARKER=ROOT_A_OK\n"), "report:\n{report}");
     assert!(report.contains("SIBLING_READ=SIBLING_OK\n"), "report:\n{report}");
     assert!(report.contains("SIBLING_WRITE=ok\n"), "report:\n{report}");
-    assert!(report.contains("ENV_HAS_CANARY=0\n"), "zero host username allowed in guest env:\n{report}");
+    assert!(report.contains("HOST_CLAUDE_HIDDEN=yes\n"), "report:\n{report}");
     assert!(report.contains("BERTH_CFG_HIDDEN=yes\n"), "report:\n{report}");
     assert!(report.contains("BERTH_STATE_HIDDEN=yes\n"), "report:\n{report}");
     assert_eq!(fs::read_to_string(sibling_dir.join("out.txt")).unwrap().trim(), "persisted");
     // Host `~/.claude` MUST remain untouched (AI state redirected strictly to isolated cage!).
     assert!(
-        !home.join(".claude").exists(),
+        !home.join(".claude/projects").exists(),
         "guest writes to $HOME/.claude must NEVER pollute host home"
     );
+    assert_eq!(
+        fs::read_to_string(home.join(".claude/host-secret.txt")).unwrap(),
+        "HOST_CLAUDE_ONLY"
+    );
 
-    // 3) Verify `bh ls --all --json` discovers the cage session under `cages/acct-902/home`!
+    // 2) Verify `bh ls --all --json` discovers the cage session under `cages/acct-902/home`!
     let ls_out = Command::new(ags_bin())
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &xdg_config)
@@ -3016,7 +3037,7 @@ fn cli_auto_update_detached_worker_is_nonblocking_and_supports_notify_mode() {
 
 #[cfg(unix)]
 #[test]
-fn cli_berth_allow_localhost_flag_and_dry_run_projection_summary() {
+fn cli_berth_allow_localhost_flag_and_dry_run_summary() {
     let probe = berth::sandbox::probe_sandbox_backend();
     if !probe.available {
         return;
@@ -3092,15 +3113,14 @@ fn cli_berth_allow_localhost_flag_and_dry_run_projection_summary() {
         .unwrap();
     assert!(init.status.success(), "init: {}", String::from_utf8_lossy(&init.stderr));
 
-    let expected_vhome = if cfg!(target_os = "macos") {
-        "/Users/Shared/dev"
-    } else {
-        "/home/dev"
-    };
-    let expected_vcwd = format!("{expected_vhome}/projects/app");
-    let expected_add_dir = format!("{expected_vhome}/libs/shared");
+    let expected_home = home.to_string_lossy().into_owned();
+    let expected_cwd = fs::canonicalize(&repo)
+        .unwrap_or_else(|_| repo.clone())
+        .to_string_lossy()
+        .into_owned();
+    let expected_add_dir = extra_dir.to_string_lossy().into_owned();
 
-    // 1) JSON dry-run with `--allow-localhost` and `-- --add-dir <host_path>` on top-level & berth launch.
+    // 1) JSON dry-run with `--allow-localhost` and unmodified `-- --add-dir <host_path>` on top-level & berth launch.
     for args in [
         vec!["--json", "claude", "--allow-localhost", "--dry-run", "--", "--add-dir", extra_dir.to_str().unwrap()],
         vec!["--json", "codex", "--allow-localhost", "--dry-run", "--", "--add-dir", extra_dir.to_str().unwrap()],
@@ -3124,14 +3144,17 @@ fn cli_berth_allow_localhost_flag_and_dry_run_projection_summary() {
         let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(v["dry_run"], true);
         assert_eq!(v["allow_localhost"], true);
-        assert_eq!(v["virtual_home"], expected_vhome);
-        assert_eq!(v["virtual_cwd"], expected_vcwd);
-        assert!(v["projection_kind"].is_string());
+        assert_eq!(v["real_home"], expected_home);
+        assert_eq!(v["workspace_dir"], expected_cwd);
+        assert!(v["cage_home"].is_string());
+        assert!(v.get("projection_kind").is_none());
+        assert!(v.get("virtual_home").is_none());
+        assert!(v.get("virtual_cwd").is_none());
         assert!(v["isolation_mode"].is_string());
         assert!(
             v["daemon_socket"]
                 .as_str()
-                .is_some_and(|s| s.ends_with("daemon.sock"))
+                .is_some_and(|s| s.ends_with("daemon-v2.sock"))
         );
         assert_eq!(
             v["agent_args"],
@@ -3139,7 +3162,7 @@ fn cli_berth_allow_localhost_flag_and_dry_run_projection_summary() {
         );
     }
 
-    // 2) Human dry-run shows virtual_home, virtual_cwd, projection_kind, isolation_mode, daemon_socket.
+    // 2) Human dry-run shows real_home, workspace_dir, cage_home, isolation_mode, daemon_socket.
     let human = Command::new(ags_bin())
         .current_dir(&repo)
         .env("HOME", &home)
@@ -3152,9 +3175,12 @@ fn cli_berth_allow_localhost_flag_and_dry_run_projection_summary() {
         .unwrap();
     assert!(human.status.success(), "stderr: {}", String::from_utf8_lossy(&human.stderr));
     let human_out = String::from_utf8_lossy(&human.stdout);
-    assert!(human_out.contains("virtual_home"), "got:\n{human_out}");
-    assert!(human_out.contains("virtual_cwd"), "got:\n{human_out}");
-    assert!(human_out.contains("projection_kind"), "got:\n{human_out}");
+    assert!(human_out.contains("real_home"), "got:\n{human_out}");
+    assert!(human_out.contains("workspace_dir"), "got:\n{human_out}");
+    assert!(human_out.contains("cage_home"), "got:\n{human_out}");
+    assert!(!human_out.contains("projection_kind"), "got:\n{human_out}");
+    assert!(!human_out.contains("virtual_home"), "got:\n{human_out}");
+    assert!(!human_out.contains("virtual_cwd"), "got:\n{human_out}");
     assert!(human_out.contains("isolation_mode"), "got:\n{human_out}");
     assert!(human_out.contains("daemon_socket"), "got:\n{human_out}");
     assert!(human_out.contains("allow_localhost=true"), "got:\n{human_out}");
@@ -3179,7 +3205,7 @@ fn cli_berth_allow_localhost_flag_and_dry_run_projection_summary() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn cli_berth_linux_pty_proxy_controlling_tty_and_paste_rewrite_e2e() {
+fn cli_berth_linux_tty_passthrough_and_real_path_e2e() {
     let probe = berth::sandbox::probe_sandbox_backend();
     if !probe.available {
         return;
@@ -3255,8 +3281,8 @@ fn cli_berth_linux_pty_proxy_controlling_tty_and_paste_rewrite_e2e() {
         .unwrap();
     assert!(init.status.success(), "init: {}", String::from_utf8_lossy(&init.stderr));
 
-    // Phase 1: Controlling TTY, universal `/home/dev` projection (no `/workspace` island,
-    // no `Ctrl+]` mount prompt), `SIGWINCH` resize propagation, and bracketed-paste path rewriting.
+    // Phase 1: Native TTY passthrough, real-path isolation (no `/workspace` island,
+    // no `Ctrl+]` mount prompt), `SIGWINCH` resize visibility, and verbatim pasted paths.
     let fake_cli = repo.join("fake-pty-cli.py");
     fs::write(
         &fake_cli,
@@ -3357,7 +3383,7 @@ with open("pty-report.txt", "w", encoding="utf-8") as out:
                     }
                     thread::sleep(Duration::from_millis(120));
 
-                    // Paste 1: mixed Chinese + host home path -> rewritten to `/home/dev/Desktop/bug.png`!
+                    // Paste 1: mixed Chinese + real host path -> forwarded verbatim (zero paste rewriting).
                     let paste1 = format!("\x1b[200~{} 帮我看这个图\x1b[201~\r", ext_img.display());
                     let _ = rustix::io::write(&outer_master, paste1.as_bytes());
                     thread::sleep(Duration::from_millis(120));
@@ -3384,40 +3410,36 @@ with open("pty-report.txt", "w", encoding="utf-8") as out:
         "legacy Ctrl+] mount prompt must be removed:\n{transcript}"
     );
 
+    let canonical_repo = fs::canonicalize(&repo).unwrap_or_else(|_| repo.clone());
     let report = fs::read_to_string(repo.join("pty-report.txt")).unwrap();
     assert!(report.contains("ISATTY=True\n"), "report:\n{report}");
     assert!(
-        report.contains("CTTY_OK=True\n"),
-        "controlling /dev/tty must work inside bwrap:\n{report}"
+        report.contains(&format!("PWD={}\n", canonical_repo.display())),
+        "expected real cwd inside bwrap:\n{report}"
     );
     assert!(
-        report.contains("PWD=/home/dev/projects/pty-demo\n"),
-        "expected projected cwd under /home/dev:\n{report}"
+        report.contains(&format!("HOME={}\n", home.display())),
+        "report:\n{report}"
     );
-    assert!(report.contains("HOME=/home/dev\n"), "report:\n{report}");
     assert!(
         report.contains("WORKSPACE_EXISTS=False\n"),
-        "no /workspace island should exist in universal /home/dev projection:\n{report}"
+        "no /workspace island should exist in Route A real-path isolation:\n{report}"
     );
     assert!(
         report.contains("WINSIZE=42x132\n"),
-        "SIGWINCH resize must propagate to inner PTY:\n{report}"
+        "window resize must be visible on guest TTY:\n{report}"
     );
     assert!(
-        report.contains("LINE1=/home/dev/Desktop/bug.png 帮我看这个图\n"),
-        "mixed paste must rewrite host home path to /home/dev/Desktop/bug.png:\n{report}"
+        report.contains(&format!("LINE1={} 帮我看这个图\n", ext_img.display())),
+        "mixed paste must pass real host path through verbatim:\n{report}"
     );
     assert!(
         report.contains("DONE_MARKER\n"),
         "Ctrl+] must not hijack input into a mount prompt:\n{report}"
     );
-    assert!(
-        !report.contains(home.to_str().unwrap()),
-        "zero host home path leak allowed:\n{report}"
-    );
     assert!(report.contains("FILE_BODY=PNG_TEST_BYTES_123\n"), "report:\n{report}");
 
-    // Phase 2: SIGTERM sent to `bh` while PTY proxy is in raw mode MUST restore host termios!
+    // Phase 2: SIGTERM sent to `bh` while running under a TTY MUST leave host termios clean!
     let sleeper_cli = repo.join("fake-pty-sleeper.py");
     fs::write(
         &sleeper_cli,
@@ -3491,13 +3513,6 @@ time.sleep(30)
         ready_seen,
         "sleeper guest did not reach TERM_READY:\n{}",
         String::from_utf8_lossy(&captured2)
-    );
-    let during_termios = rustix::termios::tcgetattr(&outer_slave2).unwrap();
-    assert!(
-        !during_termios
-            .local_modes
-            .contains(rustix::termios::LocalModes::ICANON),
-        "bh PTY proxy must switch host PTY into raw mode while running"
     );
 
     if let Some(pid2) = rustix::process::Pid::from_raw(child2.id() as i32) {

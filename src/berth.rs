@@ -324,12 +324,6 @@ pub fn resolve_effective_isolation(
                             .into(),
                     ));
                 }
-                if !Path::new("/sbin/mount_nfs").is_file() {
-                    return Err(BerthError::StrictIsolationUnavailable(
-                        "macOS NFSv3 mount helper `/sbin/mount_nfs` is missing; no unisolated fallback is permitted"
-                            .into(),
-                    ));
-                }
             }
             IsolationMode::Sandbox => {
                 let probe = crate::sandbox::probe_sandbox_backend();
@@ -2993,7 +2987,7 @@ pub fn evaluate_isolation(
                 strict_eligible: false,
                 strict_blockers: Vec::new(),
                 host_visible_notes: vec![
-                    "seatbelt mode enforces native macOS Seatbelt (`sandbox-exec`) egress and filesystem isolation with embedded loopback NFSv3 full path projection and Cage TZ/locale environment".into(),
+                    "seatbelt mode enforces native macOS Seatbelt (`sandbox-exec`) egress and sensitive-path isolation on real APFS paths with per-account Cage AI state and TZ/locale environment".into(),
                 ],
             })
         }
@@ -3019,7 +3013,7 @@ pub fn evaluate_isolation(
                 strict_eligible,
                 strict_blockers: Vec::new(),
                 host_visible_notes: vec![
-                    "sandbox mode routes all outbound network through the Berth Landing proxy with OS-native kernel egress confinement and per-account isolated HOME".into(),
+                    "sandbox mode routes all outbound network through the Berth Landing proxy with OS-native kernel egress confinement, real host paths, and per-account isolated AI state".into(),
                 ],
             })
         }
