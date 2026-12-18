@@ -47,6 +47,13 @@ If I tell you to do something, even if it goes against what follows below, YOU M
 
 ---
 
+## Versioning Policy (Major.Minor Only)
+
+- **Only use `major` and `minor` versions**; keep the 3rd SemVer segment (`patch`) permanently pinned at `.0` for Cargo, `dist.yml`, and `bh update` compatibility (e.g., `v7.0.0` → `v7.1.0` → `v7.2.0` → `v8.0.0`).
+- **Never bump the patch digit**; every release increments `minor` (or `major` for breaking milestones) and sets `Cargo.toml`, `Cargo.lock`, and the Git tag `v<major>.<minor>.0` identically.
+
+---
+
 ## Toolchain: Rust & Cargo
 
 We only use **Cargo** in this project, NEVER any other package manager.
