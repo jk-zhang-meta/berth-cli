@@ -885,29 +885,78 @@ fn require_tools_enabled(policy: &SessionToolPolicy) -> Result<(), BrokerErrorPa
     Ok(())
 }
 
-fn resolve_authorized_peer<'a>(
-    policy: &'a SessionToolPolicy,
+const LIVE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
+
+async fn wait_op_cancelled(cancel_rx: &mut watch::Receiver<CancelReason>) -> CancelReason {
+    let cur = *cancel_rx.borrow();
+    if cur != CancelReason::None {
+        return cur;
+    }
+    loop {
+        if cancel_rx.changed().await.is_err() {
+            return CancelReason::Cancelled;
+        }
+        let next = *cancel_rx.borrow();
+        if next != CancelReason::None {
+            return next;
+        }
+    }
+}
+
+fn cancel_reason_to_broker_error(reason: CancelReason) -> BrokerErrorPayload {
+    match reason {
+        CancelReason::Revoked => session_revoked_error(),
+        CancelReason::Cancelled | CancelReason::None => BrokerErrorPayload::new(
+            "REQUEST_CANCELLED",
+            "tool operation cancelled by client",
+            None,
+            false,
+        ),
+    }
+}
+
+async fn resolve_authorized_peer_async(
+    policy: &SessionToolPolicy,
     target: &str,
     op: MeshOp,
-) -> Result<&'a RegisteredMeshPeer, BrokerErrorPayload> {
+    cancel_rx: &mut watch::Receiver<CancelReason>,
+    discovery_timeout: Duration,
+) -> Result<RegisteredMeshPeer, BrokerErrorPayload> {
     require_tools_enabled(policy)?;
-    let Some(peer) = policy.resolve_peer(target) else {
+    let initial_cancel = *cancel_rx.borrow();
+    if initial_cancel != CancelReason::None {
+        return Err(cancel_reason_to_broker_error(initial_cancel));
+    }
+    if let Some(peer) = policy.resolve_peer(target) {
+        if let Err((code, msg)) = policy.check_op(peer, op) {
+            return Err(BrokerErrorPayload::new(
+                code,
+                msg,
+                Some(peer.alias.clone()),
+                false,
+            ));
+        }
+        return Ok(peer.clone());
+    }
+    if policy.meshharbor_auto.is_none() {
         return Err(BrokerErrorPayload::new(
             "TARGET_NOT_ALLOWED",
             "target is not registered or not allowed in this session",
             None,
             false,
         ));
-    };
-    if let Err((code, msg)) = policy.check_op(peer, op) {
-        return Err(BrokerErrorPayload::new(
-            code,
-            msg,
-            Some(peer.alias.clone()),
-            false,
-        ));
     }
-    Ok(peer)
+    tokio::select! {
+        biased;
+        reason = wait_op_cancelled(cancel_rx) => Err(cancel_reason_to_broker_error(reason)),
+        _ = tokio::time::sleep(discovery_timeout) => Err(BrokerErrorPayload::new(
+            "DISCOVERY_TIMEOUT",
+            "timed out resolving MeshHarbor peer from local daemon",
+            None,
+            true,
+        )),
+        res = crate::mh_adapter::resolve_live_authorized_peer(policy, target, op) => res,
+    }
 }
 
 async fn dispatch_request<R, W>(
@@ -926,12 +975,7 @@ async fn dispatch_request<R, W>(
                 send_error_and_close(&mut writer, err).await;
                 return;
             }
-            let status_allowed = state.policy.is_active()
-                && state
-                    .policy
-                    .active_peers
-                    .values()
-                    .any(|p| state.policy.check_op(p, MeshOp::Status).is_ok());
+            let status_allowed = state.policy.is_global_op_allowed(MeshOp::Status);
             if !status_allowed {
                 send_error_and_close(
                     &mut writer,
@@ -959,12 +1003,7 @@ async fn dispatch_request<R, W>(
                 send_error_and_close(&mut writer, err).await;
                 return;
             }
-            let peers_allowed = state.policy.is_active()
-                && state
-                    .policy
-                    .active_peers
-                    .values()
-                    .any(|p| state.policy.check_op(p, MeshOp::Peers).is_ok());
+            let peers_allowed = state.policy.is_global_op_allowed(MeshOp::Peers);
             if !peers_allowed {
                 send_error_and_close(
                     &mut writer,
@@ -988,8 +1027,54 @@ async fn dispatch_request<R, W>(
         }
 
         ToolRequest::MeshDescribe { target } => {
-            if let Err(err) = resolve_authorized_peer(&state.policy, &target, MeshOp::Describe) {
+            if let Err(err) = require_tools_enabled(&state.policy) {
                 send_error_and_close(&mut writer, err).await;
+                return;
+            }
+            if let Some(peer) = state.policy.resolve_peer(&target) {
+                if let Err((code, msg)) = state.policy.check_op(peer, MeshOp::Describe) {
+                    send_error_and_close(
+                        &mut writer,
+                        BrokerErrorPayload::new(code, msg, Some(peer.alias.clone()), false),
+                    )
+                    .await;
+                    return;
+                }
+            } else if state.policy.meshharbor_auto.is_none() {
+                send_error_and_close(
+                    &mut writer,
+                    BrokerErrorPayload::new(
+                        "TARGET_NOT_ALLOWED",
+                        "target is not registered or not allowed in this session",
+                        None,
+                        false,
+                    ),
+                )
+                .await;
+                return;
+            } else if state.policy.is_peer_denied(&target, &target) {
+                send_error_and_close(
+                    &mut writer,
+                    BrokerErrorPayload::new(
+                        "TARGET_NOT_ALLOWED",
+                        "target is denied by session tool policy",
+                        None,
+                        false,
+                    ),
+                )
+                .await;
+                return;
+            } else if !state.policy.is_global_op_allowed(MeshOp::Describe) {
+                send_error_and_close(
+                    &mut writer,
+                    BrokerErrorPayload::new(
+                        "OPERATION_DENIED",
+                        "operation `describe` is not permitted in this session",
+                        None,
+                        false,
+                    ),
+                )
+                .await;
                 return;
             }
 
@@ -1007,16 +1092,57 @@ async fn dispatch_request<R, W>(
             command,
             timeout_secs,
         } => {
-            let peer = match resolve_authorized_peer(&state.policy, &target, MeshOp::SshExec) {
+            let started = Instant::now();
+            let (client_tx, client_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+            let setup_ready = Arc::new(AtomicBool::new(false));
+            let (op_cancel_tx, mut op_cancel_rx) = watch::channel(if *revoke_rx.borrow() {
+                CancelReason::Revoked
+            } else {
+                CancelReason::None
+            });
+            let reader_task = tokio::spawn(pump_client_frames(
+                reader,
+                client_tx,
+                revoke_rx.clone(),
+                op_cancel_tx,
+                Arc::clone(&setup_ready),
+            ));
+
+            let policy_max_secs = state
+                .policy
+                .resolve_peer(&target)
+                .map(|p| p.max_session_seconds)
+                .or_else(|| {
+                    state
+                        .policy
+                        .meshharbor_auto
+                        .as_ref()
+                        .map(|a| a.max_session_seconds)
+                })
+                .unwrap_or(15);
+            let discovery_budget = Duration::from_secs(
+                clamp_timeout_secs(timeout_secs, policy_max_secs).min(15),
+            );
+            let peer = match resolve_authorized_peer_async(
+                &state.policy,
+                &target,
+                MeshOp::SshExec,
+                &mut op_cancel_rx,
+                discovery_budget,
+            )
+            .await
+            {
                 Ok(p) => p,
                 Err(err) => {
+                    reader_task.abort();
                     send_error_and_close(&mut writer, err).await;
                     return;
                 }
             };
-            let ssh_user = match state.policy.resolve_ssh_user(peer, user.as_deref()) {
+            let ssh_user = match state.policy.resolve_ssh_user(&peer, user.as_deref()) {
                 Ok(u) => u,
                 Err((code, msg)) => {
+                    reader_task.abort();
                     send_error_and_close(
                         &mut writer,
                         BrokerErrorPayload::new(code, msg, Some(peer.alias.clone()), false),
@@ -1026,6 +1152,7 @@ async fn dispatch_request<R, W>(
                 }
             };
             if command.trim().is_empty() {
+                reader_task.abort();
                 send_error_and_close(
                     &mut writer,
                     BrokerErrorPayload::new(
@@ -1039,6 +1166,7 @@ async fn dispatch_request<R, W>(
                 return;
             }
             if command.len() > MAX_SSH_COMMAND_BYTES {
+                reader_task.abort();
                 send_error_and_close(
                     &mut writer,
                     BrokerErrorPayload::new(
@@ -1052,6 +1180,7 @@ async fn dispatch_request<R, W>(
                 return;
             }
             if command.contains('\0') {
+                reader_task.abort();
                 send_error_and_close(
                     &mut writer,
                     BrokerErrorPayload::new(
@@ -1065,37 +1194,64 @@ async fn dispatch_request<R, W>(
                 return;
             }
 
-            let effective_timeout = clamp_timeout_secs(timeout_secs, peer.max_session_seconds);
-            let (client_tx, client_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+            let total_budget =
+                Duration::from_secs(clamp_timeout_secs(timeout_secs, peer.max_session_seconds));
+            let Some(remaining) = total_budget.checked_sub(started.elapsed()) else {
+                reader_task.abort();
+                send_error_and_close(
+                    &mut writer,
+                    BrokerErrorPayload::new(
+                        "SSH_SESSION_TIMEOUT",
+                        "peer resolution exhausted the requested session timeout",
+                        Some(peer.alias.clone()),
+                        true,
+                    ),
+                )
+                .await;
+                return;
+            };
+            if remaining.is_zero() {
+                reader_task.abort();
+                send_error_and_close(
+                    &mut writer,
+                    BrokerErrorPayload::new(
+                        "SSH_SESSION_TIMEOUT",
+                        "peer resolution exhausted the requested session timeout",
+                        Some(peer.alias.clone()),
+                        true,
+                    ),
+                )
+                .await;
+                return;
+            }
+            // Round UP inner seconds so `mh_adapter` never fires early while the outer
+            // `timeout(remaining, ...)` enforces the exact sub-second `total_budget` deadline.
+            let effective_timeout = remaining
+                .as_secs()
+                .saturating_add(u64::from(remaining.subsec_nanos() > 0))
+                .max(1);
             let (server_tx, server_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
-            let setup_ready = Arc::new(AtomicBool::new(false));
-            let (op_cancel_tx, op_cancel_rx) = watch::channel(if *revoke_rx.borrow() {
-                CancelReason::Revoked
-            } else {
-                CancelReason::None
-            });
-
-            let reader_task = tokio::spawn(pump_client_frames(
-                reader,
-                client_tx,
-                revoke_rx.clone(),
-                op_cancel_tx,
-                Arc::clone(&setup_ready),
-            ));
             let writer_task = tokio::spawn(pump_server_frames(writer, server_rx));
 
-            let outcome = crate::mh_adapter::handle_mesh_ssh_exec(
-                &state.policy,
-                peer,
-                &ssh_user,
-                &command,
-                effective_timeout,
-                client_rx,
-                server_tx,
-                op_cancel_rx,
-                setup_ready,
+            let outcome = match timeout(
+                remaining,
+                crate::mh_adapter::handle_mesh_ssh_exec(
+                    &state.policy,
+                    &peer,
+                    &ssh_user,
+                    &command,
+                    effective_timeout,
+                    client_rx,
+                    server_tx,
+                    op_cancel_rx,
+                    setup_ready,
+                ),
             )
-            .await;
+            .await
+            {
+                Ok(out) => out,
+                Err(_) => RemoteExitOutcome::TimedOut,
+            };
 
             reader_task.abort();
             if let Ok(mut writer) = writer_task.await {
@@ -1112,16 +1268,57 @@ async fn dispatch_request<R, W>(
             rows,
             timeout_secs,
         } => {
-            let peer = match resolve_authorized_peer(&state.policy, &target, MeshOp::SshPty) {
+            let started = Instant::now();
+            let (client_tx, client_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+            let setup_ready = Arc::new(AtomicBool::new(false));
+            let (op_cancel_tx, mut op_cancel_rx) = watch::channel(if *revoke_rx.borrow() {
+                CancelReason::Revoked
+            } else {
+                CancelReason::None
+            });
+            let reader_task = tokio::spawn(pump_client_frames(
+                reader,
+                client_tx,
+                revoke_rx.clone(),
+                op_cancel_tx,
+                Arc::clone(&setup_ready),
+            ));
+
+            let policy_max_secs = state
+                .policy
+                .resolve_peer(&target)
+                .map(|p| p.max_session_seconds)
+                .or_else(|| {
+                    state
+                        .policy
+                        .meshharbor_auto
+                        .as_ref()
+                        .map(|a| a.max_session_seconds)
+                })
+                .unwrap_or(15);
+            let discovery_budget = Duration::from_secs(
+                clamp_timeout_secs(timeout_secs, policy_max_secs).min(15),
+            );
+            let peer = match resolve_authorized_peer_async(
+                &state.policy,
+                &target,
+                MeshOp::SshPty,
+                &mut op_cancel_rx,
+                discovery_budget,
+            )
+            .await
+            {
                 Ok(p) => p,
                 Err(err) => {
+                    reader_task.abort();
                     send_error_and_close(&mut writer, err).await;
                     return;
                 }
             };
-            let ssh_user = match state.policy.resolve_ssh_user(peer, user.as_deref()) {
+            let ssh_user = match state.policy.resolve_ssh_user(&peer, user.as_deref()) {
                 Ok(u) => u,
                 Err((code, msg)) => {
+                    reader_task.abort();
                     send_error_and_close(
                         &mut writer,
                         BrokerErrorPayload::new(code, msg, Some(peer.alias.clone()), false),
@@ -1134,40 +1331,67 @@ async fn dispatch_request<R, W>(
             let clean_term = sanitize_term(&term);
             let clamped_cols = cols.clamp(MIN_PTY_COLS, MAX_PTY_COLS);
             let clamped_rows = rows.clamp(MIN_PTY_ROWS, MAX_PTY_ROWS);
-            let effective_timeout = clamp_timeout_secs(timeout_secs, peer.max_session_seconds);
+            let total_budget =
+                Duration::from_secs(clamp_timeout_secs(timeout_secs, peer.max_session_seconds));
+            let Some(remaining) = total_budget.checked_sub(started.elapsed()) else {
+                reader_task.abort();
+                send_error_and_close(
+                    &mut writer,
+                    BrokerErrorPayload::new(
+                        "SSH_SESSION_TIMEOUT",
+                        "peer resolution exhausted the requested session timeout",
+                        Some(peer.alias.clone()),
+                        true,
+                    ),
+                )
+                .await;
+                return;
+            };
+            if remaining.is_zero() {
+                reader_task.abort();
+                send_error_and_close(
+                    &mut writer,
+                    BrokerErrorPayload::new(
+                        "SSH_SESSION_TIMEOUT",
+                        "peer resolution exhausted the requested session timeout",
+                        Some(peer.alias.clone()),
+                        true,
+                    ),
+                )
+                .await;
+                return;
+            }
+            // Round UP inner seconds so `mh_adapter` never fires early while the outer
+            // `timeout(remaining, ...)` enforces the exact sub-second `total_budget` deadline.
+            let effective_timeout = remaining
+                .as_secs()
+                .saturating_add(u64::from(remaining.subsec_nanos() > 0))
+                .max(1);
 
-            let (client_tx, client_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
             let (server_tx, server_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
-            let setup_ready = Arc::new(AtomicBool::new(false));
-            let (op_cancel_tx, op_cancel_rx) = watch::channel(if *revoke_rx.borrow() {
-                CancelReason::Revoked
-            } else {
-                CancelReason::None
-            });
-
-            let reader_task = tokio::spawn(pump_client_frames(
-                reader,
-                client_tx,
-                revoke_rx.clone(),
-                op_cancel_tx,
-                Arc::clone(&setup_ready),
-            ));
             let writer_task = tokio::spawn(pump_server_frames(writer, server_rx));
 
-            let outcome = crate::mh_adapter::handle_mesh_ssh_pty(
-                &state.policy,
-                peer,
-                &ssh_user,
-                &clean_term,
-                clamped_cols,
-                clamped_rows,
-                effective_timeout,
-                client_rx,
-                server_tx,
-                op_cancel_rx,
-                setup_ready,
+            let outcome = match timeout(
+                remaining,
+                crate::mh_adapter::handle_mesh_ssh_pty(
+                    &state.policy,
+                    &peer,
+                    &ssh_user,
+                    &clean_term,
+                    clamped_cols,
+                    clamped_rows,
+                    effective_timeout,
+                    client_rx,
+                    server_tx,
+                    op_cancel_rx,
+                    setup_ready,
+                ),
             )
-            .await;
+            .await
+            {
+                Ok(out) => out,
+                Err(_) => RemoteExitOutcome::TimedOut,
+            };
 
             reader_task.abort();
             if let Ok(mut writer) = writer_task.await {
@@ -1183,26 +1407,7 @@ async fn dispatch_request<R, W>(
             remote_path,
             overwrite,
         } => {
-            let peer = match resolve_authorized_peer(&state.policy, &target, MeshOp::CpUpload) {
-                Ok(p) => p,
-                Err(err) => {
-                    send_error_and_close(&mut writer, err).await;
-                    return;
-                }
-            };
-            let ssh_user = match state.policy.resolve_ssh_user(peer, user.as_deref()) {
-                Ok(u) => u,
-                Err((code, msg)) => {
-                    send_error_and_close(
-                        &mut writer,
-                        BrokerErrorPayload::new(code, msg, Some(peer.alias.clone()), false),
-                    )
-                    .await;
-                    return;
-                }
-            };
-
-            let (op_cancel_tx, op_cancel_rx) = watch::channel(if *revoke_rx.borrow() {
+            let (op_cancel_tx, mut op_cancel_rx) = watch::channel(if *revoke_rx.borrow() {
                 CancelReason::Revoked
             } else {
                 CancelReason::None
@@ -1213,9 +1418,38 @@ async fn dispatch_request<R, W>(
                 revoke_rx,
             ));
 
+            let peer = match resolve_authorized_peer_async(
+                &state.policy,
+                &target,
+                MeshOp::CpUpload,
+                &mut op_cancel_rx,
+                LIVE_DISCOVERY_TIMEOUT,
+            )
+            .await
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    cancel_monitor.abort();
+                    send_error_and_close(&mut writer, err).await;
+                    return;
+                }
+            };
+            let ssh_user = match state.policy.resolve_ssh_user(&peer, user.as_deref()) {
+                Ok(u) => u,
+                Err((code, msg)) => {
+                    cancel_monitor.abort();
+                    send_error_and_close(
+                        &mut writer,
+                        BrokerErrorPayload::new(code, msg, Some(peer.alias.clone()), false),
+                    )
+                    .await;
+                    return;
+                }
+            };
+
             let res = crate::mh_adapter::handle_mesh_cp_upload(
                 &state.policy,
-                peer,
+                &peer,
                 &ssh_user,
                 &local_path,
                 &remote_path,
@@ -1235,26 +1469,7 @@ async fn dispatch_request<R, W>(
             local_path,
             overwrite,
         } => {
-            let peer = match resolve_authorized_peer(&state.policy, &target, MeshOp::CpDownload) {
-                Ok(p) => p,
-                Err(err) => {
-                    send_error_and_close(&mut writer, err).await;
-                    return;
-                }
-            };
-            let ssh_user = match state.policy.resolve_ssh_user(peer, user.as_deref()) {
-                Ok(u) => u,
-                Err((code, msg)) => {
-                    send_error_and_close(
-                        &mut writer,
-                        BrokerErrorPayload::new(code, msg, Some(peer.alias.clone()), false),
-                    )
-                    .await;
-                    return;
-                }
-            };
-
-            let (op_cancel_tx, op_cancel_rx) = watch::channel(if *revoke_rx.borrow() {
+            let (op_cancel_tx, mut op_cancel_rx) = watch::channel(if *revoke_rx.borrow() {
                 CancelReason::Revoked
             } else {
                 CancelReason::None
@@ -1265,9 +1480,38 @@ async fn dispatch_request<R, W>(
                 revoke_rx,
             ));
 
+            let peer = match resolve_authorized_peer_async(
+                &state.policy,
+                &target,
+                MeshOp::CpDownload,
+                &mut op_cancel_rx,
+                LIVE_DISCOVERY_TIMEOUT,
+            )
+            .await
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    cancel_monitor.abort();
+                    send_error_and_close(&mut writer, err).await;
+                    return;
+                }
+            };
+            let ssh_user = match state.policy.resolve_ssh_user(&peer, user.as_deref()) {
+                Ok(u) => u,
+                Err((code, msg)) => {
+                    cancel_monitor.abort();
+                    send_error_and_close(
+                        &mut writer,
+                        BrokerErrorPayload::new(code, msg, Some(peer.alias.clone()), false),
+                    )
+                    .await;
+                    return;
+                }
+            };
+
             let res = crate::mh_adapter::handle_mesh_cp_download(
                 &state.policy,
-                peer,
+                &peer,
                 &ssh_user,
                 &remote_path,
                 &local_path,
@@ -1464,7 +1708,14 @@ fn sanitize_broker_error(error: BrokerErrorPayload) -> BrokerErrorPayload {
 
 fn sanitize_target_label(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 {
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.starts_with('-')
+        || looks_like_ip_endpoint(trimmed)
+        || trimmed.parse::<std::net::IpAddr>().is_ok()
+    {
         return None;
     }
     if trimmed
@@ -1606,6 +1857,14 @@ mod tests {
             workspace_root: workspace.to_path_buf(),
             cp_workspace_allowed: true,
             active_peers,
+            meshharbor_auto: None,
+            effective_tool_ops: if mode == ToolsMode::StrictReadOnly {
+                strict_read_only_ops()
+            } else {
+                default_fleet_dev_ops()
+            },
+            global_denied_ops: BTreeSet::new(),
+            global_denied_peers: Vec::new(),
             denied_local_paths: Vec::new(),
             max_concurrent_ops,
         }
@@ -1647,6 +1906,15 @@ mod tests {
         assert!(!clean.contains("os error"));
         assert!(clean.contains("[redacted-path]"));
         assert!(clean.contains("[redacted-addr]"));
+
+        // Target label sanitization rejects IP addresses, paths, dots, and leading dashes.
+        assert_eq!(sanitize_target_label("siat63").as_deref(), Some("siat63"));
+        assert_eq!(sanitize_target_label("10.20.30.40"), None);
+        assert_eq!(sanitize_target_label("127.0.0.1:22"), None);
+        assert_eq!(sanitize_target_label("::1"), None);
+        assert_eq!(sanitize_target_label("/etc/passwd"), None);
+        assert_eq!(sanitize_target_label("-bad"), None);
+        assert_eq!(sanitize_target_label(".."), None);
     }
 
     #[test]
@@ -1967,5 +2235,99 @@ mod tests {
         broker.shutdown();
         assert!(!sock_path.exists());
         assert!(!token_path.exists());
+    }
+
+    #[test]
+    fn broker_auto_discover_rejects_denied_ops_and_denied_peers_fail_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token_path = dir.path().join("tools.token");
+        let mut allowed_ops = default_fleet_dev_ops();
+        allowed_ops.remove(&MeshOp::CpUpload);
+        allowed_ops.remove(&MeshOp::Status);
+        let policy = SessionToolPolicy {
+            session_id: "sess-auto".to_string(),
+            account_key: "acct-auto".to_string(),
+            mode: ToolsMode::FleetDev,
+            workspace_root: dir.path().to_path_buf(),
+            cp_workspace_allowed: true,
+            active_peers: BTreeMap::new(),
+            meshharbor_auto: Some(crate::tool_policy::AutoDiscoverMeshPolicy {
+                operations: allowed_ops.clone(),
+                allowed_peers: Vec::new(),
+                cli_allow_peers: Vec::new(),
+                denied_peers: vec!["home-router".to_string()],
+                allowed_users: Vec::new(),
+                max_session_seconds: 600,
+                idle_timeout_seconds: 120,
+                max_file_bytes: 1024 * 1024,
+                max_session_transfer_bytes: 4 * 1024 * 1024,
+                remote_path_prefixes: Vec::new(),
+            }),
+            effective_tool_ops: allowed_ops,
+            global_denied_ops: BTreeSet::from([MeshOp::CpUpload, MeshOp::Status]),
+            global_denied_peers: vec!["home-router".to_string()],
+            denied_local_paths: Vec::new(),
+            max_concurrent_ops: 4,
+        };
+
+        let mut broker = ToolBrokerHandle::start(
+            policy,
+            BrokerTransportConfig::LoopbackTcp {
+                token_path: token_path.clone(),
+            },
+        )
+        .expect("start tcp broker");
+
+        let port = broker.tcp_port().expect("port");
+        let token = broker.tool_token().to_string();
+
+        // 1) Denied global op `status` rejected immediately without touching LocalAPI.
+        let mut s1 = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("connect1");
+        s1.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        send_json_line(&mut s1, &ToolAuth { token: token.clone() });
+        send_json_line(&mut s1, &ToolRequest::MeshStatus);
+        let mut r1 = StdBufReader::new(s1);
+        match read_frame_tcp(&mut r1) {
+            ToolServerFrame::Error { error } => assert_eq!(error.code, "POLICY_DENIED"),
+            other => panic!("expected POLICY_DENIED for denied status op, got {other:?}"),
+        }
+
+        // 2) Denied op `cp_upload` rejected fail-closed with OPERATION_DENIED.
+        let mut s2 = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("connect2");
+        s2.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        send_json_line(&mut s2, &ToolAuth { token: token.clone() });
+        send_json_line(
+            &mut s2,
+            &ToolRequest::MeshCpUpload {
+                target: "siat63".to_string(),
+                user: None,
+                local_path: "a.txt".to_string(),
+                remote_path: "/tmp/a.txt".to_string(),
+                overwrite: false,
+            },
+        );
+        let mut r2 = StdBufReader::new(s2);
+        match read_frame_tcp(&mut r2) {
+            ToolServerFrame::Error { error } => assert_eq!(error.code, "OPERATION_DENIED"),
+            other => panic!("expected OPERATION_DENIED for denied cp_upload, got {other:?}"),
+        }
+
+        // 3) Denied peer `home-router` rejected fail-closed with TARGET_NOT_ALLOWED.
+        let mut s3 = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("connect3");
+        s3.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        send_json_line(&mut s3, &ToolAuth { token });
+        send_json_line(
+            &mut s3,
+            &ToolRequest::MeshDescribe {
+                target: "home-router".to_string(),
+            },
+        );
+        let mut r3 = StdBufReader::new(s3);
+        match read_frame_tcp(&mut r3) {
+            ToolServerFrame::Error { error } => assert_eq!(error.code, "TARGET_NOT_ALLOWED"),
+            other => panic!("expected TARGET_NOT_ALLOWED for denied peer, got {other:?}"),
+        }
+
+        broker.shutdown();
     }
 }

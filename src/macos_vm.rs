@@ -4734,6 +4734,10 @@ mod tests {
             cp_workspace_allowed: true,
             max_concurrent_ops: 2,
             active_peers,
+            meshharbor_auto: None,
+            effective_tool_ops: crate::tool_policy::default_fleet_dev_ops(),
+            global_denied_ops: std::collections::BTreeSet::new(),
+            global_denied_peers: vec![],
             denied_local_paths: vec![],
         };
         let mut broker = crate::tool_broker::ToolBrokerHandle::start(

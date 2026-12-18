@@ -3769,6 +3769,10 @@ fn cli_bwrap_live_tool_broker_uds_and_zero_egress_e2e() {
         workspace_root: ws.clone(),
         cp_workspace_allowed: true,
         active_peers,
+        meshharbor_auto: None,
+        effective_tool_ops: berth::tool_policy::default_fleet_dev_ops(),
+        global_denied_ops: std::collections::BTreeSet::new(),
+        global_denied_peers: Vec::new(),
         denied_local_paths: vec![config_dir.clone(), state_dir.clone()],
         max_concurrent_ops: 4,
     };
@@ -3851,4 +3855,252 @@ fn cli_bwrap_live_tool_broker_uds_and_zero_egress_e2e() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn tools_cli_command_and_peer_allow_deny_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_dir = dir.path().join("cfg");
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(ags_bin())
+            .args(args)
+            .env("BERTH_CONFIG_DIR", &cfg_dir)
+            .env("BERTH_STATE_DIR", &state_dir)
+            .output()
+            .unwrap()
+    };
+
+    // 1) Enable MeshHarbor with auto-discovery + deny cp_upload + deny home-router
+    let out = run(&[
+        "tools",
+        "enable",
+        "mh",
+        "--deny-op",
+        "cp_upload",
+        "--deny-peer",
+        "home-router",
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "enable failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let enable_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(enable_json["ok"], true);
+    assert_eq!(enable_json["mode"], "fleet-dev");
+    assert_eq!(enable_json["meshharbor"]["enabled"], true);
+    assert_eq!(enable_json["meshharbor"]["auto_discover"], true);
+
+    // 2) Add another denied op via `deny-op` and restore `cp_upload` via `allow-op`
+    let out = run(&["tools", "deny-op", "ssh_pty"]);
+    assert!(out.status.success(), "deny-op failed: {}", String::from_utf8_lossy(&out.stderr));
+    let out = run(&["tools", "allow-op", "cp_upload"]);
+    assert!(out.status.success(), "allow-op failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    // 3) Deny another peer and un-deny `home-router` via `allow-peer`
+    let out = run(&["tools", "deny-peer", "prod-db"]);
+    assert!(out.status.success(), "deny-peer failed: {}", String::from_utf8_lossy(&out.stderr));
+    let out = run(&["tools", "allow-peer", "home-router"]);
+    assert!(out.status.success(), "allow-peer failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    // 4) Restrict allowlist with `allow-peer --only siat63`
+    let out = run(&["tools", "allow-peer", "--only", "siat63"]);
+    assert!(out.status.success(), "allow-peer --only failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    // 5) Inspect via `tools list --json`
+    let out = run(&["tools", "list", "--json"]);
+    assert!(out.status.success());
+    let listed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let mh = &listed["config"]["meshharbor"];
+    assert_eq!(mh["enabled"], true);
+    assert_eq!(mh["auto_discover"], true);
+    assert_eq!(mh["denied_ops"], serde_json::json!(["ssh_pty"]));
+    assert_eq!(mh["denied_peers"], serde_json::json!(["prod-db"]));
+    assert_eq!(mh["allowed_peers"], serde_json::json!(["siat63"]));
+
+    // 6) Clear allowlist back to all non-denied peers via `allow-peer --all`
+    let out = run(&["tools", "allow-peer", "--all"]);
+    assert!(out.status.success());
+
+    // 7) Disable MeshHarbor tool
+    let out = run(&["tools", "disable", "mh"]);
+    assert!(out.status.success());
+    let out = run(&["tools", "list", "--json"]);
+    assert!(out.status.success());
+    let listed2: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(listed2["config"]["meshharbor"]["enabled"], false);
+    assert_eq!(listed2["config"]["meshharbor"]["allowed_peers"], serde_json::json!([]));
+
+    // 8) Unknown tool name rejected fail-closed
+    let bad = run(&["tools", "enable", "docker"]);
+    assert!(!bad.status.success());
+
+    // 9) P2-6 & P2-1: `enable --mode off` and empty `--allow-peer ""` / `--deny-peer ","` rejected fail-closed
+    assert!(!run(&["tools", "enable", "mh", "--mode", "off"]).status.success());
+    assert!(!run(&["tools", "enable", "mh", "--allow-peer", " , "]).status.success());
+    assert!(!run(&["tools", "enable", "mh", "--deny-peer", ""]).status.success());
+
+    // 10) P1-4 & P1-5: `allow-peer --only` REPLACES allowed_peers, and denying the sole allowlisted peer
+    //     MUST NOT empty `allowed_peers` (which would open unrestricted discovery!).
+    assert!(run(&["tools", "enable", "mh", "--allow-peer", "alpha"]).status.success());
+    assert!(run(&["tools", "allow-peer", "--only", "beta"]).status.success());
+    let listed3: serde_json::Value =
+        serde_json::from_slice(&run(&["tools", "list", "--json"]).stdout).unwrap();
+    assert_eq!(listed3["config"]["meshharbor"]["allowed_peers"], serde_json::json!(["beta"]));
+
+    // Deny the sole allowlisted peer `beta`: `allowed_peers` MUST remain `["beta"]` (NOT `[]`!).
+    assert!(run(&["tools", "deny-peer", "beta"]).status.success());
+    let listed4: serde_json::Value =
+        serde_json::from_slice(&run(&["tools", "list", "--json"]).stdout).unwrap();
+    assert_eq!(listed4["config"]["meshharbor"]["allowed_peers"], serde_json::json!(["beta"]));
+    assert!(
+        listed4["config"]["meshharbor"]["denied_peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "beta")
+    );
+
+    // Overlapping `enable --allow-peer gamma --deny-peer gamma`: deny wins and allowlist stays `["gamma"]`.
+    assert!(
+        run(&["tools", "enable", "mh", "--allow-peer", "gamma", "--deny-peer", "gamma"])
+            .status
+            .success()
+    );
+    let listed5: serde_json::Value =
+        serde_json::from_slice(&run(&["tools", "list", "--json"]).stdout).unwrap();
+    assert_eq!(listed5["config"]["meshharbor"]["allowed_peers"], serde_json::json!(["gamma"]));
+    assert!(
+        listed5["config"]["meshharbor"]["denied_peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "gamma")
+    );
+
+    // 11) P1-7: `revoke` under `auto_discover = true` preserves removed peer's immutable agent_id in denied_peers.
+    let mut cfg_with_pin = berth::tool_policy::load_tools_config_verified(&cfg_dir)
+        .unwrap()
+        .unwrap();
+    cfg_with_pin.meshharbor.allowed_peers.clear();
+    cfg_with_pin.meshharbor.denied_peers.clear();
+    cfg_with_pin.meshharbor.peers.insert(
+        "pinned-db".into(),
+        berth::tool_policy::RegisteredMeshPeer {
+            alias: "pinned-db".into(),
+            tenant_id: "t1".into(),
+            agent_id: "deadbeef1234".into(),
+            org: None,
+            host_key_sha256: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            allowed_users: vec!["ops".into()],
+            operations: berth::tool_policy::strict_read_only_ops(),
+            default_enabled: true,
+            max_session_seconds: 300,
+            idle_timeout_seconds: 120,
+            max_file_bytes: 1024 * 1024,
+            max_session_transfer_bytes: 4 * 1024 * 1024,
+            remote_path_prefixes: Vec::new(),
+        },
+    );
+    berth::tool_policy::save_tools_config_atomic(&cfg_dir, &cfg_with_pin).unwrap();
+    let rev = run(&["tools", "revoke", "pinned-db", "--json"]);
+    assert!(rev.status.success(), "revoke failed: {}", String::from_utf8_lossy(&rev.stderr));
+    let rev_json: serde_json::Value = serde_json::from_slice(&rev.stdout).unwrap();
+    assert_eq!(rev_json["added_to_denied_peers"], true);
+    let rev_denied = rev_json["denied_peers"].as_array().unwrap();
+    assert!(rev_denied.iter().any(|v| v == "deadbeef1234"));
+    assert!(rev_denied.iter().any(|v| v == "pinned-db"));
+
+    // 12) P1-6: First-time `allow-op status` on a fresh config dir keeps mode=off, auto_discover=false,
+    //     and sets allowed_ops strictly to ["status"] (never enables unrestricted discovery!).
+    let fresh = tempfile::tempdir().unwrap();
+    let fresh_cfg = fresh.path().join("cfg");
+    let fresh_state = fresh.path().join("state");
+    fs::create_dir_all(&fresh_cfg).unwrap();
+    fs::create_dir_all(&fresh_state).unwrap();
+    let first_op = Command::new(ags_bin())
+        .args(["tools", "allow-op", "status", "--json"])
+        .env("BERTH_CONFIG_DIR", &fresh_cfg)
+        .env("BERTH_STATE_DIR", &fresh_state)
+        .output()
+        .unwrap();
+    assert!(first_op.status.success());
+    let first_json: serde_json::Value = serde_json::from_slice(&first_op.stdout).unwrap();
+    assert_eq!(first_json["mode"], "off");
+    assert_eq!(first_json["auto_discover"], false);
+    assert_eq!(first_json["allowed_ops"], serde_json::json!(["status"]));
+
+    // 13) Round 2 P1-1: `enable mh --ops all` & `enable mh --allow-peer ...` MUST preserve
+    //     existing `denied_ops` and `denied_peers` (only `allow-op`/`allow-peer` clear denials).
+    assert!(run(&["tools", "enable", "mh", "--deny-op", "cp_upload", "--deny-peer", "prod-db"]).status.success());
+    assert!(run(&["tools", "enable", "mh", "--ops", "all", "--allow-peer", "prod-db,siat63"]).status.success());
+    let listed_keep: serde_json::Value =
+        serde_json::from_slice(&run(&["tools", "list", "--json"]).stdout).unwrap();
+    assert_eq!(listed_keep["effective_active"], true);
+    let kept_denied_ops = listed_keep["config"]["meshharbor"]["denied_ops"].as_array().unwrap();
+    assert!(kept_denied_ops.iter().any(|v| v == "cp_upload"));
+    let kept_denied_peers = listed_keep["config"]["meshharbor"]["denied_peers"].as_array().unwrap();
+    assert!(kept_denied_peers.iter().any(|v| v == "prod-db"));
+    let eff_ops = listed_keep["effective_ops"].as_array().unwrap();
+    assert!(!eff_ops.iter().any(|v| v == "cp_upload"));
+
+    // 14) Round 2 P2-3: `tools list --json` derives `effective_active` from resolved session policy
+    //     (a config with ONLY a `default_enabled = false` pin and `auto_discover = false` is NOT active!).
+    let inactive_dir = tempfile::tempdir().unwrap();
+    let inactive_cfg = inactive_dir.path().join("cfg");
+    let inactive_state = inactive_dir.path().join("state");
+    fs::create_dir_all(&inactive_cfg).unwrap();
+    fs::create_dir_all(&inactive_state).unwrap();
+    let mut only_opt_in = berth::tool_policy::ToolsConfigFile::default();
+    only_opt_in.tools.mode = berth::tool_policy::ToolsMode::FleetDev;
+    only_opt_in.meshharbor.enabled = true;
+    only_opt_in.meshharbor.auto_discover = false;
+    only_opt_in.meshharbor.peers.insert(
+        "opt-in-only".into(),
+        berth::tool_policy::RegisteredMeshPeer {
+            alias: "opt-in-only".into(),
+            tenant_id: "t1".into(),
+            agent_id: "cafebabe0001".into(),
+            org: None,
+            host_key_sha256: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            allowed_users: Vec::new(),
+            operations: berth::tool_policy::default_fleet_dev_ops(),
+            default_enabled: false,
+            max_session_seconds: 300,
+            idle_timeout_seconds: 120,
+            max_file_bytes: 1024 * 1024,
+            max_session_transfer_bytes: 4 * 1024 * 1024,
+            remote_path_prefixes: Vec::new(),
+        },
+    );
+    berth::tool_policy::save_tools_config_atomic(&inactive_cfg, &only_opt_in).unwrap();
+    let list_inactive = Command::new(ags_bin())
+        .args(["tools", "list", "--json"])
+        .env("BERTH_CONFIG_DIR", &inactive_cfg)
+        .env("BERTH_STATE_DIR", &inactive_state)
+        .output()
+        .unwrap();
+    assert!(list_inactive.status.success());
+    let list_inactive_json: serde_json::Value =
+        serde_json::from_slice(&list_inactive.stdout).unwrap();
+    assert_eq!(list_inactive_json["effective_active"], false);
+    assert_eq!(list_inactive_json["auto_discover_active"], false);
+    assert_eq!(list_inactive_json["active_static_pins"], serde_json::json!([]));
+
+    let list_inactive_human = Command::new(ags_bin())
+        .args(["tools", "list"])
+        .env("BERTH_CONFIG_DIR", &inactive_cfg)
+        .env("BERTH_STATE_DIR", &inactive_state)
+        .output()
+        .unwrap();
+    assert!(list_inactive_human.status.success());
+    let human_stdout = String::from_utf8_lossy(&list_inactive_human.stdout);
+    assert!(human_stdout.contains("auto_discover_active=false"));
+    assert!(human_stdout.contains("effective_active=false"));
+    assert!(human_stdout.contains("active_pins      (none)"));
 }

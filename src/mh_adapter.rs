@@ -884,14 +884,17 @@ fn verify_grant_and_extract_endpoint(
         )
     })?;
 
-    let actual_fp = expected_key.fingerprint(HashAlg::Sha256).to_string();
-    if actual_fp != registered.host_key_sha256.trim() {
-        return Err(broker_err(
-            "HOST_KEY_MISMATCH",
-            "remote SSH host key fingerprint did not match pinned key",
-            Some(&registered.alias),
-            false,
-        ));
+    let pinned_fp = registered.host_key_sha256.trim();
+    if !pinned_fp.is_empty() {
+        let actual_fp = expected_key.fingerprint(HashAlg::Sha256).to_string();
+        if actual_fp != pinned_fp {
+            return Err(broker_err(
+                "HOST_KEY_MISMATCH",
+                "remote SSH host key fingerprint did not match pinned key",
+                Some(&registered.alias),
+                false,
+            ));
+        }
     }
 
     let raw_addr = grant.address.as_deref().map(str::trim).unwrap_or("");
@@ -1209,6 +1212,7 @@ impl russh::client::Handler for PinnedHostKeyHandler {
 }
 
 async fn establish_ssh_session_with_socket(
+    policy: Option<&SessionToolPolicy>,
     peer: &RegisteredMeshPeer,
     ssh_user: &str,
     timeout_secs: u64,
@@ -1228,6 +1232,21 @@ async fn establish_ssh_session_with_socket(
 
     let self_ids = SelfIdentities::from_status(&status);
     let live_peer = resolve_registered_live_peer(&status, &self_ids, &peers, peer)?;
+    if let Some(pol) = policy {
+        let mut all_ids = live_peer_identifiers(live_peer);
+        if !peer.host_key_sha256.trim().is_empty() {
+            all_ids.push(peer.alias.trim());
+        }
+        all_ids.push(peer.agent_id.trim());
+        if pol.is_peer_denied_any(&all_ids) {
+            return Err(broker_err(
+                "TARGET_NOT_ALLOWED",
+                "target is denied by session tool policy",
+                None,
+                false,
+            ));
+        }
+    }
     if !live_peer.online {
         return Err(broker_err(
             "TARGET_OFFLINE",
@@ -1611,6 +1630,487 @@ fn read_local_chunk(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result
 // Public Tool Broker Operations (CONTRACT.md Section 4)
 // ---------------------------------------------------------------------------
 
+fn live_peer_immutable_id(peer: &LocalPeerInfo) -> &str {
+    peer.agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| peer.node_id.trim())
+}
+
+fn live_peer_identifiers<'a>(peer: &'a LocalPeerInfo) -> Vec<&'a str> {
+    let mut ids = Vec::with_capacity(3);
+    let name = peer.name.trim();
+    if !name.is_empty() {
+        ids.push(name);
+    }
+    if let Some(aid) = peer.agent_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        ids.push(aid);
+    }
+    let nid = peer.node_id.trim();
+    if !nid.is_empty() && !ids.iter().any(|existing| existing.eq_ignore_ascii_case(nid)) {
+        ids.push(nid);
+    }
+    ids
+}
+
+fn is_safe_projected_alias(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && raw != "."
+        && raw != ".."
+        && !raw.starts_with('-')
+        && raw.parse::<IpAddr>().is_err()
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn live_peer_display_alias(peer: &LocalPeerInfo) -> String {
+    let trimmed = peer.name.trim();
+    if is_safe_projected_alias(trimmed) {
+        return trimmed.to_string();
+    }
+    let id_clean: String = live_peer_immutable_id(peer)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(64)
+        .collect();
+    if !id_clean.is_empty() && !id_clean.starts_with('-') && id_clean != "." && id_clean != ".." {
+        id_clean
+    } else {
+        "peer".to_string()
+    }
+}
+
+fn resolve_status_tenant_for_org(status: &LocalNodeStatus, peer_org: &str) -> String {
+    let org_trimmed = peer_org.trim();
+    if !org_trimmed.is_empty()
+        && let Some(org_entry) = status.orgs.iter().find(|o| o.label == org_trimmed)
+        && let Some(tid) = org_entry
+            .tenant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return tid.to_string();
+    }
+    status
+        .tenant_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn static_pin_matches_live_peer(pinned: &RegisteredMeshPeer, live: &LocalPeerInfo) -> bool {
+    let reg_id = pinned.agent_id.trim();
+    if reg_id.is_empty() {
+        return false;
+    }
+    let id_matches = live
+        .agent_id
+        .as_deref()
+        .is_some_and(|id| id.trim().eq_ignore_ascii_case(reg_id))
+        || (!live.node_id.trim().is_empty() && live.node_id.trim().eq_ignore_ascii_case(reg_id));
+    if !id_matches {
+        return false;
+    }
+    if let Some(ref want_org) = pinned.org {
+        if live.org != *want_org {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_static_pin_for_live_peer<'a>(
+    policy: &'a SessionToolPolicy,
+    live: &LocalPeerInfo,
+) -> Option<&'a RegisteredMeshPeer> {
+    policy
+        .active_peers
+        .values()
+        .find(|p| static_pin_matches_live_peer(p, live))
+}
+
+fn resolve_auto_live_peer<'a>(
+    policy: &SessionToolPolicy,
+    status: &LocalNodeStatus,
+    self_ids: &SelfIdentities,
+    peers: &'a [LocalPeerInfo],
+    target: &str,
+) -> Result<(RegisteredMeshPeer, &'a LocalPeerInfo), BrokerErrorPayload> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err(broker_err(
+            "TARGET_NOT_ALLOWED",
+            "target is empty or not allowed in this session",
+            None,
+            false,
+        ));
+    }
+
+    if policy.is_peer_denied(trimmed, trimmed) {
+        return Err(broker_err(
+            "TARGET_NOT_ALLOWED",
+            "target is denied by session tool policy",
+            None,
+            false,
+        ));
+    }
+
+    if self_ids.contains_id(trimmed)
+        || (!status.name.trim().is_empty() && trimmed.eq_ignore_ascii_case(status.name.trim()))
+    {
+        return Err(broker_err(
+            "SELF_TARGET_FORBIDDEN",
+            "target resolves to the local host and is forbidden",
+            None,
+            false,
+        ));
+    }
+
+    let mut matched: Option<&'a LocalPeerInfo> = None;
+    for peer in peers {
+        let ids = live_peer_identifiers(peer);
+        if !ids.iter().any(|id| id.eq_ignore_ascii_case(trimmed)) {
+            continue;
+        }
+        if matched.is_some() {
+            return Err(broker_err(
+                "TARGET_AMBIGUOUS",
+                "target matched multiple MeshHarbor peers; specify unique agent_id or pin org in tools.toml",
+                None,
+                false,
+            ));
+        }
+        matched = Some(peer);
+    }
+
+    let Some(live) = matched else {
+        return Err(broker_err(
+            "TARGET_NOT_FOUND",
+            "target is not currently visible in the mesh",
+            None,
+            true,
+        ));
+    };
+
+    if self_ids.matches_peer(live) {
+        return Err(broker_err(
+            "SELF_TARGET_FORBIDDEN",
+            "target resolves to the local host and is forbidden",
+            None,
+            false,
+        ));
+    }
+
+    let live_id = live_peer_immutable_id(live);
+    if live_id.is_empty() {
+        return Err(broker_err(
+            "TARGET_NOT_FOUND",
+            "target has no immutable agent identity",
+            None,
+            false,
+        ));
+    }
+    // Keep presentation label strictly separate from authoritative authorization identifiers.
+    let display_alias = live_peer_display_alias(live);
+    let auth_ids = live_peer_identifiers(live);
+
+    // Enforce denylist across ALL authoritative live identifiers (display name, agent_id, node_id)
+    // so `denied_peers` can never be bypassed by switching identifier forms.
+    if policy.is_peer_denied_any(&auth_ids) {
+        return Err(broker_err(
+            "TARGET_NOT_ALLOWED",
+            "target is denied by session tool policy",
+            None,
+            false,
+        ));
+    }
+
+    // If a static pin owns this live peer (matched by agent_id OR node_id AND org), enforce
+    // the static pin's host key pin, allowed_users, and restricted operations.
+    if let Some(pinned) = find_static_pin_for_live_peer(policy, live) {
+        let mut pin_ids = auth_ids.clone();
+        pin_ids.push(pinned.alias.trim());
+        pin_ids.push(pinned.agent_id.trim());
+        if policy.is_peer_denied_any(&pin_ids) {
+            return Err(broker_err(
+                "TARGET_NOT_ALLOWED",
+                "target is denied by session tool policy",
+                None,
+                false,
+            ));
+        }
+        verify_peer_tenant(status, &live.org, pinned)?;
+        return Ok((pinned.clone(), live));
+    }
+
+    let tenant_id = resolve_status_tenant_for_org(status, &live.org);
+    let org = {
+        let o = live.org.trim();
+        (!o.is_empty()).then(|| o.to_string())
+    };
+    let Some(synth) =
+        policy.synthesize_auto_peer_with_ids(&display_alias, &tenant_id, live_id, org, &auth_ids)
+    else {
+        return Err(broker_err(
+            "TARGET_NOT_ALLOWED",
+            "target is not allowed in this session",
+            None,
+            false,
+        ));
+    };
+    Ok((synth, live))
+}
+
+async fn resolve_live_authorized_peer_with_socket(
+    policy: &SessionToolPolicy,
+    target: &str,
+    op: MeshOp,
+    socket_override: Option<&Path>,
+) -> Result<RegisteredMeshPeer, BrokerErrorPayload> {
+    if policy.mode == crate::tool_policy::ToolsMode::Off {
+        return Err(broker_err(
+            "TOOLS_DISABLED",
+            "tool broker is disabled for this session",
+            None,
+            false,
+        ));
+    }
+    if let Some(pinned) = policy.resolve_peer(target) {
+        policy
+            .check_op(pinned, op)
+            .map_err(|e| policy_err(e, Some(&pinned.alias)))?;
+        return Ok(pinned.clone());
+    }
+    if policy.meshharbor_auto.is_none() {
+        return Err(broker_err(
+            "TARGET_NOT_ALLOWED",
+            "target is not registered or not allowed in this session",
+            None,
+            false,
+        ));
+    }
+
+    // Fail fast on globally denied operations or denied peer selectors before touching LocalAPI.
+    if policy.is_peer_denied(target, target) {
+        return Err(broker_err(
+            "TARGET_NOT_ALLOWED",
+            "target is denied by session tool policy",
+            None,
+            false,
+        ));
+    }
+    if !policy.is_global_op_allowed(op) {
+        return Err(broker_err(
+            if matches!(op, MeshOp::CpUpload | MeshOp::CpDownload) && !policy.cp_workspace_allowed {
+                "CP_WORKSPACE_DISABLED"
+            } else {
+                "OPERATION_DENIED"
+            },
+            format!("operation `{}` is not permitted in this session", op.as_str()),
+            None,
+            false,
+        ));
+    }
+
+    let mut client = LocalApiClient::connect(socket_override)
+        .await
+        .map_err(|e| e.into_broker_error(None))?;
+    let status = client
+        .status()
+        .await
+        .map_err(|e| e.into_broker_error(None))?;
+    let peers = client
+        .peers()
+        .await
+        .map_err(|e| e.into_broker_error(None))?;
+    let self_ids = SelfIdentities::from_status(&status);
+
+    let (peer, _) = resolve_auto_live_peer(policy, &status, &self_ids, &peers, target)?;
+    policy
+        .check_op(&peer, op)
+        .map_err(|e| policy_err(e, Some(&peer.alias)))?;
+    Ok(peer)
+}
+
+pub async fn resolve_live_authorized_peer(
+    policy: &SessionToolPolicy,
+    target: &str,
+    op: MeshOp,
+) -> Result<RegisteredMeshPeer, BrokerErrorPayload> {
+    resolve_live_authorized_peer_with_socket(policy, target, op, None).await
+}
+
+fn selector_resolves_to_dynamic_peer(
+    policy: &SessionToolPolicy,
+    status: &LocalNodeStatus,
+    self_ids: &SelfIdentities,
+    peers: &[LocalPeerInfo],
+    candidate: &str,
+    expected_live_id: &str,
+    expected_org: &str,
+) -> bool {
+    if !is_safe_projected_alias(candidate) {
+        return false;
+    }
+    // Never project a selector that static resolution (`policy.resolve_peer`) would hijack
+    // by matching a static pin alias OR a static pin's `agent_id`.
+    if policy.resolve_peer(candidate).is_some() {
+        return false;
+    }
+    match resolve_auto_live_peer(policy, status, self_ids, peers, candidate) {
+        Ok((resolved, live)) => {
+            resolved.host_key_sha256.trim().is_empty()
+                && live_peer_immutable_id(live).eq_ignore_ascii_case(expected_live_id)
+                && live.org == expected_org
+        }
+        Err(_) => false,
+    }
+}
+
+fn collect_authorized_peer_views(
+    policy: &SessionToolPolicy,
+    status: &LocalNodeStatus,
+    self_ids: &SelfIdentities,
+    peers: &[LocalPeerInfo],
+) -> Vec<(String, bool, &'static str, Option<u32>, Vec<&'static str>)> {
+    let mut rows = Vec::new();
+    let mut claimed_live_indices: HashSet<usize> = HashSet::new();
+
+    for registered in policy.active_peers.values() {
+        if policy.is_peer_denied(&registered.alias, &registered.agent_id) {
+            continue;
+        }
+        let (online, connection, rtt_ms) =
+            match resolve_registered_live_peer(status, self_ids, peers, registered) {
+                Ok(live) => {
+                    let mut all_ids = live_peer_identifiers(live);
+                    all_ids.push(registered.alias.trim());
+                    all_ids.push(registered.agent_id.trim());
+                    if let Some(idx) = peers.iter().position(|p| std::ptr::eq(p, live)) {
+                        claimed_live_indices.insert(idx);
+                    }
+                    if policy.is_peer_denied_any(&all_ids) {
+                        continue;
+                    }
+                    (
+                        live.online,
+                        sanitize_connection_type(&live.connection),
+                        live.rtt_ms,
+                    )
+                }
+                Err(err)
+                    if err.code == "SELF_TARGET_FORBIDDEN" || err.code == "TENANT_MISMATCH" =>
+                {
+                    // Never expose a self-target or cross-tenant static entry as an authorized peer.
+                    continue;
+                }
+                Err(_) => (false, "offline", None),
+            };
+        rows.push((
+            registered.alias.clone(),
+            online,
+            connection,
+            rtt_ms,
+            effective_peer_ops(policy, registered),
+        ));
+    }
+
+    if policy.meshharbor_auto.is_some() {
+        let mut seen_dynamic_keys: HashSet<(String, String)> = HashSet::new();
+        for (idx, live) in peers.iter().enumerate() {
+            if claimed_live_indices.contains(&idx) || self_ids.matches_peer(live) {
+                continue;
+            }
+            let live_id = live_peer_immutable_id(live);
+            if live_id.is_empty() {
+                continue;
+            }
+            if find_static_pin_for_live_peer(policy, live).is_some() {
+                continue;
+            }
+            let dedup_key = (
+                live_id.to_ascii_lowercase(),
+                live.org.trim().to_ascii_lowercase(),
+            );
+            if !seen_dynamic_keys.insert(dedup_key) {
+                continue;
+            }
+            let auth_ids = live_peer_identifiers(live);
+            if policy.is_peer_denied_any(&auth_ids) {
+                continue;
+            }
+            // Choose a projected selector that is verified through the ACTUAL resolver to
+            // resolve uniquely back to THIS exact `(live_id, live.org)` peer (preventing
+            // wrong-target resolution from duplicate names, static aliases, or static agent_ids).
+            // Suppress the entry fail-closed if no safe unambiguous selector exists.
+            let display_candidate = live_peer_display_alias(live);
+            let node_candidate = live.node_id.trim();
+            let projected_alias = if selector_resolves_to_dynamic_peer(
+                policy,
+                status,
+                self_ids,
+                peers,
+                &display_candidate,
+                live_id,
+                &live.org,
+            ) {
+                display_candidate
+            } else if selector_resolves_to_dynamic_peer(
+                policy,
+                status,
+                self_ids,
+                peers,
+                live_id,
+                live_id,
+                &live.org,
+            ) {
+                live_id.to_string()
+            } else if selector_resolves_to_dynamic_peer(
+                policy,
+                status,
+                self_ids,
+                peers,
+                node_candidate,
+                live_id,
+                &live.org,
+            ) {
+                node_candidate.to_string()
+            } else {
+                continue;
+            };
+            let tenant_id = resolve_status_tenant_for_org(status, &live.org);
+            let org = {
+                let o = live.org.trim();
+                (!o.is_empty()).then(|| o.to_string())
+            };
+            let Some(synth) = policy.synthesize_auto_peer_with_ids(
+                &projected_alias,
+                &tenant_id,
+                live_id,
+                org,
+                &auth_ids,
+            ) else {
+                continue;
+            };
+            rows.push((
+                synth.alias.clone(),
+                live.online,
+                sanitize_connection_type(&live.connection),
+                live.rtt_ms,
+                effective_peer_ops(policy, &synth),
+            ));
+        }
+    }
+
+    rows
+}
+
 async fn handle_mesh_status_with_socket(
     policy: &SessionToolPolicy,
     socket_override: Option<&Path>,
@@ -1634,15 +2134,9 @@ async fn handle_mesh_status_with_socket(
         status.orgs.len()
     };
 
-    let authorized_peers_count = policy.active_peers.len();
-    let mut authorized_peers_online = 0usize;
-    for registered in policy.active_peers.values() {
-        if let Ok(live) = resolve_registered_live_peer(&status, &self_ids, &peers, registered) {
-            if live.online {
-                authorized_peers_online += 1;
-            }
-        }
-    }
+    let views = collect_authorized_peer_views(policy, &status, &self_ids, &peers);
+    let authorized_peers_count = views.len();
+    let authorized_peers_online = views.iter().filter(|(_, online, _, _, _)| *online).count();
 
     Ok(serde_json::json!({
         "connected": status.connected,
@@ -1676,26 +2170,19 @@ async fn handle_mesh_peers_with_socket(
         .map_err(|e| e.into_broker_error(None))?;
 
     let self_ids = SelfIdentities::from_status(&status);
-    let mut projected = Vec::with_capacity(policy.active_peers.len());
-
-    for registered in policy.active_peers.values() {
-        let (online, connection, rtt_ms) =
-            match resolve_registered_live_peer(&status, &self_ids, &peers, registered) {
-                Ok(live) => (
-                    live.online,
-                    sanitize_connection_type(&live.connection),
-                    live.rtt_ms,
-                ),
-                Err(_) => (false, "offline", None),
-            };
-        projected.push(serde_json::json!({
-            "alias": registered.alias,
-            "online": online,
-            "connection": connection,
-            "rtt_ms": rtt_ms,
-            "operations": effective_peer_ops(policy, registered),
-        }));
-    }
+    let views = collect_authorized_peer_views(policy, &status, &self_ids, &peers);
+    let projected = views
+        .into_iter()
+        .map(|(alias, online, connection, rtt_ms, operations)| {
+            serde_json::json!({
+                "alias": alias,
+                "online": online,
+                "connection": connection,
+                "rtt_ms": rtt_ms,
+                "operations": operations,
+            })
+        })
+        .collect();
 
     Ok(serde_json::Value::Array(projected))
 }
@@ -1711,7 +2198,59 @@ async fn handle_mesh_describe_with_socket(
     target: &str,
     socket_override: Option<&Path>,
 ) -> Result<serde_json::Value, BrokerErrorPayload> {
-    let Some(peer) = policy.resolve_peer(target) else {
+    if !policy.is_global_op_allowed(MeshOp::Describe) {
+        return Err(broker_err(
+            "OPERATION_DENIED",
+            "operation `describe` is not permitted in this session",
+            None,
+            false,
+        ));
+    }
+    let mut client = LocalApiClient::connect(socket_override)
+        .await
+        .map_err(|e| e.into_broker_error(None))?;
+    let status = client
+        .status()
+        .await
+        .map_err(|e| e.into_broker_error(None))?;
+    let peers = client
+        .peers()
+        .await
+        .map_err(|e| e.into_broker_error(None))?;
+    let self_ids = SelfIdentities::from_status(&status);
+
+    let (peer, live_opt) = if let Some(pinned) = policy.resolve_peer(target) {
+        policy
+            .check_op(pinned, MeshOp::Describe)
+            .map_err(|e| policy_err(e, Some(&pinned.alias)))?;
+        let live_opt = match resolve_registered_live_peer(&status, &self_ids, &peers, pinned) {
+            Ok(live) => {
+                let mut all_ids = live_peer_identifiers(live);
+                all_ids.push(pinned.alias.trim());
+                all_ids.push(pinned.agent_id.trim());
+                if policy.is_peer_denied_any(&all_ids) {
+                    return Err(broker_err(
+                        "TARGET_NOT_ALLOWED",
+                        "target is denied by session tool policy",
+                        None,
+                        false,
+                    ));
+                }
+                Some(live)
+            }
+            Err(err) if err.code == "SELF_TARGET_FORBIDDEN" || err.code == "TENANT_MISMATCH" => {
+                return Err(err);
+            }
+            Err(_) => None,
+        };
+        (pinned.clone(), live_opt)
+    } else if policy.meshharbor_auto.is_some() {
+        let (dyn_peer, live) = resolve_auto_live_peer(policy, &status, &self_ids, &peers, target)?;
+        policy
+            .check_op(&dyn_peer, MeshOp::Describe)
+            .map_err(|e| policy_err(e, Some(&dyn_peer.alias)))?;
+        (dyn_peer, Some(live))
+    } else {
         return Err(broker_err(
             "TARGET_NOT_AUTHORIZED",
             "target is not in the authorized peer allowlist",
@@ -1720,38 +2259,17 @@ async fn handle_mesh_describe_with_socket(
         ));
     };
 
-    policy
-        .check_op(peer, MeshOp::Describe)
-        .map_err(|e| policy_err(e, Some(&peer.alias)))?;
+    let (online, connection, rtt_ms) = match live_opt {
+        Some(live) => (
+            live.online,
+            sanitize_connection_type(&live.connection),
+            live.rtt_ms,
+        ),
+        None => (false, "offline", None),
+    };
 
-    let mut client = LocalApiClient::connect(socket_override)
-        .await
-        .map_err(|e| e.into_broker_error(Some(&peer.alias)))?;
-    let status = client
-        .status()
-        .await
-        .map_err(|e| e.into_broker_error(Some(&peer.alias)))?;
-    let peers = client
-        .peers()
-        .await
-        .map_err(|e| e.into_broker_error(Some(&peer.alias)))?;
-
-    let self_ids = SelfIdentities::from_status(&status);
-    let (online, connection, rtt_ms) =
-        match resolve_registered_live_peer(&status, &self_ids, &peers, peer) {
-            Ok(live) => (
-                live.online,
-                sanitize_connection_type(&live.connection),
-                live.rtt_ms,
-            ),
-            Err(err) if err.code == "SELF_TARGET_FORBIDDEN" || err.code == "TENANT_MISMATCH" => {
-                return Err(err);
-            }
-            Err(_) => (false, "offline", None),
-        };
-
-    let operations = effective_peer_ops(policy, peer);
-    let allow_pty = policy.check_op(peer, MeshOp::SshPty).is_ok();
+    let operations = effective_peer_ops(policy, &peer);
+    let allow_pty = policy.check_op(&peer, MeshOp::SshPty).is_ok();
 
     Ok(serde_json::json!({
         "alias": peer.alias,
@@ -1807,7 +2325,7 @@ async fn handle_mesh_ssh_exec_with_socket(
         _ = tokio::time::sleep_until(hard_deadline) => {
             return RemoteExitOutcome::TimedOut;
         }
-        res = establish_ssh_session_with_socket(peer, ssh_user, hard_secs, socket_override) => {
+        res = establish_ssh_session_with_socket(Some(policy), peer, ssh_user, hard_secs, socket_override) => {
             match res {
                 Ok(h) => h,
                 Err(err) => return emit_setup_error(&server_tx, err).await,
@@ -2147,7 +2665,7 @@ async fn handle_mesh_ssh_pty_with_socket(
         _ = tokio::time::sleep_until(hard_deadline) => {
             return RemoteExitOutcome::TimedOut;
         }
-        res = establish_ssh_session_with_socket(peer, ssh_user, hard_secs, socket_override) => {
+        res = establish_ssh_session_with_socket(Some(policy), peer, ssh_user, hard_secs, socket_override) => {
             match res {
                 Ok(h) => h,
                 Err(err) => return emit_setup_error(&server_tx, err).await,
@@ -2680,7 +3198,7 @@ pub async fn handle_mesh_cp_upload(
         reason = wait_cancelled(&mut cancel_rx) => {
             return Err(cancel_to_broker_err(reason, &peer.alias));
         }
-        res = establish_ssh_session_with_socket(peer, ssh_user, peer.max_session_seconds, None) => res?,
+        res = establish_ssh_session_with_socket(Some(policy), peer, ssh_user, peer.max_session_seconds, None) => res?,
     };
 
     let sftp = match open_raw_sftp_session(&handle, &peer.alias, &mut cancel_rx).await {
@@ -3064,7 +3582,7 @@ pub async fn handle_mesh_cp_download(
         reason = wait_cancelled(&mut cancel_rx) => {
             return Err(cancel_to_broker_err(reason, &peer.alias));
         }
-        res = establish_ssh_session_with_socket(peer, ssh_user, peer.max_session_seconds, None) => res?,
+        res = establish_ssh_session_with_socket(Some(policy), peer, ssh_user, peer.max_session_seconds, None) => res?,
     };
 
     let sftp = match open_raw_sftp_session(&handle, &peer.alias, &mut cancel_rx).await {
@@ -3607,6 +4125,14 @@ mod tests {
             workspace_root: PathBuf::from("/tmp/berth-test-workspace"),
             cp_workspace_allowed: true,
             active_peers,
+            meshharbor_auto: None,
+            effective_tool_ops: if mode == ToolsMode::StrictReadOnly {
+                crate::tool_policy::strict_read_only_ops()
+            } else {
+                default_fleet_dev_ops()
+            },
+            global_denied_ops: std::collections::BTreeSet::new(),
+            global_denied_peers: Vec::new(),
             denied_local_paths: Vec::new(),
             max_concurrent_ops: 4,
         }
@@ -3931,7 +4457,7 @@ mod tests {
             None,
             &fp,
         );
-        let err_a = establish_ssh_session_with_socket(&self_node_peer, "meshharbor", 60, Some(&sock))
+        let err_a = establish_ssh_session_with_socket(None, &self_node_peer, "meshharbor", 60, Some(&sock))
             .await
             .err()
             .expect("self node_id must be rejected");
@@ -3947,7 +4473,7 @@ mod tests {
             Some("secondary"),
             &fp,
         );
-        let err_b = establish_ssh_session_with_socket(&self_org_peer, "meshharbor", 60, Some(&sock))
+        let err_b = establish_ssh_session_with_socket(None, &self_org_peer, "meshharbor", 60, Some(&sock))
             .await
             .err()
             .expect("self org agent_id must be rejected");
@@ -3961,7 +4487,7 @@ mod tests {
             None,
             &fp,
         );
-        let err_c = establish_ssh_session_with_socket(&self_ip_peer, "meshharbor", 60, Some(&sock))
+        let err_c = establish_ssh_session_with_socket(None, &self_ip_peer, "meshharbor", 60, Some(&sock))
             .await
             .err()
             .expect("self overlay_ip must be rejected");
@@ -3975,7 +4501,7 @@ mod tests {
             None,
             &fp,
         );
-        let err_d = establish_ssh_session_with_socket(&loopback_peer, "meshharbor", 60, Some(&sock))
+        let err_d = establish_ssh_session_with_socket(None, &loopback_peer, "meshharbor", 60, Some(&sock))
             .await
             .err()
             .expect("loopback grant address must be rejected");
@@ -4095,7 +4621,7 @@ mod tests {
         ]);
         let (_dir2, sock2, task2) =
             spawn_mock_localapi(status_json2, peers_json2, missing_grant).await;
-        let err_missing = establish_ssh_session_with_socket(&peer, "meshharbor", 60, Some(&sock2))
+        let err_missing = establish_ssh_session_with_socket(None, &peer, "meshharbor", 60, Some(&sock2))
             .await
             .err()
             .expect("missing host_pubkey must be rejected");
@@ -4320,5 +4846,685 @@ mod tests {
         assert_eq!(counter.load(Ordering::SeqCst), 150);
         guard2.finish(90);
         assert_eq!(counter.load(Ordering::SeqCst), 130);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_discover_discovers_peers_enforces_denylist_static_pin_and_anti_self() {
+        let (_pk, _openssh, pinned_fp) = make_ed25519_pubkey([19u8; 32]);
+        let status_json = serde_json::json!({
+            "node_id": "self111122223333",
+            "name": "local-devbox",
+            "mode": "service",
+            "tenant_id": "tenant-alpha",
+            "overlay_ip": "100.64.0.10",
+            "connected": true,
+            "orgs": [
+                {
+                    "label": "primary",
+                    "tenant_id": "tenant-alpha",
+                    "agent_id": "self111122223333",
+                    "primary": true,
+                    "overlay_ip": "100.64.0.10"
+                }
+            ]
+        });
+        let peers_json = serde_json::json!([
+            {
+                "node_id": "self111122223333",
+                "name": "local-devbox",
+                "org": "primary",
+                "overlay_ip": "100.64.0.10",
+                "online": true,
+                "connection": "direct",
+                "rtt_ms": 0,
+                "agent_id": "self111122223333"
+            },
+            {
+                "node_id": "peer-siat63",
+                "name": "siat63",
+                "org": "primary",
+                "overlay_ip": "100.64.0.21",
+                "online": true,
+                "connection": "direct",
+                "rtt_ms": 12,
+                "agent_id": "aaaa2222bbbb3333"
+            },
+            {
+                "node_id": "peer-router",
+                "name": "home-router",
+                "org": "primary",
+                "overlay_ip": "100.64.0.22",
+                "online": true,
+                "connection": "relay",
+                "rtt_ms": 40,
+                "agent_id": "cccc4444dddd5555"
+            },
+            {
+                "node_id": "peer-pinned",
+                "name": "gpu-live-name",
+                "org": "primary",
+                "overlay_ip": "100.64.0.23",
+                "online": true,
+                "connection": "direct",
+                "rtt_ms": 5,
+                "agent_id": "eeee6666ffff7777"
+            }
+        ]);
+        let (_dir, sock_path, task) =
+            spawn_mock_localapi(status_json, peers_json, serde_json::json!({})).await;
+
+        let mut pinned = make_registered_peer(
+            "gpu-pin",
+            "tenant-alpha",
+            "eeee6666ffff7777",
+            Some("primary"),
+            &pinned_fp,
+        );
+        pinned.operations = std::collections::BTreeSet::from([
+            MeshOp::Status,
+            MeshOp::Peers,
+            MeshOp::Describe,
+            MeshOp::SshExec,
+        ]);
+        pinned.allowed_users = vec!["ops".to_string()];
+
+        let mut policy = make_policy(ToolsMode::FleetDev, vec![pinned]);
+        let mut auto_ops = default_fleet_dev_ops();
+        auto_ops.remove(&MeshOp::CpUpload);
+        policy.global_denied_ops.insert(MeshOp::CpUpload);
+        policy.global_denied_peers = vec!["home-router".to_string()];
+        policy.meshharbor_auto = Some(crate::tool_policy::AutoDiscoverMeshPolicy {
+            operations: auto_ops,
+            allowed_peers: Vec::new(),
+            cli_allow_peers: Vec::new(),
+            denied_peers: vec!["home-router".to_string()],
+            allowed_users: Vec::new(),
+            max_session_seconds: 600,
+            idle_timeout_seconds: 120,
+            max_file_bytes: 1024 * 1024,
+            max_session_transfer_bytes: 4 * 1024 * 1024,
+            remote_path_prefixes: Vec::new(),
+        });
+
+        // 1) `mh status` & `mh peers` show static pin + auto-discovered siat63,
+        //    while hiding self (`local-devbox`) and denied `home-router`, and deduplicating `gpu-pin`.
+        let status_out = handle_mesh_status_with_socket(&policy, Some(&sock_path))
+            .await
+            .unwrap();
+        assert_eq!(status_out["authorized_peers_count"], 2);
+        assert_eq!(status_out["authorized_peers_online"], 2);
+
+        let peers_out = handle_mesh_peers_with_socket(&policy, Some(&sock_path))
+            .await
+            .unwrap();
+        let arr = peers_out.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        let aliases: Vec<&str> = arr.iter().map(|v| v["alias"].as_str().unwrap()).collect();
+        assert!(aliases.contains(&"gpu-pin"));
+        assert!(aliases.contains(&"siat63"));
+        assert!(!aliases.contains(&"home-router"));
+        assert!(!aliases.contains(&"local-devbox"));
+        assert!(!aliases.contains(&"gpu-live-name"));
+
+        // 2) Auto-discovered peer resolves for allowed ops, rejects globally denied `cp_upload`.
+        let dyn_peer = resolve_live_authorized_peer_with_socket(
+            &policy,
+            "siat63",
+            MeshOp::SshExec,
+            Some(&sock_path),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dyn_peer.alias, "siat63");
+        assert_eq!(dyn_peer.agent_id, "aaaa2222bbbb3333");
+        assert!(dyn_peer.host_key_sha256.is_empty());
+
+        let denied_op = resolve_live_authorized_peer_with_socket(
+            &policy,
+            "siat63",
+            MeshOp::CpUpload,
+            Some(&sock_path),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(denied_op.code, "OPERATION_DENIED");
+
+        // 3) Denied peer is blocked BOTH by alias AND by its immutable hex agent_id!
+        let denied_by_name = resolve_live_authorized_peer_with_socket(
+            &policy,
+            "home-router",
+            MeshOp::SshExec,
+            Some(&sock_path),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(denied_by_name.code, "TARGET_NOT_ALLOWED");
+
+        let denied_by_id = resolve_live_authorized_peer_with_socket(
+            &policy,
+            "cccc4444dddd5555",
+            MeshOp::SshExec,
+            Some(&sock_path),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(denied_by_id.code, "TARGET_NOT_ALLOWED");
+
+        // 4) Addressing a statically pinned peer by its live display name MUST still enforce its static pin!
+        let via_live_name = resolve_live_authorized_peer_with_socket(
+            &policy,
+            "gpu-live-name",
+            MeshOp::SshExec,
+            Some(&sock_path),
+        )
+        .await
+        .unwrap();
+        assert_eq!(via_live_name.alias, "gpu-pin");
+        assert_eq!(via_live_name.host_key_sha256, pinned_fp);
+        assert_eq!(via_live_name.allowed_users, vec!["ops".to_string()]);
+
+        let pin_op_denied = resolve_live_authorized_peer_with_socket(
+            &policy,
+            "gpu-live-name",
+            MeshOp::SshPty,
+            Some(&sock_path),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(pin_op_denied.code, "OPERATION_DENIED");
+
+        // 5) Anti-self-loopback rejects local host by display name and by agent_id.
+        let self_by_name = resolve_live_authorized_peer_with_socket(
+            &policy,
+            "local-devbox",
+            MeshOp::SshExec,
+            Some(&sock_path),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(self_by_name.code, "SELF_TARGET_FORBIDDEN");
+
+        let self_by_id = resolve_live_authorized_peer_with_socket(
+            &policy,
+            "self111122223333",
+            MeshOp::Describe,
+            Some(&sock_path),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(self_by_id.code, "SELF_TARGET_FORBIDDEN");
+
+        // 6) `mh describe` on auto-discovered peer succeeds and strips sensitive host fields.
+        let desc = handle_mesh_describe_with_socket(&policy, "siat63", Some(&sock_path))
+            .await
+            .unwrap();
+        assert_eq!(desc["alias"], "siat63");
+        assert_eq!(desc["online"], true);
+        let ops_vec: Vec<&str> = desc["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(!ops_vec.contains(&"cp_upload"));
+        assert!(ops_vec.contains(&"ssh_exec"));
+
+        task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn node_id_static_pin_deduplicates_skips_static_self_sanitizes_aliases_and_denies_by_live_name()
+    {
+        let (_pk, _openssh, pin_fp) = make_ed25519_pubkey([29u8; 32]);
+        let status_json = serde_json::json!({
+            "node_id": "self-node-99",
+            "name": "local-box",
+            "mode": "service",
+            "tenant_id": "tenant-alpha",
+            "overlay_ip": "100.64.0.10",
+            "connected": true,
+            "orgs": [
+                {
+                    "label": "primary",
+                    "tenant_id": "tenant-alpha",
+                    "agent_id": "self-agent-99",
+                    "primary": true,
+                    "overlay_ip": "100.64.0.10"
+                }
+            ]
+        });
+        let peers_json = serde_json::json!([
+            {
+                "node_id": "node-pin-1",
+                "name": "live-gpu-name",
+                "org": "primary",
+                "overlay_ip": "100.64.0.31",
+                "online": true,
+                "connection": "direct",
+                "rtt_ms": 8,
+                "agent_id": "agent-pin-1"
+            },
+            {
+                "node_id": "node-weird-2",
+                "name": "/etc/passwd\n10.0.0.1",
+                "org": "primary",
+                "overlay_ip": "100.64.0.32",
+                "online": true,
+                "connection": "relay",
+                "rtt_ms": 15,
+                "agent_id": "agent-weird-2"
+            },
+            {
+                "node_id": "node-denied-pin",
+                "name": "forbidden-live",
+                "org": "primary",
+                "overlay_ip": "100.64.0.33",
+                "online": true,
+                "connection": "direct",
+                "rtt_ms": 9,
+                "agent_id": "agent-denied-pin"
+            }
+        ]);
+        let (_dir, sock_path, task) =
+            spawn_mock_localapi(status_json, peers_json, serde_json::json!({})).await;
+
+        // Pin registered by `node_id` (`node-pin-1`) even though live peer ALSO has `agent-pin-1`!
+        let mut pin_by_node = make_registered_peer(
+            "gpu-node-pin",
+            "tenant-alpha",
+            "node-pin-1",
+            Some("primary"),
+            &pin_fp,
+        );
+        pin_by_node.operations = std::collections::BTreeSet::from([
+            MeshOp::Status,
+            MeshOp::Peers,
+            MeshOp::Describe,
+            MeshOp::SshExec,
+        ]);
+        // Static pin pointing to local host (P2-4: must be omitted from status/peers, not shown offline!).
+        let pin_self = make_registered_peer(
+            "my-self-pin",
+            "tenant-alpha",
+            "self-agent-99",
+            Some("primary"),
+            &pin_fp,
+        );
+        // Static pin whose alias is `safe-alias`, while its live name `forbidden-live` is in denied_peers!
+        let pin_denied_live = make_registered_peer(
+            "safe-alias",
+            "tenant-alpha",
+            "agent-denied-pin",
+            Some("primary"),
+            &pin_fp,
+        );
+
+        let mut policy = make_policy(
+            ToolsMode::FleetDev,
+            vec![pin_by_node, pin_self, pin_denied_live],
+        );
+        policy.global_denied_peers = vec!["forbidden-live".to_string()];
+        policy.meshharbor_auto = Some(crate::tool_policy::AutoDiscoverMeshPolicy {
+            operations: default_fleet_dev_ops(),
+            allowed_peers: Vec::new(),
+            cli_allow_peers: Vec::new(),
+            denied_peers: vec!["forbidden-live".to_string()],
+            allowed_users: Vec::new(),
+            max_session_seconds: 600,
+            idle_timeout_seconds: 120,
+            max_file_bytes: 1024 * 1024,
+            max_session_transfer_bytes: 4 * 1024 * 1024,
+            remote_path_prefixes: Vec::new(),
+        });
+
+        // 1) `mh status` & `mh peers`:
+        //    - `gpu-node-pin` appears ONCE (not duplicated as `live-gpu-name`)
+        //    - `my-self-pin` is EXCLUDED (not shown as offline!)
+        //    - `safe-alias` (`forbidden-live`) is EXCLUDED by live name denylist!
+        //    - `node-weird-2` gets sanitized alias `agent-weird-2` (no path/newline/IP!)
+        let st = handle_mesh_status_with_socket(&policy, Some(&sock_path))
+            .await
+            .unwrap();
+        assert_eq!(st["authorized_peers_count"], 2);
+        assert_eq!(st["authorized_peers_online"], 2);
+
+        let ps = handle_mesh_peers_with_socket(&policy, Some(&sock_path))
+            .await
+            .unwrap();
+        let arr = ps.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        let aliases: Vec<&str> = arr.iter().map(|v| v["alias"].as_str().unwrap()).collect();
+        assert!(aliases.contains(&"gpu-node-pin"));
+        assert!(aliases.contains(&"agent-weird-2"));
+        assert!(!aliases.contains(&"live-gpu-name"));
+        assert!(!aliases.contains(&"my-self-pin"));
+        assert!(!aliases.contains(&"safe-alias"));
+
+        // 2) Addressing `gpu-node-pin` by its distinct `agent-pin-1` STILL resolves to the static pin!
+        let resolved_by_agent = resolve_live_authorized_peer_with_socket(
+            &policy,
+            "agent-pin-1",
+            MeshOp::SshExec,
+            Some(&sock_path),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved_by_agent.alias, "gpu-node-pin");
+        assert_eq!(resolved_by_agent.host_key_sha256, pin_fp);
+
+        // And restricted op `ssh_pty` on `gpu-node-pin` is rejected even when addressed by `agent-pin-1`!
+        let err_pty = resolve_live_authorized_peer_with_socket(
+            &policy,
+            "agent-pin-1",
+            MeshOp::SshPty,
+            Some(&sock_path),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_pty.code, "OPERATION_DENIED");
+
+        // 3) Describing `safe-alias` (static pin whose live name is in denied_peers) is rejected!
+        let err_denied_live =
+            handle_mesh_describe_with_socket(&policy, "safe-alias", Some(&sock_path))
+                .await
+                .unwrap_err();
+        assert_eq!(err_denied_live.code, "TARGET_NOT_ALLOWED");
+
+        // 4) Synthetic auto-discovered peer (`host_key_sha256 == ""`) STILL verifies grant.host_pubkey!
+        let (_synth_pk, synth_openssh, _) = make_ed25519_pubkey([42u8; 32]);
+        let synth_peer = policy
+            .synthesize_auto_peer("siat63", "tenant-alpha", "agent-weird-2", Some("primary".into()))
+            .unwrap();
+        assert!(synth_peer.host_key_sha256.is_empty());
+        let self_ids = SelfIdentities {
+            ids: HashSet::new(),
+            ips: HashSet::new(),
+            raw_ips: HashSet::new(),
+        };
+        // Valid host_pubkey succeeds:
+        let ok_grant = LocalSshSessionGrant {
+            address: Some("100.64.0.32".into()),
+            port: Some(22),
+            host_pubkey: Some(synth_openssh),
+            error: None,
+            two_factor: None,
+        };
+        assert!(verify_grant_and_extract_endpoint(ok_grant, &self_ids, &synth_peer).is_ok());
+        // Missing host_pubkey fails closed with HOST_KEY_MISMATCH:
+        let bad_grant = LocalSshSessionGrant {
+            address: Some("100.64.0.32".into()),
+            port: Some(22),
+            host_pubkey: None,
+            error: None,
+            two_factor: None,
+        };
+        assert_eq!(
+            verify_grant_and_extract_endpoint(bad_grant, &self_ids, &synth_peer)
+                .unwrap_err()
+                .code,
+            "HOST_KEY_MISMATCH"
+        );
+
+        task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fallback_display_alias_never_grants_auth_and_colliding_names_project_unique_selectors()
+    {
+        let (_pk, _openssh, pin_fp) = make_ed25519_pubkey([51u8; 32]);
+        let status_json = serde_json::json!({
+            "node_id": "self-node-51",
+            "name": "local-box",
+            "mode": "service",
+            "tenant_id": "tenant-alpha",
+            "overlay_ip": "100.64.0.10",
+            "connected": true,
+            "orgs": [
+                {
+                    "label": "primary",
+                    "tenant_id": "tenant-alpha",
+                    "agent_id": "self-agent-51",
+                    "primary": true,
+                    "overlay_ip": "100.64.0.10"
+                }
+            ]
+        });
+        let peers_json = serde_json::json!([
+            {
+                "node_id": "###bad-id###",
+                "name": "/etc/shadow",
+                "org": "primary",
+                "overlay_ip": "100.64.0.41",
+                "online": true,
+                "connection": "direct",
+                "rtt_ms": 5,
+                "agent_id": "###bad-id###"
+            },
+            {
+                "node_id": "###",
+                "name": "/etc/passwd",
+                "org": "primary",
+                "overlay_ip": "100.64.0.46",
+                "online": true,
+                "connection": "direct",
+                "rtt_ms": 5,
+                "agent_id": "###"
+            },
+            {
+                "node_id": "node-worker-a",
+                "name": "worker",
+                "org": "primary",
+                "overlay_ip": "100.64.0.42",
+                "online": true,
+                "connection": "direct",
+                "rtt_ms": 6,
+                "agent_id": "agent-worker-a"
+            },
+            {
+                "node_id": "node-worker-b",
+                "name": "worker",
+                "org": "secondary",
+                "overlay_ip": "100.64.0.43",
+                "online": true,
+                "connection": "relay",
+                "rtt_ms": 20,
+                "agent_id": "agent-worker-b"
+            },
+            {
+                "node_id": "node-clash-dyn",
+                "name": "gpu-pin",
+                "org": "primary",
+                "overlay_ip": "100.64.0.44",
+                "online": true,
+                "connection": "direct",
+                "rtt_ms": 7,
+                "agent_id": "agent-clash-dyn"
+            },
+            {
+                "node_id": "node-clash-static-aid",
+                "name": "agent-pin-real",
+                "org": "primary",
+                "overlay_ip": "100.64.0.47",
+                "online": true,
+                "connection": "direct",
+                "rtt_ms": 7,
+                "agent_id": "agent-clash-static-aid"
+            },
+            {
+                "node_id": "node-pin-real",
+                "name": "real-gpu",
+                "org": "primary",
+                "overlay_ip": "100.64.0.45",
+                "online": true,
+                "connection": "direct",
+                "rtt_ms": 4,
+                "agent_id": "agent-pin-real"
+            }
+        ]);
+        let (_dir, sock_path, task) =
+            spawn_mock_localapi(status_json, peers_json, serde_json::json!({})).await;
+
+        // 1) P1-2: Neither sanitized `"bad-id"` nor literal fallback `"peer"` may satisfy allowlists!
+        let mut fallback_policy = make_policy(ToolsMode::FleetDev, vec![]);
+        fallback_policy.meshharbor_auto = Some(crate::tool_policy::AutoDiscoverMeshPolicy {
+            operations: default_fleet_dev_ops(),
+            allowed_peers: vec!["peer".to_string(), "bad-id".to_string()],
+            cli_allow_peers: Vec::new(),
+            denied_peers: Vec::new(),
+            allowed_users: Vec::new(),
+            max_session_seconds: 600,
+            idle_timeout_seconds: 120,
+            max_file_bytes: 1024 * 1024,
+            max_session_transfer_bytes: 4 * 1024 * 1024,
+            remote_path_prefixes: Vec::new(),
+        });
+        let fb_peers = handle_mesh_peers_with_socket(&fallback_policy, Some(&sock_path))
+            .await
+            .unwrap();
+        assert_eq!(fb_peers.as_array().unwrap().len(), 0);
+        for raw_id in ["###bad-id###", "###"] {
+            let fb_err = resolve_live_authorized_peer_with_socket(
+                &fallback_policy,
+                raw_id,
+                MeshOp::SshExec,
+                Some(&sock_path),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(fb_err.code, "TARGET_NOT_ALLOWED");
+        }
+
+        // 1b) Denying the presentation fallback `"peer"` or `"bad-id"` MUST NOT falsely reject
+        //     an otherwise permitted peer whose authoritative IDs (`###`, `###bad-id###`) are NOT denied!
+        let mut deny_label_policy = make_policy(ToolsMode::FleetDev, vec![]);
+        deny_label_policy.global_denied_peers = vec!["peer".to_string(), "bad-id".to_string()];
+        deny_label_policy.meshharbor_auto = Some(crate::tool_policy::AutoDiscoverMeshPolicy {
+            operations: default_fleet_dev_ops(),
+            allowed_peers: vec!["###".to_string(), "###bad-id###".to_string()],
+            cli_allow_peers: Vec::new(),
+            denied_peers: vec!["peer".to_string(), "bad-id".to_string()],
+            allowed_users: Vec::new(),
+            max_session_seconds: 600,
+            idle_timeout_seconds: 120,
+            max_file_bytes: 1024 * 1024,
+            max_session_transfer_bytes: 4 * 1024 * 1024,
+            remote_path_prefixes: Vec::new(),
+        });
+        let p_fallback = resolve_live_authorized_peer_with_socket(
+            &deny_label_policy,
+            "###",
+            MeshOp::SshExec,
+            Some(&sock_path),
+        )
+        .await
+        .unwrap();
+        assert_eq!(p_fallback.alias, "peer");
+        assert!(deny_label_policy.check_op(&p_fallback, MeshOp::SshExec).is_ok());
+
+        let p_sanitized = resolve_live_authorized_peer_with_socket(
+            &deny_label_policy,
+            "###bad-id###",
+            MeshOp::SshExec,
+            Some(&sock_path),
+        )
+        .await
+        .unwrap();
+        assert_eq!(p_sanitized.alias, "bad-id");
+        assert!(deny_label_policy.check_op(&p_sanitized, MeshOp::SshExec).is_ok());
+
+        // 2) Round 3 P1: Colliding dynamic names (`worker`), static-alias collision (`gpu-pin`),
+        //    AND cross-identifier collision (dynamic display name == static pin `agent_id` `"agent-pin-real"`)
+        //    all project unique selectors verified through the actual resolver; unresolvable
+        //    non-safe peers (`###`, `###bad-id###`) are suppressed fail-closed!
+        let static_pin = make_registered_peer(
+            "gpu-pin",
+            "tenant-alpha",
+            "agent-pin-real",
+            Some("primary"),
+            &pin_fp,
+        );
+        let mut collide_policy = make_policy(ToolsMode::FleetDev, vec![static_pin]);
+        collide_policy.meshharbor_auto = Some(crate::tool_policy::AutoDiscoverMeshPolicy {
+            operations: default_fleet_dev_ops(),
+            allowed_peers: Vec::new(),
+            cli_allow_peers: Vec::new(),
+            denied_peers: Vec::new(),
+            allowed_users: Vec::new(),
+            max_session_seconds: 600,
+            idle_timeout_seconds: 120,
+            max_file_bytes: 1024 * 1024,
+            max_session_transfer_bytes: 4 * 1024 * 1024,
+            remote_path_prefixes: Vec::new(),
+        });
+        let listed = handle_mesh_peers_with_socket(&collide_policy, Some(&sock_path))
+            .await
+            .unwrap();
+        let aliases: Vec<&str> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["alias"].as_str().unwrap())
+            .collect();
+        assert!(aliases.contains(&"gpu-pin"));
+        assert!(aliases.contains(&"agent-clash-dyn"));
+        assert!(aliases.contains(&"agent-clash-static-aid"));
+        assert!(aliases.contains(&"agent-worker-a"));
+        assert!(aliases.contains(&"agent-worker-b"));
+        assert!(!aliases.contains(&"worker"));
+        assert!(!aliases.contains(&"agent-pin-real"));
+        assert!(!aliases.contains(&"peer"));
+        assert!(!aliases.contains(&"bad-id"));
+
+        // Every projected selector resolves unambiguously to its distinct peer!
+        let p_static = resolve_live_authorized_peer_with_socket(
+            &collide_policy,
+            "gpu-pin",
+            MeshOp::SshExec,
+            Some(&sock_path),
+        )
+        .await
+        .unwrap();
+        assert_eq!(p_static.agent_id, "agent-pin-real");
+        let p_clash = resolve_live_authorized_peer_with_socket(
+            &collide_policy,
+            "agent-clash-dyn",
+            MeshOp::SshExec,
+            Some(&sock_path),
+        )
+        .await
+        .unwrap();
+        assert_eq!(p_clash.agent_id, "agent-clash-dyn");
+        let p_clash_aid = resolve_live_authorized_peer_with_socket(
+            &collide_policy,
+            "agent-clash-static-aid",
+            MeshOp::SshExec,
+            Some(&sock_path),
+        )
+        .await
+        .unwrap();
+        assert_eq!(p_clash_aid.agent_id, "agent-clash-static-aid");
+        let p_wa = resolve_live_authorized_peer_with_socket(
+            &collide_policy,
+            "agent-worker-a",
+            MeshOp::SshExec,
+            Some(&sock_path),
+        )
+        .await
+        .unwrap();
+        assert_eq!(p_wa.agent_id, "agent-worker-a");
+        let p_wb = resolve_live_authorized_peer_with_socket(
+            &collide_policy,
+            "agent-worker-b",
+            MeshOp::SshExec,
+            Some(&sock_path),
+        )
+        .await
+        .unwrap();
+        assert_eq!(p_wb.agent_id, "agent-worker-b");
+
+        task.abort();
     }
 }

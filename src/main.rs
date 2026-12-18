@@ -242,6 +242,71 @@ enum DaemonCommand {
 
 #[derive(clap::Subcommand, Debug)]
 enum ToolsCommand {
+    /// Enable a host-socket tool in tools.toml (currently `mh`/`meshharbor`) with command/peer allowlist & denylist and zero-registration peer auto-discovery.
+    Enable {
+        /// Tool name (`mh` or `meshharbor`).
+        tool: String,
+        /// Set global tools mode (`fleet-dev`|`strict-read-only`). Defaults to `fleet-dev` if currently `off`.
+        #[arg(long)]
+        mode: Option<String>,
+        /// Replace allowed MeshHarbor operations (comma-separated or repeatable: status,peers,describe,ssh,ssh_exec,ssh_pty,cp,cp_upload,cp_download,read-only,all).
+        #[arg(long = "ops")]
+        ops: Vec<String>,
+        /// Add denied MeshHarbor operations (denylist always wins; comma-separated or repeatable).
+        #[arg(long = "deny-op", visible_alias = "deny-ops")]
+        deny_ops: Vec<String>,
+        /// Restrict auto-discovered peers to an allowlist (comma-separated or repeatable).
+        #[arg(long = "allow-peer", visible_alias = "allow-peers")]
+        allow_peers: Vec<String>,
+        /// Block specific peer aliases or hex agent_ids (denylist always wins; comma-separated or repeatable).
+        #[arg(long = "deny-peer", visible_alias = "deny-peers")]
+        deny_peers: Vec<String>,
+        /// Restrict default remote SSH username(s) for auto-discovered peers (repeatable).
+        #[arg(long = "user")]
+        users: Vec<String>,
+        /// Remove legacy per-peer static pins under [meshharbor.peers.*] when enabling auto-discovery.
+        #[arg(long = "clear-peers")]
+        clear_peers: bool,
+    },
+    /// Disable a host-socket tool in tools.toml (`mh`/`meshharbor`) without erasing its policy rules.
+    Disable {
+        /// Tool name (`mh` or `meshharbor`).
+        tool: String,
+    },
+    /// Allow MeshHarbor operation(s) and remove them from denied_ops (e.g. `status`, `peers`, `ssh`, `cp_upload`, `cp_download`, `all`).
+    #[command(name = "allow-op")]
+    AllowOp {
+        /// Operation names or shorthands (`ssh`, `cp`, `read-only`, `all`, or comma-separated).
+        #[arg(required = true)]
+        ops: Vec<String>,
+    },
+    /// Deny MeshHarbor operation(s) globally across both auto-discovered and pinned peers (denylist always wins).
+    #[command(name = "deny-op")]
+    DenyOp {
+        /// Operation names or shorthands (`ssh_pty`, `cp_upload`, `cp`, `ssh`, etc.).
+        #[arg(required = true)]
+        ops: Vec<String>,
+    },
+    /// Allow MeshHarbor peer(s): removes from denied_peers; pass `--only` to restrict allowed_peers, or `--all` to clear allowed_peers.
+    #[command(name = "allow-peer")]
+    AllowPeer {
+        /// Peer alias(es) or hex agent_id(s) (comma-separated or repeatable).
+        #[arg(required_unless_present = "all")]
+        peers: Vec<String>,
+        /// Restrict allowed_peers allowlist to these peer(s) instead of allowing all non-denied peers.
+        #[arg(long, conflicts_with = "all")]
+        only: bool,
+        /// Clear allowed_peers allowlist so any non-self, non-denied peer is reachable.
+        #[arg(long, conflicts_with = "only")]
+        all: bool,
+    },
+    /// Deny MeshHarbor peer(s) globally (denylist always wins over allowlist and auto-discovery).
+    #[command(name = "deny-peer")]
+    DenyPeer {
+        /// Peer alias(es) or hex agent_id(s) (comma-separated or repeatable).
+        #[arg(required = true)]
+        peers: Vec<String>,
+    },
     /// Discover a MeshHarbor peer from the local daemon and pin its tenant_id, agent_id, and SSH host key into tools.toml.
     #[command(name = "register-mh")]
     RegisterMh {
@@ -263,12 +328,15 @@ enum ToolsCommand {
         #[arg(long = "no-default")]
         no_default: bool,
     },
-    /// List configured Typed Tool Broker policy and registered MeshHarbor peers.
+    /// List configured Typed Tool Broker policy, command/peer allowlists & denylists, and pinned MeshHarbor peers.
     List,
-    /// Remove a registered MeshHarbor peer from tools.toml.
+    /// Remove a statically pinned MeshHarbor peer from tools.toml (and deny its immutable agent_id when auto_discover is enabled unless `--unpin-only` is set).
     Revoke {
         /// Peer alias to remove.
         alias: String,
+        /// Only remove the static pin without adding the peer's immutable agent_id to denied_peers.
+        #[arg(long = "unpin-only")]
+        unpin_only: bool,
     },
     /// Set default Typed Tool Broker mode in tools.toml (`off`|`strict-read-only`|`fleet-dev`).
     #[command(name = "set-mode")]
@@ -3384,6 +3452,49 @@ fn cmd_top_level_launch(
     )
 }
 
+fn validate_supported_host_tool(raw: &str) -> anyhow::Result<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "mh" | "meshharbor" => Ok("meshharbor"),
+        other => anyhow::bail!(
+            "unsupported host-socket tool `{other}` (currently supported: `mh` / `meshharbor`)"
+        ),
+    }
+}
+
+fn split_peer_selectors(inputs: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in inputs {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_ascii_lowercase());
+            }
+        }
+    }
+    out
+}
+
+fn push_unique_ci(list: &mut Vec<String>, item: &str) {
+    if !list.iter().any(|existing| existing.eq_ignore_ascii_case(item)) {
+        list.push(item.to_string());
+    }
+}
+
+fn remove_ci(list: &mut Vec<String>, item: &str) {
+    list.retain(|existing| !existing.eq_ignore_ascii_case(item));
+}
+
+fn format_ops_list(ops: &std::collections::BTreeSet<berth::tool_policy::MeshOp>) -> String {
+    if ops.is_empty() {
+        "(none)".to_string()
+    } else {
+        ops.iter()
+            .map(|o| o.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 fn cmd_tools(command: ToolsCommand, json_mode: bool) -> anyhow::Result<ExitCode> {
     let paths = berth::berth::BerthPaths::from_env();
     let config_dir = paths
@@ -3393,6 +3504,367 @@ fn cmd_tools(command: ToolsCommand, json_mode: bool) -> anyhow::Result<ExitCode>
         .to_path_buf();
 
     match command {
+        ToolsCommand::Enable {
+            tool,
+            mode,
+            ops,
+            deny_ops,
+            allow_peers,
+            deny_peers,
+            users,
+            clear_peers,
+        } => {
+            let canonical_tool = validate_supported_host_tool(&tool)?;
+            let mut cfg = berth::tool_policy::load_tools_config_verified(&config_dir)?
+                .unwrap_or_default();
+            if let Some(m) = mode {
+                let parsed_mode = berth::tool_policy::parse_tools_mode(&m)?;
+                if parsed_mode == berth::tool_policy::ToolsMode::Off {
+                    anyhow::bail!(
+                        "`--mode off` cannot be used with `bh tools enable` (use `bh tools disable {canonical_tool}` or `bh tools set-mode off`)"
+                    );
+                }
+                cfg.tools.mode = parsed_mode;
+            } else if cfg.tools.mode == berth::tool_policy::ToolsMode::Off {
+                cfg.tools.mode = berth::tool_policy::ToolsMode::FleetDev;
+            }
+            cfg.meshharbor.enabled = true;
+            cfg.meshharbor.auto_discover = true;
+
+            if !ops.is_empty() {
+                let mut next_allowed = std::collections::BTreeSet::new();
+                for spec in &ops {
+                    for op in berth::tool_policy::parse_mesh_ops_spec(spec)? {
+                        next_allowed.insert(op);
+                    }
+                }
+                // Preserve existing `denied_ops`: explicit un-denying belongs to `bh tools allow-op`.
+                cfg.meshharbor.allowed_ops = next_allowed;
+            }
+            for spec in &deny_ops {
+                for op in berth::tool_policy::parse_mesh_ops_spec(spec)? {
+                    cfg.meshharbor.denied_ops.insert(op);
+                }
+            }
+            if !allow_peers.is_empty() {
+                let selectors = split_peer_selectors(&allow_peers);
+                if selectors.is_empty() {
+                    anyhow::bail!(
+                        "--allow-peer requires at least one non-empty peer alias or agent_id"
+                    );
+                }
+                let mut next_allowed_peers = Vec::new();
+                for p in selectors {
+                    push_unique_ci(&mut next_allowed_peers, &p);
+                }
+                // Preserve existing `denied_peers`: explicit un-denying belongs to `bh tools allow-peer`.
+                cfg.meshharbor.allowed_peers = next_allowed_peers;
+            }
+            if !deny_peers.is_empty() {
+                let selectors = split_peer_selectors(&deny_peers);
+                if selectors.is_empty() {
+                    anyhow::bail!(
+                        "--deny-peer requires at least one non-empty peer alias or agent_id"
+                    );
+                }
+                // Preserve `allowed_peers` intact: deny-first precedence handles overlap,
+                // whereas removing the last entry would turn `allowed_peers = []` into "allow all".
+                for p in selectors {
+                    push_unique_ci(&mut cfg.meshharbor.denied_peers, &p);
+                }
+            }
+            if !users.is_empty() {
+                cfg.meshharbor.allowed_users = users;
+            }
+            let cleared_count = if clear_peers {
+                let n = cfg.meshharbor.peers.len();
+                cfg.meshharbor.peers.clear();
+                n
+            } else {
+                0
+            };
+
+            let saved_path = berth::tool_policy::save_tools_config_atomic(&config_dir, &cfg)?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "tool": canonical_tool,
+                        "config_path": saved_path,
+                        "mode": cfg.tools.mode,
+                        "cleared_static_peers": cleared_count,
+                        "meshharbor": cfg.meshharbor,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Enabled host-socket tool `{canonical_tool}` in {}",
+                    saved_path.display()
+                );
+                println!("  mode             {}", cfg.tools.mode);
+                println!("  auto_discover    {}", cfg.meshharbor.auto_discover);
+                println!("  allowed_ops      {}", format_ops_list(&cfg.meshharbor.allowed_ops));
+                println!("  denied_ops       {}", format_ops_list(&cfg.meshharbor.denied_ops));
+                println!(
+                    "  allowed_peers    {}",
+                    if cfg.meshharbor.allowed_peers.is_empty() {
+                        "* (all non-self, non-denied peers)".to_string()
+                    } else {
+                        cfg.meshharbor.allowed_peers.join(", ")
+                    }
+                );
+                println!(
+                    "  denied_peers     {}",
+                    if cfg.meshharbor.denied_peers.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        cfg.meshharbor.denied_peers.join(", ")
+                    }
+                );
+                if clear_peers {
+                    println!("  cleared_pins     {cleared_count}");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ToolsCommand::Disable { tool } => {
+            let canonical_tool = validate_supported_host_tool(&tool)?;
+            let mut cfg = berth::tool_policy::load_tools_config_verified(&config_dir)?
+                .unwrap_or_else(|| {
+                    let mut c = berth::tool_policy::ToolsConfigFile::default();
+                    c.tools.mode = berth::tool_policy::ToolsMode::Off;
+                    c
+                });
+            cfg.meshharbor.enabled = false;
+            let saved_path = berth::tool_policy::save_tools_config_atomic(&config_dir, &cfg)?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "tool": canonical_tool,
+                        "enabled": false,
+                        "config_path": saved_path,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Disabled host-socket tool `{canonical_tool}` in {}",
+                    saved_path.display()
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ToolsCommand::AllowOp { ops } => {
+            let existing = berth::tool_policy::load_tools_config_verified(&config_dir)?;
+            let created_fresh = existing.is_none();
+            let mut cfg = existing.unwrap_or_else(|| {
+                // Never implicitly enable unrestricted discovery or unrelated ops on first run.
+                let mut c = berth::tool_policy::ToolsConfigFile::default();
+                c.tools.mode = berth::tool_policy::ToolsMode::Off;
+                c.meshharbor.enabled = false;
+                c.meshharbor.auto_discover = false;
+                c.meshharbor.allowed_ops.clear();
+                c
+            });
+            let mut updated = Vec::new();
+            for spec in &ops {
+                for op in berth::tool_policy::parse_mesh_ops_spec(spec)? {
+                    cfg.meshharbor.allowed_ops.insert(op);
+                    cfg.meshharbor.denied_ops.remove(&op);
+                    if !updated.contains(&op) {
+                        updated.push(op);
+                    }
+                }
+            }
+            let saved_path = berth::tool_policy::save_tools_config_atomic(&config_dir, &cfg)?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "mode": cfg.tools.mode,
+                        "auto_discover": cfg.meshharbor.auto_discover,
+                        "allowed_ops": cfg.meshharbor.allowed_ops,
+                        "denied_ops": cfg.meshharbor.denied_ops,
+                        "config_path": saved_path,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Allowed MeshHarbor op(s) [{}] in {}",
+                    updated.iter().map(|o| o.as_str()).collect::<Vec<_>>().join(", "),
+                    saved_path.display()
+                );
+                println!("  allowed_ops      {}", format_ops_list(&cfg.meshharbor.allowed_ops));
+                println!("  denied_ops       {}", format_ops_list(&cfg.meshharbor.denied_ops));
+                if created_fresh || cfg.tools.mode == berth::tool_policy::ToolsMode::Off {
+                    println!(
+                        "  note             tools mode is `{}` (run `bh tools enable mh` to activate)",
+                        cfg.tools.mode
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ToolsCommand::DenyOp { ops } => {
+            let mut cfg = berth::tool_policy::load_tools_config_verified(&config_dir)?
+                .unwrap_or_else(|| {
+                    let mut c = berth::tool_policy::ToolsConfigFile::default();
+                    c.tools.mode = berth::tool_policy::ToolsMode::Off;
+                    c.meshharbor.enabled = false;
+                    c.meshharbor.auto_discover = false;
+                    c
+                });
+            let mut updated = Vec::new();
+            for spec in &ops {
+                for op in berth::tool_policy::parse_mesh_ops_spec(spec)? {
+                    cfg.meshharbor.denied_ops.insert(op);
+                    if !updated.contains(&op) {
+                        updated.push(op);
+                    }
+                }
+            }
+            let saved_path = berth::tool_policy::save_tools_config_atomic(&config_dir, &cfg)?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "allowed_ops": cfg.meshharbor.allowed_ops,
+                        "denied_ops": cfg.meshharbor.denied_ops,
+                        "config_path": saved_path,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Denied MeshHarbor op(s) [{}] in {}",
+                    updated.iter().map(|o| o.as_str()).collect::<Vec<_>>().join(", "),
+                    saved_path.display()
+                );
+                println!("  allowed_ops      {}", format_ops_list(&cfg.meshharbor.allowed_ops));
+                println!("  denied_ops       {}", format_ops_list(&cfg.meshharbor.denied_ops));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ToolsCommand::AllowPeer { peers, only, all } => {
+            let existing = berth::tool_policy::load_tools_config_verified(&config_dir)?;
+            let created_fresh = existing.is_none();
+            let mut cfg = existing.unwrap_or_else(|| {
+                let mut c = berth::tool_policy::ToolsConfigFile::default();
+                c.tools.mode = berth::tool_policy::ToolsMode::Off;
+                c.meshharbor.enabled = false;
+                c.meshharbor.auto_discover = false;
+                c
+            });
+            if all {
+                cfg.meshharbor.allowed_peers.clear();
+            } else {
+                let selectors = split_peer_selectors(&peers);
+                if selectors.is_empty() {
+                    anyhow::bail!("expected at least one non-empty peer alias or agent_id");
+                }
+                if only {
+                    // `--only` replaces `allowed_peers` instead of appending to prior entries.
+                    let mut next_allowed = Vec::new();
+                    for p in &selectors {
+                        remove_ci(&mut cfg.meshharbor.denied_peers, p);
+                        push_unique_ci(&mut next_allowed, p);
+                    }
+                    cfg.meshharbor.allowed_peers = next_allowed;
+                } else {
+                    let had_allowlist = !cfg.meshharbor.allowed_peers.is_empty();
+                    for p in &selectors {
+                        remove_ci(&mut cfg.meshharbor.denied_peers, p);
+                        if had_allowlist || created_fresh {
+                            push_unique_ci(&mut cfg.meshharbor.allowed_peers, p);
+                        }
+                    }
+                }
+            }
+            let saved_path = berth::tool_policy::save_tools_config_atomic(&config_dir, &cfg)?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "mode": cfg.tools.mode,
+                        "auto_discover": cfg.meshharbor.auto_discover,
+                        "allowed_peers": cfg.meshharbor.allowed_peers,
+                        "denied_peers": cfg.meshharbor.denied_peers,
+                        "config_path": saved_path,
+                    }))?
+                );
+            } else {
+                println!("Updated MeshHarbor peer allowlist/denylist in {}", saved_path.display());
+                println!(
+                    "  allowed_peers    {}",
+                    if cfg.meshharbor.allowed_peers.is_empty() {
+                        "* (all non-self, non-denied peers)".to_string()
+                    } else {
+                        cfg.meshharbor.allowed_peers.join(", ")
+                    }
+                );
+                println!(
+                    "  denied_peers     {}",
+                    if cfg.meshharbor.denied_peers.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        cfg.meshharbor.denied_peers.join(", ")
+                    }
+                );
+                if created_fresh || cfg.tools.mode == berth::tool_policy::ToolsMode::Off {
+                    println!(
+                        "  note             tools mode is `{}` (run `bh tools enable mh` to activate)",
+                        cfg.tools.mode
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ToolsCommand::DenyPeer { peers } => {
+            let selectors = split_peer_selectors(&peers);
+            if selectors.is_empty() {
+                anyhow::bail!("expected at least one non-empty peer alias or agent_id");
+            }
+            let mut cfg = berth::tool_policy::load_tools_config_verified(&config_dir)?
+                .unwrap_or_else(|| {
+                    let mut c = berth::tool_policy::ToolsConfigFile::default();
+                    c.tools.mode = berth::tool_policy::ToolsMode::Off;
+                    c.meshharbor.enabled = false;
+                    c.meshharbor.auto_discover = false;
+                    c
+                });
+            // Do NOT remove from `allowed_peers`: deny-first precedence blocks the peer while
+            // preventing removal of the sole allowlisted peer from accidentally opening the allowlist.
+            for p in &selectors {
+                push_unique_ci(&mut cfg.meshharbor.denied_peers, p);
+            }
+            let saved_path = berth::tool_policy::save_tools_config_atomic(&config_dir, &cfg)?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "allowed_peers": cfg.meshharbor.allowed_peers,
+                        "denied_peers": cfg.meshharbor.denied_peers,
+                        "config_path": saved_path,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Denied MeshHarbor peer(s) [{}] in {}",
+                    selectors.join(", "),
+                    saved_path.display()
+                );
+                println!(
+                    "  denied_peers     {}",
+                    cfg.meshharbor.denied_peers.join(", ")
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         ToolsCommand::RegisterMh {
             peer,
             alias,
@@ -3461,12 +3933,35 @@ fn cmd_tools(command: ToolsCommand, json_mode: bool) -> anyhow::Result<ExitCode>
         ToolsCommand::List => {
             let cfg_path = berth::tool_policy::tools_config_path(&config_dir);
             let cfg = berth::tool_policy::load_tools_config_verified(&config_dir)?;
+            let state_dir = paths.state_dir.clone();
+            let real_home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+            let resolved = berth::tool_policy::resolve_session_tool_policy(
+                &berth::tool_policy::PolicyResolveInput {
+                    session_id: "tools-list-probe".into(),
+                    account_key: "tools-list-probe".into(),
+                    config_dir: &config_dir,
+                    state_dir: &state_dir,
+                    real_home: &real_home,
+                    workspace_root: &cwd,
+                    cli_no_tools: false,
+                    cli_mode_override: None,
+                    cli_allow_mh: &[],
+                },
+            )?;
+            let effective_active = resolved.is_active();
+            let effective_ops = &resolved.effective_tool_ops;
+            let auto_effective = effective_active && resolved.meshharbor_auto.is_some();
             if json_mode {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "config_path": cfg_path,
                         "configured": cfg.is_some(),
+                        "effective_active": effective_active,
+                        "effective_ops": effective_ops.iter().map(|o| o.as_str()).collect::<Vec<_>>(),
+                        "auto_discover_active": auto_effective,
+                        "active_static_pins": resolved.active_peers.keys().cloned().collect::<Vec<_>>(),
                         "config": cfg,
                     }))?
                 );
@@ -3477,13 +3972,69 @@ fn cmd_tools(command: ToolsCommand, json_mode: bool) -> anyhow::Result<ExitCode>
                     cfg.tools.mode,
                     cfg.tools.max_concurrent_ops
                 );
+                println!(
+                    "  [meshharbor]     enabled={}, auto_discover={}, auto_discover_active={}, effective_active={}",
+                    cfg.meshharbor.enabled,
+                    cfg.meshharbor.auto_discover,
+                    auto_effective,
+                    effective_active
+                );
+                let active_pins: Vec<&str> =
+                    resolved.active_peers.keys().map(String::as_str).collect();
+                println!(
+                    "  active_pins      {}",
+                    if active_pins.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        active_pins.join(", ")
+                    }
+                );
+                println!(
+                    "  allowed_ops      {}",
+                    format_ops_list(&cfg.meshharbor.allowed_ops)
+                );
+                println!(
+                    "  denied_ops       {}",
+                    format_ops_list(&cfg.meshharbor.denied_ops)
+                );
+                println!(
+                    "  effective_ops    {}",
+                    format_ops_list(effective_ops)
+                );
+                println!(
+                    "  allowed_peers    {}",
+                    if cfg.meshharbor.allowed_peers.is_empty() {
+                        "* (all non-self, non-denied peers)".to_string()
+                    } else {
+                        cfg.meshharbor.allowed_peers.join(", ")
+                    }
+                );
+                println!(
+                    "  denied_peers     {}",
+                    if cfg.meshharbor.denied_peers.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        cfg.meshharbor.denied_peers.join(", ")
+                    }
+                );
+                if !cfg.meshharbor.allowed_users.is_empty() {
+                    println!(
+                        "  allowed_users    {}",
+                        cfg.meshharbor.allowed_users.join(", ")
+                    );
+                }
                 if cfg.meshharbor.peers.is_empty() {
-                    println!("  (no registered MeshHarbor peers; run `bh tools register-mh <peer>`)");
+                    if auto_effective {
+                        println!("  static_pins      (none; live peer auto-discovery active)");
+                    } else {
+                        println!("  static_pins      (none; run `bh tools enable mh` or `bh tools register-mh <peer>`)");
+                    }
                 } else {
+                    println!("  static_pins ({}):", cfg.meshharbor.peers.len());
                     for (alias, peer) in &cfg.meshharbor.peers {
                         let ops: Vec<&str> = peer.operations.iter().map(|o| o.as_str()).collect();
                         println!(
-                            "  {alias:<16} default={:<5} agent={} key={} ops=[{}]",
+                            "    {alias:<16} default={:<5} agent={} key={} ops=[{}]",
                             peer.default_enabled,
                             peer.agent_id,
                             peer.host_key_sha256,
@@ -3493,13 +4044,13 @@ fn cmd_tools(command: ToolsCommand, json_mode: bool) -> anyhow::Result<ExitCode>
                 }
             } else {
                 println!(
-                    "No tools.toml configured at {} (run `bh tools register-mh <peer>` to register a MeshHarbor peer).",
+                    "No tools.toml configured at {} (run `bh tools enable mh` to enable MeshHarbor auto-discovery).",
                     cfg_path.display()
                 );
             }
             Ok(ExitCode::SUCCESS)
         }
-        ToolsCommand::Revoke { alias } => {
+        ToolsCommand::Revoke { alias, unpin_only } => {
             let mut cfg = berth::tool_policy::load_tools_config_verified(&config_dir)?
                 .ok_or_else(|| anyhow::anyhow!("no tools.toml found to revoke `{alias}` from"))?;
             let needle = alias.trim().to_ascii_lowercase();
@@ -3512,7 +4063,20 @@ fn cmd_tools(command: ToolsCommand, json_mode: bool) -> anyhow::Result<ExitCode>
             let Some(removed_key) = key_to_remove else {
                 anyhow::bail!("peer alias `{alias}` is not registered in tools.toml");
             };
-            cfg.meshharbor.peers.remove(&removed_key);
+            let removed_peer = cfg.meshharbor.peers.remove(&removed_key);
+            let mut added_to_denylist = false;
+            if cfg.meshharbor.auto_discover && !unpin_only {
+                if let Some(peer) = removed_peer.as_ref() {
+                    push_unique_ci(&mut cfg.meshharbor.denied_peers, &removed_key.to_ascii_lowercase());
+                    if !peer.agent_id.trim().is_empty() {
+                        push_unique_ci(
+                            &mut cfg.meshharbor.denied_peers,
+                            &peer.agent_id.trim().to_ascii_lowercase(),
+                        );
+                    }
+                    added_to_denylist = true;
+                }
+            }
             let saved_path = berth::tool_policy::save_tools_config_atomic(&config_dir, &cfg)?;
             if json_mode {
                 println!(
@@ -3520,11 +4084,21 @@ fn cmd_tools(command: ToolsCommand, json_mode: bool) -> anyhow::Result<ExitCode>
                     serde_json::to_string_pretty(&serde_json::json!({
                         "ok": true,
                         "revoked": removed_key,
+                        "added_to_denied_peers": added_to_denylist,
+                        "denied_peers": cfg.meshharbor.denied_peers,
                         "config_path": saved_path,
                     }))?
                 );
+            } else if added_to_denylist {
+                println!(
+                    "Revoked MeshHarbor peer `{removed_key}` and added its immutable agent_id to denied_peers in {}",
+                    saved_path.display()
+                );
             } else {
-                println!("Revoked MeshHarbor peer `{removed_key}` from {}", saved_path.display());
+                println!(
+                    "Removed static MeshHarbor pin `{removed_key}` from {}",
+                    saved_path.display()
+                );
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -5047,7 +5621,44 @@ fn cmd_berth_launch_inner(
                     "active": base_tool_policy.is_active(),
                     "mode": base_tool_policy.mode,
                     "cp_workspace_allowed": base_tool_policy.cp_workspace_allowed,
+                    "auto_discover": base_tool_policy.meshharbor_auto.is_some(),
+                    "effective_tool_ops": base_tool_policy
+                        .effective_tool_ops
+                        .iter()
+                        .map(|o| o.as_str())
+                        .collect::<Vec<_>>(),
+                    "allowed_ops": base_tool_policy
+                        .effective_tool_ops
+                        .iter()
+                        .map(|o| o.as_str())
+                        .collect::<Vec<_>>(),
+                    "denied_ops": base_tool_policy
+                        .global_denied_ops
+                        .iter()
+                        .map(|o| o.as_str())
+                        .collect::<Vec<_>>(),
+                    "allowed_peers": base_tool_policy
+                        .meshharbor_auto
+                        .as_ref()
+                        .map(|a| a.allowed_peers.clone())
+                        .unwrap_or_default(),
+                    "cli_allow_peers": base_tool_policy
+                        .meshharbor_auto
+                        .as_ref()
+                        .map(|a| a.cli_allow_peers.clone())
+                        .unwrap_or_default(),
+                    "denied_peers": base_tool_policy.global_denied_peers.clone(),
                     "active_peers": base_tool_policy.active_peers.keys().cloned().collect::<Vec<_>>(),
+                    "static_peer_ops": base_tool_policy
+                        .active_peers
+                        .iter()
+                        .map(|(k, p)| {
+                            (
+                                k.clone(),
+                                p.operations.iter().map(|o| o.as_str()).collect::<Vec<_>>(),
+                            )
+                        })
+                        .collect::<std::collections::BTreeMap<_, _>>(),
                 },
                 "set_env": redacted_env,
                 "unset_env": launch_env.unset_env,
@@ -5099,10 +5710,34 @@ fn cmd_berth_launch_inner(
                         .keys()
                         .map(String::as_str)
                         .collect();
+                    let auto_summary = match &base_tool_policy.meshharbor_auto {
+                        Some(auto) => {
+                            let peer_scope = if auto.allowed_peers.is_empty() {
+                                "*".to_string()
+                            } else {
+                                auto.allowed_peers.join(",")
+                            };
+                            let cli_scope = if auto.cli_allow_peers.is_empty() {
+                                String::new()
+                            } else {
+                                format!(", cli_allow=[{}]", auto.cli_allow_peers.join(","))
+                            };
+                            format!(
+                                "auto_discover=on(peers={peer_scope}{cli_scope}, ops=[{}])",
+                                auto.operations
+                                    .iter()
+                                    .map(|o| o.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            )
+                        }
+                        None => "auto_discover=off".to_string(),
+                    };
                     println!(
-                        "  tool_broker     enabled (mode={}, cp_workspace_allowed={}, peers=[{}])",
+                        "  tool_broker     enabled (mode={}, cp_workspace_allowed={}, {}, pins=[{}])",
                         base_tool_policy.mode,
                         base_tool_policy.cp_workspace_allowed,
+                        auto_summary,
                         peers.join(", ")
                     );
                 } else {

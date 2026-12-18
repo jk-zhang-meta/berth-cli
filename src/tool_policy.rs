@@ -154,6 +154,7 @@ fn default_max_session_transfer_bytes() -> u64 {
 
 /// Top-level `[tools]` section in `tools.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolsSection {
     #[serde(default)]
     pub mode: ToolsMode,
@@ -171,14 +172,107 @@ impl Default for ToolsSection {
 }
 
 /// `[meshharbor]` section in `tools.toml`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Supports tool-level command allowlist/denylist (`allowed_ops`, `denied_ops`),
+/// zero-registration peer auto-discovery (`auto_discover = true`), optional
+/// peer allowlist/denylist (`allowed_peers`, `denied_peers`), and optional
+/// per-peer static pins under `[meshharbor.peers.<alias>]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MeshHarborToolsSection {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub auto_discover: bool,
+    #[serde(default = "default_fleet_dev_ops")]
+    pub allowed_ops: BTreeSet<MeshOp>,
+    #[serde(default)]
+    pub denied_ops: BTreeSet<MeshOp>,
+    #[serde(default)]
+    pub allowed_peers: Vec<String>,
+    #[serde(default)]
+    pub denied_peers: Vec<String>,
+    #[serde(default)]
+    pub allowed_users: Vec<String>,
+    #[serde(default = "default_max_session_secs")]
+    pub max_session_seconds: u64,
+    #[serde(default = "default_idle_timeout_secs")]
+    pub idle_timeout_seconds: u64,
+    #[serde(default = "default_max_file_bytes")]
+    pub max_file_bytes: u64,
+    #[serde(default = "default_max_session_transfer_bytes")]
+    pub max_session_transfer_bytes: u64,
+    #[serde(default)]
+    pub remote_path_prefixes: Vec<String>,
     #[serde(default)]
     pub peers: BTreeMap<String, RegisteredMeshPeer>,
 }
 
+impl Default for MeshHarborToolsSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_discover: false,
+            allowed_ops: default_fleet_dev_ops(),
+            denied_ops: BTreeSet::new(),
+            allowed_peers: Vec::new(),
+            denied_peers: Vec::new(),
+            allowed_users: Vec::new(),
+            max_session_seconds: default_max_session_secs(),
+            idle_timeout_seconds: default_idle_timeout_secs(),
+            max_file_bytes: default_max_file_bytes(),
+            max_session_transfer_bytes: default_max_session_transfer_bytes(),
+            remote_path_prefixes: Vec::new(),
+            peers: BTreeMap::new(),
+        }
+    }
+}
+
+/// Parses a CLI operation name or shorthand (`ssh` -> `[ssh_exec, ssh_pty]`,
+/// `cp` -> `[cp_upload, cp_download]`, `all` -> all 7 operations) into concrete `MeshOp`s.
+pub fn parse_mesh_ops_spec(raw: &str) -> Result<Vec<MeshOp>, BerthError> {
+    let mut out = Vec::new();
+    for token in raw.split(',') {
+        let norm = token.trim().to_ascii_lowercase().replace('-', "_");
+        if norm.is_empty() {
+            continue;
+        }
+        match norm.as_str() {
+            "status" => out.push(MeshOp::Status),
+            "peers" => out.push(MeshOp::Peers),
+            "describe" => out.push(MeshOp::Describe),
+            "ssh_exec" => out.push(MeshOp::SshExec),
+            "ssh_pty" | "pty" => out.push(MeshOp::SshPty),
+            "ssh" => {
+                out.push(MeshOp::SshExec);
+                out.push(MeshOp::SshPty);
+            }
+            "cp_upload" | "upload" => out.push(MeshOp::CpUpload),
+            "cp_download" | "download" => out.push(MeshOp::CpDownload),
+            "cp" => {
+                out.push(MeshOp::CpUpload);
+                out.push(MeshOp::CpDownload);
+            }
+            "all" => out.extend(default_fleet_dev_ops()),
+            "read_only" | "readonly" => out.extend(strict_read_only_ops()),
+            other => {
+                return Err(BerthError::InvalidArgument(format!(
+                    "unknown MeshHarbor operation `{other}` (expected status, peers, describe, ssh, ssh_exec, ssh_pty, cp, cp_upload, cp_download, read-only, or all)"
+                )));
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(BerthError::InvalidArgument(
+            "expected at least one MeshHarbor operation name".into(),
+        ));
+    }
+    Ok(out)
+}
+
 /// Root schema of `~/.config/berth/tools.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolsConfigFile {
     #[serde(default)]
     pub tools: ToolsSection,
@@ -188,6 +282,7 @@ pub struct ToolsConfigFile {
 
 /// A single registered MeshHarbor peer entry under `[meshharbor.peers.<alias>]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RegisteredMeshPeer {
     #[serde(skip)]
     pub alias: String,
@@ -299,6 +394,59 @@ fn validate_and_normalize_tools_config(cfg: &mut ToolsConfigFile) -> Result<(), 
         return Err(BerthError::InvalidConfig(
             "tools.max_concurrent_ops must be greater than zero".into(),
         ));
+    }
+
+    // Validate tool-level [meshharbor] defaults and allow/deny lists.
+    for entry in &cfg.meshharbor.allowed_peers {
+        if !is_safe_peer_alias(entry) {
+            return Err(BerthError::InvalidConfig(format!(
+                "meshharbor.allowed_peers contains invalid peer selector `{entry}`"
+            )));
+        }
+    }
+    for entry in &cfg.meshharbor.denied_peers {
+        if !is_safe_peer_alias(entry) {
+            return Err(BerthError::InvalidConfig(format!(
+                "meshharbor.denied_peers contains invalid peer selector `{entry}`"
+            )));
+        }
+    }
+    for user in &cfg.meshharbor.allowed_users {
+        if !is_safe_ssh_username(user) {
+            return Err(BerthError::InvalidConfig(format!(
+                "meshharbor.allowed_users contains invalid SSH username `{user}`"
+            )));
+        }
+    }
+    if cfg.meshharbor.max_session_seconds == 0 {
+        return Err(BerthError::InvalidConfig(
+            "meshharbor.max_session_seconds must be greater than zero".into(),
+        ));
+    }
+    if cfg.meshharbor.idle_timeout_seconds == 0 {
+        return Err(BerthError::InvalidConfig(
+            "meshharbor.idle_timeout_seconds must be greater than zero".into(),
+        ));
+    }
+    if cfg.meshharbor.max_file_bytes == 0 {
+        return Err(BerthError::InvalidConfig(
+            "meshharbor.max_file_bytes must be greater than zero".into(),
+        ));
+    }
+    if cfg.meshharbor.max_session_transfer_bytes == 0 {
+        return Err(BerthError::InvalidConfig(
+            "meshharbor.max_session_transfer_bytes must be greater than zero".into(),
+        ));
+    }
+    for prefix in &cfg.meshharbor.remote_path_prefixes {
+        if prefix.is_empty()
+            || prefix.len() > MAX_REMOTE_PATH_BYTES
+            || prefix.bytes().any(|b| b == 0 || b.is_ascii_control())
+        {
+            return Err(BerthError::InvalidConfig(
+                "meshharbor.remote_path_prefixes contains an invalid prefix".into(),
+            ));
+        }
     }
 
     let mut seen_aliases_lower: BTreeMap<String, String> = BTreeMap::new();
@@ -975,6 +1123,28 @@ pub struct PolicyResolveInput<'a> {
     pub cli_allow_mh: &'a [String],
 }
 
+/// Immutable auto-discovery policy for MeshHarbor peers when `[meshharbor].auto_discover = true`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoDiscoverMeshPolicy {
+    /// Effective allowed operations (`allowed_ops \ denied_ops`, intersected with
+    /// `strict_read_only_ops()` when `mode == StrictReadOnly`).
+    pub operations: BTreeSet<MeshOp>,
+    /// Optional configured peer allowlist from `tools.toml` (lowercase alias, `agent_id`, or `node_id`).
+    /// Empty means any non-self peer not listed in `denied_peers` (subject to `cli_allow_peers`).
+    pub allowed_peers: Vec<String>,
+    /// Optional per-session `--allow-mh` narrowing list. When non-empty, a live peer must match
+    /// BOTH `allowed_peers` (if non-empty) AND `cli_allow_peers` across its identifiers.
+    pub cli_allow_peers: Vec<String>,
+    /// Peer denylist (lowercase alias, `agent_id`, or `node_id`). Always overrides allowlists.
+    pub denied_peers: Vec<String>,
+    pub allowed_users: Vec<String>,
+    pub max_session_seconds: u64,
+    pub idle_timeout_seconds: u64,
+    pub max_file_bytes: u64,
+    pub max_session_transfer_bytes: u64,
+    pub remote_path_prefixes: Vec<String>,
+}
+
 /// Immutable per-session policy snapshot enforced by the host tool broker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionToolPolicy {
@@ -984,8 +1154,31 @@ pub struct SessionToolPolicy {
     pub workspace_root: PathBuf,
     pub cp_workspace_allowed: bool,
     pub active_peers: BTreeMap<String, RegisteredMeshPeer>,
+    pub meshharbor_auto: Option<AutoDiscoverMeshPolicy>,
+    /// Tool-level effective operations (`allowed_ops \ denied_ops`, capped by `StrictReadOnly`).
+    /// Enforced uniformly across both static pins and auto-discovered peers.
+    pub effective_tool_ops: BTreeSet<MeshOp>,
+    pub global_denied_ops: BTreeSet<MeshOp>,
+    pub global_denied_peers: Vec<String>,
     pub denied_local_paths: Vec<PathBuf>,
     pub max_concurrent_ops: usize,
+}
+
+/// Returns `true` if any entry in `list` matches any non-empty identifier in `ids`
+/// (ASCII case-insensitive).
+pub fn peer_selector_matches_any(list: &[String], ids: &[&str]) -> bool {
+    list.iter().any(|entry| {
+        let e = entry.trim();
+        !e.is_empty()
+            && ids.iter().any(|id| {
+                let id_trimmed = id.trim();
+                !id_trimmed.is_empty() && e.eq_ignore_ascii_case(id_trimmed)
+            })
+    })
+}
+
+fn peer_selector_matches(list: &[String], alias: &str, agent_id: &str) -> bool {
+    peer_selector_matches_any(list, &[alias, agent_id])
 }
 
 /// Resolves an immutable `SessionToolPolicy` snapshot for a launch session.
@@ -1009,6 +1202,10 @@ pub fn resolve_session_tool_policy(
         workspace_root: resolved_workspace.clone(),
         cp_workspace_allowed,
         active_peers: BTreeMap::new(),
+        meshharbor_auto: None,
+        effective_tool_ops: BTreeSet::new(),
+        global_denied_ops: BTreeSet::new(),
+        global_denied_peers: Vec::new(),
         denied_local_paths: denied_local_paths.clone(),
         max_concurrent_ops,
     };
@@ -1044,67 +1241,174 @@ pub fn resolve_session_tool_policy(
     };
 
     let mode = input.cli_mode_override.unwrap_or(cfg.tools.mode);
-    if mode == ToolsMode::Off {
+    if mode == ToolsMode::Off || !cfg.meshharbor.enabled {
         if has_cli_allow_mh {
             return Err(BerthError::InvalidArgument(
-                "cannot use --allow-mh when tools mode is `off` (enable tools in tools.toml or pass --tools-mode strict-read-only|fleet-dev)"
+                "cannot use --allow-mh when tools mode is `off` or MeshHarbor tool is disabled (run `bh tools enable mh` or pass --tools-mode strict-read-only|fleet-dev)"
                     .into(),
             ));
         }
         return Ok(make_inactive(cfg.tools.max_concurrent_ops));
     }
 
+    let global_denied_ops = cfg.meshharbor.denied_ops.clone();
+    let global_denied_peers = cfg.meshharbor.denied_peers.clone();
+
+    let mut effective_tool_ops: BTreeSet<MeshOp> = cfg
+        .meshharbor
+        .allowed_ops
+        .difference(&global_denied_ops)
+        .copied()
+        .collect();
+    if mode == ToolsMode::StrictReadOnly {
+        let ro_ops = strict_read_only_ops();
+        effective_tool_ops.retain(|op| ro_ops.contains(op));
+    }
+
     let mut active_peers: BTreeMap<String, RegisteredMeshPeer> = BTreeMap::new();
     let mut seen_active_agent_ids: BTreeMap<String, String> = BTreeMap::new();
+    let mut dynamic_cli_allow: Vec<String> = Vec::new();
 
     if has_cli_allow_mh {
         for req in &requested_peers {
+            if !is_safe_peer_alias(req) {
+                return Err(BerthError::InvalidArgument(format!(
+                    "invalid MeshHarbor peer selector `{req}`"
+                )));
+            }
+            if peer_selector_matches(&global_denied_peers, req, req) {
+                return Err(BerthError::InvalidArgument(format!(
+                    "MeshHarbor peer `{req}` is denied by meshharbor.denied_peers in {TOOLS_CONFIG_FILENAME}"
+                )));
+            }
             let found = cfg
                 .meshharbor
                 .peers
                 .iter()
-                .find(|(alias, peer)| alias.eq_ignore_ascii_case(req) || peer.agent_id == *req);
-            let Some((_, peer)) = found else {
+                .find(|(alias, peer)| {
+                    alias.eq_ignore_ascii_case(req) || peer.agent_id.eq_ignore_ascii_case(req)
+                });
+            if let Some((_, peer)) = found {
+                if peer_selector_matches(&global_denied_peers, &peer.alias, &peer.agent_id) {
+                    return Err(BerthError::InvalidArgument(format!(
+                        "MeshHarbor peer `{}` is denied by meshharbor.denied_peers in {TOOLS_CONFIG_FILENAME}",
+                        peer.alias
+                    )));
+                }
+                if !cfg.meshharbor.allowed_peers.is_empty()
+                    && !peer_selector_matches(&cfg.meshharbor.allowed_peers, &peer.alias, &peer.agent_id)
+                {
+                    return Err(BerthError::InvalidArgument(format!(
+                        "MeshHarbor peer `{}` is not listed in meshharbor.allowed_peers in {TOOLS_CONFIG_FILENAME}",
+                        peer.alias
+                    )));
+                }
+                let key = peer.alias.to_ascii_lowercase();
+                let agent_key = peer.agent_id.to_ascii_lowercase();
+                if let Some(prev_key) = seen_active_agent_ids.get(&agent_key) {
+                    if prev_key != &key {
+                        return Err(BerthError::InvalidConfig(format!(
+                            "ambiguous duplicate agent_id `{}` across peers `{prev_key}` and `{key}`",
+                            peer.agent_id
+                        )));
+                    }
+                } else {
+                    seen_active_agent_ids.insert(agent_key, key.clone());
+                }
+                active_peers.insert(key, peer.clone());
+            } else if cfg.meshharbor.auto_discover {
+                // Keep BOTH configured `allowed_peers` and CLI `--allow-mh` selectors until
+                // live identity resolution so equivalent alias vs agent_id/node_id selectors
+                // match accurately while strictly intersecting both allowlists.
+                dynamic_cli_allow.push(req.clone());
+            } else {
                 return Err(BerthError::InvalidArgument(format!(
                     "MeshHarbor peer `{req}` is not registered in {TOOLS_CONFIG_FILENAME}"
                 )));
-            };
-            let key = peer.alias.to_ascii_lowercase();
-            let agent_key = peer.agent_id.to_ascii_lowercase();
-            if let Some(prev_key) = seen_active_agent_ids.get(&agent_key) {
-                if prev_key != &key {
-                    return Err(BerthError::InvalidConfig(format!(
-                        "ambiguous duplicate agent_id `{}` across peers `{prev_key}` and `{key}`",
-                        peer.agent_id
-                    )));
-                }
-            } else {
-                seen_active_agent_ids.insert(agent_key, key.clone());
-            }
-            active_peers.insert(key, peer.clone());
-        }
-    } else {
-        for peer in cfg.meshharbor.peers.values() {
-            if peer.default_enabled {
-                let key = peer.alias.to_ascii_lowercase();
-                let agent_key = peer.agent_id.to_ascii_lowercase();
-                if let Some(prev_key) = seen_active_agent_ids.insert(agent_key, key.clone()) {
-                    return Err(BerthError::InvalidConfig(format!(
-                        "ambiguous duplicate agent_id `{}` across peers `{prev_key}` and `{key}`",
-                        peer.agent_id
-                    )));
-                }
-                active_peers.insert(key, peer.clone());
             }
         }
     }
 
-    if mode == ToolsMode::StrictReadOnly {
-        let ro_ops = strict_read_only_ops();
-        for peer in active_peers.values_mut() {
-            peer.operations.retain(|op| ro_ops.contains(op));
+    let mut effective_denied_peers = global_denied_peers.clone();
+    if !has_cli_allow_mh {
+        for peer in cfg.meshharbor.peers.values() {
+            if !peer.default_enabled {
+                continue;
+            }
+            if peer_selector_matches(&global_denied_peers, &peer.alias, &peer.agent_id) {
+                continue;
+            }
+            if !cfg.meshharbor.allowed_peers.is_empty()
+                && !peer_selector_matches(&cfg.meshharbor.allowed_peers, &peer.alias, &peer.agent_id)
+            {
+                continue;
+            }
+            let key = peer.alias.to_ascii_lowercase();
+            let agent_key = peer.agent_id.to_ascii_lowercase();
+            if let Some(prev_key) = seen_active_agent_ids.insert(agent_key, key.clone()) {
+                return Err(BerthError::InvalidConfig(format!(
+                    "ambiguous duplicate agent_id `{}` across peers `{prev_key}` and `{key}`",
+                    peer.agent_id
+                )));
+            }
+            active_peers.insert(key, peer.clone());
         }
     }
+
+    // Any statically pinned peer that is NOT active in this session (whether
+    // `default_enabled = false`, excluded by `allowed_peers`, or omitted from
+    // `--allow-mh`) MUST NEVER be silently enabled or have its static pin bypassed
+    // via `auto_discover = true` (even if addressed by its live MeshHarbor name).
+    for peer in cfg.meshharbor.peers.values() {
+        let key = peer.alias.to_ascii_lowercase();
+        if !active_peers.contains_key(&key) {
+            effective_denied_peers.push(peer.alias.clone());
+            effective_denied_peers.push(peer.agent_id.clone());
+        }
+    }
+
+    // Apply tool-level effective operation set (`allowed_ops \ denied_ops`, capped by
+    // StrictReadOnly) uniformly to ALL statically pinned peers too.
+    for peer in active_peers.values_mut() {
+        peer.operations.retain(|op| effective_tool_ops.contains(op));
+    }
+
+    let meshharbor_auto = if cfg.meshharbor.auto_discover && !effective_tool_ops.is_empty() {
+        if has_cli_allow_mh {
+            if dynamic_cli_allow.is_empty() {
+                // Explicit `--allow-mh` matched only statically pinned peers: keep strict narrowing.
+                None
+            } else {
+                Some(AutoDiscoverMeshPolicy {
+                    operations: effective_tool_ops.clone(),
+                    allowed_peers: cfg.meshharbor.allowed_peers.clone(),
+                    cli_allow_peers: dynamic_cli_allow,
+                    denied_peers: effective_denied_peers.clone(),
+                    allowed_users: cfg.meshharbor.allowed_users.clone(),
+                    max_session_seconds: cfg.meshharbor.max_session_seconds,
+                    idle_timeout_seconds: cfg.meshharbor.idle_timeout_seconds,
+                    max_file_bytes: cfg.meshharbor.max_file_bytes,
+                    max_session_transfer_bytes: cfg.meshharbor.max_session_transfer_bytes,
+                    remote_path_prefixes: cfg.meshharbor.remote_path_prefixes.clone(),
+                })
+            }
+        } else {
+            Some(AutoDiscoverMeshPolicy {
+                operations: effective_tool_ops.clone(),
+                allowed_peers: cfg.meshharbor.allowed_peers.clone(),
+                cli_allow_peers: Vec::new(),
+                denied_peers: effective_denied_peers.clone(),
+                allowed_users: cfg.meshharbor.allowed_users.clone(),
+                max_session_seconds: cfg.meshharbor.max_session_seconds,
+                idle_timeout_seconds: cfg.meshharbor.idle_timeout_seconds,
+                max_file_bytes: cfg.meshharbor.max_file_bytes,
+                max_session_transfer_bytes: cfg.meshharbor.max_session_transfer_bytes,
+                remote_path_prefixes: cfg.meshharbor.remote_path_prefixes.clone(),
+            })
+        }
+    } else {
+        None
+    };
 
     Ok(SessionToolPolicy {
         session_id: input.session_id.clone(),
@@ -1113,6 +1417,10 @@ pub fn resolve_session_tool_policy(
         workspace_root: resolved_workspace,
         cp_workspace_allowed,
         active_peers,
+        meshharbor_auto,
+        effective_tool_ops,
+        global_denied_ops,
+        global_denied_peers: effective_denied_peers,
         denied_local_paths,
         max_concurrent_ops: cfg.tools.max_concurrent_ops,
     })
@@ -1305,29 +1613,154 @@ impl Drop for LocalDownloadStaging {
 }
 
 impl SessionToolPolicy {
-    /// Returns `true` when the tool broker is enabled and at least one peer is active.
+    /// Returns `true` when the tool broker is enabled, has at least one permitted tool-level
+    /// operation, and either active static peers or auto-discovery are enabled.
     pub fn is_active(&self) -> bool {
-        self.mode != ToolsMode::Off && !self.active_peers.is_empty()
+        self.mode != ToolsMode::Off
+            && !self.effective_tool_ops.is_empty()
+            && (self.active_peers.values().any(|p| !p.operations.is_empty())
+                || self
+                    .meshharbor_auto
+                    .as_ref()
+                    .is_some_and(|auto| !auto.operations.is_empty()))
     }
 
-    /// Returns `true` when `fleet-dev` mode is active with at least one active peer.
+    /// Returns `true` when `fleet-dev` mode is active with either static peers or
+    /// auto-discovery enabled.
     pub fn is_fleet_dev_active(&self) -> bool {
-        self.mode == ToolsMode::FleetDev && !self.active_peers.is_empty()
+        self.mode == ToolsMode::FleetDev && self.is_active()
     }
 
-    /// Resolves an active peer by case-insensitive alias or exact `agent_id`.
+    /// Returns `true` when a global operation (`status`, `peers`, etc.) is permitted
+    /// under this session policy.
+    pub fn is_global_op_allowed(&self, op: MeshOp) -> bool {
+        if !self.is_active()
+            || !self.effective_tool_ops.contains(&op)
+            || self.global_denied_ops.contains(&op)
+        {
+            return false;
+        }
+        if self.mode == ToolsMode::StrictReadOnly && !strict_read_only_ops().contains(&op) {
+            return false;
+        }
+        if matches!(op, MeshOp::CpUpload | MeshOp::CpDownload) && !self.cp_workspace_allowed {
+            return false;
+        }
+        self.active_peers
+            .values()
+            .any(|p| self.check_op(p, op).is_ok())
+            || self
+                .meshharbor_auto
+                .as_ref()
+                .is_some_and(|auto| auto.operations.contains(&op))
+    }
+
+    /// Returns `true` when any identifier in `ids` is blocked by `global_denied_peers`
+    /// (case-insensitive across alias, display name, `agent_id`, and `node_id`).
+    pub fn is_peer_denied_any(&self, ids: &[&str]) -> bool {
+        peer_selector_matches_any(&self.global_denied_peers, ids)
+    }
+
+    /// Returns `true` when a peer is blocked by `global_denied_peers` (matching either
+    /// alias or `agent_id`, case-insensitively).
+    pub fn is_peer_denied(&self, alias: &str, agent_id: &str) -> bool {
+        self.is_peer_denied_any(&[alias, agent_id])
+    }
+
+    /// Returns `true` when an auto-discovered live peer (described by all its known identifiers:
+    /// display name, `agent_id`, `node_id`) is permitted by `meshharbor_auto` allowlist/denylist
+    /// and optional `--allow-mh` narrowing rules.
+    pub fn is_auto_peer_allowed_any(&self, ids: &[&str]) -> bool {
+        let Some(auto) = &self.meshharbor_auto else {
+            return false;
+        };
+        if self.is_peer_denied_any(ids) || peer_selector_matches_any(&auto.denied_peers, ids) {
+            return false;
+        }
+        if !auto.allowed_peers.is_empty() && !peer_selector_matches_any(&auto.allowed_peers, ids) {
+            return false;
+        }
+        if !auto.cli_allow_peers.is_empty()
+            && !peer_selector_matches_any(&auto.cli_allow_peers, ids)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Convenience wrapper over [`Self::is_auto_peer_allowed_any`] for `(alias, agent_id)`.
+    pub fn is_auto_peer_allowed(&self, alias: &str, agent_id: &str) -> bool {
+        self.is_auto_peer_allowed_any(&[alias, agent_id])
+    }
+
+    /// Synthesizes an ephemeral `RegisteredMeshPeer` from `meshharbor_auto` defaults for
+    /// a live non-self MeshHarbor peer, verifying allowlist/denylist strictly against
+    /// authoritative identifiers `auth_ids` (live display name, `agent_id`, `node_id`) —
+    /// NEVER against transformed or fallback presentation labels (`alias`).
+    pub fn synthesize_auto_peer_with_ids(
+        &self,
+        alias: &str,
+        tenant_id: &str,
+        agent_id: &str,
+        org: Option<String>,
+        auth_ids: &[&str],
+    ) -> Option<RegisteredMeshPeer> {
+        let auto = self.meshharbor_auto.as_ref()?;
+        if auth_ids.is_empty() || !self.is_auto_peer_allowed_any(auth_ids) {
+            return None;
+        }
+        let mut ops = auto.operations.clone();
+        ops.retain(|op| self.effective_tool_ops.contains(op) && !self.global_denied_ops.contains(op));
+        if self.mode == ToolsMode::StrictReadOnly {
+            let ro_ops = strict_read_only_ops();
+            ops.retain(|op| ro_ops.contains(op));
+        }
+        Some(RegisteredMeshPeer {
+            alias: alias.to_string(),
+            tenant_id: tenant_id.to_string(),
+            agent_id: agent_id.to_string(),
+            org,
+            host_key_sha256: String::new(),
+            allowed_users: auto.allowed_users.clone(),
+            operations: ops,
+            default_enabled: true,
+            max_session_seconds: auto.max_session_seconds,
+            idle_timeout_seconds: auto.idle_timeout_seconds,
+            max_file_bytes: auto.max_file_bytes,
+            max_session_transfer_bytes: auto.max_session_transfer_bytes,
+            remote_path_prefixes: auto.remote_path_prefixes.clone(),
+        })
+    }
+
+    /// Synthesizes an ephemeral `RegisteredMeshPeer` from `meshharbor_auto` defaults for
+    /// a live non-self MeshHarbor peer (with empty static `host_key_sha256` so the adapter
+    /// enforces live LocalAPI `host_pubkey` verification without a manual pin).
+    pub fn synthesize_auto_peer(
+        &self,
+        alias: &str,
+        tenant_id: &str,
+        agent_id: &str,
+        org: Option<String>,
+    ) -> Option<RegisteredMeshPeer> {
+        self.synthesize_auto_peer_with_ids(alias, tenant_id, agent_id, org, &[alias, agent_id])
+    }
+
+    /// Resolves a statically pinned active peer by case-insensitive alias or exact `agent_id`.
     pub fn resolve_peer(&self, target: &str) -> Option<&RegisteredMeshPeer> {
         let trimmed = target.trim();
         if trimmed.is_empty() {
             return None;
         }
         let lower = trimmed.to_ascii_lowercase();
-        if let Some(peer) = self.active_peers.get(&lower) {
-            return Some(peer);
+        let found = self.active_peers.get(&lower).or_else(|| {
+            self.active_peers
+                .values()
+                .find(|peer| peer.agent_id.eq_ignore_ascii_case(trimmed))
+        })?;
+        if self.is_peer_denied(&found.alias, &found.agent_id) {
+            return None;
         }
-        self.active_peers
-            .values()
-            .find(|peer| peer.agent_id == trimmed)
+        Some(found)
     }
 
     /// Checks whether `op` is permitted for `peer` under this session policy.
@@ -1340,6 +1773,26 @@ impl SessionToolPolicy {
             return Err((
                 "TOOLS_DISABLED",
                 "tools broker is disabled for this session".to_string(),
+            ));
+        }
+        let peer_denied = if peer.host_key_sha256.trim().is_empty() {
+            // Dynamic auto-discovered peer: `peer.alias` is a presentation label only;
+            // authoritative live identifiers (`name`, `agent_id`, `node_id`) are enforced
+            // by the adapter, so only check the immutable `agent_id` here.
+            self.is_peer_denied_any(&[&peer.agent_id])
+        } else {
+            self.is_peer_denied(&peer.alias, &peer.agent_id)
+        };
+        if peer_denied {
+            return Err((
+                "TARGET_NOT_ALLOWED",
+                "target is denied by session tool policy".to_string(),
+            ));
+        }
+        if self.global_denied_ops.contains(&op) || !self.effective_tool_ops.contains(&op) {
+            return Err((
+                "OPERATION_DENIED",
+                format!("operation `{}` is denied by session tool policy", op.as_str()),
             ));
         }
         if self.mode == ToolsMode::StrictReadOnly && !strict_read_only_ops().contains(&op) {
@@ -2077,7 +2530,10 @@ mod tests {
         peers.insert("staging-jp".to_string(), staging);
         ToolsConfigFile {
             tools: ToolsSection::default(),
-            meshharbor: MeshHarborToolsSection { peers },
+            meshharbor: MeshHarborToolsSection {
+                peers,
+                ..Default::default()
+            },
         }
     }
 
@@ -2484,6 +2940,10 @@ host_key_sha256 = "sha256:TestDigest123"
             workspace_root: tmp.path().to_path_buf(),
             cp_workspace_allowed: true,
             active_peers: BTreeMap::new(),
+            meshharbor_auto: None,
+            effective_tool_ops: default_fleet_dev_ops(),
+            global_denied_ops: BTreeSet::new(),
+            global_denied_peers: Vec::new(),
             denied_local_paths: Vec::new(),
             max_concurrent_ops: 8,
         };
@@ -2606,6 +3066,10 @@ host_key_sha256 = "sha256:TestDigest123"
             workspace_root: canon_ws.clone(),
             cp_workspace_allowed: true,
             active_peers: BTreeMap::new(),
+            meshharbor_auto: None,
+            effective_tool_ops: default_fleet_dev_ops(),
+            global_denied_ops: BTreeSet::new(),
+            global_denied_peers: Vec::new(),
             denied_local_paths: vec![fs::canonicalize(&denied_dir).unwrap()],
             max_concurrent_ops: 8,
         };
@@ -2699,6 +3163,10 @@ host_key_sha256 = "sha256:TestDigest123"
             workspace_root: canon_ws,
             cp_workspace_allowed: true,
             active_peers: BTreeMap::new(),
+            meshharbor_auto: None,
+            effective_tool_ops: default_fleet_dev_ops(),
+            global_denied_ops: BTreeSet::new(),
+            global_denied_peers: Vec::new(),
             denied_local_paths: Vec::new(),
             max_concurrent_ops: 8,
         };
@@ -2784,5 +3252,243 @@ host_key_sha256 = "sha256:TestDigest123"
                 .0,
             "LOCAL_SYMLINK_REJECTED"
         );
+    }
+
+    #[test]
+    fn auto_discover_enforces_command_allow_deny_peer_blacklist_and_non_default_pins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = home.join("proj");
+        let cfg_dir = home.join(".config/berth");
+        let state_dir = home.join(".local/state/berth");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let mut cfg = ToolsConfigFile::default();
+        cfg.tools.mode = ToolsMode::FleetDev;
+        cfg.meshharbor.enabled = true;
+        cfg.meshharbor.auto_discover = true;
+        cfg.meshharbor.denied_ops.insert(MeshOp::CpUpload);
+        cfg.meshharbor.denied_peers.push("home-router".into());
+
+        // A pinned peer with default_enabled=false must stay excluded unless explicitly requested.
+        let mut opt_in = sample_peer("prod-db", "agent-prod-db");
+        opt_in.default_enabled = false;
+        cfg.meshharbor.peers.insert("prod-db".into(), opt_in);
+        save_tools_config_atomic(&cfg_dir, &cfg).unwrap();
+
+        let policy = resolve_session_tool_policy(&PolicyResolveInput {
+            session_id: "s-auto".into(),
+            account_key: "acct-auto".into(),
+            config_dir: &cfg_dir,
+            state_dir: &state_dir,
+            real_home: &home,
+            workspace_root: &ws,
+            cli_no_tools: false,
+            cli_mode_override: None,
+            cli_allow_mh: &[],
+        })
+        .unwrap();
+
+        assert!(policy.is_active());
+        assert!(policy.is_fleet_dev_active());
+        assert!(policy.is_global_op_allowed(MeshOp::Status));
+        assert!(policy.is_global_op_allowed(MeshOp::SshExec));
+        assert!(policy.is_global_op_allowed(MeshOp::CpDownload));
+        assert!(!policy.is_global_op_allowed(MeshOp::CpUpload));
+
+        // Arbitrary non-denied peer synthesizes cleanly with denied_ops stripped.
+        assert!(policy.is_auto_peer_allowed("siat63", "agent-siat63"));
+        let dyn_peer = policy
+            .synthesize_auto_peer("siat63", "t1", "agent-siat63", None)
+            .unwrap();
+        assert!(policy.check_op(&dyn_peer, MeshOp::SshExec).is_ok());
+        assert!(policy.check_op(&dyn_peer, MeshOp::CpDownload).is_ok());
+        assert_eq!(
+            policy.check_op(&dyn_peer, MeshOp::CpUpload).unwrap_err().0,
+            "OPERATION_DENIED"
+        );
+
+        // Blacklisted peer and non-default pinned peer are blocked by BOTH alias and agent_id.
+        assert!(!policy.is_auto_peer_allowed("home-router", "agent-router"));
+        assert!(!policy.is_auto_peer_allowed("prod-db", "agent-prod-db"));
+        assert!(!policy.is_auto_peer_allowed("renamed-prod", "agent-prod-db"));
+
+        // Explicit --allow-mh siat63 narrows auto-discover strictly to siat63.
+        let narrowed = resolve_session_tool_policy(&PolicyResolveInput {
+            session_id: "s-narrow".into(),
+            account_key: "acct-auto".into(),
+            config_dir: &cfg_dir,
+            state_dir: &state_dir,
+            real_home: &home,
+            workspace_root: &ws,
+            cli_no_tools: false,
+            cli_mode_override: None,
+            cli_allow_mh: &["siat63".into()],
+        })
+        .unwrap();
+        assert!(narrowed.is_auto_peer_allowed("siat63", "agent-siat63"));
+        assert!(!narrowed.is_auto_peer_allowed("macbook", "agent-macbook"));
+
+        // Explicit --allow-mh on a denied peer fails closed at launch.
+        let denied_cli = resolve_session_tool_policy(&PolicyResolveInput {
+            session_id: "s-deny".into(),
+            account_key: "acct-auto".into(),
+            config_dir: &cfg_dir,
+            state_dir: &state_dir,
+            real_home: &home,
+            workspace_root: &ws,
+            cli_no_tools: false,
+            cli_mode_override: None,
+            cli_allow_mh: &["home-router".into()],
+        });
+        assert!(denied_cli.is_err());
+
+        // Disabling [meshharbor].enabled deactivates the broker even with auto_discover=true.
+        cfg.meshharbor.enabled = false;
+        save_tools_config_atomic(&cfg_dir, &cfg).unwrap();
+        let disabled = resolve_session_tool_policy(&PolicyResolveInput {
+            session_id: "s-off".into(),
+            account_key: "acct-auto".into(),
+            config_dir: &cfg_dir,
+            state_dir: &state_dir,
+            real_home: &home,
+            workspace_root: &ws,
+            cli_no_tools: false,
+            cli_mode_override: None,
+            cli_allow_mh: &[],
+        })
+        .unwrap();
+        assert!(!disabled.is_active());
+    }
+
+    #[test]
+    fn static_pins_intersect_allowed_ops_and_allow_mh_respects_allowed_peers_and_rejects_unknown_fields()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = home.join("proj");
+        let cfg_dir = home.join(".config/berth");
+        let state_dir = home.join(".local/state/berth");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        // 1) Unknown TOML field fails closed (`#[serde(deny_unknown_fields)]`).
+        fs::create_dir_all(&cfg_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let bad_toml = r#"
+[tools]
+mode = "fleet-dev"
+
+[meshharbor]
+enabled = true
+denied_peer = ["home-router"]
+"#;
+        let toml_path = tools_config_path(&cfg_dir);
+        fs::write(&toml_path, bad_toml).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&toml_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(load_tools_config_verified(&cfg_dir).is_err());
+
+        // 2) Tool-level `allowed_ops` restricts statically pinned peers as well (P1-1).
+        let mut cfg = ToolsConfigFile::default();
+        cfg.tools.mode = ToolsMode::FleetDev;
+        cfg.meshharbor.enabled = true;
+        cfg.meshharbor.auto_discover = true;
+        cfg.meshharbor.allowed_ops = strict_read_only_ops();
+        cfg.meshharbor.allowed_peers = vec!["siat63".into(), "opt-in".into()];
+        let mut pin_allowed = sample_peer("siat63", "agent-siat63");
+        pin_allowed.operations = default_fleet_dev_ops();
+        let mut pin_opt_in = sample_peer("opt-in", "agent-opt-in");
+        pin_opt_in.default_enabled = false;
+        let mut pin_unlisted = sample_peer("other-box", "agent-other");
+        pin_unlisted.default_enabled = false;
+        cfg.meshharbor.peers.insert("siat63".into(), pin_allowed);
+        cfg.meshharbor.peers.insert("opt-in".into(), pin_opt_in);
+        cfg.meshharbor.peers.insert("other-box".into(), pin_unlisted);
+        save_tools_config_atomic(&cfg_dir, &cfg).unwrap();
+
+        let p = resolve_session_tool_policy(&PolicyResolveInput {
+            session_id: "s-ops".into(),
+            account_key: "acct".into(),
+            config_dir: &cfg_dir,
+            state_dir: &state_dir,
+            real_home: &home,
+            workspace_root: &ws,
+            cli_no_tools: false,
+            cli_mode_override: None,
+            cli_allow_mh: &[],
+        })
+        .unwrap();
+        let siat = p.resolve_peer("siat63").unwrap();
+        assert!(p.check_op(siat, MeshOp::Status).is_ok());
+        assert!(p.check_op(siat, MeshOp::Peers).is_ok());
+        assert!(p.check_op(siat, MeshOp::Describe).is_ok());
+        assert_eq!(p.check_op(siat, MeshOp::SshExec).unwrap_err().0, "OPERATION_DENIED");
+        assert_eq!(p.check_op(siat, MeshOp::SshPty).unwrap_err().0, "OPERATION_DENIED");
+        assert_eq!(p.check_op(siat, MeshOp::CpUpload).unwrap_err().0, "OPERATION_DENIED");
+        assert_eq!(p.check_op(siat, MeshOp::CpDownload).unwrap_err().0, "OPERATION_DENIED");
+        assert!(!p.is_global_op_allowed(MeshOp::SshExec));
+        assert!(p.is_global_op_allowed(MeshOp::Status));
+
+        // 3) `--allow-mh` on static pin NOT in `allowed_peers` fails closed (P1-2).
+        let err_unlisted = resolve_session_tool_policy(&PolicyResolveInput {
+            session_id: "s-unlisted".into(),
+            account_key: "acct".into(),
+            config_dir: &cfg_dir,
+            state_dir: &state_dir,
+            real_home: &home,
+            workspace_root: &ws,
+            cli_no_tools: false,
+            cli_mode_override: None,
+            cli_allow_mh: &["other-box".into()],
+        });
+        assert!(err_unlisted.is_err());
+
+        // 4) `--allow-mh` on default_enabled=false static pin that IS in `allowed_peers` succeeds.
+        let ok_opt_in = resolve_session_tool_policy(&PolicyResolveInput {
+            session_id: "s-optin".into(),
+            account_key: "acct".into(),
+            config_dir: &cfg_dir,
+            state_dir: &state_dir,
+            real_home: &home,
+            workspace_root: &ws,
+            cli_no_tools: false,
+            cli_mode_override: None,
+            cli_allow_mh: &["opt-in".into()],
+        })
+        .unwrap();
+        assert!(ok_opt_in.resolve_peer("opt-in").is_some());
+        assert!(ok_opt_in.resolve_peer("siat63").is_none());
+
+        // 5) Dynamic `--allow-mh <agent_id>` intersects with `allowed_peers = ["dyn-box"]` at live resolution (P1-2).
+        cfg.meshharbor.peers.clear();
+        cfg.meshharbor.allowed_peers = vec!["dyn-box".into()];
+        save_tools_config_atomic(&cfg_dir, &cfg).unwrap();
+        let dyn_narrow = resolve_session_tool_policy(&PolicyResolveInput {
+            session_id: "s-dyn".into(),
+            account_key: "acct".into(),
+            config_dir: &cfg_dir,
+            state_dir: &state_dir,
+            real_home: &home,
+            workspace_root: &ws,
+            cli_no_tools: false,
+            cli_mode_override: None,
+            cli_allow_mh: &["deadbeef99".into()],
+        })
+        .unwrap();
+        // Peer whose live name is `dyn-box` AND agent_id is `deadbeef99` satisfies BOTH!
+        assert!(dyn_narrow.is_auto_peer_allowed_any(&["dyn-box", "deadbeef99", "node-1"]));
+        // Another peer with `deadbeef99`? No, another peer with name `other` fails `allowed_peers`:
+        assert!(!dyn_narrow.is_auto_peer_allowed_any(&["other", "deadbeef99", "node-2"]));
+        // `dyn-box` with a different agent_id fails `cli_allow_peers`:
+        assert!(!dyn_narrow.is_auto_peer_allowed_any(&["dyn-box", "cafebabe00", "node-3"]));
     }
 }
