@@ -416,7 +416,8 @@ curl -fsS -X POST "${OPENAI_BASE_URL}/responses" \
     assert!(report.contains("OPENAI_API_KEY=ags-shim-"), "report:\n{report}");
     assert!(!report.contains("bst_real_live_lease_token"), "report:\n{report}");
     assert!(!report.contains("10.0.0.1:8888"), "host proxy leaked:\n{report}");
-    assert!(report.contains("HTTPS_PROXY=http://bh:ags-shim-"), "report:\n{report}");
+    assert!(report.contains("HTTPS_PROXY=http://bh:ags-proxy-"), "report:\n{report}");
+    assert!(!report.contains("HTTPS_PROXY=http://bh:ags-shim-"), "proxy must NOT reuse shim token:\n{report}");
     assert!(report.contains("@127.0.0.1:"), "report:\n{report}");
     assert!(report.contains("NO_PROXY=127.0.0.1,localhost"), "report:\n{report}");
     assert!(
@@ -3544,4 +3545,310 @@ time.sleep(30)
 
     stop.store(true, Ordering::Relaxed);
     central_thread.join().unwrap();
+}
+
+#[test]
+fn cli_tools_config_management_and_fleet_dev_allow_localhost_mutex() {
+    let dir = TempDir::new().unwrap();
+    let xdg_config = dir.path().join("config");
+    let xdg_state = dir.path().join("state");
+    let ws = dir.path().join("project");
+    let home = dir.path().join("home");
+    fs::create_dir_all(&xdg_config).unwrap();
+    fs::create_dir_all(&xdg_state).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&home).unwrap();
+
+    // 1. `bh tools list --json` reports unconfigured cleanly.
+    let list0 = Command::new(ags_bin())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .args(["tools", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(list0.status.success(), "stderr: {}", String::from_utf8_lossy(&list0.stderr));
+    let v0: serde_json::Value =
+        serde_json::from_slice(&list0.stdout).expect("valid JSON from tools list");
+    assert_eq!(v0["configured"], false);
+
+    // 2. Write a valid Berth config + tools.toml with a registered peer.
+    let berth_cfg_dir = xdg_config.join("berth");
+    fs::create_dir_all(&berth_cfg_dir).unwrap();
+    let init = Command::new(ags_bin())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .args([
+            "init",
+            "--url",
+            "https://berth.example.test",
+            "--key",
+            "sk-berth-test-mutex-1234567890",
+        ])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "init stderr: {}", String::from_utf8_lossy(&init.stderr));
+
+    let mut cfg = berth::tool_policy::ToolsConfigFile::default();
+    cfg.tools.mode = berth::tool_policy::ToolsMode::FleetDev;
+    cfg.meshharbor.peers.insert(
+        "siat63".to_string(),
+        berth::tool_policy::RegisteredMeshPeer {
+            alias: "siat63".to_string(),
+            tenant_id: "tenant-1".to_string(),
+            agent_id: "deadbeef01".to_string(),
+            org: Some("primary".to_string()),
+            host_key_sha256: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+            allowed_users: Vec::new(),
+            operations: berth::tool_policy::default_fleet_dev_ops(),
+            default_enabled: true,
+            max_session_seconds: 3600,
+            idle_timeout_seconds: 900,
+            max_file_bytes: 512 * 1024 * 1024,
+            max_session_transfer_bytes: 2 * 1024 * 1024 * 1024,
+            remote_path_prefixes: Vec::new(),
+        },
+    );
+    berth::tool_policy::save_tools_config_atomic(&berth_cfg_dir, &cfg).unwrap();
+
+    let list1 = Command::new(ags_bin())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .args(["tools", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(list1.status.success());
+    let v1: serde_json::Value = serde_json::from_slice(&list1.stdout).unwrap();
+    assert_eq!(v1["configured"], true);
+    assert_eq!(v1["config"]["tools"]["mode"], "fleet-dev");
+    assert_eq!(v1["config"]["meshharbor"]["peers"]["siat63"]["agent_id"], "deadbeef01");
+
+    // 3. Unregistered `--allow-mh` MUST fail closed BEFORE touching network.
+    let bad_peer = Command::new(ags_bin())
+        .current_dir(&ws)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .args(["codex", "--allow-mh", "unknown-box", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(!bad_peer.status.success());
+    let bad_peer_err = String::from_utf8_lossy(&bad_peer.stderr);
+    assert!(
+        bad_peer_err.contains("unknown-box") || bad_peer_err.contains("not registered"),
+        "expected fail-closed error, got:\n{bad_peer_err}"
+    );
+
+    // 4. Fleet Dev + `--allow-localhost` MUST fail closed locally BEFORE leasing.
+    let mutex_fail = Command::new(ags_bin())
+        .current_dir(&ws)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .args(["codex", "--allow-localhost", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(!mutex_fail.status.success());
+    let mutex_err = String::from_utf8_lossy(&mutex_fail.stderr);
+    assert!(
+        mutex_err.contains("--allow-localhost") && mutex_err.contains("Fleet Dev"),
+        "expected Fleet Dev mutex error, got:\n{mutex_err}"
+    );
+
+    // 5. `bh tools set-mode strict-read-only` and `bh tools revoke siat63`.
+    let set_ro = Command::new(ags_bin())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .args(["tools", "set-mode", "strict-read-only", "--json"])
+        .output()
+        .unwrap();
+    assert!(set_ro.status.success());
+    let rev = Command::new(ags_bin())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .args(["tools", "revoke", "siat63", "--json"])
+        .output()
+        .unwrap();
+    assert!(rev.status.success());
+    let loaded = berth::tool_policy::load_tools_config_verified(&berth_cfg_dir)
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded.tools.mode, berth::tool_policy::ToolsMode::StrictReadOnly);
+    assert!(loaded.meshharbor.peers.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_tool_mh_thin_client_rejects_forbidden_subcommands_and_ssh_flags() {
+    let cases: &[&[&str]] = &[
+        &["__tool-mh", "vpn", "status"],
+        &["__tool-mh", "exec", "siat63", "--", "id"],
+        &["__tool-mh", "forward", "8080:127.0.0.1:80"],
+        &["__tool-mh", "ssh", "-o", "ProxyCommand=id", "siat63"],
+        &["__tool-mh", "ssh", "-L", "8080:127.0.0.1:80", "siat63", "id"],
+        &["__tool-mh", "ssh", "-D", "1080", "siat63"],
+        &["__tool-mh", "ssh", "-A", "siat63", "id"],
+        &["__tool-mh", "ssh", "-T", "siat63"],
+        &["__tool-mh", "cp", "-r", "./dir", "siat63:/tmp/"],
+        &["__tool-mh", "cp", "a:/tmp/x", "b:/tmp/y"],
+        &["__tool-mh", "cp", "./a", "./b"],
+    ];
+    for args in cases {
+        let out = Command::new(ags_bin()).args(*args).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "expected failure for {args:?}, stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let help = Command::new(ags_bin())
+        .args(["__tool-mh", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help_txt = String::from_utf8_lossy(&help.stdout);
+    assert!(help_txt.contains("mh ssh"), "help:\n{help_txt}");
+    assert!(help_txt.contains("mh cp"), "help:\n{help_txt}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_bwrap_live_tool_broker_uds_and_zero_egress_e2e() {
+    if !berth::sandbox::probe_sandbox_backend().available {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let real_home = tmp.path().join("home");
+    let ws = real_home.join("proj");
+    let state_dir = tmp.path().join("state");
+    let config_dir = tmp.path().join("config");
+    let bridge_dir = tmp.path().join("bridge");
+    let tools_bin = bridge_dir.join("tools-bin");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::create_dir_all(&tools_bin).unwrap();
+
+    let mh_shim = tools_bin.join("mh");
+    fs::write(&mh_shim, "#!/bin/sh\nexec /run/berth/bh __tool-mh \"$@\"\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&mh_shim, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&tools_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut active_peers = std::collections::BTreeMap::new();
+    active_peers.insert(
+        "siat63".to_string(),
+        berth::tool_policy::RegisteredMeshPeer {
+            alias: "siat63".to_string(),
+            tenant_id: "tenant-1".to_string(),
+            agent_id: "deadbeef01".to_string(),
+            org: Some("primary".to_string()),
+            host_key_sha256: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+            allowed_users: Vec::new(),
+            operations: berth::tool_policy::default_fleet_dev_ops(),
+            default_enabled: true,
+            max_session_seconds: 300,
+            idle_timeout_seconds: 120,
+            max_file_bytes: 1024 * 1024,
+            max_session_transfer_bytes: 4 * 1024 * 1024,
+            remote_path_prefixes: Vec::new(),
+        },
+    );
+    let policy = berth::tool_policy::SessionToolPolicy {
+        session_id: "e2e-bwrap-tools".to_string(),
+        account_key: "acct-901".to_string(),
+        mode: berth::tool_policy::ToolsMode::FleetDev,
+        workspace_root: ws.clone(),
+        cp_workspace_allowed: true,
+        active_peers,
+        denied_local_paths: vec![config_dir.clone(), state_dir.clone()],
+        max_concurrent_ops: 4,
+    };
+
+    let sock_path = bridge_dir.join("tools.sock");
+    let token_path = bridge_dir.join("tools.token");
+    let mut broker = berth::tool_broker::ToolBrokerHandle::start(
+        policy,
+        berth::tool_broker::BrokerTransportConfig::UnixSocket {
+            sock_path: sock_path.clone(),
+            token_path: token_path.clone(),
+        },
+    )
+    .unwrap();
+
+    let cage = berth::berth::LeaseCageProfile {
+        cage_id: "cage-901".into(),
+        gate_epoch: 1,
+        timezone: "America/Chicago".into(),
+        country_code: "US".into(),
+        locale: "en_US.UTF-8".into(),
+        accept_language: "en-US,en;q=0.9".into(),
+        asn_class: "residential_isp".into(),
+        strict_mode: true,
+    };
+    let acct = berth::sandbox::prepare_account_cage_home(&state_dir, Some(901), &cage).unwrap();
+    let bh_exe = ags_bin();
+    let built = berth::sandbox::build_bwrap_args_real_paths(&berth::sandbox::RealPathBwrapArgsSpec {
+        real_home: &real_home,
+        workspace_dir: &ws,
+        workspace_root: Some(&ws),
+        is_wsl: false,
+        wsl_drives: &std::collections::BTreeMap::new(),
+        wsl_win_profile: None,
+        linux_data_roots: &[],
+        berth_config_dir: &config_dir,
+        berth_state_dir: &state_dir,
+        use_dev_userns: false,
+        account_home: &acct,
+        cage_tz: "America/Chicago",
+        bridge_dir: &bridge_dir,
+        bh_exe: &bh_exe,
+        shim_port: 41011,
+        proxy_port: 41012,
+        agent: "claude",
+        stock_bin: std::path::Path::new("/bin/sh"),
+        agent_args: &[],
+        ext_dirs: &[],
+        win_bridge_mounts: None,
+        tool_broker_mounts: Some((&sock_path, &token_path, &tools_bin)),
+    });
+
+    let sep_idx = built.args.iter().position(|a| a == "--").unwrap();
+    let mut bwrap_args = built.args[..sep_idx].to_vec();
+    let script = format!(
+        "set -e; \
+         export PATH='{tool_bin}:/usr/bin:/bin'; \
+         [ \"$(command -v mh)\" = '{tool_bin}/mh' ]; \
+         [ ! -e /run/meshharbor/meshharbor.sock ]; \
+         [ ! -e /etc/meshharbor ]; \
+         mh --help >/dev/null; \
+         if mh ssh -o ProxyCommand=id siat63 2>/tmp/e1; then exit 91; fi; \
+         if mh describe unauthorized-host 2>/tmp/e2; then exit 92; fi; \
+         grep -q 'TARGET_NOT_ALLOWED' /tmp/e2; \
+         if grep -Fq '{bridge}' /tmp/e2; then exit 93; fi; \
+         if python3 -c \"import socket; s=socket.socket(); s.settimeout(1); s.connect(('1.1.1.1', 443))\" 2>/dev/null; then exit 94; fi",
+        tool_bin = berth::tool_broker::GUEST_TOOL_BIN_DIR,
+        bridge = bridge_dir.display(),
+    );
+    bwrap_args.extend(["--".into(), "sh".into(), "-c".into(), script.into()]);
+
+    let bwrap = which::which("bwrap").unwrap();
+    let out = Command::new(bwrap).args(&bwrap_args).output().unwrap();
+    broker.shutdown();
+
+    assert!(
+        out.status.success(),
+        "live bwrap tool broker e2e failed: status={:?}\nstdout={}\nstderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

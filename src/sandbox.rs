@@ -55,6 +55,8 @@ use crate::host_mounts::{
 pub const WINDOWS_APPCONTAINER_NAME: &str = "Berth.Cage.Sandbox";
 #[cfg(unix)]
 const TRAMPOLINE_SHIM_TOKEN_ENV: &str = "BERTH_TRAMPOLINE_SHIM_TOKEN";
+#[cfg(unix)]
+const TRAMPOLINE_PROXY_TOKEN_ENV: &str = "BERTH_TRAMPOLINE_PROXY_TOKEN";
 
 /// Host AI state subdirectories overlaid per account on Linux/WSL2.
 const AI_STATE_OVERLAY_DIRS: &[&str] = &[".claude", ".codex", ".gemini", ".grok"];
@@ -1284,6 +1286,8 @@ pub struct SandboxLaunchSpec {
     pub allow_localhost: bool,
     /// Optional supervised session handle to `berth __daemon` for immediate `child_pgid` reporting.
     pub daemon_session: Option<Arc<Mutex<crate::daemon::DaemonSessionHandle>>>,
+    /// Optional frozen per-session Typed Tool Broker policy (host-read before entering sandbox).
+    pub tool_policy: Option<crate::tool_policy::SessionToolPolicy>,
 }
 
 impl std::fmt::Debug for SandboxLaunchSpec {
@@ -1994,6 +1998,7 @@ fn build_sanitized_real_path(
     hidden_paths: &[PathBuf],
     scrub_wsl_interop: bool,
     is_macos: bool,
+    prepend_dirs: &[&str],
     extra_tail_dirs: &[&str],
 ) -> String {
     let pre_scrubbed = if scrub_wsl_interop {
@@ -2003,6 +2008,12 @@ fn build_sanitized_real_path(
     };
 
     let mut kept: Vec<String> = Vec::new();
+    for head in prepend_dirs {
+        let trimmed = head.trim();
+        if !trimmed.is_empty() && !kept.iter().any(|existing| existing == trimmed) {
+            kept.push(trimmed.to_string());
+        }
+    }
     let mut push_unique = |seg: &str| {
         let trimmed = seg.trim();
         if trimmed.is_empty() {
@@ -2115,6 +2126,26 @@ pub fn build_linux_sandbox_env(
     http_proxy_url: &str,
     socks5_proxy_url: &str,
     host_vars: &[(String, String)],
+    extra_path_tail: &[&str],
+) -> Vec<(String, String)> {
+    build_linux_sandbox_env_with_tools(
+        spec,
+        overlaid_ai_dirs,
+        http_proxy_url,
+        socks5_proxy_url,
+        host_vars,
+        &[],
+        extra_path_tail,
+    )
+}
+
+pub fn build_linux_sandbox_env_with_tools(
+    spec: &SandboxLaunchSpec,
+    overlaid_ai_dirs: &std::collections::BTreeSet<&str>,
+    http_proxy_url: &str,
+    socks5_proxy_url: &str,
+    host_vars: &[(String, String)],
+    prepend_path_dirs: &[&str],
     extra_path_tail: &[&str],
 ) -> Vec<(String, String)> {
     let hidden_paths = collect_hidden_berth_paths(spec);
@@ -2247,6 +2278,7 @@ pub fn build_linux_sandbox_env(
         &hidden_paths,
         true,
         false,
+        prepend_path_dirs,
         extra_path_tail,
     );
     env_map.insert("PATH".to_string(), guest_path);
@@ -2827,7 +2859,39 @@ pub fn launch_in_sandbox(
     shim: &mut CageShimHandle,
 ) -> Result<ExitStatus, BerthError> {
     if spec.use_vm {
-        return crate::macos_vm::launch_macos_vm(spec, shim);
+        let mut tool_broker: Option<crate::tool_broker::ToolBrokerHandle> = None;
+        let mut vm_opts = crate::macos_vm::VmLaunchOptions {
+            proxy_token: Some(shim.proxy_token().to_string()),
+            tool_port: None,
+            tool_token: None,
+        };
+        if let Some(ref tp) = spec.tool_policy
+            && tp.is_active()
+        {
+            if spec.allow_localhost && tp.is_fleet_dev_active() {
+                return Err(BerthError::InvalidArgument(
+                    "--allow-localhost cannot be combined with Fleet Dev tool broker; Tool Broker uses its own exact session channel"
+                        .into(),
+                ));
+            }
+            let token_path = spec
+                .account_home
+                .home_dir
+                .join(".run")
+                .join(format!("tools-vm-{}.token", uuid::Uuid::new_v4().simple()));
+            let broker = crate::tool_broker::ToolBrokerHandle::start(
+                tp.clone(),
+                crate::tool_broker::BrokerTransportConfig::LoopbackTcp { token_path },
+            )?;
+            vm_opts.tool_port = broker.tcp_port();
+            vm_opts.tool_token = Some(broker.tool_token().to_string());
+            tool_broker = Some(broker);
+        }
+        let res = crate::macos_vm::launch_macos_vm(spec, shim, &vm_opts);
+        if let Some(mut b) = tool_broker {
+            b.shutdown();
+        }
+        return res;
     }
     validate_sandbox_workspace_with_config(
         &spec.workspace_dir,
@@ -3120,6 +3184,8 @@ pub struct RealPathBwrapArgsSpec<'a> {
     pub agent_args: &'a [String],
     pub ext_dirs: &'a [LiveDirGrant],
     pub win_bridge_mounts: Option<(&'a Path, &'a Path, &'a Path)>,
+    /// Optional Typed Tool Broker mounts: `(sock_host_path, token_host_path, tools_bin_host_dir)`.
+    pub tool_broker_mounts: Option<(&'a Path, &'a Path, &'a Path)>,
 }
 
 /// Built `bwrap` argv plus the set of `<real_home>/.<tool>` AI dirs overlaid with the account cage.
@@ -3636,6 +3702,34 @@ pub fn build_bwrap_args_real_paths(spec: &RealPathBwrapArgsSpec<'_>) -> RealPath
         args.push(crate::win_bridge::GUEST_WINBRIDGE_BIN_DIR.into());
     }
 
+    // Typed Tool Broker mounts (strictly per-session UDS + 0400 token + thin `mh` client shim).
+    if let Some((sock_host_path, token_host_path, tools_bin_host_dir)) = spec.tool_broker_mounts {
+        args.push("--bind".into());
+        args.push(sock_host_path.as_os_str().to_os_string());
+        args.push(crate::tool_broker::GUEST_TOOL_SOCK.into());
+
+        args.push("--ro-bind".into());
+        args.push(token_host_path.as_os_str().to_os_string());
+        args.push(crate::tool_broker::GUEST_TOOL_TOKEN_FILE.into());
+
+        args.push("--ro-bind".into());
+        args.push(tools_bin_host_dir.as_os_str().to_os_string());
+        args.push(crate::tool_broker::GUEST_TOOL_BIN_DIR.into());
+
+        // Shadow host `/usr/bin/mh` (when present as a regular file) so even hardcoded
+        // `/usr/bin/mh ssh ...` invocations route cleanly through the thin client shim.
+        let guest_mh_shim = tools_bin_host_dir.join("mh");
+        if guest_mh_shim.is_file()
+            && fs::symlink_metadata("/usr/bin/mh")
+                .map(|m| m.is_file() && !m.file_type().is_symlink())
+                .unwrap_or(false)
+        {
+            args.push("--ro-bind".into());
+            args.push(guest_mh_shim.into_os_string());
+            args.push("/usr/bin/mh".into());
+        }
+    }
+
     // (e) Real workspace working directory.
     args.push("--chdir".into());
     args.push(ws_dir_norm.into_os_string());
@@ -3882,6 +3976,52 @@ fn launch_linux_bwrap(
         None
     };
 
+    // Start Typed Tool Broker on host UDS in its own private tempdir if this session has an active tool policy.
+    let mut tool_broker_handle: Option<crate::tool_broker::ToolBrokerHandle> = None;
+    let mut tool_broker_tmp: Option<tempfile::TempDir> = None;
+    let mut tool_bin_host_dir: Option<PathBuf> = None;
+    if let Some(ref tp) = spec.tool_policy
+        && tp.is_active()
+    {
+        if spec.allow_localhost && tp.is_fleet_dev_active() {
+            return Err(BerthError::InvalidArgument(
+                "--allow-localhost cannot be combined with Fleet Dev tool broker; Tool Broker uses its own exact session channel"
+                    .into(),
+            ));
+        }
+        let tb_tmp = create_private_tempdir("berth-tool-broker-")
+            .map_err(|e| BerthError::Io(format!("create tool broker tempdir: {e}")))?;
+        notify_daemon_register_cleanup_paths(
+            spec.daemon_session.as_ref(),
+            vec![tb_tmp.path().to_path_buf()],
+        );
+        let sock_path = tb_tmp.path().join("tools.sock");
+        let token_path = tb_tmp.path().join("tools.token");
+        let bin_dir = tb_tmp.path().join("tools-bin");
+        fs::create_dir_all(&bin_dir)
+            .map_err(|e| BerthError::Io(format!("create tools-bin dir: {e}")))?;
+        let mh_wrapper = bin_dir.join("mh");
+        write_private_file_atomic(&mh_wrapper, b"#!/bin/sh\nexec /run/berth/bh __tool-mh \"$@\"\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&mh_wrapper, fs::Permissions::from_mode(0o755))
+                .map_err(|e| BerthError::Io(format!("chmod tools-bin/mh: {e}")))?;
+            fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o755))
+                .map_err(|e| BerthError::Io(format!("chmod tools-bin: {e}")))?;
+        }
+        let broker = crate::tool_broker::ToolBrokerHandle::start(
+            tp.clone(),
+            crate::tool_broker::BrokerTransportConfig::UnixSocket {
+                sock_path,
+                token_path,
+            },
+        )?;
+        tool_broker_handle = Some(broker);
+        tool_bin_host_dir = Some(bin_dir);
+        tool_broker_tmp = Some(tb_tmp);
+    }
+
     let mut win_bridge_handle = if enable_win_bridge {
         let writable_ext_dirs: Vec<PathBuf> = spec
             .ext_dirs
@@ -3895,6 +4035,13 @@ fn launch_linux_bwrap(
             .filter(|g| !g.access.is_read_only() && (g.identity.dev != 0 || g.identity.ino != 0))
             .map(|g| (g.host_path.clone(), (g.identity.dev, g.identity.ino)))
             .collect();
+        let mut extra_secrets = vec![
+            shim.shim_token().to_string(),
+            shim.proxy_token().to_string(),
+        ];
+        if let Some(ref tb) = tool_broker_handle {
+            extra_secrets.push(tb.tool_token().to_string());
+        }
         let wb = crate::win_bridge::WinBridgeHandle::start(
             crate::win_bridge::WinBridgeConfig {
                 account_key: spec.account_home.account_key.clone(),
@@ -3904,7 +4051,7 @@ fn launch_linux_bwrap(
                 cage_hostname: spec.account_home.hostname.clone(),
                 cage_timezone: spec.cage.timezone.clone(),
                 cage_locale: spec.cage.locale.clone(),
-                extra_secrets: vec![shim.shim_token().to_string()],
+                extra_secrets,
                 writable_ext_dirs,
                 pinned_writable_ext_dev_inos,
                 pinned_workspace_fd: pinned_ws_fd_for_wb,
@@ -3920,6 +4067,11 @@ fn launch_linux_bwrap(
             wb.token_host_path(),
             wb.bin_host_dir(),
         )
+    });
+    let tool_broker_mounts = tool_broker_handle.as_ref().and_then(|tb| {
+        let sock = tb.unix_sock_path()?;
+        let bin_dir = tool_bin_host_dir.as_deref()?;
+        Some((sock, tb.token_path(), bin_dir))
     });
 
     // Stage synthetic `/etc/*` files inside `bridge_tmp/etc` so concurrent launches never race.
@@ -3985,6 +4137,7 @@ fn launch_linux_bwrap(
         agent_args: &spec.agent_args,
         ext_dirs: &spec.ext_dirs,
         win_bridge_mounts,
+        tool_broker_mounts,
     });
     let bwrap_args = built.args;
 
@@ -4016,17 +4169,23 @@ fn launch_linux_bwrap(
     }
 
     let host_vars: Vec<(String, String)> = std::env::vars().collect();
+    let prepend_head: Vec<&str> = if tool_broker_handle.is_some() {
+        vec![crate::tool_broker::GUEST_TOOL_BIN_DIR]
+    } else {
+        Vec::new()
+    };
     let extra_tail: Vec<&str> = if win_bridge_handle.is_some() {
         vec![crate::win_bridge::GUEST_WINBRIDGE_BIN_DIR]
     } else {
         Vec::new()
     };
-    let sandbox_env = build_linux_sandbox_env(
+    let sandbox_env = build_linux_sandbox_env_with_tools(
         spec,
         &built.overlaid_ai_dirs,
         &shim.proxy_http_url(),
         &shim.proxy_socks5_url(),
         &host_vars,
+        &prepend_head,
         &extra_tail,
     );
     cmd.env_clear();
@@ -4034,6 +4193,7 @@ fn launch_linux_bwrap(
         cmd.env(k, v);
     }
     cmd.env(TRAMPOLINE_SHIM_TOKEN_ENV, shim.shim_token());
+    cmd.env(TRAMPOLINE_PROXY_TOKEN_ENV, shim.proxy_token());
     // Dedicated process group inheriting real stdin/stdout/stderr directly (zero PTY proxy).
     cmd.process_group(0);
 
@@ -4061,6 +4221,10 @@ fn launch_linux_bwrap(
     };
 
     drop(_cage_shared_locks);
+    if let Some(mut tb) = tool_broker_handle {
+        tb.shutdown();
+    }
+    drop(tool_broker_tmp);
     if let Some(wb) = win_bridge_handle.as_mut() {
         wb.stop();
     }
@@ -4129,7 +4293,11 @@ pub fn run_sandbox_trampoline_opts(
     #[cfg(not(target_os = "linux"))]
     let _ = pty_ctty;
 
-    let shim_token = std::env::var(TRAMPOLINE_SHIM_TOKEN_ENV).unwrap_or_default();
+    let _shim_token = std::env::var(TRAMPOLINE_SHIM_TOKEN_ENV).unwrap_or_default();
+    let proxy_token = std::env::var(TRAMPOLINE_PROXY_TOKEN_ENV)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| _shim_token.clone());
     if let Ok(rt_dir) = std::env::var("XDG_RUNTIME_DIR") {
         let rt_path = Path::new(&rt_dir);
         let _ = fs::create_dir_all(rt_path);
@@ -4158,20 +4326,21 @@ pub fn run_sandbox_trampoline_opts(
         .spawn(move || tcp_to_unix_bridge_loop(proxy_listener, p_sock));
 
     let base = format!("http://{local_shim_addr}");
-    let http_proxy = if shim_token.is_empty() {
+    let http_proxy = if proxy_token.is_empty() {
         format!("http://{local_proxy_addr}")
     } else {
-        format!("http://bh:{shim_token}@{local_proxy_addr}")
+        format!("http://bh:{proxy_token}@{local_proxy_addr}")
     };
-    let socks5_proxy = if shim_token.is_empty() {
+    let socks5_proxy = if proxy_token.is_empty() {
         format!("socks5h://{local_proxy_addr}")
     } else {
-        format!("socks5h://bh:{shim_token}@{local_proxy_addr}")
+        format!("socks5h://bh:{proxy_token}@{local_proxy_addr}")
     };
 
     let mut child = Command::new(&command[0]);
     child.args(&command[1..]);
     child.env_remove(TRAMPOLINE_SHIM_TOKEN_ENV);
+    child.env_remove(TRAMPOLINE_PROXY_TOKEN_ENV);
 
     match agent {
         "codex" => {
@@ -4311,6 +4480,15 @@ pub fn build_macos_seatbelt_spec(
     shim_port: u16,
     proxy_port: u16,
 ) -> crate::macos_seatbelt::MacOsSeatbeltSpec {
+    build_macos_seatbelt_spec_with_tools(spec, shim_port, proxy_port, 0)
+}
+
+pub fn build_macos_seatbelt_spec_with_tools(
+    spec: &SandboxLaunchSpec,
+    shim_port: u16,
+    proxy_port: u16,
+    tool_port: u16,
+) -> crate::macos_seatbelt::MacOsSeatbeltSpec {
     crate::macos_seatbelt::MacOsSeatbeltSpec {
         real_home: spec.real_home.clone(),
         account_cage_dir: spec.account_home.home_dir.clone(),
@@ -4318,6 +4496,7 @@ pub fn build_macos_seatbelt_spec(
         berth_state_dir: spec.state_dir.clone(),
         shim_port,
         proxy_port,
+        tool_port,
         allow_localhost: spec.allow_localhost,
         deny_security_server: true,
     }
@@ -4333,6 +4512,18 @@ pub fn build_macos_seatbelt_env(
     http_proxy_url: &str,
     socks5_proxy_url: &str,
     host_vars: &[(String, String)],
+) -> (Vec<(String, String)>, Vec<String>) {
+    build_macos_seatbelt_env_with_tools(spec, http_proxy_url, socks5_proxy_url, host_vars, None)
+}
+
+/// Same as [`build_macos_seatbelt_env`], optionally wiring a per-session Typed Tool Broker
+/// (`(tool_port, token_file, tool_bin_dir)`).
+pub fn build_macos_seatbelt_env_with_tools(
+    spec: &SandboxLaunchSpec,
+    http_proxy_url: &str,
+    socks5_proxy_url: &str,
+    host_vars: &[(String, String)],
+    tool_wiring: Option<(u16, &Path, &Path)>,
 ) -> (Vec<(String, String)>, Vec<String>) {
     let acct_cage = normalize_lexical(&spec.account_home.home_dir);
     let real_home = normalize_lexical(&spec.real_home);
@@ -4409,12 +4600,17 @@ pub fn build_macos_seatbelt_env(
         }
     }
 
+    let prepend_tool_bin: Vec<String> = tool_wiring
+        .map(|(_, _, bin_dir)| vec![bin_dir.to_string_lossy().into_owned()])
+        .unwrap_or_default();
+    let prepend_refs: Vec<&str> = prepend_tool_bin.iter().map(String::as_str).collect();
     let real_path = build_sanitized_real_path(
         raw_host_path.unwrap_or(&spec.launch_env.scrubbed_path),
         &real_home,
         &hidden_paths,
         false,
         true,
+        &prepend_refs,
         &[],
     );
     env_map.insert("PATH".to_string(), real_path);
@@ -4485,6 +4681,19 @@ pub fn build_macos_seatbelt_env(
     env_map.insert("NO_PROXY".to_string(), "127.0.0.1,localhost".to_string());
     env_map.insert("no_proxy".to_string(), "127.0.0.1,localhost".to_string());
 
+    if let Some((tool_port, token_file, _)) = tool_wiring {
+        if tool_port != 0 {
+            env_map.insert(
+                crate::tool_broker::TOOL_PORT_ENV.to_string(),
+                tool_port.to_string(),
+            );
+            env_map.insert(
+                crate::tool_broker::TOOL_TOKEN_FILE_ENV.to_string(),
+                token_file.to_string_lossy().into_owned(),
+            );
+        }
+    }
+
     (
         env_map.into_iter().collect(),
         remove_set.into_iter().collect(),
@@ -4544,18 +4753,64 @@ fn launch_macos_seatbelt(
         )?;
     }
 
-    let seatbelt_spec = build_macos_seatbelt_spec(
+    // Start Typed Tool Broker on an exact loopback port if this session has an active tool policy.
+    let mut tool_broker_handle: Option<crate::tool_broker::ToolBrokerHandle> = None;
+    let mut tool_bin_dir: Option<PathBuf> = None;
+    let mut tool_port: u16 = 0;
+    if let Some(ref tp) = spec.tool_policy
+        && tp.is_active()
+    {
+        if spec.allow_localhost && tp.is_fleet_dev_active() {
+            return Err(BerthError::InvalidArgument(
+                "--allow-localhost cannot be combined with Fleet Dev tool broker; Tool Broker uses its own exact session port"
+                    .into(),
+            ));
+        }
+        ensure_dir_no_symlink_under(acct_cage, &[".run"])?;
+        ensure_dir_no_symlink_under(acct_cage, &[".berth-tools-bin"])?;
+        let token_path = acct_cage
+            .join(".run")
+            .join(format!("tools-{}.token", uuid::Uuid::new_v4().simple()));
+        let bin_dir = acct_cage.join(".berth-tools-bin");
+        let bh_exe = std::env::current_exe()
+            .map_err(|e| BerthError::Io(format!("resolve current bh exe: {e}")))?;
+        let escaped_exe = bh_exe.to_string_lossy().replace('\'', "'\\''");
+        let mh_script = format!("#!/bin/sh\nexec '{escaped_exe}' __tool-mh \"$@\"\n");
+        let mh_wrapper = bin_dir.join("mh");
+        write_private_file_atomic(&mh_wrapper, mh_script.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&mh_wrapper, fs::Permissions::from_mode(0o755))
+                .map_err(|e| BerthError::Io(format!("chmod .berth-tools-bin/mh: {e}")))?;
+        }
+        let broker = crate::tool_broker::ToolBrokerHandle::start(
+            tp.clone(),
+            crate::tool_broker::BrokerTransportConfig::LoopbackTcp { token_path },
+        )?;
+        tool_port = broker.tcp_port().unwrap_or(0);
+        tool_broker_handle = Some(broker);
+        tool_bin_dir = Some(bin_dir);
+    }
+
+    let seatbelt_spec = build_macos_seatbelt_spec_with_tools(
         spec,
         shim.listen_addr().port(),
         shim.proxy_addr().port(),
+        tool_port,
     );
 
     let host_vars: Vec<(String, String)> = std::env::vars().collect();
-    let (env_set, env_remove) = build_macos_seatbelt_env(
+    let tool_wiring = tool_broker_handle.as_ref().and_then(|tb| {
+        let bin = tool_bin_dir.as_deref()?;
+        Some((tool_port, tb.token_path(), bin))
+    });
+    let (env_set, env_remove) = build_macos_seatbelt_env_with_tools(
         spec,
         &shim.proxy_http_url(),
         &shim.proxy_socks5_url(),
         &host_vars,
+        tool_wiring,
     );
 
     let mut effective_args: Vec<String> = Vec::with_capacity(spec.agent_args.len() + 4);
@@ -4596,6 +4851,9 @@ fn launch_macos_seatbelt(
         },
     );
     drop(_cage_shared_locks);
+    if let Some(mut tb) = tool_broker_handle {
+        tb.shutdown();
+    }
     status
 }
 
@@ -4877,6 +5135,7 @@ mod tests {
             account_id: "acct-401".into(),
             allow_localhost: false,
             daemon_session: None,
+            tool_policy: None,
         }
     }
 
@@ -4992,6 +5251,7 @@ mod tests {
             agent_args: &["--version".into()],
             ext_dirs: &[],
             win_bridge_mounts: None,
+            tool_broker_mounts: None,
         });
 
         #[cfg(unix)]
@@ -5158,6 +5418,7 @@ mod tests {
                 Path::new("/tmp/wb/winbridge.token"),
                 Path::new("/tmp/wb/bin"),
             )),
+            tool_broker_mounts: None,
         });
 
         let args: Vec<String> = built
@@ -5918,6 +6179,7 @@ mod tests {
             agent_args: &[],
             ext_dirs: &[],
             win_bridge_mounts: None,
+            tool_broker_mounts: None,
         });
 
         // Strip trampoline tail after `--` and run a direct verification script inside bwrap.

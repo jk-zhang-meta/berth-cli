@@ -5,8 +5,8 @@
 //!    accepts `"localhost"` or `"*"` — NEVER emit `"127.0.0.1:PORT"`.
 //!    - Strict mode (`allow_localhost == false`): `(deny network*)` followed by explicit
 //!      `(allow network-outbound (remote tcp "localhost:<port>"))` for ONLY the session's
-//!      `shim_port` and `proxy_port`. All other loopback ports and ALL external IPs fail
-//!      with `EPERM (errno=1)`.
+//!      `shim_port`, `proxy_port`, and (when non-zero) `tool_port`. All other loopback ports
+//!      and ALL external IPs fail with `EPERM (errno=1)`.
 //!    - Localhost dev mode (`allow_localhost == true`): permits `localhost:*` TCP bind/inbound/
 //!      outbound while still blocking all external IPs.
 //! 2. **Targeted host secret & AI-state isolation (zero FUSE / zero NFSv3)**: Denies
@@ -65,6 +65,7 @@ pub struct MacOsSeatbeltSpec {
     pub berth_state_dir: PathBuf,
     pub shim_port: u16,
     pub proxy_port: u16,
+    pub tool_port: u16,
     pub allow_localhost: bool,
     pub deny_security_server: bool,
 }
@@ -203,7 +204,8 @@ fn push_allow_subpath(out: &mut String, path: &str) {
 /// Rule ordering relies on SBPL last-match-wins evaluation:
 /// - `(allow default)` establishes baseline macOS runtime permissions.
 /// - `(deny network*)` blocks all sockets, then allows ONLY the scoped loopback TCP rules
-///   (`shim_port` and `proxy_port`, or `localhost:*` when `allow_localhost` is enabled).
+///   (`shim_port`, `proxy_port`, and non-zero `tool_port`, or `localhost:*` when
+///   `allow_localhost` is enabled).
 /// - Berth config/state directories (custom, default, legacy `ags`), `/Users/Shared/.berth`,
 ///   and host AI state paths (`<real_home>/.claude`, `.claude.json`, `.codex`, `.gemini`,
 ///   `.grok`) are denied across their macOS path aliases.
@@ -241,6 +243,16 @@ pub fn build_seatbelt_profile(spec: &MacOsSeatbeltSpec) -> Result<String, BerthE
                 sbpl,
                 "(allow network-outbound (remote tcp \"localhost:{}\"))",
                 spec.proxy_port
+            );
+        }
+        if spec.tool_port != 0
+            && spec.tool_port != spec.shim_port
+            && spec.tool_port != spec.proxy_port
+        {
+            let _ = writeln!(
+                sbpl,
+                "(allow network-outbound (remote tcp \"localhost:{}\"))",
+                spec.tool_port
             );
         }
     }
@@ -507,6 +519,7 @@ mod tests {
             berth_state_dir: PathBuf::from("/Users/alice/.local/state/berth"),
             shim_port: 41001,
             proxy_port: 41002,
+            tool_port: 0,
             allow_localhost: false,
             deny_security_server: true,
         }
@@ -623,6 +636,87 @@ mod tests {
 
         assert!(sbpl.contains("(deny system-privilege)"));
         assert!(sbpl.contains("(deny mach-lookup (global-name \"com.apple.SecurityServer\"))"));
+    }
+
+    #[test]
+    fn tool_port_emits_exact_loopback_rule_when_nonzero_and_omits_when_zero() {
+        let spec_zero = sample_spec();
+        let sbpl_zero = build_seatbelt_profile(&spec_zero).expect("build profile without tool_port");
+        assert_eq!(
+            sbpl_zero
+                .matches("(allow network-outbound (remote tcp \"localhost:")
+                .count(),
+            2,
+            "zero tool_port must emit only shim_port and proxy_port rules"
+        );
+        assert!(!sbpl_zero.contains("localhost:*"));
+        assert!(!sbpl_zero.contains("127.0.0.1"));
+
+        let mut spec_tool = sample_spec();
+        spec_tool.tool_port = 41003;
+        let sbpl_tool = build_seatbelt_profile(&spec_tool).expect("build profile with tool_port");
+        let deny_net_idx = sbpl_tool.find("(deny network*)").unwrap();
+        let allow_tool_rule = "(allow network-outbound (remote tcp \"localhost:41003\"))";
+        let allow_tool_idx = sbpl_tool
+            .find(allow_tool_rule)
+            .expect("missing exact tool_port allow rule");
+        assert!(
+            deny_net_idx < allow_tool_idx,
+            "(deny network*) must precede tool_port allow rule"
+        );
+        assert_eq!(
+            sbpl_tool
+                .matches("(allow network-outbound (remote tcp \"localhost:")
+                .count(),
+            3
+        );
+        assert!(
+            !sbpl_tool.contains("localhost:*"),
+            "setting tool_port must never emit wildcard localhost:*"
+        );
+        assert!(!sbpl_tool.contains("127.0.0.1"));
+
+        // When allow_localhost is enabled, wildcard covers loopback and per-port tool rule is omitted.
+        let mut spec_lo = spec_tool;
+        spec_lo.allow_localhost = true;
+        let sbpl_lo = build_seatbelt_profile(&spec_lo).expect("build allow_localhost profile");
+        assert!(sbpl_lo.contains("(allow network-outbound (remote tcp \"localhost:*\"))"));
+        assert!(!sbpl_lo.contains(allow_tool_rule));
+    }
+
+    #[test]
+    fn tool_port_does_not_duplicate_when_equal_to_shim_or_proxy_port() {
+        let mut same_as_shim = sample_spec();
+        same_as_shim.tool_port = same_as_shim.shim_port;
+        let sbpl_shim = build_seatbelt_profile(&same_as_shim).expect("tool_port == shim_port");
+        assert_eq!(
+            sbpl_shim
+                .matches("(allow network-outbound (remote tcp \"localhost:41001\"))")
+                .count(),
+            1
+        );
+        assert_eq!(
+            sbpl_shim
+                .matches("(allow network-outbound (remote tcp \"localhost:")
+                .count(),
+            2
+        );
+
+        let mut same_as_proxy = sample_spec();
+        same_as_proxy.tool_port = same_as_proxy.proxy_port;
+        let sbpl_proxy = build_seatbelt_profile(&same_as_proxy).expect("tool_port == proxy_port");
+        assert_eq!(
+            sbpl_proxy
+                .matches("(allow network-outbound (remote tcp \"localhost:41002\"))")
+                .count(),
+            1
+        );
+        assert_eq!(
+            sbpl_proxy
+                .matches("(allow network-outbound (remote tcp \"localhost:")
+                .count(),
+            2
+        );
     }
 
     #[test]
@@ -856,6 +950,7 @@ mod tests {
             berth_state_dir: state_dir.clone(),
             shim_port: 41001,
             proxy_port: 41002,
+            tool_port: 0,
             allow_localhost: false,
             deny_security_server: true,
         };

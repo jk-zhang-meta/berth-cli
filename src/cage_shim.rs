@@ -3,8 +3,11 @@
 //!
 //! Enforces all Codex Review Blocker #5.3 security controls:
 //! 1. Binds ONLY to `127.0.0.1:<port>` (ephemeral `:0` by default).
-//! 2. Per-launch random 32-byte hex bearer secret (`ags-shim-<64hex>`) checked
-//!    in constant time on every HTTP request and WebSocket upgrade.
+//! 2. Independent per-launch random 32-byte hex bearer secrets:
+//!    - LLM API shim (`ags-shim-<64hex>`) checked in constant time on every HTTP
+//!      request and WebSocket upgrade to `listen_addr`.
+//!    - ForwardProxy (`ags-proxy-<64hex>`) checked in constant time on every
+//!      HTTP CONNECT / plain HTTP proxy / SOCKS5h connection to `proxy_addr`.
 //! 3. Validates `Host` is strictly `127.0.0.1:<port>` or `localhost:<port>`.
 //! 4. Rejects ANY request carrying an `Origin` header (`403 Forbidden`).
 //! 5. Strictly allowlists provider API prefixes (`/v1/`, `/v1beta/`,
@@ -108,6 +111,14 @@ pub struct ShimMetricsSnapshot {
     pub ws_upgrades: u64,
     pub rebind_signals: u64,
     pub last_rebind: Option<RebindSignal>,
+    #[serde(default)]
+    pub proxy_tunnels_opened: u64,
+    #[serde(default)]
+    pub proxy_tunnels_rejected: u64,
+    #[serde(default)]
+    pub proxy_bytes_tx: u64,
+    #[serde(default)]
+    pub proxy_bytes_rx: u64,
 }
 
 struct LeaseSecrets {
@@ -137,6 +148,10 @@ struct ShimMetrics {
     ws_upgrades: AtomicU64,
     rebind_signals: AtomicU64,
     last_rebind: Mutex<Option<RebindSignal>>,
+    proxy_tunnels_opened: AtomicU64,
+    proxy_tunnels_rejected: AtomicU64,
+    proxy_bytes_tx: AtomicU64,
+    proxy_bytes_rx: AtomicU64,
 }
 
 impl ShimMetrics {
@@ -150,6 +165,10 @@ impl ShimMetrics {
             ws_upgrades: AtomicU64::new(0),
             rebind_signals: AtomicU64::new(0),
             last_rebind: Mutex::new(None),
+            proxy_tunnels_opened: AtomicU64::new(0),
+            proxy_tunnels_rejected: AtomicU64::new(0),
+            proxy_bytes_tx: AtomicU64::new(0),
+            proxy_bytes_rx: AtomicU64::new(0),
         }
     }
 
@@ -163,6 +182,10 @@ impl ShimMetrics {
             ws_upgrades: self.ws_upgrades.load(Ordering::Relaxed),
             rebind_signals: self.rebind_signals.load(Ordering::Relaxed),
             last_rebind: self.last_rebind.lock().ok().and_then(|g| g.clone()),
+            proxy_tunnels_opened: self.proxy_tunnels_opened.load(Ordering::Relaxed),
+            proxy_tunnels_rejected: self.proxy_tunnels_rejected.load(Ordering::Relaxed),
+            proxy_bytes_tx: self.proxy_bytes_tx.load(Ordering::Relaxed),
+            proxy_bytes_rx: self.proxy_bytes_rx.load(Ordering::Relaxed),
         }
     }
 }
@@ -170,6 +193,7 @@ impl ShimMetrics {
 struct ShimSharedState {
     bound_port: u16,
     shim_token_digest: [u8; 32],
+    proxy_token_digest: [u8; 32],
     ingress: ParsedUrl,
     upstream_timeout: Duration,
     rebind_file: Option<PathBuf>,
@@ -190,6 +214,7 @@ pub struct CageShimHandle {
     listen_addr: SocketAddr,
     proxy_addr: SocketAddr,
     shim_token: String,
+    proxy_token: String,
     state: Arc<ShimSharedState>,
     accept_thread: Option<JoinHandle<()>>,
     proxy_thread: Option<JoinHandle<()>>,
@@ -239,7 +264,8 @@ impl CageShim {
         let proxy_listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))?;
         let proxy_addr = proxy_listener.local_addr()?;
 
-        // 32 random bytes (64 lowercase hex chars) from OS CSPRNG via Uuid::new_v4().
+        // Independent 32 random bytes (64 lowercase hex chars) from OS CSPRNG via Uuid::new_v4()
+        // for LLM API shim authentication vs ForwardProxy tunnel authentication.
         let shim_token = format!(
             "ags-shim-{}{}",
             Uuid::new_v4().simple(),
@@ -247,9 +273,17 @@ impl CageShim {
         );
         let shim_token_digest = sha256_bytes(shim_token.as_bytes());
 
+        let proxy_token = format!(
+            "ags-proxy-{}{}",
+            Uuid::new_v4().simple(),
+            Uuid::new_v4().simple()
+        );
+        let proxy_token_digest = sha256_bytes(proxy_token.as_bytes());
+
         let state = Arc::new(ShimSharedState {
             bound_port: listen_addr.port(),
             shim_token_digest,
+            proxy_token_digest,
             ingress,
             upstream_timeout: if config.upstream_timeout.is_zero() {
                 Duration::from_secs(30)
@@ -301,6 +335,7 @@ impl CageShim {
             listen_addr,
             proxy_addr,
             shim_token,
+            proxy_token,
             state,
             accept_thread: Some(accept_thread),
             proxy_thread: Some(proxy_thread),
@@ -361,15 +396,19 @@ impl CageShimHandle {
     }
 
     pub fn proxy_http_url(&self) -> String {
-        format!("http://bh:{}@{}", self.shim_token, self.proxy_addr)
+        format!("http://bh:{}@{}", self.proxy_token, self.proxy_addr)
     }
 
     pub fn proxy_socks5_url(&self) -> String {
-        format!("socks5h://bh:{}@{}", self.shim_token, self.proxy_addr)
+        format!("socks5h://bh:{}@{}", self.proxy_token, self.proxy_addr)
     }
 
     pub fn shim_token(&self) -> &str {
         &self.shim_token
+    }
+
+    pub fn proxy_token(&self) -> &str {
+        &self.proxy_token
     }
 
     pub fn has_rebind_signal(&self) -> bool {
@@ -1409,6 +1448,17 @@ fn run_websocket_tunnel(
     upstream: ClientTransport,
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
+    run_counted_tunnel(client, upstream, shutdown, None)
+}
+
+fn run_counted_tunnel(
+    client: TcpStream,
+    upstream: ClientTransport,
+    shutdown: &AtomicBool,
+    counters: Option<(&AtomicU64, &AtomicU64)>,
+) -> io::Result<()> {
+    let tx_counter = counters.map(|(tx, _)| tx);
+    let rx_counter = counters.map(|(_, rx)| rx);
     match upstream {
         ClientTransport::Plain(upstream_tcp) => {
             let _ = client.set_read_timeout(None);
@@ -1421,30 +1471,38 @@ fn run_websocket_tunnel(
             let mut u_read = upstream_tcp;
             let mut c_write = client;
 
-            let c2u = thread::spawn(move || {
+            thread::scope(|scope| {
+                let c2u = scope.spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    while let Ok(n) = c_read.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        if u_write.write_all(&buf[..n]).is_err() || u_write.flush().is_err() {
+                            break;
+                        }
+                        if let Some(tx) = tx_counter {
+                            tx.fetch_add(n as u64, Ordering::Relaxed);
+                        }
+                    }
+                    let _ = u_write.shutdown(Shutdown::Write);
+                });
+
                 let mut buf = [0u8; 8192];
-                while let Ok(n) = c_read.read(&mut buf) {
+                while let Ok(n) = u_read.read(&mut buf) {
                     if n == 0 {
                         break;
                     }
-                    if u_write.write_all(&buf[..n]).is_err() || u_write.flush().is_err() {
+                    if c_write.write_all(&buf[..n]).is_err() || c_write.flush().is_err() {
                         break;
                     }
+                    if let Some(rx) = rx_counter {
+                        rx.fetch_add(n as u64, Ordering::Relaxed);
+                    }
                 }
-                let _ = u_write.shutdown(Shutdown::Write);
+                let _ = c_write.shutdown(Shutdown::Write);
+                let _ = c2u.join();
             });
-
-            let mut buf = [0u8; 8192];
-            while let Ok(n) = u_read.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                if c_write.write_all(&buf[..n]).is_err() || c_write.flush().is_err() {
-                    break;
-                }
-            }
-            let _ = c_write.shutdown(Shutdown::Write);
-            let _ = c2u.join();
             Ok(())
         }
         ClientTransport::Tls(stream_owned) => {
@@ -1468,6 +1526,9 @@ fn run_websocket_tunnel(
                         Ok(0) => break,
                         Ok(n) => {
                             pending_to_client_off += n;
+                            if let Some(rx) = rx_counter {
+                                rx.fetch_add(n as u64, Ordering::Relaxed);
+                            }
                             if pending_to_client_off == pending_to_client.len() {
                                 pending_to_client.clear();
                                 pending_to_client_off = 0;
@@ -1489,6 +1550,9 @@ fn run_websocket_tunnel(
                     Ok(n) => {
                         if tls_conn.writer().write_all(&c_buf[..n]).is_err() {
                             break;
+                        }
+                        if let Some(tx) = tx_counter {
+                            tx.fetch_add(n as u64, Ordering::Relaxed);
                         }
                         progressed = true;
                     }
@@ -1600,6 +1664,10 @@ fn proxy_accept_loop(listener: TcpListener, state: Arc<ShimSharedState>) {
         let active = state.active_conns.fetch_add(1, Ordering::SeqCst);
         if active >= MAX_CONCURRENT_CONNS {
             state.active_conns.fetch_sub(1, Ordering::SeqCst);
+            state
+                .metrics
+                .proxy_tunnels_rejected
+                .fetch_add(1, Ordering::Relaxed);
             let _ = stream.shutdown(Shutdown::Both);
             continue;
         }
@@ -1714,6 +1782,10 @@ fn handle_socks5_proxy(mut client: TcpStream, state: &ShimSharedState) -> io::Re
     let mut hdr = [0u8; 2];
     client.read_exact(&mut hdr)?;
     if hdr[0] != 0x05 || hdr[1] == 0 {
+        state
+            .metrics
+            .proxy_tunnels_rejected
+            .fetch_add(1, Ordering::Relaxed);
         return Ok(());
     }
     let mut methods = vec![0u8; hdr[1] as usize];
@@ -1723,6 +1795,10 @@ fn handle_socks5_proxy(mut client: TcpStream, state: &ShimSharedState) -> io::Re
         let _ = client.write_all(&[0x05, 0xFF]);
         let _ = client.flush();
         state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+        state
+            .metrics
+            .proxy_tunnels_rejected
+            .fetch_add(1, Ordering::Relaxed);
         return Ok(());
     }
     client.write_all(&[0x05, 0x02])?;
@@ -1733,6 +1809,12 @@ fn handle_socks5_proxy(mut client: TcpStream, state: &ShimSharedState) -> io::Re
     client.read_exact(&mut auth_hdr)?;
     if auth_hdr[0] != 0x01 {
         let _ = client.write_all(&[0x01, 0x01]);
+        let _ = client.flush();
+        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+        state
+            .metrics
+            .proxy_tunnels_rejected
+            .fetch_add(1, Ordering::Relaxed);
         return Ok(());
     }
     let mut uname = vec![0u8; auth_hdr[1] as usize];
@@ -1742,10 +1824,14 @@ fn handle_socks5_proxy(mut client: TcpStream, state: &ShimSharedState) -> io::Re
     let mut pass = vec![0u8; plen[0] as usize];
     client.read_exact(&mut pass)?;
 
-    if !constant_time_eq_digest(&sha256_bytes(&pass), &state.shim_token_digest) {
+    if !constant_time_eq_digest(&sha256_bytes(&pass), &state.proxy_token_digest) {
         let _ = client.write_all(&[0x01, 0x01]);
         let _ = client.flush();
         state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+        state
+            .metrics
+            .proxy_tunnels_rejected
+            .fetch_add(1, Ordering::Relaxed);
         return Ok(());
     }
     client.write_all(&[0x01, 0x00])?;
@@ -1758,6 +1844,10 @@ fn handle_socks5_proxy(mut client: TcpStream, state: &ShimSharedState) -> io::Re
         // Only TCP CONNECT (0x01) is supported (rejects BIND & UDP ASSOCIATE!).
         let _ = client.write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
         let _ = client.flush();
+        state
+            .metrics
+            .proxy_tunnels_rejected
+            .fetch_add(1, Ordering::Relaxed);
         return Ok(());
     }
 
@@ -1776,6 +1866,11 @@ fn handle_socks5_proxy(mut client: TcpStream, state: &ShimSharedState) -> io::Re
                 Ok(s) if !s.is_empty() && !s.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) => s,
                 _ => {
                     let _ = client.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+                    let _ = client.flush();
+                    state
+                        .metrics
+                        .proxy_tunnels_rejected
+                        .fetch_add(1, Ordering::Relaxed);
                     return Ok(());
                 }
             }
@@ -1784,6 +1879,10 @@ fn handle_socks5_proxy(mut client: TcpStream, state: &ShimSharedState) -> io::Re
         _ => {
             let _ = client.write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
             let _ = client.flush();
+            state
+                .metrics
+                .proxy_tunnels_rejected
+                .fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
     };
@@ -1792,6 +1891,11 @@ fn handle_socks5_proxy(mut client: TcpStream, state: &ShimSharedState) -> io::Re
     let port = u16::from_be_bytes(port_bytes);
     if port == 0 {
         let _ = client.write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+        let _ = client.flush();
+        state
+            .metrics
+            .proxy_tunnels_rejected
+            .fetch_add(1, Ordering::Relaxed);
         return Ok(());
     }
     let target = format!("{host}:{port}");
@@ -1801,15 +1905,32 @@ fn handle_socks5_proxy(mut client: TcpStream, state: &ShimSharedState) -> io::Re
             client.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])?;
             if !trailing.is_empty() {
                 client.write_all(&trailing)?;
+                state
+                    .metrics
+                    .proxy_bytes_rx
+                    .fetch_add(trailing.len() as u64, Ordering::Relaxed);
             }
             client.flush()?;
             state
                 .metrics
                 .requests_forwarded
                 .fetch_add(1, Ordering::Relaxed);
-            run_websocket_tunnel(client, upstream, &state.shutdown)
+            state
+                .metrics
+                .proxy_tunnels_opened
+                .fetch_add(1, Ordering::Relaxed);
+            run_counted_tunnel(
+                client,
+                upstream,
+                &state.shutdown,
+                Some((&state.metrics.proxy_bytes_tx, &state.metrics.proxy_bytes_rx)),
+            )
         }
         Err((status, _)) => {
+            state
+                .metrics
+                .proxy_tunnels_rejected
+                .fetch_add(1, Ordering::Relaxed);
             let rep = if status == 403 { 0x02 } else { 0x05 };
             let _ = client.write_all(&[0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
             let _ = client.flush();
@@ -1823,6 +1944,10 @@ fn handle_http_forward_proxy(mut client: TcpStream, state: &ShimSharedState) -> 
         Ok(Some(req)) => req,
         Ok(None) => return Ok(()),
         Err(_) => {
+            state
+                .metrics
+                .proxy_tunnels_rejected
+                .fetch_add(1, Ordering::Relaxed);
             return write_simple_response(
                 &mut client,
                 400,
@@ -1842,6 +1967,10 @@ fn handle_http_forward_proxy(mut client: TcpStream, state: &ShimSharedState) -> 
             .metrics
             .forbidden_rejected
             .fetch_add(1, Ordering::Relaxed);
+        state
+            .metrics
+            .proxy_tunnels_rejected
+            .fetch_add(1, Ordering::Relaxed);
         return write_simple_response(
             &mut client,
             403,
@@ -1851,8 +1980,12 @@ fn handle_http_forward_proxy(mut client: TcpStream, state: &ShimSharedState) -> 
         );
     }
 
-    if !verify_proxy_auth(&req.headers, &state.shim_token_digest) {
+    if !verify_proxy_auth(&req.headers, &state.proxy_token_digest) {
         state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+        state
+            .metrics
+            .proxy_tunnels_rejected
+            .fetch_add(1, Ordering::Relaxed);
         return write_simple_response(
             &mut client,
             407,
@@ -1868,6 +2001,10 @@ fn handle_http_forward_proxy(mut client: TcpStream, state: &ShimSharedState) -> 
             || !target.contains(':')
             || target.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
         {
+            state
+                .metrics
+                .proxy_tunnels_rejected
+                .fetch_add(1, Ordering::Relaxed);
             return write_simple_response(
                 &mut client,
                 400,
@@ -1881,19 +2018,40 @@ fn handle_http_forward_proxy(mut client: TcpStream, state: &ShimSharedState) -> 
                 client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
                 if !upstream_trailing.is_empty() {
                     client.write_all(&upstream_trailing)?;
+                    state
+                        .metrics
+                        .proxy_bytes_rx
+                        .fetch_add(upstream_trailing.len() as u64, Ordering::Relaxed);
                 }
                 client.flush()?;
                 if !req.trailing.is_empty() {
                     upstream.write_all(&req.trailing)?;
                     upstream.flush()?;
+                    state
+                        .metrics
+                        .proxy_bytes_tx
+                        .fetch_add(req.trailing.len() as u64, Ordering::Relaxed);
                 }
                 state
                     .metrics
                     .requests_forwarded
                     .fetch_add(1, Ordering::Relaxed);
-                return run_websocket_tunnel(client, upstream, &state.shutdown);
+                state
+                    .metrics
+                    .proxy_tunnels_opened
+                    .fetch_add(1, Ordering::Relaxed);
+                return run_counted_tunnel(
+                    client,
+                    upstream,
+                    &state.shutdown,
+                    Some((&state.metrics.proxy_bytes_tx, &state.metrics.proxy_bytes_rx)),
+                );
             }
             Err((status, msg)) => {
+                state
+                    .metrics
+                    .proxy_tunnels_rejected
+                    .fetch_add(1, Ordering::Relaxed);
                 let reason = if status == 403 {
                     "Forbidden"
                 } else {
@@ -1909,6 +2067,10 @@ fn handle_http_forward_proxy(mut client: TcpStream, state: &ShimSharedState) -> 
     let parsed = match ParsedUrl::parse(&req.target) {
         Ok(p) if !p.is_https => p,
         _ => {
+            state
+                .metrics
+                .proxy_tunnels_rejected
+                .fetch_add(1, Ordering::Relaxed);
             return write_simple_response(
                 &mut client,
                 400,
@@ -1919,9 +2081,13 @@ fn handle_http_forward_proxy(mut client: TcpStream, state: &ShimSharedState) -> 
         }
     };
     let connect_target = format!("{}:{}", parsed.host, parsed.port);
-    let (mut upstream, _) = match open_berth_connect_tunnel(&connect_target, state) {
+    let (mut upstream, upstream_trailing) = match open_berth_connect_tunnel(&connect_target, state) {
         Ok(pair) => pair,
         Err((status, msg)) => {
+            state
+                .metrics
+                .proxy_tunnels_rejected
+                .fetch_add(1, Ordering::Relaxed);
             let reason = if status == 403 { "Forbidden" } else { "Bad Gateway" };
             let body = serde_json::json!({ "error": msg }).to_string();
             return write_simple_response(&mut client, status, reason, &[], body.as_bytes());
@@ -1954,9 +2120,30 @@ fn handle_http_forward_proxy(mut client: TcpStream, state: &ShimSharedState) -> 
     upstream.flush()?;
     state
         .metrics
+        .proxy_bytes_tx
+        .fetch_add(wire.len() as u64, Ordering::Relaxed);
+    if !upstream_trailing.is_empty() {
+        client.write_all(&upstream_trailing)?;
+        client.flush()?;
+        state
+            .metrics
+            .proxy_bytes_rx
+            .fetch_add(upstream_trailing.len() as u64, Ordering::Relaxed);
+    }
+    state
+        .metrics
         .requests_forwarded
         .fetch_add(1, Ordering::Relaxed);
-    run_websocket_tunnel(client, upstream, &state.shutdown)
+    state
+        .metrics
+        .proxy_tunnels_opened
+        .fetch_add(1, Ordering::Relaxed);
+    run_counted_tunnel(
+        client,
+        upstream,
+        &state.shutdown,
+        Some((&state.metrics.proxy_bytes_tx, &state.metrics.proxy_bytes_rx)),
+    )
 }
 
 fn verify_proxy_auth(headers: &[(String, String)], expected_digest: &[u8; 32]) -> bool {
@@ -2467,6 +2654,15 @@ mod tests {
         out
     }
 
+    fn wait_for_zero_active_conns(shim: &CageShimHandle) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while shim.state.active_conns.load(Ordering::SeqCst) > 0
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn forward_proxy_http_connect_and_socks5h_tunnel_via_berth_ingress() {
         // Mock Berth Ingress Relay accepting `CONNECT host:port` + X-Berth-Lease and echoing payload.
@@ -2475,7 +2671,7 @@ mod tests {
         let seen_targets = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen_clone = Arc::clone(&seen_targets);
 
-        let _ingress_thread = thread::spawn(move || {
+        let ingress_thread = thread::spawn(move || {
             for stream in ingress_ln.incoming().take(2) {
                 let mut s = stream.unwrap();
                 let (line, hdrs, trailing) = read_http_head(&mut s).unwrap().unwrap();
@@ -2507,7 +2703,12 @@ mod tests {
 
         let shim = CageShim::start(base_config(format!("http://{ingress_addr}"))).unwrap();
         let proxy_addr = shim.proxy_addr();
-        let token = shim.shim_token().to_string();
+        let proxy_token = shim.proxy_token().to_string();
+        assert_ne!(shim.shim_token(), shim.proxy_token());
+        assert!(shim.proxy_http_url().contains(&proxy_token));
+        assert!(!shim.proxy_http_url().contains(shim.shim_token()));
+        assert!(shim.proxy_socks5_url().contains(&proxy_token));
+        assert!(!shim.proxy_socks5_url().contains(shim.shim_token()));
 
         // 1. Unauthenticated HTTP CONNECT MUST return 407 Proxy Authentication Required!
         let unauth = send_raw_http(
@@ -2517,7 +2718,7 @@ mod tests {
         assert!(unauth.starts_with("HTTP/1.1 407 "), "expected 407, got: {unauth}");
 
         // 2. Authenticated HTTP CONNECT tunnels full-duplex bytes through Berth Ingress!
-        let basic = encode_base64_std(format!("bh:{token}").as_bytes());
+        let basic = encode_base64_std(format!("bh:{proxy_token}").as_bytes());
         let mut c1 = TcpStream::connect(proxy_addr).unwrap();
         c1.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         write!(
@@ -2543,9 +2744,9 @@ mod tests {
         let mut method_resp = [0u8; 2];
         c2.read_exact(&mut method_resp).unwrap();
         assert_eq!(method_resp, [0x05, 0x02]);
-        // Auth: VER=1, "bh", token
-        let mut auth_msg = vec![0x01, 2, b'b', b'h', token.len() as u8];
-        auth_msg.extend_from_slice(token.as_bytes());
+        // Auth: VER=1, "bh", proxy_token
+        let mut auth_msg = vec![0x01, 2, b'b', b'h', proxy_token.len() as u8];
+        auth_msg.extend_from_slice(proxy_token.as_bytes());
         c2.write_all(&auth_msg).unwrap();
         let mut auth_resp = [0u8; 2];
         c2.read_exact(&mut auth_resp).unwrap();
@@ -2567,11 +2768,178 @@ mod tests {
         assert_eq!(&echo2, b"ping-socks5h");
         drop(c2);
 
+        ingress_thread.join().unwrap();
+        wait_for_zero_active_conns(&shim);
+
         let targets = seen_targets.lock().unwrap().clone();
         assert_eq!(
             targets,
             vec!["statsig.anthropic.com:443", "api.ipify.org:443"]
         );
+        let metrics = shim.metrics();
+        assert_eq!(metrics.proxy_tunnels_opened, 2);
+        assert_eq!(metrics.proxy_tunnels_rejected, 1);
+        assert_eq!(metrics.proxy_bytes_tx, 24);
+        assert_eq!(metrics.proxy_bytes_rx, 24);
+    }
+
+    #[test]
+    fn credential_split_rejects_cross_token_usage_and_tracks_asymmetric_proxy_metrics() {
+        let ingress_ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ingress_addr = ingress_ln.local_addr().unwrap();
+
+        let ingress_thread = thread::spawn(move || {
+            // 1st upstream CONNECT: reject with 403 to exercise upstream-rejected metric.
+            let (mut s1, _) = ingress_ln.accept().unwrap();
+            let _ = read_http_head(&mut s1).unwrap();
+            s1.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            s1.flush().unwrap();
+            drop(s1);
+
+            // 2nd upstream CONNECT: accept and send asymmetric payload sizes (19 TX vs 27 RX).
+            let (mut s2, _) = ingress_ln.accept().unwrap();
+            let (_, _, trailing) = read_http_head(&mut s2).unwrap().unwrap();
+            s2.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .unwrap();
+            s2.flush().unwrap();
+            let mut got = trailing;
+            while got.len() < 19 {
+                let mut buf = [0u8; 64];
+                let n = s2.read(&mut buf).unwrap();
+                assert!(n > 0);
+                got.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(&got[..19], b"client-payload-19ch");
+            s2.write_all(b"upstream-response-27bytes!!").unwrap();
+            s2.flush().unwrap();
+            let _ = s2.shutdown(Shutdown::Write);
+        });
+
+        let shim = CageShim::start(base_config(format!("http://{ingress_addr}"))).unwrap();
+        let shim_addr = shim.listen_addr();
+        let shim_port = shim_addr.port();
+        let proxy_addr = shim.proxy_addr();
+        let shim_token = shim.shim_token().to_string();
+        let proxy_token = shim.proxy_token().to_string();
+
+        assert!(shim_token.starts_with("ags-shim-"));
+        assert_eq!(shim_token.len(), "ags-shim-".len() + 64);
+        assert!(proxy_token.starts_with("ags-proxy-"));
+        assert_eq!(proxy_token.len(), "ags-proxy-".len() + 64);
+        assert_ne!(shim_token, proxy_token);
+        assert_eq!(
+            shim.proxy_http_url(),
+            format!("http://bh:{proxy_token}@{proxy_addr}")
+        );
+        assert_eq!(
+            shim.proxy_socks5_url(),
+            format!("socks5h://bh:{proxy_token}@{proxy_addr}")
+        );
+
+        // 1. proxy_token MUST be rejected on LLM API endpoints (401) across all auth headers.
+        for auth_hdr in [
+            format!("Authorization: Bearer {proxy_token}"),
+            format!("x-api-key: {proxy_token}"),
+            format!("x-goog-api-key: {proxy_token}"),
+        ] {
+            let resp = send_raw_http(
+                shim_addr,
+                &format!(
+                    "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{shim_port}\r\n{auth_hdr}\r\n\r\n"
+                ),
+            );
+            assert!(
+                resp.starts_with("HTTP/1.1 401 "),
+                "proxy_token must be rejected on LLM shim with 401 (hdr={auth_hdr}), got: {resp}"
+            );
+        }
+
+        // 2. shim_token MUST be rejected on HTTP ForwardProxy (407) for Basic and Bearer auth.
+        let bad_basic = encode_base64_std(format!("bh:{shim_token}").as_bytes());
+        let resp_basic = send_raw_http(
+            proxy_addr,
+            &format!(
+                "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic {bad_basic}\r\n\r\n"
+            ),
+        );
+        assert!(
+            resp_basic.starts_with("HTTP/1.1 407 "),
+            "shim_token Basic must be rejected on HTTP proxy with 407, got: {resp_basic}"
+        );
+        let resp_bearer = send_raw_http(
+            proxy_addr,
+            &format!(
+                "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Bearer {shim_token}\r\n\r\n"
+            ),
+        );
+        assert!(
+            resp_bearer.starts_with("HTTP/1.1 407 "),
+            "shim_token Bearer must be rejected on HTTP proxy with 407, got: {resp_bearer}"
+        );
+
+        // 3. shim_token MUST be rejected on SOCKS5 ForwardProxy (RFC 1929 status != 0x00).
+        let mut s5 = TcpStream::connect(proxy_addr).unwrap();
+        s5.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s5.write_all(&[0x05, 0x01, 0x02]).unwrap();
+        let mut mresp = [0u8; 2];
+        s5.read_exact(&mut mresp).unwrap();
+        assert_eq!(mresp, [0x05, 0x02]);
+        let mut bad_auth = vec![0x01, 2, b'b', b'h', shim_token.len() as u8];
+        bad_auth.extend_from_slice(shim_token.as_bytes());
+        s5.write_all(&bad_auth).unwrap();
+        let mut aresp = [0u8; 2];
+        s5.read_exact(&mut aresp).unwrap();
+        assert_eq!(aresp, [0x01, 0x01], "shim_token must fail SOCKS5 auth");
+        drop(s5);
+
+        // 4. Upstream 403 rejection with valid proxy_token increments proxy_tunnels_rejected.
+        let good_basic = encode_base64_std(format!("bh:{proxy_token}").as_bytes());
+        let resp_denied = send_raw_http(
+            proxy_addr,
+            &format!(
+                "CONNECT blocked.example:443 HTTP/1.1\r\nHost: blocked.example:443\r\nProxy-Authorization: Basic {good_basic}\r\n\r\n"
+            ),
+        );
+        assert!(
+            resp_denied.starts_with("HTTP/1.1 403 "),
+            "expected 403 from upstream, got: {resp_denied}"
+        );
+
+        // 5. Valid proxy_token HTTP CONNECT tunnel counts TX (19B) and RX (27B) independently.
+        let mut c = TcpStream::connect(proxy_addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(
+            c,
+            "CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\nProxy-Authorization: Basic {good_basic}\r\n\r\n"
+        )
+        .unwrap();
+        c.flush().unwrap();
+        let (st, _, trailing) = read_http_head(&mut c).unwrap().unwrap();
+        assert!(st.contains("200"), "expected 200, got: {st}");
+        c.write_all(b"client-payload-19ch").unwrap();
+        c.flush().unwrap();
+        let mut rx_buf = trailing;
+        while rx_buf.len() < 27 {
+            let mut tmp = [0u8; 64];
+            let n = c.read(&mut tmp).unwrap();
+            assert!(n > 0);
+            rx_buf.extend_from_slice(&tmp[..n]);
+        }
+        assert_eq!(&rx_buf[..27], b"upstream-response-27bytes!!");
+        drop(c);
+
+        ingress_thread.join().unwrap();
+        wait_for_zero_active_conns(&shim);
+
+        let metrics = shim.metrics();
+        // 3 LLM auth rejects + 2 HTTP proxy auth rejects + 1 SOCKS5 auth reject = 6
+        assert_eq!(metrics.auth_rejected, 6);
+        // 2 HTTP proxy auth rejects + 1 SOCKS5 auth reject + 1 upstream 403 reject = 4
+        assert_eq!(metrics.proxy_tunnels_rejected, 4);
+        assert_eq!(metrics.proxy_tunnels_opened, 1);
+        assert_eq!(metrics.proxy_bytes_tx, 19);
+        assert_eq!(metrics.proxy_bytes_rx, 27);
     }
 
     #[test]

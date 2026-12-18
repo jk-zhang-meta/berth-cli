@@ -3,8 +3,9 @@
 //!
 //! Security & isolation guarantees (beyond macOS Seatbelt):
 //! 1. **Hardware-enforced zero network device**: runtime VMs attach ZERO `virtio-net` NICs
-//!    (only `lo` exists inside the Linux guest). All AI & proxy traffic traverses `virtio-vsock`
-//!    (`AF_VSOCK` CID=2 ports 5001/5002) strictly into host-side `CageShim` and `ForwardProxy`.
+//!    (only `lo` exists inside the Linux guest). All AI, proxy, and optional tool-broker traffic
+//!    traverses `virtio-vsock` (`AF_VSOCK` CID=2 ports 5001/5002/5004) strictly into host-side
+//!    `CageShim`, `ForwardProxy`, and `ToolBroker`.
 //! 2. **Full Linux kernel / mount / UTS / PID / user isolation**:
 //!    - `uname` reports a genuine ARM64 Linux kernel and deterministic Cage hostname (`dev-xxxxxx`).
 //!    - Current workspace is mounted via VirtioFS strictly at `/workspace` (host `/Users/<name>`
@@ -65,6 +66,37 @@ pub const BOOTSTRAP_INITRD_URL: &str =
 pub const VSOCK_SHIM_PORT: u32 = 5001;
 pub const VSOCK_PROXY_PORT: u32 = 5002;
 pub const VSOCK_PTY_PORT: u32 = 5003;
+pub const VSOCK_TOOL_PORT: u32 = 5004;
+
+/// Optional per-launch VM credential and tool-broker forwarding settings.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct VmLaunchOptions {
+    /// Independent ForwardProxy token (`ags-proxy-...`). When `None` or empty,
+    /// `build_vm_launch_config` falls back to `shim_token`.
+    pub proxy_token: Option<String>,
+    /// Optional host loopback TCP port of the session `ToolBrokerHandle` (non-zero).
+    /// Forwarded over `VSOCK_TOOL_PORT` (5004) into the guest loopback at the same port.
+    pub tool_port: Option<u16>,
+    /// Optional per-session bearer token injected into guest env as `BERTH_TOOL_TOKEN`
+    /// when `tool_port` is `Some(p)` with `p != 0`.
+    pub tool_token: Option<String>,
+}
+
+impl std::fmt::Debug for VmLaunchOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmLaunchOptions")
+            .field(
+                "proxy_token",
+                &self.proxy_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("tool_port", &self.tool_port)
+            .field(
+                "tool_token",
+                &self.tool_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MacosVmMeta {
@@ -111,9 +143,13 @@ pub struct VmLaunchConfig {
     pub gid: u32,
     pub shim_port: u16,
     pub proxy_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_port: Option<u16>,
     pub vsock_shim_port: u32,
     pub vsock_proxy_port: u32,
     pub vsock_pty_port: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vsock_tool_port: Option<u32>,
     pub env: BTreeMap<String, String>,
 }
 
@@ -221,13 +257,14 @@ pub fn build_vm_launch_config(
     shim_token: &str,
     uid: u32,
     gid: u32,
+    options: &VmLaunchOptions,
 ) -> VmLaunchConfig {
     let mut env = BTreeMap::new();
     for key in ["TERM", "COLORTERM", "NO_COLOR", "FORCE_COLOR", "COLUMNS", "LINES"] {
-        if let Ok(val) = std::env::var(key) {
-            if !val.trim().is_empty() {
-                env.insert(key.to_string(), val);
-            }
+        if let Ok(val) = std::env::var(key)
+            && !val.trim().is_empty()
+        {
+            env.insert(key.to_string(), val);
         }
     }
     env.entry("TERM".into())
@@ -268,9 +305,15 @@ pub fn build_vm_launch_config(
         env.remove(k);
     }
 
+    let effective_proxy_token = options
+        .proxy_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or(shim_token);
     let base_url = format!("http://127.0.0.1:{shim_port}");
-    let http_proxy = format!("http://bh:{shim_token}@127.0.0.1:{proxy_port}");
-    let socks5_proxy = format!("socks5h://bh:{shim_token}@127.0.0.1:{proxy_port}");
+    let http_proxy = format!("http://bh:{effective_proxy_token}@127.0.0.1:{proxy_port}");
+    let socks5_proxy = format!("socks5h://bh:{effective_proxy_token}@127.0.0.1:{proxy_port}");
 
     match spec.agent.as_str() {
         "codex" => {
@@ -315,9 +358,21 @@ pub fn build_vm_launch_config(
     env.insert("CODEX_HOME".into(), "/home/dev/.codex".into());
     env.insert("CLAUDE_CONFIG_DIR".into(), "/home/dev/.claude".into());
     env.insert("GEMINI_HOME".into(), "/home/dev/.gemini".into());
+    let effective_tool_port = options.tool_port.filter(|p| *p != 0);
+    let effective_vsock_tool_port = effective_tool_port.map(|_| VSOCK_TOOL_PORT);
+    let has_tool_token = options
+        .tool_token
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|t| !t.is_empty());
+
     env.insert(
         "PATH".into(),
-        "/home/dev/.local/bin:/usr/local/bin:/usr/bin:/bin".into(),
+        if effective_tool_port.is_some() {
+            "/run/berth-etc/bin:/home/dev/.local/bin:/usr/local/bin:/usr/bin:/bin".into()
+        } else {
+            "/home/dev/.local/bin:/usr/local/bin:/usr/bin:/bin".into()
+        },
     );
     env.insert("TZ".into(), spec.cage.timezone.clone());
     env.insert("LANG".into(), spec.cage.locale.clone());
@@ -326,11 +381,25 @@ pub fn build_vm_launch_config(
     env.insert("HTTP_PROXY".into(), http_proxy.clone());
     env.insert("HTTPS_PROXY".into(), http_proxy.clone());
     env.insert("ALL_PROXY".into(), socks5_proxy.clone());
-    env.insert("http_proxy".into(), http_proxy);
-    env.insert("https_proxy".into(), env["HTTPS_PROXY"].clone());
+    env.insert("http_proxy".into(), http_proxy.clone());
+    env.insert("https_proxy".into(), http_proxy);
     env.insert("all_proxy".into(), socks5_proxy);
     env.insert("NO_PROXY".into(), "127.0.0.1,localhost".into());
     env.insert("no_proxy".into(), "127.0.0.1,localhost".into());
+
+    if let Some(tp) = effective_tool_port {
+        env.insert("BERTH_TOOL_PORT".into(), tp.to_string());
+        env.insert(
+            crate::tool_client::TOOL_WORKSPACE_PREFIX_ENV.into(),
+            GUEST_WORKSPACE_ROOT.into(),
+        );
+        if has_tool_token {
+            env.insert(
+                crate::tool_broker::TOOL_TOKEN_FILE_ENV.into(),
+                "/run/berth-etc/tool.token".into(),
+            );
+        }
+    }
 
     let mut command = Vec::with_capacity(spec.agent_args.len() + 3);
     let guest_bin = match spec.agent.as_str() {
@@ -369,9 +438,11 @@ pub fn build_vm_launch_config(
         gid,
         shim_port,
         proxy_port,
+        tool_port: effective_tool_port,
         vsock_shim_port: VSOCK_SHIM_PORT,
         vsock_proxy_port: VSOCK_PROXY_PORT,
         vsock_pty_port: VSOCK_PTY_PORT,
+        vsock_tool_port: effective_vsock_tool_port,
         env,
     }
 }
@@ -388,6 +459,7 @@ pub fn build_vz_runtime_args(
     etc_dir: &Path,
     shim_port: u16,
     proxy_port: u16,
+    tool_port: Option<u16>,
     console_log: &Path,
     ext_staging_dir: Option<&Path>,
     ext_dirs: &[LiveDirGrant],
@@ -430,6 +502,10 @@ pub fn build_vz_runtime_args(
         "--console-log".into(),
         console_log.to_string_lossy().into_owned(),
     ];
+    if let Some(tp) = tool_port.filter(|p| *p != 0) {
+        args.push("--vsock-forward".into());
+        args.push(format!("{VSOCK_TOOL_PORT}=127.0.0.1:{tp}"));
+    }
     if let Some(staging) = ext_staging_dir {
         args.push("--ext-staging".into());
         args.push(staging.to_string_lossy().into_owned());
@@ -1308,10 +1384,11 @@ fn start_mount_ctl_server(
 pub fn launch_macos_vm(
     spec: &SandboxLaunchSpec,
     shim: &mut CageShimHandle,
+    options: &VmLaunchOptions,
 ) -> Result<ExitStatus, BerthError> {
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     {
-        let _ = (spec, shim);
+        let _ = (spec, shim, options);
         return Err(BerthError::StrictIsolationUnavailable(
             "`--isolation vm` is supported exclusively on Apple Silicon macOS (aarch64-apple-darwin)".into(),
         ));
@@ -1383,6 +1460,16 @@ pub fn launch_macos_vm(
         let uid = owner_meta.uid();
         let gid = owner_meta.gid();
 
+        let mut effective_opts = options.clone();
+        if effective_opts
+            .proxy_token
+            .as_deref()
+            .is_none_or(|t| t.trim().is_empty())
+        {
+            effective_opts.proxy_token = Some(shim.proxy_token().to_string());
+        }
+        let effective_tool_port = effective_opts.tool_port.filter(|p| *p != 0);
+
         let launch_cfg = build_vm_launch_config(
             spec,
             shim.listen_addr().port(),
@@ -1390,6 +1477,7 @@ pub fn launch_macos_vm(
             shim.shim_token(),
             uid,
             gid,
+            &effective_opts,
         );
 
         let etc_tmp = crate::sandbox::create_private_tempdir("berth-vm-etc-")
@@ -1400,6 +1488,24 @@ pub fn launch_macos_vm(
             &etc_tmp.path().join("vm_init.py"),
             GUEST_VM_INIT_PY.as_bytes(),
         )?;
+        if effective_tool_port.is_some() {
+            use std::os::unix::fs::PermissionsExt;
+            let tool_bin_dir = etc_tmp.path().join("bin");
+            fs::create_dir_all(&tool_bin_dir)?;
+            let mh_path = tool_bin_dir.join("mh");
+            write_private_file_atomic(&mh_path, GUEST_VM_MH_PY.as_bytes())?;
+            fs::set_permissions(&mh_path, fs::Permissions::from_mode(0o755))?;
+            if let Some(tok) = effective_opts
+                .tool_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            {
+                let token_path = etc_tmp.path().join("tool.token");
+                write_private_file_atomic(&token_path, tok.as_bytes())?;
+                fs::set_permissions(&token_path, fs::Permissions::from_mode(0o400))?;
+            }
+        }
 
         // Dedicated host-only `0700` control directory (NEVER exported to VM!) for live
         // bracketed-paste & `Ctrl+]` host-folder attachment over `mount-ctl.sock`.
@@ -1450,6 +1556,7 @@ pub fn launch_macos_vm(
             etc_tmp.path(),
             shim.listen_addr().port(),
             shim.proxy_addr().port(),
+            effective_tool_port,
             &console_log,
             staging_snapshot.as_deref(),
             &live_dirs_snapshot,
@@ -1566,6 +1673,7 @@ fi
 mkdir -p /opt/berth/bin /workspace /home/dev /mnt/ext /run/berth-etc
 curl -fsSL -H "X-Setup-Token: $TOK" "$SRV/berth-vm-init" -o /usr/local/bin/berth-vm-init
 chmod 0755 /usr/local/bin/berth-vm-init
+ln -sf /run/berth-etc/bin/mh /usr/local/bin/mh
 
 if [ "{install_flag}" = "1" ]; then
   echo "[setup] installing Linux ARM64 official CLIs (codex, claude, agy)..."
@@ -1650,8 +1758,9 @@ exec python3 -u /run/berth-etc/vm_init.py
 /// Guest PID 1 runtime orchestrator (executed from read-only VirtioFS `/run/berth-etc/vm_init.py`).
 /// Sets up tmpfs overlayfs on `/etc` & `/var`, mounts `/workspace` & `/home/dev`, enforces
 /// deterministic Cage identity (`hostname`, `localtime`, `locale`, `machine-id`, `passwd`, `lo`),
-/// bridges `127.0.0.1:<shim_port|proxy_port>` over `AF_VSOCK` to host `CageShim`/`ForwardProxy`,
-/// and runs the target CLI with full PTY/stdio + resize + signal + exit-code framing over `vsock:5003`.
+/// bridges `127.0.0.1:<shim_port|proxy_port|tool_port>` over `AF_VSOCK` to host
+/// `CageShim`/`ForwardProxy`/`ToolBroker`, and runs the target CLI with full PTY/stdio + resize +
+/// signal + exit-code framing over `vsock:5003`.
 #[allow(dead_code)]
 const GUEST_VM_INIT_PY: &str = r####"#!/usr/bin/env python3
 import ctypes
@@ -2066,6 +2175,10 @@ def main():
         apply_cage_identity(cfg)
         start_tcp_vsock_bridge(cfg["shim_port"], cfg["vsock_shim_port"])
         start_tcp_vsock_bridge(cfg["proxy_port"], cfg["vsock_proxy_port"])
+        tool_port = cfg.get("tool_port")
+        vsock_tool_port = cfg.get("vsock_tool_port")
+        if tool_port and vsock_tool_port and tool_port not in (cfg["shim_port"], cfg["proxy_port"]):
+            start_tcp_vsock_bridge(tool_port, vsock_tool_port)
         run_agent_session(cfg)
     except Exception as exc:
         sys.stderr.write(f"[berth-vm-init] fatal: {exc}\n")
@@ -2076,6 +2189,614 @@ def main():
 
 if __name__ == "__main__":
     main()
+"####;
+
+/// Thin, fail-closed Linux ARM64 Micro-VM `mh` client (mounted read-only at
+/// `/run/berth-etc/bin/mh`, prepended to guest `PATH`, and symlinked from `/usr/local/bin/mh`).
+/// Speaks the exact NDJSON Berth Tool Broker RPC over the VSOCK-bridged loopback port
+/// (`BERTH_TOOL_PORT` + `BERTH_TOOL_TOKEN_FILE`) with zero third-party dependencies.
+#[allow(dead_code)]
+const GUEST_VM_MH_PY: &str = r####"#!/usr/bin/env python3
+import base64
+import fcntl
+import json
+import os
+import select
+import signal
+import socket
+import struct
+import sys
+import termios
+import threading
+import tty
+
+MAX_LINE_BYTES = 4 * 1024 * 1024
+TERMINAL_RESET_SEQ = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1049l\x1b[?25h\x1b[0m"
+USAGE_TEXT = (
+    "Berth sandbox MeshHarbor client (restricted)\n\n"
+    "Allowed commands:\n"
+    "  mh status [--json]\n"
+    "  mh peers [--json]\n"
+    "  mh describe <target> [--json]\n"
+    "  mh ssh [--no-resume] [-T] [user@]<target> [--] [command...]\n"
+    "  mh cp [-f|--force] <local> [user@]<target>:<remote>\n"
+    "  mh cp [-f|--force] [user@]<target>:<remote> <local>\n"
+)
+
+ALLOWED_TERMS = {
+    "xterm-256color",
+    "xterm",
+    "vt100",
+    "screen-256color",
+    "tmux-256color",
+    "alacritty",
+    "kitty",
+    "dumb",
+}
+
+SIGNAL_NUMBERS = {
+    "HUP": 1, "INT": 2, "QUIT": 3, "ILL": 4, "TRAP": 5, "ABRT": 6, "IOT": 6,
+    "BUS": 7, "FPE": 8, "KILL": 9, "USR1": 10, "SEGV": 11, "USR2": 12,
+    "PIPE": 13, "ALRM": 14, "TERM": 15, "CHLD": 17, "CLD": 17, "CONT": 18,
+    "STOP": 19, "TSTP": 20, "TTIN": 21, "TTOU": 22, "URG": 23, "XCPU": 24,
+    "XFSZ": 25, "VTALRM": 26, "PROF": 27, "WINCH": 28, "IO": 29, "POLL": 29,
+    "PWR": 30, "SYS": 31,
+}
+
+
+def fail(msg, code=1):
+    sys.stderr.write(f"[mh] {msg}\n")
+    sys.stderr.flush()
+    return code
+
+
+def validate_token_chars(val, label):
+    if not val or len(val) > 128 or val.startswith("-"):
+        raise ValueError(f"invalid {label}")
+    for ch in val:
+        if ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() or ch in ("/", "\\", ":", "@"):
+            raise ValueError(f"invalid {label}")
+    return val
+
+
+def split_user_target(raw):
+    if "@" in raw:
+        user, target = raw.split("@", 1)
+        return validate_token_chars(user, "SSH username"), validate_token_chars(target, "target")
+    return None, validate_token_chars(raw, "target")
+
+
+def parse_remote_spec(arg):
+    if ":" not in arg or arg.startswith("/") or arg.startswith("./") or arg.startswith("../"):
+        return None
+    left, remote = arg.split(":", 1)
+    if not left or not remote or "/" in left or "\\" in left:
+        return None
+    user, target = split_user_target(left)
+    return user, target, remote
+
+
+def resolve_local_path(raw):
+    if (
+        not raw
+        or not raw.strip()
+        or raw == "."
+        or raw.endswith("/")
+        or raw.endswith("/.")
+        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw)
+    ):
+        raise ValueError("local path must specify a valid file path")
+    cwd = os.getcwd()
+    joined = raw if os.path.isabs(raw) else os.path.join(cwd, raw)
+    parts = joined.split("/")
+    if ".." in parts:
+        return joined
+    clean = os.path.normpath(joined)
+    prefix = os.environ.get("BERTH_TOOL_WORKSPACE_PREFIX", "").strip()
+    if prefix:
+        norm_prefix = os.path.normpath(prefix)
+        if clean.startswith(norm_prefix + "/"):
+            return clean[len(norm_prefix) + 1:]
+    return clean
+
+
+def parse_args(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        return ("help", {})
+    sub = argv[0]
+    rest = argv[1:]
+    if sub == "status":
+        as_json = False
+        for a in rest:
+            if a == "--json":
+                as_json = True
+            else:
+                raise ValueError(f"unsupported flag for `mh status`: {a}")
+        return ("status", {"json": as_json})
+    if sub == "peers":
+        as_json = False
+        for a in rest:
+            if a == "--json":
+                as_json = True
+            else:
+                raise ValueError(f"unsupported flag for `mh peers`: {a}")
+        return ("peers", {"json": as_json})
+    if sub == "describe":
+        as_json = False
+        target = None
+        for a in rest:
+            if a == "--json":
+                as_json = True
+            elif a.startswith("-"):
+                raise ValueError(f"unsupported flag for `mh describe`: {a}")
+            elif target is None:
+                target = validate_token_chars(a, "target")
+            else:
+                raise ValueError("unexpected extra argument for `mh describe`")
+        if target is None:
+            raise ValueError("`mh describe` requires <target>")
+        return ("describe", {"target": target, "json": as_json})
+    if sub == "ssh":
+        force_no_pty = False
+        target_raw = None
+        cmd_parts = []
+        in_command = False
+        saw_double_dash = False
+        end_of_pre_target_flags = False
+        for a in rest:
+            if in_command:
+                cmd_parts.append(a)
+                continue
+            if target_raw is None:
+                if not end_of_pre_target_flags:
+                    if a == "--no-resume":
+                        continue
+                    if a == "-T":
+                        force_no_pty = True
+                        continue
+                    if a == "--":
+                        end_of_pre_target_flags = True
+                        continue
+                    if a.startswith("-"):
+                        raise ValueError(f"forbidden or unsupported ssh flag `{a}`")
+                target_raw = a
+                continue
+            if a == "--":
+                saw_double_dash = True
+                in_command = True
+            elif a == "--no-resume":
+                pass
+            elif a == "-T":
+                force_no_pty = True
+            elif a.startswith("-"):
+                raise ValueError(f"forbidden or unsupported ssh flag `{a}`")
+            else:
+                in_command = True
+                cmd_parts.append(a)
+        if target_raw is None:
+            raise ValueError("`mh ssh` requires [user@]<target>")
+        user, target = split_user_target(target_raw)
+        if cmd_parts:
+            return ("ssh_exec", {"target": target, "user": user, "command": " ".join(cmd_parts)})
+        if saw_double_dash:
+            raise ValueError("`--` requires a remote command")
+        if force_no_pty:
+            raise ValueError("`-T` requires a remote command")
+        return ("ssh_pty", {"target": target, "user": user})
+    if sub == "cp":
+        overwrite = False
+        pos = []
+        after_dd = False
+        for a in rest:
+            if not after_dd and a == "--":
+                after_dd = True
+            elif not after_dd and a in ("-f", "--force"):
+                overwrite = True
+            elif not after_dd and a.startswith("-"):
+                raise ValueError(f"forbidden or unsupported cp flag `{a}`")
+            else:
+                pos.append(a)
+        if len(pos) != 2:
+            raise ValueError("`mh cp` requires <src> <dst>")
+        s_rem = parse_remote_spec(pos[0])
+        d_rem = parse_remote_spec(pos[1])
+        if (s_rem is None) == (d_rem is None):
+            raise ValueError("`mh cp` requires exactly one local path and one remote target:path")
+        if d_rem is not None:
+            user, target, remote_path = d_rem
+            return (
+                "cp_upload",
+                {
+                    "target": target,
+                    "user": user,
+                    "raw_local": pos[0],
+                    "local_path": resolve_local_path(pos[0]),
+                    "remote_path": remote_path,
+                    "overwrite": overwrite,
+                },
+            )
+        user, target, remote_path = s_rem
+        return (
+            "cp_download",
+            {
+                "target": target,
+                "user": user,
+                "raw_local": pos[1],
+                "local_path": resolve_local_path(pos[1]),
+                "remote_path": remote_path,
+                "overwrite": overwrite,
+            },
+        )
+    raise ValueError(f"subcommand `{sub}` is not permitted inside Berth sandbox")
+
+
+def resolve_token():
+    for path in (
+        os.environ.get("BERTH_TOOL_TOKEN_FILE", "").strip(),
+        "/run/berth-etc/tool.token",
+        "/run/berth-tools/tools.token",
+    ):
+        if path and os.path.isfile(path):
+            with open(path, "r", encoding="utf-8") as f:
+                tok = f.read().strip()
+                if tok:
+                    return tok
+    tok = os.environ.get("BERTH_TOOL_TOKEN", "").strip()
+    if tok:
+        return tok
+    raise RuntimeError("tool broker authentication token unavailable")
+
+
+def connect_broker(request_obj):
+    port_raw = os.environ.get("BERTH_TOOL_PORT", "").strip()
+    if not port_raw:
+        raise RuntimeError("BERTH_TOOL_PORT is not set")
+    port = int(port_raw)
+    if port <= 0 or port > 65535:
+        raise RuntimeError("invalid BERTH_TOOL_PORT")
+    token = resolve_token()
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+    sock.settimeout(None)
+    sock.sendall((json.dumps({"token": token}) + "\n").encode("utf-8"))
+    sock.sendall((json.dumps(request_obj) + "\n").encode("utf-8"))
+    return sock
+
+
+def read_bounded_line(rfile):
+    line = rfile.readline(MAX_LINE_BYTES + 1)
+    if not line:
+        return None
+    if len(line) > MAX_LINE_BYTES:
+        raise ValueError("broker response exceeded frame size limit")
+    return line.decode("utf-8")
+
+
+def print_broker_err(err):
+    code = err.get("code", "BROKER_ERROR")
+    msg = err.get("message", "unknown error")
+    target = err.get("target")
+    if target:
+        sys.stderr.write(f"[mh] {code} ({target}): {msg}\n")
+    else:
+        sys.stderr.write(f"[mh] {code}: {msg}\n")
+    sys.stderr.flush()
+
+
+def format_peers_human(data):
+    peers = data if isinstance(data, list) else data.get("peers") if isinstance(data, dict) else None
+    if not isinstance(peers, list):
+        return json.dumps(data, indent=2) + "\n"
+    if not peers:
+        return "No MeshHarbor peers available.\n"
+    rows = []
+    for p in peers:
+        alias = str(p.get("alias", "-"))
+        online = p.get("online")
+        status = "online" if online is True else "offline" if online is False else str(p.get("status", "-"))
+        conn = str(p.get("connection", "-"))
+        rtt = f"{p['rtt_ms']}ms" if isinstance(p.get("rtt_ms"), int) else "-"
+        ops = ", ".join(p.get("operations", [])) if isinstance(p.get("operations"), list) else "-"
+        rows.append([alias, status, conn, rtt, ops])
+    headers = ["ALIAS", "STATUS", "CONNECTION", "RTT", "OPERATIONS"]
+    widths = [max(len(headers[i]), *(len(r[i]) for r in rows)) for i in range(5)]
+    lines = [f"{headers[0]:<{widths[0]}}  {headers[1]:<{widths[1]}}  {headers[2]:<{widths[2]}}  {headers[3]:<{widths[3]}}  {headers[4]}"]
+    for r in rows:
+        lines.append(f"{r[0]:<{widths[0]}}  {r[1]:<{widths[1]}}  {r[2]:<{widths[2]}}  {r[3]:<{widths[3]}}  {r[4]}")
+    return "\n".join(lines) + "\n"
+
+
+def format_kv_human(data):
+    if not isinstance(data, dict):
+        return json.dumps(data, indent=2) + "\n"
+    lines = []
+    for k, v in data.items():
+        if isinstance(v, list):
+            val = ", ".join(str(x) for x in v)
+        elif v is None:
+            val = "-"
+        elif isinstance(v, bool):
+            val = "true" if v else "false"
+        else:
+            val = str(v)
+        lines.append(f"{k:<20} {val}")
+    return "\n".join(lines) + "\n"
+
+
+def map_exit_outcome(outcome):
+    kind = outcome.get("kind")
+    if kind == "remote_exit":
+        return min(int(outcome.get("code", 1)), 255), None
+    if kind == "remote_signal":
+        sig = str(outcome.get("signal", "")).strip()
+        key = sig.upper()
+        if key.startswith("SIG"):
+            key = key[3:]
+        num = int(sig) if sig.isdigit() and 1 <= int(sig) <= 64 else SIGNAL_NUMBERS.get(key)
+        code = (128 + num) if num is not None else 1
+        return code, f"[mh] remote process terminated by signal {sig}"
+    if kind == "timed_out":
+        return 124, "[mh] remote session timed out"
+    if kind == "revoked":
+        return 143, "[mh] session revoked by Berth"
+    if kind == "cancelled":
+        return 130, "[mh] remote command cancelled"
+    reason = outcome.get("reason", "unknown")
+    return 1, f"[mh] remote exit status unknown: {reason}"
+
+
+def run_unary(req, render, cancellable=False):
+    try:
+        sock = connect_broker(req)
+    except Exception as exc:
+        return fail(str(exc))
+    wlock = threading.Lock()
+    def send_cancel(_signum, _frame):
+        with wlock:
+            try:
+                sock.sendall((json.dumps({"t": "cancel"}) + "\n").encode("utf-8"))
+            except Exception:
+                pass
+    old_int = old_term = None
+    if cancellable:
+        old_int = signal.signal(signal.SIGINT, send_cancel)
+        old_term = signal.signal(signal.SIGTERM, send_cancel)
+    else:
+        try:
+            sock.shutdown(socket.SHUT_WR)
+        except Exception:
+            pass
+    try:
+        rfile = sock.makefile("rb")
+        line = read_bounded_line(rfile)
+        if line is None:
+            return fail("broker closed connection without a response")
+        frame = json.loads(line)
+        t = frame.get("t")
+        if t == "ok_json":
+            render(frame.get("data"))
+            return 0
+        if t == "error":
+            err = frame.get("error", {})
+            print_broker_err(err)
+            return 130 if err.get("code") == "CANCELLED" else 1
+        return fail("unexpected response frame from tool broker")
+    except Exception as exc:
+        return fail(str(exc))
+    finally:
+        if cancellable:
+            signal.signal(signal.SIGINT, old_int)
+            signal.signal(signal.SIGTERM, old_term)
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def get_winsize():
+    try:
+        packed = fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b"\x00" * 8)
+        rows, cols, _, _ = struct.unpack("HHHH", packed)
+        return max(20, min(500, cols or 80)), max(5, min(200, rows or 24))
+    except Exception:
+        return 80, 24
+
+
+def run_ssh(req, interactive=False):
+    if interactive and (not sys.stdin.isatty() or not sys.stdout.isatty()):
+        return fail("interactive SSH requires a TTY; pass a remote command for non-interactive execution", 2)
+    try:
+        sock = connect_broker(req)
+    except Exception as exc:
+        return fail(str(exc))
+    wlock = threading.Lock()
+    done = threading.Event()
+    stdin_failed = threading.Event()
+
+    def send_frame(obj):
+        data = (json.dumps(obj) + "\n").encode("utf-8")
+        with wlock:
+            try:
+                sock.sendall(data)
+                return True
+            except Exception:
+                return False
+
+    def on_cancel(_signum, _frame):
+        send_frame({"t": "cancel"})
+
+    def on_winch(_signum, _frame):
+        cols, rows = get_winsize()
+        send_frame({"t": "resize", "cols": cols, "rows": rows})
+
+    old_int = signal.signal(signal.SIGINT, on_cancel)
+    old_term = signal.signal(signal.SIGTERM, on_cancel)
+    old_winch = signal.signal(signal.SIGWINCH, on_winch) if interactive else None
+
+    saved_termios = None
+    stdin_started = False
+
+    def start_stdin_once():
+        nonlocal stdin_started
+        if stdin_started:
+            return
+        stdin_started = True
+        if interactive or not sys.stdin.isatty():
+            def stdin_pump():
+                fd = sys.stdin.fileno()
+                while not done.is_set():
+                    try:
+                        r, _, _ = select.select([fd], [], [], 0.1)
+                        if not r:
+                            continue
+                        chunk = os.read(fd, 16384)
+                    except InterruptedError:
+                        continue
+                    except Exception:
+                        if not done.is_set():
+                            stdin_failed.set()
+                            send_frame({"t": "cancel"})
+                        return
+                    if not chunk:
+                        send_frame({"t": "stdin_eof"})
+                        return
+                    if not send_frame({"t": "stdin", "data_b64": base64.b64encode(chunk).decode("ascii")}):
+                        return
+            threading.Thread(target=stdin_pump, daemon=True).start()
+        else:
+            send_frame({"t": "stdin_eof"})
+
+    try:
+        if interactive:
+            saved_termios = termios.tcgetattr(sys.stdin.fileno())
+            tty.setraw(sys.stdin.fileno())
+
+        rfile = sock.makefile("rb")
+        while True:
+            line = read_bounded_line(rfile)
+            if line is None:
+                return fail("connection closed before remote exit status was received")
+            if not line.strip():
+                continue
+            frame = json.loads(line)
+            t = frame.get("t")
+            if t == "ready":
+                start_stdin_once()
+            elif t == "stdout":
+                start_stdin_once()
+                raw = base64.b64decode(frame["data_b64"], validate=True)
+                sys.stdout.buffer.write(raw)
+                sys.stdout.buffer.flush()
+            elif t == "stderr":
+                start_stdin_once()
+                raw = base64.b64decode(frame["data_b64"], validate=True)
+                sys.stderr.buffer.write(raw)
+                sys.stderr.buffer.flush()
+            elif t == "exit":
+                if stdin_failed.is_set():
+                    return fail("local stdin read error interrupted remote command")
+                code, notice = map_exit_outcome(frame.get("outcome", {}))
+                if saved_termios is not None:
+                    termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, saved_termios)
+                    saved_termios = None
+                    sys.stdout.write(TERMINAL_RESET_SEQ)
+                    sys.stdout.flush()
+                if notice:
+                    sys.stderr.write(notice + "\n")
+                    sys.stderr.flush()
+                return code
+            elif t == "error":
+                if saved_termios is not None:
+                    termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, saved_termios)
+                    saved_termios = None
+                    sys.stdout.write(TERMINAL_RESET_SEQ)
+                    sys.stdout.flush()
+                print_broker_err(frame.get("error", {}))
+                return 1
+    except Exception as exc:
+        send_frame({"t": "cancel"})
+        if saved_termios is not None:
+            try:
+                termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, saved_termios)
+                sys.stdout.write(TERMINAL_RESET_SEQ)
+                sys.stdout.flush()
+            except Exception:
+                pass
+            saved_termios = None
+        return fail(str(exc))
+    finally:
+        done.set()
+        if saved_termios is not None:
+            try:
+                termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, saved_termios)
+                sys.stdout.write(TERMINAL_RESET_SEQ)
+                sys.stdout.flush()
+            except Exception:
+                pass
+        signal.signal(signal.SIGINT, old_int)
+        signal.signal(signal.SIGTERM, old_term)
+        if old_winch is not None:
+            signal.signal(signal.SIGWINCH, old_winch)
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def main():
+    try:
+        kind, args = parse_args(sys.argv[1:])
+    except ValueError as exc:
+        return fail(str(exc), 2)
+    if kind == "help":
+        sys.stdout.write(USAGE_TEXT)
+        return 0
+    if kind == "status":
+        return run_unary({"op": "mesh_status"}, lambda d: sys.stdout.write(json.dumps(d, indent=2) + "\n" if args["json"] else format_kv_human(d)))
+    if kind == "peers":
+        return run_unary({"op": "mesh_peers"}, lambda d: sys.stdout.write(json.dumps(d, indent=2) + "\n" if args["json"] else format_peers_human(d)))
+    if kind == "describe":
+        return run_unary({"op": "mesh_describe", "target": args["target"]}, lambda d: sys.stdout.write(json.dumps(d, indent=2) + "\n" if args["json"] else format_kv_human(d)))
+    if kind == "cp_upload":
+        req = {
+            "op": "mesh_cp_upload",
+            "target": args["target"],
+            "local_path": args["local_path"],
+            "remote_path": args["remote_path"],
+            "overwrite": args["overwrite"],
+        }
+        if args["user"]:
+            req["user"] = args["user"]
+        return run_unary(req, lambda d: sys.stdout.write(f"Uploaded {args['raw_local']} -> {args['target']}:{args['remote_path']} ({d.get('bytes', 0)} bytes)\n"), cancellable=True)
+    if kind == "cp_download":
+        req = {
+            "op": "mesh_cp_download",
+            "target": args["target"],
+            "remote_path": args["remote_path"],
+            "local_path": args["local_path"],
+            "overwrite": args["overwrite"],
+        }
+        if args["user"]:
+            req["user"] = args["user"]
+        return run_unary(req, lambda d: sys.stdout.write(f"Downloaded {args['target']}:{args['remote_path']} -> {args['raw_local']} ({d.get('bytes', 0)} bytes)\n"), cancellable=True)
+    if kind == "ssh_exec":
+        req = {"op": "mesh_ssh_exec", "target": args["target"], "command": args["command"]}
+        if args["user"]:
+            req["user"] = args["user"]
+        return run_ssh(req, interactive=False)
+    if kind == "ssh_pty":
+        cols, rows = get_winsize()
+        term = os.environ.get("TERM", "").strip()
+        if term not in ALLOWED_TERMS:
+            term = "xterm-256color"
+        req = {"op": "mesh_ssh_pty", "target": args["target"], "term": term, "cols": cols, "rows": rows}
+        if args["user"]:
+            req["user"] = args["user"]
+        return run_ssh(req, interactive=True)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
 "####;
 
 /// Self-contained Apple Silicon `Virtualization.framework` runner (`berth-vz`).
@@ -3809,6 +4530,7 @@ mod tests {
             account_id: "cage_vm_1".into(),
             allow_localhost: false,
             daemon_session: None,
+            tool_policy: None,
         }
     }
 
@@ -3816,7 +4538,15 @@ mod tests {
     fn vm_launch_config_scrubs_berth_markers_and_pins_guest_home_and_proxies() {
         let tmp = TempDir::new().unwrap();
         let spec = sample_spec(tmp.path());
-        let cfg = build_vm_launch_config(&spec, 41001, 41002, "ags-shim-secret", 501, 20);
+        let cfg = build_vm_launch_config(
+            &spec,
+            41001,
+            41002,
+            "ags-shim-secret",
+            501,
+            20,
+            &VmLaunchOptions::default(),
+        );
 
         assert_eq!(cfg.command, vec!["claude", "-p", "hello"]);
         assert_eq!(cfg.guest_cwd, "/workspace/sub");
@@ -3824,6 +4554,8 @@ mod tests {
         assert_eq!(cfg.locale, "en_US.UTF-8");
         assert_eq!(cfg.uid, 501);
         assert_eq!(cfg.gid, 20);
+        assert_eq!(cfg.tool_port, None);
+        assert_eq!(cfg.vsock_tool_port, None);
         assert_eq!(cfg.env.get("HOME").unwrap(), "/home/dev");
         assert_eq!(cfg.env.get("GEMINI_HOME").unwrap(), "/home/dev/.gemini");
         assert_eq!(cfg.env.get("CUSTOM_SAFE_FLAG").unwrap(), "1");
@@ -3833,6 +4565,276 @@ mod tests {
         assert_eq!(cfg.env.get("ALL_PROXY").unwrap(), "socks5h://bh:ags-shim-secret@127.0.0.1:41002");
         assert!(!cfg.env.keys().any(|k| k.starts_with("AGS_BERTH_") || k.starts_with("BERTH_")));
         assert!(!cfg.env.values().any(|v| v.contains("/Users/alice")));
+    }
+
+    #[test]
+    fn vm_launch_config_separates_proxy_token_and_wires_tool_broker_vsock() {
+        let tmp = TempDir::new().unwrap();
+        let mut spec = sample_spec(tmp.path());
+        spec.launch_env
+            .set_env
+            .insert("BERTH_HOST_SECRET".into(), "must-be-scrubbed".into());
+
+        let opts = VmLaunchOptions {
+            proxy_token: Some("ags-proxy-independent".into()),
+            tool_port: Some(41003),
+            tool_token: Some("bh-tool-session-secret".into()),
+        };
+        let debug_str = format!("{opts:?}");
+        assert!(!debug_str.contains("ags-proxy-independent"));
+        assert!(!debug_str.contains("bh-tool-session-secret"));
+
+        let cfg = build_vm_launch_config(&spec, 41001, 41002, "ags-shim-secret", 501, 20, &opts);
+
+        // LLM auth uses shim_token ONLY; proxy URLs use independent proxy_token ONLY.
+        assert_eq!(
+            cfg.env.get("ANTHROPIC_AUTH_TOKEN").unwrap(),
+            "ags-shim-secret"
+        );
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            let val = cfg.env.get(key).unwrap();
+            assert_eq!(val, "http://bh:ags-proxy-independent@127.0.0.1:41002");
+            assert!(!val.contains("ags-shim-secret"));
+        }
+        for key in ["ALL_PROXY", "all_proxy"] {
+            let val = cfg.env.get(key).unwrap();
+            assert_eq!(val, "socks5h://bh:ags-proxy-independent@127.0.0.1:41002");
+            assert!(!val.contains("ags-shim-secret"));
+        }
+
+        // Tool broker config and env injection (host BERTH_* markers remain scrubbed,
+        // and the tool token is delivered via read-only `/run/berth-etc/tool.token` rather than env).
+        assert_eq!(cfg.tool_port, Some(41003));
+        assert_eq!(cfg.vsock_tool_port, Some(VSOCK_TOOL_PORT));
+        assert_eq!(VSOCK_TOOL_PORT, 5004);
+        assert_eq!(cfg.env.get("BERTH_TOOL_PORT").unwrap(), "41003");
+        assert_eq!(
+            cfg.env.get("BERTH_TOOL_TOKEN_FILE").unwrap(),
+            "/run/berth-etc/tool.token"
+        );
+        assert_eq!(
+            cfg.env.get("BERTH_TOOL_WORKSPACE_PREFIX").unwrap(),
+            "/workspace"
+        );
+        assert!(
+            cfg.env
+                .get("PATH")
+                .unwrap()
+                .starts_with("/run/berth-etc/bin:")
+        );
+        assert!(!cfg.env.contains_key("BERTH_TOOL_TOKEN"));
+        assert!(!cfg.env.contains_key("BERTH_HOST_SECRET"));
+        assert!(!cfg.env.contains_key("AGS_BERTH_CAGE_TZ"));
+
+        // Zero tool_port must disable tool forwarding and NOT expose /run/berth-etc/bin or token file.
+        let zero_opts = VmLaunchOptions {
+            proxy_token: Some("ags-proxy-independent".into()),
+            tool_port: Some(0),
+            tool_token: Some("must-not-inject".into()),
+        };
+        let cfg_zero =
+            build_vm_launch_config(&spec, 41001, 41002, "ags-shim-secret", 501, 20, &zero_opts);
+        assert_eq!(cfg_zero.tool_port, None);
+        assert_eq!(cfg_zero.vsock_tool_port, None);
+        assert!(!cfg_zero.env.contains_key("BERTH_TOOL_PORT"));
+        assert!(!cfg_zero.env.contains_key("BERTH_TOOL_TOKEN_FILE"));
+        assert!(!cfg_zero.env.contains_key("BERTH_TOOL_TOKEN"));
+        assert!(!cfg_zero.env.get("PATH").unwrap().contains("/run/berth-etc/bin"));
+
+        // Runtime vz args emit VSOCK_TOOL_PORT forward iff tool_port is Some(non-zero).
+        let args_with_tool = build_vz_runtime_args(
+            Path::new("/Users/alice/.local/state/berth/vm"),
+            &MacosVmMeta::default(),
+            Path::new("/Users/alice/code/demo"),
+            crate::host_mounts::FileIdentity { dev: 42, ino: 9999 },
+            Path::new("/Users/alice/.local/state/berth/cages/acct-25/home"),
+            Path::new("/Users/alice/.local/state/berth/cages/acct-25/.cage-host-access.lock"),
+            Path::new("/tmp/berth-vm-etc-1"),
+            41001,
+            41002,
+            Some(41003),
+            Path::new("/tmp/berth-vm-etc-1/console.log"),
+            None,
+            &[],
+            None,
+            None,
+            0,
+        );
+        assert!(args_with_tool
+            .windows(2)
+            .any(|w| w == ["--vsock-forward", "5004=127.0.0.1:41003"]));
+
+        let args_zero_tool = build_vz_runtime_args(
+            Path::new("/Users/alice/.local/state/berth/vm"),
+            &MacosVmMeta::default(),
+            Path::new("/Users/alice/code/demo"),
+            crate::host_mounts::FileIdentity { dev: 42, ino: 9999 },
+            Path::new("/Users/alice/.local/state/berth/cages/acct-25/home"),
+            Path::new("/Users/alice/.local/state/berth/cages/acct-25/.cage-host-access.lock"),
+            Path::new("/tmp/berth-vm-etc-1"),
+            41001,
+            41002,
+            Some(0),
+            Path::new("/tmp/berth-vm-etc-1/console.log"),
+            None,
+            &[],
+            None,
+            None,
+            0,
+        );
+        assert!(!args_zero_tool.iter().any(|a| a.starts_with("5004=")));
+
+        // Guest init bridges VSOCK_TOOL_PORT to guest loopback identically to shim/proxy.
+        assert!(GUEST_VM_INIT_PY.contains("start_tcp_vsock_bridge(tool_port, vsock_tool_port)"));
+        assert!(GUEST_VM_MH_PY.contains("BERTH_TOOL_WORKSPACE_PREFIX"));
+    }
+
+    #[test]
+    fn guest_vm_mh_client_executes_against_live_loopback_broker_and_enforces_allowlist() {
+        let Ok(python3) = which::which("python3") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        let sub = ws.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let mh_script = dir.path().join("mh");
+        fs::write(&mh_script, GUEST_VM_MH_PY).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&mh_script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let token_path = dir.path().join("tool.token");
+        let mut active_peers = std::collections::BTreeMap::new();
+        active_peers.insert(
+            "gpu1".to_string(),
+            crate::tool_policy::RegisteredMeshPeer {
+                alias: "gpu1".into(),
+                tenant_id: "t1".into(),
+                agent_id: "a1".into(),
+                org: None,
+                host_key_sha256: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+                default_enabled: true,
+                operations: crate::tool_policy::default_fleet_dev_ops(),
+                allowed_users: vec!["meshharbor".into()],
+                remote_path_prefixes: vec![],
+                max_session_seconds: 60,
+                idle_timeout_seconds: 30,
+                max_file_bytes: 1024 * 1024,
+                max_session_transfer_bytes: 4 * 1024 * 1024,
+            },
+        );
+        let policy = crate::tool_policy::SessionToolPolicy {
+            session_id: "vm-test-session".into(),
+            account_key: "acct-vm".into(),
+            mode: crate::tool_policy::ToolsMode::FleetDev,
+            workspace_root: ws.clone(),
+            cp_workspace_allowed: true,
+            max_concurrent_ops: 2,
+            active_peers,
+            denied_local_paths: vec![],
+        };
+        let mut broker = crate::tool_broker::ToolBrokerHandle::start(
+            policy,
+            crate::tool_broker::BrokerTransportConfig::LoopbackTcp {
+                token_path: token_path.clone(),
+            },
+        )
+        .unwrap();
+        let port = broker.tcp_port().unwrap();
+
+        // 1. Forbidden subcommand rejected fail-closed before touching broker.
+        let bad_vpn = std::process::Command::new(&python3)
+            .arg(&mh_script)
+            .args(["vpn", "status"])
+            .env("BERTH_TOOL_PORT", port.to_string())
+            .env("BERTH_TOOL_TOKEN_FILE", &token_path)
+            .output()
+            .unwrap();
+        assert_eq!(bad_vpn.status.code(), Some(2));
+
+        // 2. Forbidden OpenSSH flag rejected fail-closed.
+        let bad_ssh = std::process::Command::new(&python3)
+            .arg(&mh_script)
+            .args(["ssh", "-o", "ProxyCommand=id", "gpu1", "--", "id"])
+            .env("BERTH_TOOL_PORT", port.to_string())
+            .env("BERTH_TOOL_TOKEN_FILE", &token_path)
+            .output()
+            .unwrap();
+        assert_eq!(bad_ssh.status.code(), Some(2));
+
+        // 3. Unregistered target hits live TCP broker with token-file auth and returns TARGET_NOT_ALLOWED.
+        let unknown = std::process::Command::new(&python3)
+            .arg(&mh_script)
+            .args(["describe", "unregistered"])
+            .env("BERTH_TOOL_PORT", port.to_string())
+            .env("BERTH_TOOL_TOKEN_FILE", &token_path)
+            .output()
+            .unwrap();
+        assert_eq!(unknown.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&unknown.stderr).contains("TARGET_NOT_ALLOWED"),
+            "stderr={}",
+            String::from_utf8_lossy(&unknown.stderr)
+        );
+
+        // 4. Relative cp from subdir with workspace prefix MUST NOT resolve against workspace root.
+        fs::write(ws.join("root-only.txt"), b"root-secret").unwrap();
+        let cp_missing = std::process::Command::new(&python3)
+            .arg(&mh_script)
+            .args(["cp", "./root-only.txt", "gpu1:/tmp/x"])
+            .current_dir(&sub)
+            .env("BERTH_TOOL_PORT", port.to_string())
+            .env("BERTH_TOOL_TOKEN_FILE", &token_path)
+            .env("BERTH_TOOL_WORKSPACE_PREFIX", &ws)
+            .output()
+            .unwrap();
+        assert_eq!(cp_missing.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&cp_missing.stderr).contains("LOCAL_NOT_FOUND"),
+            "stderr={}",
+            String::from_utf8_lossy(&cp_missing.stderr)
+        );
+
+        // 5. Verify embedded Python parser preserves `--` in remote commands and whitespace in filenames.
+        let canon_ws = fs::canonicalize(&ws).unwrap_or_else(|_| ws.clone());
+        let py_probe = std::process::Command::new(&python3)
+            .args([
+                "-c",
+                concat!(
+                    "import importlib.util, importlib.machinery, os, sys\n",
+                    "loader = importlib.machinery.SourceFileLoader('vm_mh', sys.argv[1])\n",
+                    "spec = importlib.util.spec_from_loader('vm_mh', loader)\n",
+                    "mod = importlib.util.module_from_spec(spec)\n",
+                    "loader.exec_module(mod)\n",
+                    "k, a = mod.parse_args(['ssh', 'dev', 'git', 'checkout', '--', 'feature'])\n",
+                    "assert k == 'ssh_exec' and a['command'] == 'git checkout -- feature', a\n",
+                    "raised = False\n",
+                    "try:\n",
+                    "    mod.parse_args(['ssh', 'dev', '--'])\n",
+                    "except ValueError:\n",
+                    "    raised = True\n",
+                    "assert raised, 'expected mh ssh dev -- to fail'\n",
+                    "assert mod.resolve_local_path('./report.txt ') == 'sub/report.txt '\n",
+                    "assert mod.resolve_local_path(' report.txt') == 'sub/ report.txt'\n",
+                    "print('PY_REGRESSION_CHECKS=OK')\n",
+                ),
+            ])
+            .arg(&mh_script)
+            .current_dir(&sub)
+            .env("BERTH_TOOL_WORKSPACE_PREFIX", &canon_ws)
+            .output()
+            .unwrap();
+        assert!(
+            py_probe.status.success(),
+            "py_probe failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&py_probe.stdout),
+            String::from_utf8_lossy(&py_probe.stderr)
+        );
+
+        broker.shutdown();
     }
 
     #[test]
@@ -3864,6 +4866,7 @@ mod tests {
             Path::new("/tmp/berth-vm-etc-1"),
             41001,
             41002,
+            None,
             Path::new("/tmp/berth-vm-etc-1/console.log"),
             Some(Path::new("/tmp/berth-ext-files-1")),
             &ext_dirs,
@@ -3892,5 +4895,6 @@ mod tests {
         assert!(args.contains(&"5001=127.0.0.1:41001".to_string()));
         assert!(args.contains(&"5002=127.0.0.1:41002".to_string()));
         assert!(args.contains(&"5003".to_string()));
+        assert!(!args.iter().any(|a| a.starts_with("5004=")));
     }
 }

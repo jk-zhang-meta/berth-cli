@@ -184,6 +184,15 @@ enum BerthCommand {
         /// Allow sandboxed agent to access loopback services on localhost.
         #[arg(long)]
         allow_localhost: bool,
+        /// Activate specific pre-registered MeshHarbor peers for this session (comma-separated).
+        #[arg(long = "allow-mh", value_delimiter = ',')]
+        allow_mh: Vec<String>,
+        /// Override Typed Tool Broker mode (`off`|`strict-read-only`|`fleet-dev`).
+        #[arg(long = "tools-mode")]
+        tools_mode: Option<String>,
+        /// Disable Typed Tool Broker for this launch.
+        #[arg(long = "no-tools")]
+        no_tools: bool,
         /// Optional work session ID.
         #[arg(long)]
         session_id: Option<String>,
@@ -228,6 +237,44 @@ enum DaemonCommand {
         /// Force stop even if active monitored sessions remain.
         #[arg(long)]
         force: bool,
+    },
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum ToolsCommand {
+    /// Discover a MeshHarbor peer from the local daemon and pin its tenant_id, agent_id, and SSH host key into tools.toml.
+    #[command(name = "register-mh")]
+    RegisterMh {
+        /// MeshHarbor device display name or hex agent ID (e.g. `siat63`, `macbook`).
+        peer: String,
+        /// Optional alias key stored in tools.toml (defaults to lowercase peer name).
+        #[arg(long)]
+        alias: Option<String>,
+        /// Set global tools mode when saving (`fleet-dev`|`strict-read-only`).
+        #[arg(long)]
+        mode: Option<String>,
+        /// Restrict remote SSH username(s) for this peer (repeatable; defaults to `meshharbor`).
+        #[arg(long = "user")]
+        users: Vec<String>,
+        /// Disable interactive PTY (`mh ssh <peer>` without command) for this peer.
+        #[arg(long = "no-pty")]
+        no_pty: bool,
+        /// Require explicit `--allow-mh <alias>` at launch instead of enabling by default.
+        #[arg(long = "no-default")]
+        no_default: bool,
+    },
+    /// List configured Typed Tool Broker policy and registered MeshHarbor peers.
+    List,
+    /// Remove a registered MeshHarbor peer from tools.toml.
+    Revoke {
+        /// Peer alias to remove.
+        alias: String,
+    },
+    /// Set default Typed Tool Broker mode in tools.toml (`off`|`strict-read-only`|`fleet-dev`).
+    #[command(name = "set-mode")]
+    SetMode {
+        /// Target mode (`off`|`strict-read-only`|`fleet-dev`).
+        mode: String,
     },
 }
 
@@ -307,6 +354,15 @@ struct AgentLaunchArgs {
     /// Allow sandboxed agent to access loopback services on localhost.
     #[arg(long)]
     allow_localhost: bool,
+    /// Activate specific pre-registered MeshHarbor peers for this session (comma-separated).
+    #[arg(long = "allow-mh", value_delimiter = ',')]
+    allow_mh: Vec<String>,
+    /// Override Typed Tool Broker mode (`off`|`strict-read-only`|`fleet-dev`).
+    #[arg(long = "tools-mode")]
+    tools_mode: Option<String>,
+    /// Disable Typed Tool Broker for this launch.
+    #[arg(long = "no-tools")]
+    no_tools: bool,
     /// Optional Berth work session ID (renamed from --session-id to avoid confusion with Claude).
     #[arg(long = "work-session")]
     work_session: Option<String>,
@@ -440,6 +496,12 @@ enum Command {
     Daemon {
         #[command(subcommand)]
         command: DaemonCommand,
+    },
+    /// Manage host-only Typed Tool Broker authorizations (MeshHarbor fleet peers & host key pins).
+    #[command(name = "tools")]
+    Tools {
+        #[command(subcommand)]
+        command: ToolsCommand,
     },
     /// Internal trampoline executed inside Linux/WSL2 `--unshare-net` namespaces.
     #[command(name = "__sandbox-trampoline", hide = true)]
@@ -1177,6 +1239,18 @@ fn main() -> ExitCode {
     if raw
         .first()
         .and_then(|a| Path::new(a).file_name())
+        .is_some_and(|n| n == "mh")
+    {
+        return berth::tool_client::run_tool_mh_client(&raw[1..]);
+    }
+    #[cfg(unix)]
+    if raw.get(1).is_some_and(|a| a == "__tool-mh") {
+        return berth::tool_client::run_tool_mh_client(&raw[2..]);
+    }
+    #[cfg(unix)]
+    if raw
+        .first()
+        .and_then(|a| Path::new(a).file_name())
         .is_some_and(|n| n == "winexec")
     {
         return berth::win_bridge::run_win_bridge_client(&raw[1..]);
@@ -1489,6 +1563,7 @@ fn main() -> ExitCode {
         } => cmd_berth_ping(node, ingress, all_ingress, https, cli.json),
         Command::Sandbox { command } => cmd_sandbox(command, cli.json),
         Command::Daemon { command } => cmd_daemon(command, cli.json),
+        Command::Tools { command } => cmd_tools(command, cli.json),
         Command::SandboxTrampoline {
             shim_sock,
             proxy_sock,
@@ -3252,6 +3327,9 @@ fn cmd_berth(command: BerthCommand, json_mode: bool) -> anyhow::Result<ExitCode>
             account,
             isolation,
             allow_localhost,
+            allow_mh,
+            tools_mode,
+            no_tools,
             session_id,
             dry_run,
             auto_rebind,
@@ -3264,6 +3342,11 @@ fn cmd_berth(command: BerthCommand, json_mode: bool) -> anyhow::Result<ExitCode>
             None,
             isolation.as_deref(),
             allow_localhost,
+            ToolLaunchCliOptions {
+                allow_mh,
+                tools_mode,
+                no_tools,
+            },
             session_id.as_deref(),
             dry_run,
             auto_rebind,
@@ -3288,12 +3371,184 @@ fn cmd_top_level_launch(
         args.zone.as_deref(),
         args.isolation.as_deref(),
         args.allow_localhost,
+        ToolLaunchCliOptions {
+            allow_mh: args.allow_mh,
+            tools_mode: args.tools_mode,
+            no_tools: args.no_tools,
+        },
         args.work_session.as_deref(),
         args.dry_run,
         args.auto_rebind,
         passthrough_args,
         json_mode,
     )
+}
+
+fn cmd_tools(command: ToolsCommand, json_mode: bool) -> anyhow::Result<ExitCode> {
+    let paths = berth::berth::BerthPaths::from_env();
+    let config_dir = paths
+        .config_file
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+
+    match command {
+        ToolsCommand::RegisterMh {
+            peer,
+            alias,
+            mode,
+            users,
+            no_pty,
+            no_default,
+        } => {
+            let mut registered = berth::mh_adapter::discover_peer_for_registration_blocking(
+                &peer,
+                alias.as_deref(),
+            )?;
+            if !users.is_empty() {
+                registered.allowed_users = users;
+            }
+            if no_pty {
+                registered
+                    .operations
+                    .remove(&berth::tool_policy::MeshOp::SshPty);
+            }
+            if no_default {
+                registered.default_enabled = false;
+            }
+            let mut cfg = berth::tool_policy::load_tools_config_verified(&config_dir)?
+                .unwrap_or_default();
+            if let Some(m) = mode {
+                cfg.tools.mode = berth::tool_policy::parse_tools_mode(&m)?;
+            } else if cfg.tools.mode == berth::tool_policy::ToolsMode::Off {
+                cfg.tools.mode = berth::tool_policy::ToolsMode::FleetDev;
+            }
+            let alias_key = registered.alias.clone();
+            cfg.meshharbor
+                .peers
+                .insert(alias_key.clone(), registered.clone());
+            let saved_path = berth::tool_policy::save_tools_config_atomic(&config_dir, &cfg)?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "config_path": saved_path,
+                        "mode": cfg.tools.mode,
+                        "alias": alias_key,
+                        "peer": registered,
+                    }))?
+                );
+            } else {
+                println!("Registered MeshHarbor peer `{alias_key}` in {}", saved_path.display());
+                println!("  mode             {}", cfg.tools.mode);
+                println!("  tenant_id        {}", registered.tenant_id);
+                println!("  agent_id         {}", registered.agent_id);
+                println!("  host_key_sha256  {}", registered.host_key_sha256);
+                println!("  default_enabled  {}", registered.default_enabled);
+                println!(
+                    "  operations       {}",
+                    registered
+                        .operations
+                        .iter()
+                        .map(|o| o.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ToolsCommand::List => {
+            let cfg_path = berth::tool_policy::tools_config_path(&config_dir);
+            let cfg = berth::tool_policy::load_tools_config_verified(&config_dir)?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "config_path": cfg_path,
+                        "configured": cfg.is_some(),
+                        "config": cfg,
+                    }))?
+                );
+            } else if let Some(cfg) = cfg {
+                println!(
+                    "Typed Tool Broker ({}) — mode={}, max_concurrent_ops={}",
+                    cfg_path.display(),
+                    cfg.tools.mode,
+                    cfg.tools.max_concurrent_ops
+                );
+                if cfg.meshharbor.peers.is_empty() {
+                    println!("  (no registered MeshHarbor peers; run `bh tools register-mh <peer>`)");
+                } else {
+                    for (alias, peer) in &cfg.meshharbor.peers {
+                        let ops: Vec<&str> = peer.operations.iter().map(|o| o.as_str()).collect();
+                        println!(
+                            "  {alias:<16} default={:<5} agent={} key={} ops=[{}]",
+                            peer.default_enabled,
+                            peer.agent_id,
+                            peer.host_key_sha256,
+                            ops.join(",")
+                        );
+                    }
+                }
+            } else {
+                println!(
+                    "No tools.toml configured at {} (run `bh tools register-mh <peer>` to register a MeshHarbor peer).",
+                    cfg_path.display()
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ToolsCommand::Revoke { alias } => {
+            let mut cfg = berth::tool_policy::load_tools_config_verified(&config_dir)?
+                .ok_or_else(|| anyhow::anyhow!("no tools.toml found to revoke `{alias}` from"))?;
+            let needle = alias.trim().to_ascii_lowercase();
+            let key_to_remove = cfg
+                .meshharbor
+                .peers
+                .keys()
+                .find(|k| k.to_ascii_lowercase() == needle)
+                .cloned();
+            let Some(removed_key) = key_to_remove else {
+                anyhow::bail!("peer alias `{alias}` is not registered in tools.toml");
+            };
+            cfg.meshharbor.peers.remove(&removed_key);
+            let saved_path = berth::tool_policy::save_tools_config_atomic(&config_dir, &cfg)?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "revoked": removed_key,
+                        "config_path": saved_path,
+                    }))?
+                );
+            } else {
+                println!("Revoked MeshHarbor peer `{removed_key}` from {}", saved_path.display());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ToolsCommand::SetMode { mode } => {
+            let parsed = berth::tool_policy::parse_tools_mode(&mode)?;
+            let mut cfg = berth::tool_policy::load_tools_config_verified(&config_dir)?
+                .unwrap_or_default();
+            cfg.tools.mode = parsed;
+            let saved_path = berth::tool_policy::save_tools_config_atomic(&config_dir, &cfg)?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "mode": parsed,
+                        "config_path": saved_path,
+                    }))?
+                );
+            } else {
+                println!("Updated Typed Tool Broker mode to `{parsed}` in {}", saved_path.display());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3789,6 +4044,7 @@ fn cmd_session_resume_native(
             zone,
             isolation,
             allow_localhost,
+            ToolLaunchCliOptions::default(),
             None,
             false,
             auto_rebind,
@@ -4442,6 +4698,13 @@ fn finish_daemon_session_cleanly(
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct ToolLaunchCliOptions {
+    allow_mh: Vec<String>,
+    tools_mode: Option<String>,
+    no_tools: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_berth_launch(
     paths: &berth::berth::BerthPaths,
@@ -4451,6 +4714,7 @@ fn cmd_berth_launch(
     zone_override: Option<&str>,
     isolation_override: Option<&str>,
     allow_localhost: bool,
+    tool_opts: ToolLaunchCliOptions,
     session_id: Option<&str>,
     dry_run: bool,
     auto_rebind: bool,
@@ -4465,6 +4729,7 @@ fn cmd_berth_launch(
         zone_override,
         isolation_override,
         allow_localhost,
+        tool_opts,
         session_id,
         dry_run,
         auto_rebind,
@@ -4483,6 +4748,7 @@ fn cmd_berth_launch_inner(
     zone_override: Option<&str>,
     isolation_override: Option<&str>,
     allow_localhost: bool,
+    tool_opts: ToolLaunchCliOptions,
     session_id: Option<&str>,
     dry_run: bool,
     auto_rebind: bool,
@@ -4526,6 +4792,32 @@ fn cmd_berth_launch_inner(
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
+
+    // Freeze Typed Tool Broker policy strictly BEFORE auth/leasing (fails closed locally on
+    // invalid tools.toml, unregistered `--allow-mh` peers, or Fleet Dev + `--allow-localhost` conflict).
+    let cli_tools_mode = tool_opts
+        .tools_mode
+        .as_deref()
+        .map(berth::tool_policy::parse_tools_mode)
+        .transpose()?;
+    let base_tool_policy = berth::tool_policy::resolve_session_tool_policy(
+        &berth::tool_policy::PolicyResolveInput {
+            session_id: session_id.unwrap_or("pending").to_string(),
+            account_key: "pending".to_string(),
+            config_dir: &config_dir,
+            state_dir: &paths.state_dir,
+            real_home: &real_home,
+            workspace_root: &workspace_dir,
+            cli_no_tools: tool_opts.no_tools,
+            cli_mode_override: cli_tools_mode,
+            cli_allow_mh: &tool_opts.allow_mh,
+        },
+    )?;
+    if allow_localhost && base_tool_policy.is_fleet_dev_active() {
+        anyhow::bail!(
+            "--allow-localhost cannot be combined with Fleet Dev tool broker; Tool Broker uses its own exact session port/socket (use --no-tools or --tools-mode strict-read-only if --allow-localhost is required)"
+        );
+    }
 
     let guest_cwd = if isolation_mode == berth::berth::IsolationMode::Vm {
         if workspace_dir.to_str().is_none() {
@@ -4751,6 +5043,12 @@ fn cmd_berth_launch_inner(
                 "isolation": launch_env.isolation,
                 "win_bridge": berth::win_bridge::is_live_wsl2_interop_available()
                     && isolation_mode != berth::berth::IsolationMode::Vm,
+                "tool_broker": {
+                    "active": base_tool_policy.is_active(),
+                    "mode": base_tool_policy.mode,
+                    "cp_workspace_allowed": base_tool_policy.cp_workspace_allowed,
+                    "active_peers": base_tool_policy.active_peers.keys().cloned().collect::<Vec<_>>(),
+                },
                 "set_env": redacted_env,
                 "unset_env": launch_env.unset_env,
                 "codex_shell_env_policy_toml": launch_env.codex_shell_env_policy_toml,
@@ -4794,6 +5092,21 @@ fn cmd_berth_launch_inner(
                     && isolation_mode != berth::berth::IsolationMode::Vm
                 {
                     println!("  win_bridge      enabled (WSL2 AppContainer zero-net; guest command: winexec)");
+                }
+                if base_tool_policy.is_active() {
+                    let peers: Vec<&str> = base_tool_policy
+                        .active_peers
+                        .keys()
+                        .map(String::as_str)
+                        .collect();
+                    println!(
+                        "  tool_broker     enabled (mode={}, cp_workspace_allowed={}, peers=[{}])",
+                        base_tool_policy.mode,
+                        base_tool_policy.cp_workspace_allowed,
+                        peers.join(", ")
+                    );
+                } else {
+                    println!("  tool_broker     off (mode={})", base_tool_policy.mode);
                 }
                 println!("  shim_url        {}", shim.listen_url());
                 println!("  proxy_addr      {}", shim.proxy_addr());
@@ -5016,9 +5329,17 @@ fn cmd_berth_launch_inner(
             mount_session: None,
             ext_staging_dir: None,
             ext_dirs: Vec::new(),
-            account_id,
+            account_id: account_id.clone(),
             allow_localhost,
             daemon_session: daemon_session.clone(),
+            tool_policy: if base_tool_policy.is_active() {
+                let mut per_attempt_policy = base_tool_policy.clone();
+                per_attempt_policy.session_id = lease.work_session_id.clone();
+                per_attempt_policy.account_key = account_home.account_key.clone();
+                Some(per_attempt_policy)
+            } else {
+                None
+            },
         };
         let mut lease_renewer = match LeaseRenewalHandle::start(
             config.clone(),
