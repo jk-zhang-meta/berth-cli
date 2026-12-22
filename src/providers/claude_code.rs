@@ -253,6 +253,15 @@ impl ClaudeCode {
             prev_uuid = Some(entry_uuid);
         }
 
+        if let Some(native_name) = crate::model::native_name_from_metadata(&session.metadata) {
+            let title_entry = serde_json::json!({
+                "type": "ai-title",
+                "sessionId": target_session_id,
+                "aiTitle": native_name,
+            });
+            lines.push(serde_json::to_string(&title_entry)?);
+        }
+
         let mut content = lines.join("\n");
         if !content.is_empty() {
             content.push('\n');
@@ -438,12 +447,17 @@ impl Provider for ClaudeCode {
         let mut ai_title: Option<String> = None;
         let mut away_summary_title: Option<String> = None;
         let mut summary_title: Option<String> = None;
+        let mut first_user_title: Option<String> = None;
         let mut started_at: Option<i64> = None;
         let mut ended_at: Option<i64> = None;
-        let mut model_counts: std::collections::HashMap<String, usize> =
+        let mut whole_file_model_counts: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
 
         let mut messages: Vec<CanonicalMessage> = Vec::new();
+        let mut seen_post_uuids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut pending_anchor_uuid: Option<String> = None;
+        let mut pending_preserved: Vec<CanonicalMessage> = Vec::new();
         let mut line_num: usize = 0;
         let mut skipped: usize = 0;
 
@@ -526,6 +540,75 @@ impl Provider for ClaudeCode {
                         }
                     }
                 }
+                Some("system")
+                    if entry.get("subtype").and_then(|v| v.as_str())
+                        == Some("compact_boundary") =>
+                {
+                    // Flush any preserved messages whose prior anchor never appeared before
+                    // partitioning for this newer compaction boundary.
+                    if !pending_preserved.is_empty() {
+                        messages.append(&mut pending_preserved);
+                    }
+                    pending_anchor_uuid = None;
+
+                    let preserved_uuids: std::collections::HashSet<String> = entry
+                        .pointer("/compactMetadata/preservedMessages/allUuids")
+                        .or_else(|| entry.pointer("/compactMetadata/preservedMessages/uuids"))
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    let anchor_uuid: Option<String> = entry
+                        .pointer("/compactMetadata/preservedMessages/anchorUuid")
+                        .or_else(|| entry.pointer("/compactMetadata/preservedSegment/anchorUuid"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+
+                    let preserved: Vec<CanonicalMessage> = if preserved_uuids.is_empty() {
+                        Vec::new()
+                    } else {
+                        messages
+                            .drain(..)
+                            .filter(|m| {
+                                m.extra
+                                    .get("uuid")
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|u| preserved_uuids.contains(u))
+                            })
+                            .collect()
+                    };
+                    messages.clear();
+                    seen_post_uuids.clear();
+                    for m in &preserved {
+                        if let Some(u) = m
+                            .extra
+                            .get("uuid")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            seen_post_uuids.insert(u.to_string());
+                        }
+                    }
+
+                    if anchor_uuid
+                        .as_deref()
+                        .is_some_and(|a| !seen_post_uuids.contains(a))
+                        && !preserved.is_empty()
+                    {
+                        pending_anchor_uuid = anchor_uuid;
+                        pending_preserved = preserved;
+                    } else {
+                        messages = preserved;
+                    }
+                    continue;
+                }
                 Some("summary") => {
                     if let Some(t) = entry.get("summary").and_then(|v| v.as_str()) {
                         summary_title = Some(t.to_string());
@@ -541,6 +624,11 @@ impl Provider for ClaudeCode {
                     ?entry_type,
                     "skipping non-conversational entry"
                 );
+                continue;
+            }
+
+            if entry.get("isSidechain").and_then(|v| v.as_bool()) == Some(true) {
+                trace!(line = line_num, "skipping sidechain conversational entry");
                 continue;
             }
 
@@ -572,10 +660,33 @@ impl Provider for ClaudeCode {
                 .or_else(|| entry.pointer("/message/timestamp"));
             let timestamp = ts_value.and_then(parse_timestamp);
 
-            // Track start/end times.
+            // Track start/end times across the whole file.
             if let Some(ts) = timestamp {
                 started_at = Some(started_at.map_or(ts, |s: i64| s.min(ts)));
                 ended_at = Some(ended_at.map_or(ts, |e: i64| e.max(ts)));
+            }
+
+            // Capture original topic title from the first non-sidechain user message
+            // before any compaction reset replaces messages[0] with a compact summary.
+            if first_user_title.is_none() && role == MessageRole::User {
+                let candidate = truncate_title(&content, 100);
+                if !candidate.is_empty() {
+                    first_user_title = Some(candidate);
+                }
+            }
+
+            // Deduplicate any replayed message UUID within the current epoch so
+            // duplicate tool_use.id blocks cannot be emitted.
+            let entry_uuid = entry
+                .get("uuid")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            if let Some(ref uuid) = entry_uuid
+                && !seen_post_uuids.insert(uuid.clone())
+            {
+                trace!(line = line_num, %uuid, "skipping duplicate message uuid");
+                continue;
             }
 
             // Extract model name (author).
@@ -584,7 +695,7 @@ impl Provider for ClaudeCode {
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
             if let Some(ref m) = model {
-                *model_counts.entry(m.clone()).or_insert(0) += 1;
+                *whole_file_model_counts.entry(m.clone()).or_insert(0) += 1;
             }
 
             messages.push(CanonicalMessage {
@@ -597,6 +708,15 @@ impl Provider for ClaudeCode {
                 tool_results,
                 extra: entry,
             });
+
+            if entry_uuid.is_some() && pending_anchor_uuid == entry_uuid {
+                messages.append(&mut pending_preserved);
+                pending_anchor_uuid = None;
+            }
+        }
+
+        if !pending_preserved.is_empty() {
+            messages.append(&mut pending_preserved);
         }
 
         reindex_messages(&mut messages);
@@ -609,16 +729,32 @@ impl Provider for ClaudeCode {
                 .to_string()
         });
 
-        // Derive title from first user message.
-        let title = messages
-            .iter()
-            .find(|m| m.role == MessageRole::User)
-            .map(|m| truncate_title(&m.content, 100));
+        // Derive title from first non-sidechain user message (preserved across compactions),
+        // falling back to the first kept user message.
+        let title = first_user_title.or_else(|| {
+            messages
+                .iter()
+                .find(|m| m.role == MessageRole::User)
+                .map(|m| truncate_title(&m.content, 100))
+        });
 
-        // Most common model name.
-        let model_name = model_counts
+        // Most common model name in the active post-compaction window, falling back
+        // to whole-file counts if the active window carries no explicit model.
+        let mut active_model_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for msg in &messages {
+            if let Some(ref m) = msg.author {
+                *active_model_counts.entry(m.clone()).or_insert(0) += 1;
+            }
+        }
+        let model_name = active_model_counts
             .into_iter()
             .max_by_key(|(_, count)| *count)
+            .or_else(|| {
+                whole_file_model_counts
+                    .into_iter()
+                    .max_by_key(|(_, count)| *count)
+            })
             .map(|(name, _)| name);
 
         // Build metadata.
@@ -735,6 +871,15 @@ impl Provider for ClaudeCode {
 
             lines.push(serde_json::to_string(&entry)?);
             prev_uuid = Some(entry_uuid);
+        }
+
+        if let Some(native_name) = crate::model::native_name_from_metadata(&session.metadata) {
+            let title_entry = serde_json::json!({
+                "type": "ai-title",
+                "sessionId": target_session_id,
+                "aiTitle": native_name,
+            });
+            lines.push(serde_json::to_string(&title_entry)?);
         }
 
         // Terminate the final line with a newline. Claude Code appends new turns
@@ -1562,5 +1707,130 @@ not json at all
         let inner = build_inner_message(&msg, Some("claude-3-opus"), "assistant");
         // Explicit author on message should override session model name.
         assert_eq!(inner["model"], "claude-4-opus");
+    }
+
+    #[test]
+    fn reader_compaction_multi_epoch_keeps_only_post_boundary_and_preserves_titles() {
+        let content = concat!(
+            r#"{"type":"user","sessionId":"s-compact","cwd":"/work/cache","uuid":"u-e1","isSidechain":false,"timestamp":"2026-12-01T01:00:00Z","message":{"role":"user","content":"Build the distributed cache"}}"#,
+            "\n",
+            r#"{"type":"assistant","sessionId":"s-compact","cwd":"/work/cache","uuid":"a-e1","isSidechain":false,"timestamp":"2026-12-01T01:01:00Z","message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"text","text":"Epoch 1 old response"}]}}"#,
+            "\n",
+            r#"{"type":"ai-title","sessionId":"s-compact","aiTitle":"Distributed Cache Design"}"#,
+            "\n",
+            r#"{"type":"user","sessionId":"s-compact","cwd":"/work/cache","uuid":"u-side-1","isSidechain":true,"timestamp":"2026-12-01T01:02:00Z","message":{"role":"user","content":"Sidechain exploration"}}"#,
+            "\n",
+            r#"{"type":"system","subtype":"compact_boundary","sessionId":"s-compact","uuid":"cb-1","parentUuid":null,"logicalParentUuid":"a-e1","timestamp":"2026-12-01T02:00:00Z","compactMetadata":{"trigger":"auto","preservedMessages":{"anchorUuid":"sum-1","uuids":["a-e1"],"allUuids":["a-e1"]}}}"#,
+            "\n",
+            r#"{"type":"user","sessionId":"s-compact","cwd":"/work/cache","uuid":"sum-1","parentUuid":"cb-1","isSidechain":false,"isCompactSummary":true,"timestamp":"2026-12-01T02:00:05Z","message":{"role":"user","content":"This session is being continued from a previous conversation (epoch 1)."}}"#,
+            "\n",
+            r#"{"type":"user","sessionId":"s-compact","cwd":"/work/cache","uuid":"u-e2-drop","isSidechain":false,"timestamp":"2026-12-01T02:05:00Z","message":{"role":"user","content":"Epoch 2 discarded turn"}}"#,
+            "\n",
+            r#"{"type":"assistant","sessionId":"s-compact","cwd":"/work/cache","uuid":"a-keep","isSidechain":false,"timestamp":"2026-12-01T02:06:00Z","message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"text","text":"Preserved tool turn"},{"type":"tool_use","id":"toolu_keep_1","name":"Read","input":{"file_path":"cache.rs"}}]}}"#,
+            "\n",
+            r#"{"type":"system","subtype":"compact_boundary","sessionId":"s-compact","uuid":"cb-2","parentUuid":null,"logicalParentUuid":"a-keep","timestamp":"2026-12-01T03:00:00Z","compactMetadata":{"trigger":"auto","preservedMessages":{"anchorUuid":"sum-2","uuids":["a-keep"],"allUuids":["a-keep"]}}}"#,
+            "\n",
+            r#"{"type":"user","sessionId":"s-compact","cwd":"/work/cache","uuid":"sum-2","parentUuid":"cb-2","isSidechain":false,"isCompactSummary":true,"timestamp":"2026-12-01T03:00:05Z","message":{"role":"user","content":"This session is being continued from a previous conversation (epoch 2)."}}"#,
+            "\n",
+            r#"{"type":"assistant","sessionId":"s-compact","cwd":"/work/cache","uuid":"a-keep","isSidechain":false,"timestamp":"2026-12-01T03:00:06Z","message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"text","text":"Preserved tool turn"},{"type":"tool_use","id":"toolu_keep_1","name":"Read","input":{"file_path":"cache.rs"}}]}}"#,
+            "\n",
+            r#"{"type":"user","sessionId":"s-compact","cwd":"/work/cache","uuid":"u-side-2","isSidechain":true,"timestamp":"2026-12-01T03:01:00Z","message":{"role":"user","content":"Post-compaction sidechain should be skipped"}}"#,
+            "\n",
+            r#"{"type":"user","sessionId":"s-compact","cwd":"/work/cache","uuid":"u-post","isSidechain":false,"timestamp":"2026-12-01T03:02:00Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_keep_1","content":"cache contents","is_error":false},{"type":"text","text":"Continue with sharding"}]}}"#,
+            "\n",
+            r#"{"type":"assistant","sessionId":"s-compact","cwd":"/work/cache","uuid":"a-post-1","isSidechain":false,"timestamp":"2026-12-01T03:03:00Z","message":{"role":"assistant","model":"claude-opus-4-6","content":[{"type":"text","text":"Sharding plan ready."}]}}"#,
+            "\n",
+            r#"{"type":"assistant","sessionId":"s-compact","cwd":"/work/cache","uuid":"a-post-2","isSidechain":false,"timestamp":"2026-12-01T03:04:00Z","message":{"role":"assistant","model":"claude-opus-4-6","content":[{"type":"text","text":"Tests green."}]}}"#,
+        );
+
+        let session = read_cc_jsonl(content);
+        let kept_uuids: Vec<&str> = session
+            .messages
+            .iter()
+            .map(|m| m.extra["uuid"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kept_uuids,
+            vec!["sum-2", "a-keep", "u-post", "a-post-1", "a-post-2"],
+            "must keep summary -> preserved -> post-boundary turns with zero earlier epochs, sidechains, or duplicates"
+        );
+
+        // Zero duplicate tool_use.id values.
+        let tool_ids: Vec<&str> = session
+            .messages
+            .iter()
+            .flat_map(|m| m.tool_calls.iter().filter_map(|tc| tc.id.as_deref()))
+            .collect();
+        assert_eq!(tool_ids, vec!["toolu_keep_1"]);
+
+        // Original first user title, native_name, whole-file timestamps, and active-window model preserved.
+        assert_eq!(session.title.as_deref(), Some("Build the distributed cache"));
+        assert_eq!(
+            crate::model::native_name_from_metadata(&session.metadata).as_deref(),
+            Some("Distributed Cache Design")
+        );
+        assert_eq!(
+            session.started_at,
+            Some(chrono::DateTime::parse_from_rfc3339("2026-12-01T01:00:00Z").unwrap().timestamp_millis())
+        );
+        assert_eq!(
+            session.ended_at,
+            Some(chrono::DateTime::parse_from_rfc3339("2026-12-01T03:04:00Z").unwrap().timestamp_millis())
+        );
+        assert_eq!(session.model_name.as_deref(), Some("claude-opus-4-6"));
+
+        // Cage write appends trailing ai-title line and round-trips cleanly.
+        let tmp = tempfile::tempdir().unwrap();
+        let written = ClaudeCode
+            .write_session_to_cage_home(
+                tmp.path(),
+                &session,
+                &crate::providers::WriteOptions { force: false },
+            )
+            .unwrap();
+        let written_raw = std::fs::read_to_string(&written.paths[0]).unwrap();
+        let written_lines: Vec<serde_json::Value> = written_raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(written_lines.len(), session.messages.len() + 1);
+        let tail = written_lines.last().unwrap();
+        assert_eq!(tail["type"], "ai-title");
+        assert_eq!(tail["sessionId"], written.session_id);
+        assert_eq!(tail["aiTitle"], "Distributed Cache Design");
+
+        let readback = ClaudeCode.read_session(&written.paths[0]).unwrap();
+        assert_eq!(readback.messages.len(), session.messages.len());
+        assert_eq!(
+            crate::model::native_name_from_metadata(&readback.metadata).as_deref(),
+            Some("Distributed Cache Design")
+        );
+    }
+
+    #[test]
+    fn reader_legacy_compact_boundary_without_preserved_messages_drops_prior_epochs() {
+        let content = concat!(
+            r#"{"type":"user","sessionId":"s-legacy-cb","cwd":"/work/app","uuid":"u-old-1","timestamp":"2026-12-01T01:00:00Z","message":{"role":"user","content":"Original legacy task"}}"#,
+            "\n",
+            r#"{"type":"assistant","sessionId":"s-legacy-cb","cwd":"/work/app","uuid":"a-old-1","timestamp":"2026-12-01T01:01:00Z","message":{"role":"assistant","model":"claude-3-7-sonnet","content":[{"type":"text","text":"Old work that should be dropped"}]}}"#,
+            "\n",
+            r#"{"type":"system","subtype":"compact_boundary","sessionId":"s-legacy-cb","uuid":"cb-legacy","parentUuid":null,"timestamp":"2026-12-01T02:00:00Z","compactMetadata":{"trigger":"auto"}}"#,
+            "\n",
+            r#"{"type":"user","sessionId":"s-legacy-cb","cwd":"/work/app","uuid":"sum-legacy","isCompactSummary":true,"timestamp":"2026-12-01T02:00:02Z","message":{"role":"user","content":"This session is being continued from a previous conversation."}}"#,
+            "\n",
+            r#"{"type":"user","sessionId":"s-legacy-cb","cwd":"/work/app","uuid":"u-new-1","timestamp":"2026-12-01T02:01:00Z","message":{"role":"user","content":"Proceed with step 2"}}"#,
+            "\n",
+            r#"{"type":"assistant","sessionId":"s-legacy-cb","cwd":"/work/app","uuid":"a-new-1","timestamp":"2026-12-01T02:02:00Z","message":{"role":"assistant","model":"claude-opus-4-6","content":[{"type":"text","text":"Step 2 completed."}]}}"#,
+        );
+
+        let session = read_cc_jsonl(content);
+        let kept_uuids: Vec<&str> = session
+            .messages
+            .iter()
+            .map(|m| m.extra["uuid"].as_str().unwrap())
+            .collect();
+        assert_eq!(kept_uuids, vec!["sum-legacy", "u-new-1", "a-new-1"]);
+        assert_eq!(session.title.as_deref(), Some("Original legacy task"));
+        assert_eq!(session.model_name.as_deref(), Some("claude-opus-4-6"));
     }
 }

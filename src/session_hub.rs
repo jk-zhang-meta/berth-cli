@@ -1319,6 +1319,7 @@ const MIN_HOST_SESSION_SYNC_LIMIT: usize = 1;
 const MAX_HOST_SESSION_SYNC_LIMIT: usize = 100;
 const CODEX_HOST_SCAN_CAP: usize = 600;
 const HOST_SESSION_SYNC_LEDGER_VERSION: u32 = 1;
+pub const HOST_SESSION_SYNC_SANITIZER_REV: u32 = 2;
 /// Safety margin below `SystemTime::now()` so untouched auto-imported host sessions stay
 /// strictly older than `rebind_continue`'s `launch_started_at` tolerance window (up to 4s).
 const HOST_SYNC_MTIME_SAFETY_MARGIN: Duration = Duration::from_secs(5);
@@ -1352,6 +1353,8 @@ pub struct SyncedHostSessionEntry {
     pub cage_written_stats: Vec<TrackedFileStat>,
     #[serde(default)]
     pub diverged: bool,
+    #[serde(default)]
+    pub sanitizer_rev: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2366,7 +2369,8 @@ fn sync_workspace_host_sessions_into_cage_impl(
                         report.skipped_diverged += 1;
                         continue;
                     }
-                    if existing.host_mtime_secs == host_mtime_secs
+                    if existing.sanitizer_rev == HOST_SESSION_SYNC_SANITIZER_REV
+                        && existing.host_mtime_secs == host_mtime_secs
                         && existing.host_mtime_nanos == host_mtime_nanos
                         && existing.host_size == host_size
                         && existing.host_aux_mtime_secs == host_aux_mtime_secs
@@ -2466,6 +2470,7 @@ fn sync_workspace_host_sessions_into_cage_impl(
             cage_rel_paths: cage_rel_paths.clone(),
             cage_written_stats,
             diverged: false,
+            sanitizer_rev: HOST_SESSION_SYNC_SANITIZER_REV,
         };
         let prev_entry = ledger.entries.insert(entry_key.clone(), new_entry);
 
@@ -3108,6 +3113,7 @@ fn auto_import_host_resume_with_rows(
             cage_rel_paths: cage_rel_paths.clone(),
             cage_written_stats,
             diverged: false,
+            sanitizer_rev: HOST_SESSION_SYNC_SANITIZER_REV,
         },
     );
     if let Err(err) = save_host_session_sync_ledger(&account_home.root_dir, &ledger) {
@@ -6158,6 +6164,7 @@ mod tests {
                 cage_rel_paths: agy_rels,
                 cage_written_stats: agy_stats,
                 diverged: false,
+                sanitizer_rev: HOST_SESSION_SYNC_SANITIZER_REV,
             },
         );
         save_host_session_sync_ledger(&acct.root_dir, &ledger).unwrap();
@@ -6429,5 +6436,264 @@ mod tests {
         assert_eq!(agy_rows.len(), 2);
         assert!(agy_rows.iter().any(|r| r.title == format!("agy/{unicode_sid}")));
         assert!(agy_rows.iter().any(|r| r.title == format!("agy/{unicode_db_sid}")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sanitizer_rev_upgrade_refreshes_unmodified_v730_entry_and_protects_diverged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_home = tmp.path().join("host-home");
+        let state_dir = tmp.path().join("state");
+        let cfg_file = tmp.path().join("config/berth.json");
+        let ws = tmp.path().join("project-rev-upgrade");
+        fs::create_dir_all(&host_home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let paths = BerthPaths::new(cfg_file, state_dir.clone());
+        let acct = make_test_cage(&state_dir, 913);
+
+        let host_mtime = SystemTime::now() - Duration::from_secs(600);
+        let write_compacted_host_claude = |sid: &str, title: &str| -> PathBuf {
+            let dir = host_home
+                .join(".claude")
+                .join("projects")
+                .join(project_dir_key(&ws));
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(format!("{sid}.jsonl"));
+            let lines = [
+                serde_json::json!({
+                    "type": "user",
+                    "sessionId": sid,
+                    "cwd": ws.to_string_lossy(),
+                    "uuid": "u-pre-1",
+                    "isSidechain": false,
+                    "timestamp": "2026-12-20T01:00:00.000Z",
+                    "message": {"role": "user", "content": "PRE_COMPACT_BLOATED_EPOCH_ONE_PROMPT"}
+                }),
+                serde_json::json!({
+                    "type": "assistant",
+                    "sessionId": sid,
+                    "cwd": ws.to_string_lossy(),
+                    "uuid": "a-pre-1",
+                    "isSidechain": false,
+                    "timestamp": "2026-12-20T01:01:00.000Z",
+                    "message": {"role": "assistant", "model": "claude-opus-4-6", "content": [{"type": "text", "text": "PRE_COMPACT_BLOATED_EPOCH_ONE_REPLY"}]}
+                }),
+                serde_json::json!({
+                    "type": "ai-title",
+                    "sessionId": sid,
+                    "aiTitle": title
+                }),
+                serde_json::json!({
+                    "type": "system",
+                    "subtype": "compact_boundary",
+                    "sessionId": sid,
+                    "uuid": "cb-1",
+                    "parentUuid": serde_json::Value::Null,
+                    "logicalParentUuid": "a-pre-1",
+                    "timestamp": "2026-12-20T02:00:00.000Z",
+                    "compactMetadata": {"trigger": "auto", "preservedMessages": {"anchorUuid": "sum-1", "uuids": [], "allUuids": []}}
+                }),
+                serde_json::json!({
+                    "type": "user",
+                    "sessionId": sid,
+                    "cwd": ws.to_string_lossy(),
+                    "uuid": "sum-1",
+                    "parentUuid": "cb-1",
+                    "isSidechain": false,
+                    "isCompactSummary": true,
+                    "timestamp": "2026-12-20T02:00:05.000Z",
+                    "message": {"role": "user", "content": "This session is being continued from a previous conversation."}
+                }),
+                serde_json::json!({
+                    "type": "user",
+                    "sessionId": sid,
+                    "cwd": ws.to_string_lossy(),
+                    "uuid": "u-post-1",
+                    "isSidechain": false,
+                    "timestamp": "2026-12-20T02:01:00.000Z",
+                    "message": {"role": "user", "content": "POST_COMPACT_LIVE_TURN"}
+                }),
+                serde_json::json!({
+                    "type": "assistant",
+                    "sessionId": sid,
+                    "cwd": ws.to_string_lossy(),
+                    "uuid": "a-post-1",
+                    "isSidechain": false,
+                    "timestamp": "2026-12-20T02:02:00.000Z",
+                    "message": {"role": "assistant", "model": "claude-opus-4-6", "content": [{"type": "text", "text": "POST_COMPACT_LIVE_ANSWER"}]}
+                }),
+            ];
+            let body = lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            fs::write(&path, body).unwrap();
+            let f = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.set_modified(host_mtime).unwrap();
+            path
+        };
+
+        let host_unmod_id = "v730-unmod-1111-2222-3333-444444444444";
+        let host_div_id = "v730-diver-1111-2222-3333-444444444444";
+        let host_unmod_path = write_compacted_host_claude(host_unmod_id, "Clean Refresh Title");
+        let host_div_path = write_compacted_host_claude(host_div_id, "Diverged Title");
+
+        // Plant simulated v7.3.0 bloated cage files (with pre-compaction content) and a v7.3.0
+        // ledger JSON that omits `sanitizer_rev` (so serde deserializes `sanitizer_rev == 0`).
+        let cage_proj_dir = acct
+            .home_dir
+            .join(".claude")
+            .join("projects")
+            .join(project_dir_key(&ws));
+        fs::create_dir_all(&cage_proj_dir).unwrap();
+
+        let old_unmod_cage_id = "old-bloated-unmod-cage-id";
+        let old_unmod_cage_path = cage_proj_dir.join(format!("{old_unmod_cage_id}.jsonl"));
+        let bloated_stub = format!(
+            "{}\n{}\n",
+            serde_json::json!({"type": "user", "sessionId": old_unmod_cage_id, "cwd": ws.to_string_lossy(), "uuid": "x1", "message": {"role": "user", "content": "PRE_COMPACT_BLOATED_EPOCH_ONE_PROMPT"}}),
+            serde_json::json!({"type": "assistant", "sessionId": old_unmod_cage_id, "cwd": ws.to_string_lossy(), "uuid": "x2", "message": {"role": "assistant", "content": [{"type": "text", "text": "PRE_COMPACT_BLOATED_EPOCH_ONE_REPLY"}]}}),
+        );
+        fs::write(&old_unmod_cage_path, &bloated_stub).unwrap();
+        let (unmod_rels, unmod_stats) = clamp_written_cage_files(
+            &acct.home_dir,
+            std::slice::from_ref(&old_unmod_cage_path),
+            host_mtime,
+        )
+        .unwrap();
+
+        let old_div_cage_id = "old-bloated-diver-cage-id";
+        let old_div_cage_path = cage_proj_dir.join(format!("{old_div_cage_id}.jsonl"));
+        fs::write(&old_div_cage_path, &bloated_stub).unwrap();
+        let (div_rels, div_stats) = clamp_written_cage_files(
+            &acct.home_dir,
+            std::slice::from_ref(&old_div_cage_path),
+            host_mtime,
+        )
+        .unwrap();
+
+        // Simulate user adding a precious turn to the diverged cage copy AFTER v7.3.0 sync.
+        let mut div_raw = fs::read_to_string(&old_div_cage_path).unwrap();
+        div_raw.push_str(&format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "user",
+                "sessionId": old_div_cage_id,
+                "cwd": ws.to_string_lossy(),
+                "uuid": "u-precious",
+                "message": {"role": "user", "content": "PRECIOUS_V730_DIVERGED_TURN"}
+            })
+        ));
+        fs::write(&old_div_cage_path, &div_raw).unwrap();
+
+        let (_, unmod_secs, unmod_nanos, unmod_size) = host_file_stat(&host_unmod_path).unwrap();
+        let (_, div_secs, div_nanos, div_size) = host_file_stat(&host_div_path).unwrap();
+        let key_unmod = host_sync_ledger_entry_key("claude", &ws, host_unmod_id);
+        let key_div = host_sync_ledger_entry_key("claude", &ws, host_div_id);
+        let ws_key = target_workspace_ledger_key(&ws);
+
+        // Write raw v7.3.0 JSON without `sanitizer_rev` field to verify serde default == 0.
+        let v730_ledger_json = serde_json::json!({
+            "version": 1,
+            "entries": {
+                key_unmod.clone(): {
+                    "agent": "claude",
+                    "target_workspace": ws_key,
+                    "host_session_id": host_unmod_id,
+                    "host_source_path": host_unmod_path.to_string_lossy(),
+                    "host_mtime_secs": unmod_secs,
+                    "host_mtime_nanos": unmod_nanos,
+                    "host_size": unmod_size,
+                    "cage_session_id": old_unmod_cage_id,
+                    "cage_rel_paths": unmod_rels,
+                    "cage_written_stats": unmod_stats,
+                    "diverged": false
+                },
+                key_div.clone(): {
+                    "agent": "claude",
+                    "target_workspace": ws_key,
+                    "host_session_id": host_div_id,
+                    "host_source_path": host_div_path.to_string_lossy(),
+                    "host_mtime_secs": div_secs,
+                    "host_mtime_nanos": div_nanos,
+                    "host_size": div_size,
+                    "cage_session_id": old_div_cage_id,
+                    "cage_rel_paths": div_rels,
+                    "cage_written_stats": div_stats,
+                    "diverged": false
+                }
+            }
+        });
+        fs::write(
+            acct.root_dir.join(HOST_SESSION_SYNC_LEDGER_FILE),
+            serde_json::to_vec_pretty(&v730_ledger_json).unwrap(),
+        )
+        .unwrap();
+
+        let loaded_v730 = load_host_session_sync_ledger(&acct.root_dir).unwrap();
+        assert_eq!(loaded_v730.entries[&key_unmod].sanitizer_rev, 0);
+        assert_eq!(loaded_v730.entries[&key_div].sanitizer_rev, 0);
+
+        // First v7.4.0 sync WITHOUT touching host files:
+        // - Unmodified v7.3.0 entry auto-heals to lean post-compaction v7.4.0 copy!
+        // - Diverged v7.3.0 entry is preserved untouched!
+        let r1 = sync_workspace_host_sessions_into_cage(
+            &paths, "claude", &ws, &ws, &acct, &host_home, 30, None,
+        );
+        assert_eq!(
+            r1,
+            HostSessionSyncReport {
+                imported: 0,
+                refreshed: 1,
+                skipped_unchanged: 0,
+                skipped_diverged: 1,
+                skipped_errors: 0,
+            }
+        );
+
+        assert!(
+            !old_unmod_cage_path.exists(),
+            "old bloated v7.3.0 cage copy must be replaced on sanitizer_rev refresh"
+        );
+        let ledger_after = load_host_session_sync_ledger(&acct.root_dir).unwrap();
+        let refreshed_entry = &ledger_after.entries[&key_unmod];
+        assert_eq!(refreshed_entry.sanitizer_rev, HOST_SESSION_SYNC_SANITIZER_REV);
+        assert_ne!(refreshed_entry.cage_session_id, old_unmod_cage_id);
+        let new_unmod_path =
+            join_cage_rel_path(&acct.home_dir, &refreshed_entry.cage_rel_paths[0]).unwrap();
+        let new_raw = fs::read_to_string(&new_unmod_path).unwrap();
+        assert!(
+            !new_raw.contains("PRE_COMPACT_BLOATED_EPOCH_ONE"),
+            "healed v7.4.0 cage copy must drop pre-compaction epochs"
+        );
+        assert!(new_raw.contains("POST_COMPACT_LIVE_TURN"));
+        assert!(new_raw.contains("POST_COMPACT_LIVE_ANSWER"));
+        assert!(new_raw.contains("Clean Refresh Title"));
+
+        // Diverged entry must remain untouched and marked diverged.
+        assert!(old_div_cage_path.is_file());
+        assert!(
+            fs::read_to_string(&old_div_cage_path)
+                .unwrap()
+                .contains("PRECIOUS_V730_DIVERGED_TURN")
+        );
+        assert!(ledger_after.entries[&key_div].diverged);
+
+        // Second v7.4.0 sync sees sanitizer_rev == 2 and skips unchanged cleanly.
+        let r2 = sync_workspace_host_sessions_into_cage(
+            &paths, "claude", &ws, &ws, &acct, &host_home, 30, None,
+        );
+        assert_eq!(
+            r2,
+            HostSessionSyncReport {
+                imported: 0,
+                refreshed: 0,
+                skipped_unchanged: 1,
+                skipped_diverged: 1,
+                skipped_errors: 0,
+            }
+        );
     }
 }

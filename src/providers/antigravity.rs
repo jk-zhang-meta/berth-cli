@@ -1029,6 +1029,7 @@ impl Provider for Antigravity {
         };
 
         let mut messages: Vec<CanonicalMessage> = Vec::new();
+        let mut first_user_title: Option<String> = None;
         let mut started_at: Option<i64> = None;
         let mut ended_at: Option<i64> = None;
 
@@ -1046,6 +1047,10 @@ impl Provider for Antigravity {
                     continue;
                 };
 
+                if step.get("type").and_then(|v| v.as_str()) == Some("CHECKPOINT") {
+                    messages.clear();
+                }
+
                 let Some(msg) = step_to_message(&step) else {
                     continue;
                 };
@@ -1053,6 +1058,13 @@ impl Provider for Antigravity {
                 if let Some(ts) = msg.timestamp {
                     started_at = Some(started_at.map_or(ts, |s: i64| s.min(ts)));
                     ended_at = Some(ended_at.map_or(ts, |e: i64| e.max(ts)));
+                }
+
+                if first_user_title.is_none() && msg.role == MessageRole::User {
+                    let candidate = truncate_title(&msg.content, 100);
+                    if !candidate.is_empty() {
+                        first_user_title = Some(candidate);
+                    }
                 }
 
                 messages.push(msg);
@@ -1066,11 +1078,13 @@ impl Provider for Antigravity {
 
         reindex_messages(&mut messages);
 
-        // Title from the first user message (its content is already unwrapped).
-        let title = messages
-            .iter()
-            .find(|m| m.role == MessageRole::User)
-            .map(|m| truncate_title(&m.content, 100));
+        // Preserve original first user prompt title across compaction checkpoints.
+        let title = first_user_title.or_else(|| {
+            messages
+                .iter()
+                .find(|m| m.role == MessageRole::User)
+                .map(|m| truncate_title(&m.content, 100))
+        });
 
         let mut metadata = serde_json::Map::new();
         metadata.insert(
@@ -1810,5 +1824,61 @@ mod tests {
         assert!(session.title.is_none());
         // With no transcript there is even less to read a model off.
         assert_eq!(session.model_name, None);
+    }
+
+    #[test]
+    fn read_session_multi_checkpoint_keeps_latest_checkpoint_and_preserves_first_user_title() {
+        let transcript = concat!(
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-06-11T18:00:00Z","content":"<USER_REQUEST>\nRefactor storage layer\n</USER_REQUEST>"}"#,
+            "\n",
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-06-11T18:01:00Z","content":"Epoch 1 old reply"}"#,
+            "\n",
+            r#"{"step_index":2,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","created_at":"2026-06-11T19:00:00Z","content":"Checkpoint 1 older summary"}"#,
+            "\n",
+            r#"{"step_index":3,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-06-11T19:05:00Z","content":"<USER_REQUEST>\nEpoch 2 follow-up\n</USER_REQUEST>"}"#,
+            "\n",
+            r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-06-11T19:06:00Z","content":"Epoch 2 old reply"}"#,
+            "\n",
+            r#"{"step_index":5,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","created_at":"2026-06-11T20:00:00Z","content":"Checkpoint 2 latest summary"}"#,
+            "\n",
+            r#"{"step_index":6,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-06-11T20:05:00Z","content":"<USER_REQUEST>\nShip final patch\n</USER_REQUEST>"}"#,
+            "\n",
+            r#"{"step_index":7,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-06-11T20:06:00Z","content":"Patch shipped."}"#,
+        );
+
+        let (_guard, cli_dir) =
+            make_agy_tree(&[("12345678-aaaa-bbbb-cccc-000000000001", transcript)]);
+        let db = cli_dir
+            .join("conversations")
+            .join("12345678-aaaa-bbbb-cccc-000000000001.db");
+        let session = Antigravity.read_session(&db).expect("should read");
+
+        assert_eq!(session.title.as_deref(), Some("Refactor storage layer"));
+        assert_eq!(session.messages.len(), 3);
+        assert_eq!(session.messages[0].role, MessageRole::System);
+        assert_eq!(session.messages[0].content, "Checkpoint 2 latest summary");
+        assert_eq!(session.messages[1].role, MessageRole::User);
+        assert_eq!(session.messages[1].content, "Ship final patch");
+        assert_eq!(session.messages[2].role, MessageRole::Assistant);
+        assert_eq!(session.messages[2].content, "Patch shipped.");
+        for (i, m) in session.messages.iter().enumerate() {
+            assert_eq!(m.idx, i);
+        }
+        assert_eq!(
+            session.started_at,
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2026-06-11T18:00:00Z")
+                    .unwrap()
+                    .timestamp_millis()
+            )
+        );
+        assert_eq!(
+            session.ended_at,
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2026-06-11T20:06:00Z")
+                    .unwrap()
+                    .timestamp_millis()
+            )
+        );
     }
 }
