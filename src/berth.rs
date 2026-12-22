@@ -26,6 +26,7 @@ pub const VALID_ZONES: &[&str] = &["auto", "cn_mainland", "overseas", "home_dire
 pub const VALID_AGENTS: &[&str] = &["codex", "claude", "agy", "grok"];
 
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_STATUS_HTTP_TIMEOUT: Duration = Duration::from_secs(4);
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BHE1_LINE_BYTES: usize = 4096;
@@ -945,6 +946,90 @@ pub struct SelectedIngress {
     pub probed: bool,
 }
 
+fn de_null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + serde::Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Rate-limit / usage window shared across Berth Central `GET /api/v1/ags/leases/:id/status`,
+/// local loopback `CageShim` `GET /.berth/status`, and client statusline consumers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct BerthStatusWindow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_percentage: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_minutes: Option<i64>,
+}
+
+/// Antigravity quota bucket entry returned in `BerthLeaseStatus::antigravity_quota`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct BerthAntigravityBucket {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_fraction: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_time: Option<String>,
+}
+
+/// Reset-card inventory summary returned in `BerthLeaseStatus::resets`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct BerthStatusResets {
+    #[serde(default)]
+    pub known: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_expires_at: Option<i64>,
+}
+
+/// Pinned Scheme-2 wire JSON payload for dynamic 4-client status lines
+/// (`claude`, `codex`, `agy`, `grok`). Contains zero credentials or upstream URLs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct BerthLeaseStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "de_null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub platform: String,
+    #[serde(
+        default,
+        deserialize_with = "de_null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub account_type: String,
+    #[serde(
+        default,
+        deserialize_with = "de_null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub auth_mode: String,
+    #[serde(default, deserialize_with = "de_null_as_default")]
+    pub fetched_at: i64,
+    #[serde(
+        default,
+        deserialize_with = "de_null_as_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub windows: BTreeMap<String, BerthStatusWindow>,
+    #[serde(
+        default,
+        deserialize_with = "de_null_as_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub antigravity_quota: BTreeMap<String, BerthAntigravityBucket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets: Option<BerthStatusResets>,
+}
+
 // ---------------------------------------------------------------------------
 // Minimal Stdlib + Rustls HTTP/1.1 + BHE1 Transport
 // ---------------------------------------------------------------------------
@@ -1659,6 +1744,24 @@ fn central_http_request_with_token(
     api_path: &str,
     body: Option<&[u8]>,
 ) -> Result<HttpResponse, BerthError> {
+    central_http_request_with_token_timeout(
+        config,
+        bearer,
+        method,
+        api_path,
+        body,
+        DEFAULT_HTTP_TIMEOUT,
+    )
+}
+
+fn central_http_request_with_token_timeout(
+    config: &BerthConfig,
+    bearer: Option<&str>,
+    method: &str,
+    api_path: &str,
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<HttpResponse, BerthError> {
     config.validate_transport()?;
     let central_url = ParsedUrl::parse(&config.central_url)?;
     let full_path = central_url.join_path(api_path);
@@ -1683,10 +1786,11 @@ fn central_http_request_with_token(
 
     let entries_enabled = std::env::var("BERTH_MANAGEMENT_ENTRIES").as_deref() != Ok("0");
     if entries_enabled && !config.mgmt_entries.is_empty() {
+        let attest_timeout = timeout.min(Duration::from_secs(5));
         for entry in &config.mgmt_entries {
-            if let Ok(attestation) = bhe1_attest(entry, Duration::from_secs(5))
+            if let Ok(attestation) = bhe1_attest(entry, attest_timeout)
                 && let Ok(stream) =
-                    ClientTransport::connect_via_entry(entry, &central_url, DEFAULT_HTTP_TIMEOUT)
+                    ClientTransport::connect_via_entry(entry, &central_url, timeout)
             {
                 let mut entry_headers = base_headers.clone();
                 entry_headers.push(("X-Berth-Entry-Attestation", attestation));
@@ -1704,7 +1808,7 @@ fn central_http_request_with_token(
         }
     }
 
-    let direct_stream = ClientTransport::connect_direct(&central_url, DEFAULT_HTTP_TIMEOUT)?;
+    let direct_stream = ClientTransport::connect_direct(&central_url, timeout)?;
     execute_http_once(
         direct_stream,
         method,
@@ -2762,6 +2866,73 @@ pub fn release_lease(config: &BerthConfig, lease_id: &str) -> Result<(), BerthEr
     release_lease_with_token(config, &config.api_key, lease_id)
 }
 
+fn decode_lease_status_response(body: &[u8]) -> Result<BerthLeaseStatus, BerthError> {
+    let val: serde_json::Value = serde_json::from_slice(body)?;
+    let Some(obj) = val.as_object() else {
+        return Err(BerthError::Json(
+            "lease status response must be a JSON object".into(),
+        ));
+    };
+    if let Some(code) = obj.get("code").and_then(|v| v.as_i64())
+        && code != 0
+    {
+        return Err(BerthError::ApiStatus {
+            status: 200,
+            body: String::from_utf8_lossy(body).into_owned(),
+        });
+    }
+    if let Some(data) = obj.get("data") {
+        if !data.is_object() {
+            return Err(BerthError::Json(
+                "lease status envelope `data` must be a JSON object".into(),
+            ));
+        }
+        return Ok(serde_json::from_value(data.clone())?);
+    }
+    const KNOWN_KEYS: &[&str] = &[
+        "account_id",
+        "platform",
+        "account_type",
+        "auth_mode",
+        "fetched_at",
+        "windows",
+        "antigravity_quota",
+        "resets",
+    ];
+    if !KNOWN_KEYS.iter().any(|k| obj.contains_key(*k)) {
+        return Err(BerthError::Json(
+            "lease status response missing recognized fields".into(),
+        ));
+    }
+    Ok(serde_json::from_value(val)?)
+}
+
+/// Fetches live quota, reset-card inventory, and account status for an active lease via
+/// `GET /api/v1/ags/leases/{lease_id}/status` using a short bounded timeout (4s).
+pub fn fetch_lease_status_with_token(
+    config: &BerthConfig,
+    bearer_token: &str,
+    lease_id: &str,
+) -> Result<BerthLeaseStatus, BerthError> {
+    let encoded_id = urlencoding::encode(lease_id);
+    let path = format!("/api/v1/ags/leases/{encoded_id}/status");
+    let resp = central_http_request_with_token_timeout(
+        config,
+        Some(bearer_token),
+        "GET",
+        &path,
+        None,
+        DEFAULT_STATUS_HTTP_TIMEOUT,
+    )?;
+    if !(200..300).contains(&resp.status) {
+        return Err(BerthError::ApiStatus {
+            status: resp.status,
+            body: String::from_utf8_lossy(&resp.body).into_owned(),
+        });
+    }
+    decode_lease_status_response(&resp.body)
+}
+
 fn probe_ingress_once(probe_url: &str, timeout: Duration) -> Option<Duration> {
     let parsed = ParsedUrl::parse(probe_url).ok()?;
     let start = Instant::now();
@@ -3243,6 +3414,11 @@ pub fn build_cli_launch_env_with_caps(
         "AGS_BERTH_ISOLATION_MODE".to_string(),
         isolation.mode.clone(),
     );
+    set_env.insert(
+        "BERTH_STATUS_URL".to_string(),
+        format!("{base}/.berth/status"),
+    );
+    set_env.insert("BERTH_STATUS_TOKEN".to_string(), shim_token.to_string());
 
     let mut codex_shell_env_policy_toml = None;
     match canonical_agent {
@@ -3957,6 +4133,60 @@ mod tests {
         assert_eq!(grok.set_env["GROK_API_KEY"], shim_token);
         assert!(grok.unset_env.iter().any(|k| k == "OPENAI_API_KEY"));
         assert!(grok.unset_env.iter().any(|k| k == "HTTP_PROXY"));
+
+        for env in [&codex, &claude, &agy, &grok] {
+            assert_eq!(
+                env.set_env["BERTH_STATUS_URL"],
+                "http://127.0.0.1:41234/.berth/status"
+            );
+            assert_eq!(env.set_env["BERTH_STATUS_TOKEN"], shim_token);
+        }
+    }
+
+    #[test]
+    fn lease_status_decodes_envelope_nulls_and_rejects_error_codes() {
+        let wrapped = br#"{
+            "code": 0,
+            "data": {
+                "account_id": 26,
+                "platform": "anthropic",
+                "account_type": "oauth",
+                "auth_mode": null,
+                "fetched_at": 1797986556,
+                "windows": {
+                    "five_hour": { "used_percentage": 23.0, "resets_at": 1797997200, "window_minutes": 300 },
+                    "seven_day": { "used_percentage": 49.0, "resets_at": 1798074000, "window_minutes": 10080 },
+                    "seven_day_fable": { "used_percentage": 12.0, "resets_at": 1798074000, "window_minutes": 10080 }
+                },
+                "antigravity_quota": null,
+                "resets": {
+                    "known": true,
+                    "available_count": 2,
+                    "next_title": "Weekly reset",
+                    "next_expires_at": 1798500000
+                }
+            }
+        }"#;
+        let parsed = decode_lease_status_response(wrapped).unwrap();
+        assert_eq!(parsed.account_id, Some(26));
+        assert_eq!(parsed.platform, "anthropic");
+        assert_eq!(parsed.account_type, "oauth");
+        assert_eq!(parsed.auth_mode, "");
+        assert_eq!(parsed.fetched_at, 1797986556);
+        assert_eq!(parsed.windows["five_hour"].used_percentage, Some(23.0));
+        assert_eq!(parsed.windows["seven_day_fable"].window_minutes, Some(10080));
+        assert!(parsed.antigravity_quota.is_empty());
+        assert_eq!(parsed.resets.as_ref().unwrap().available_count, Some(2));
+
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert!(serialized.get("antigravity_quota").is_none());
+        assert!(serialized.get("auth_mode").is_none());
+
+        let err_env = br#"{"code": 500, "message": "internal error"}"#;
+        assert!(decode_lease_status_response(err_env).is_err());
+
+        let unknown = br#"{"foo": "bar"}"#;
+        assert!(decode_lease_status_response(unknown).is_err());
     }
 
     #[test]

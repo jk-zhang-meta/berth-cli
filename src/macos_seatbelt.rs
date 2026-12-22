@@ -68,6 +68,9 @@ pub struct MacOsSeatbeltSpec {
     pub tool_port: u16,
     pub allow_localhost: bool,
     pub deny_security_server: bool,
+    /// Validated non-credential host workflow asset paths (skills/agents/hooks/rules/instruction
+    /// files) re-allowed strictly read-only (`file-read*`, NEVER `file-write*`).
+    pub ro_shared_paths: Vec<PathBuf>,
 }
 
 /// Request to execute a command directly under macOS Seatbelt (`/usr/bin/sandbox-exec`).
@@ -199,6 +202,11 @@ fn push_allow_subpath(out: &mut String, path: &str) {
     let _ = writeln!(out, "(allow file-read* file-write* (subpath \"{escaped}\"))");
 }
 
+fn push_allow_read_only_subpath(out: &mut String, path: &str) {
+    let escaped = escape_sbpl_string(path);
+    let _ = writeln!(out, "(allow file-read* (subpath \"{escaped}\"))");
+}
+
 /// Builds a verified macOS Seatbelt SBPL `(version 1)` profile from `spec`.
 ///
 /// Rule ordering relies on SBPL last-match-wins evaluation:
@@ -307,6 +315,30 @@ pub fn build_seatbelt_profile(spec: &MacOsSeatbeltSpec) -> Result<String, BerthE
     // Re-allow ONLY this session's `account_cage_dir` (and its aliases).
     for alias in &cage_aliases {
         push_allow_subpath(&mut sbpl, alias);
+    }
+
+    // Re-allow validated host non-credential workflow assets strictly read-only
+    // (`file-read*`, NEVER `file-write*`), with metadata-only ancestor traversal.
+    if !spec.ro_shared_paths.is_empty() {
+        let mut ro_ancestors: Vec<String> = Vec::new();
+        let mut ro_aliases: Vec<String> = Vec::new();
+        for ro_path in &spec.ro_shared_paths {
+            let ro_norm = normalize_sbpl_path(ro_path, "ro_shared_path")?;
+            for alias in macos_path_aliases(&ro_norm) {
+                for ancestor in ancestor_dirs_top_down(&alias) {
+                    if !ancestor_literals.contains(&ancestor) {
+                        push_unique(&mut ro_ancestors, ancestor);
+                    }
+                }
+                push_unique(&mut ro_aliases, alias);
+            }
+        }
+        for ancestor in &ro_ancestors {
+            push_allow_metadata_literal(&mut sbpl, ancestor);
+        }
+        for alias in &ro_aliases {
+            push_allow_read_only_subpath(&mut sbpl, alias);
+        }
     }
 
     // 3. Privilege & Keychain isolation.
@@ -522,6 +554,7 @@ mod tests {
             tool_port: 0,
             allow_localhost: false,
             deny_security_server: true,
+            ro_shared_paths: Vec::new(),
         }
     }
 
@@ -953,6 +986,7 @@ mod tests {
             tool_port: 0,
             allow_localhost: false,
             deny_security_server: true,
+            ro_shared_paths: Vec::new(),
         };
         let sbpl = build_seatbelt_profile(&spec).expect("build profile");
         let (profile_path, _guard) =
@@ -986,6 +1020,31 @@ mod tests {
         assert!(
             !deny_status.success(),
             "sandboxed child must NEVER be able to read host-only .sb profile"
+        );
+    }
+
+    #[test]
+    fn ro_shared_paths_emits_read_only_allows_after_denies_without_granting_write() {
+        let mut spec = sample_spec();
+        spec.ro_shared_paths = vec![
+            PathBuf::from("/Users/alice/.claude/CLAUDE.md"),
+            PathBuf::from("/Users/alice/.claude/skills"),
+        ];
+        let sbpl = build_seatbelt_profile(&spec).expect("build profile with ro_shared_paths");
+        let deny_claude_idx = sbpl
+            .find("(deny file-read* file-write* (subpath \"/Users/alice/.claude\"))")
+            .expect("host .claude deny must remain present");
+        let ro_skills = "(allow file-read* (subpath \"/Users/alice/.claude/skills\"))";
+        let ro_skills_idx = sbpl.find(ro_skills).expect("ro skills allow missing");
+        assert!(deny_claude_idx < ro_skills_idx);
+        assert!(sbpl.contains("(allow file-read* (subpath \"/Users/alice/.claude/CLAUDE.md\"))"));
+        assert!(
+            !sbpl.contains("(allow file-read* file-write* (subpath \"/Users/alice/.claude/skills\"))"),
+            "shared workflow assets must NEVER be granted file-write*"
+        );
+        assert!(
+            !sbpl.contains(".credentials.json"),
+            "credentials must never be allowlisted"
         );
     }
 }

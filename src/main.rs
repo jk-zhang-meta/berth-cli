@@ -3360,6 +3360,8 @@ fn cmd_berth(command: BerthCommand, json_mode: bool) -> anyhow::Result<ExitCode>
                 exec_os,
                 exec_os_version,
                 exec_arch,
+                initial_account_id: None,
+                platform: String::new(),
             })?;
 
             if ready_file.is_none() {
@@ -4490,7 +4492,11 @@ impl LeaseRenewalHandle {
                     }
                     match berth::berth::renew_lease_with_token(&config, &bearer_token, &lease_id) {
                         Ok(renewed) => {
-                            updater.update_lease_token(renewed.lease_token);
+                            updater.update_lease(
+                                renewed.lease_id,
+                                renewed.lease_token,
+                                renewed.account_id,
+                            );
                             next_wait = compute_wait(&renewed.expires_at);
                         }
                         Err(berth::berth::BerthError::ApiStatus { status, body, .. })
@@ -4529,6 +4535,91 @@ impl LeaseRenewalHandle {
 }
 
 impl Drop for LeaseRenewalHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Lightweight non-blocking background status refresher that seeds `CageShim`'s
+/// `GET /.berth/status` immediately upon launch, refreshes every ~120s, and re-fetches
+/// immediately (debounced ~1s) whenever `CageShim` detects a dynamic account switch
+/// (`X-Berth-Account-ID`) or lease rebind. Always fails soft with zero terminal noise.
+struct StatusRefreshHandle {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    status_handle: berth::cage_shim::LiveStatusHandle,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StatusRefreshHandle {
+    fn start(
+        config: berth::berth::BerthConfig,
+        bearer_token: String,
+        status_handle: berth::cage_shim::LiveStatusHandle,
+    ) -> Option<Self> {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let handle_bg = status_handle.clone();
+        let thread = std::thread::Builder::new()
+            .name("ags-status-refresh".into())
+            .spawn(move || {
+                const REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(120);
+                const SWITCH_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(1);
+
+                loop {
+                    if stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    let (lease_id, gen_before) = handle_bg.snapshot_lease_and_gen();
+                    if !lease_id.is_empty()
+                        && let Ok(snapshot) = berth::berth::fetch_lease_status_with_token(
+                            &config,
+                            &bearer_token,
+                            &lease_id,
+                        )
+                    {
+                        handle_bg.update_central_status_for_gen(&lease_id, gen_before, snapshot);
+                    }
+                    if stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    let woke_by_change = handle_bg.wait_for_change_or_timeout(
+                        gen_before,
+                        REFRESH_INTERVAL,
+                        &stop_bg,
+                    );
+                    if stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    if woke_by_change {
+                        // Brief debounce (~1s) so rapid retries coalesce, still exiting promptly on stop.
+                        let (_, cur_gen) = handle_bg.snapshot_lease_and_gen();
+                        let _ = handle_bg.wait_for_change_or_timeout(
+                            cur_gen,
+                            SWITCH_DEBOUNCE,
+                            &stop_bg,
+                        );
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            stop,
+            status_handle,
+            thread: Some(thread),
+        })
+    }
+
+    fn stop(&mut self) {
+        self.stop
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.status_handle.notify_waiters();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for StatusRefreshHandle {
     fn drop(&mut self) {
         self.stop();
     }
@@ -5459,6 +5550,9 @@ fn cmd_berth_launch_inner(
 
         let (exec_os, exec_os_version, exec_arch) =
             detect_exec_os_identity(isolation_mode, &paths.state_dir);
+        let platform_name = berth::berth::agent_to_platform(canonical_agent)
+            .unwrap_or("unknown")
+            .to_string();
         let mut shim = berth::cage_shim::CageShim::start(berth::cage_shim::CageShimConfig {
             bind_addr: "127.0.0.1:0".to_string(),
             ingress_url: selected.candidate.url.clone(),
@@ -5479,6 +5573,8 @@ fn cmd_berth_launch_inner(
             exec_os,
             exec_os_version,
             exec_arch,
+            initial_account_id: lease.account_id,
+            platform: platform_name,
         })?;
 
         let launch_env = berth::berth::build_cli_launch_env(
@@ -5535,7 +5631,9 @@ fn cmd_berth_launch_inner(
 
         // If launching via `bh resume` / `bh restore --launch`, hydrate the target session into
         // THIS exact owned lease's isolated cage home before launching the CLI!
+        let mut used_pre_materialize = false;
         if let Some(pending) = pre_materialize.take() {
+            used_pre_materialize = true;
             let prepared = match berth::session_hub::materialize_session_into_cage(
                 paths,
                 &pending.row,
@@ -5578,9 +5676,11 @@ fn cmd_berth_launch_inner(
             for secret_key in [
                 "OPENAI_API_KEY",
                 "ANTHROPIC_AUTH_TOKEN",
+                "AGY_LLM_GATEWAY_API_KEY",
                 "GEMINI_API_KEY",
                 "XAI_API_KEY",
                 "GROK_API_KEY",
+                "BERTH_STATUS_TOKEN",
             ] {
                 if redacted_env.contains_key(secret_key) {
                     redacted_env.insert(secret_key.to_string(), "<ephemeral-shim-token>".into());
@@ -5763,6 +5863,86 @@ fn cmd_berth_launch_inner(
                 }
             }
         };
+
+        // H1 Auto-Sanitized Host Session Resume: when launching directly with an explicit
+        // resume session ID that is absent from this isolated cage, find a unique matching
+        // host session, materialize a freshly sanitized copy into this cage (never writing
+        // to the host original), and rewrite ONLY the session ID token in `current_args`.
+        if attempt == 0 && !used_pre_materialize && uses_isolated_cage_home {
+            match berth::session_hub::auto_import_host_resume_if_needed(
+                paths,
+                canonical_agent,
+                &current_args,
+                &guest_cwd,
+                &account_home,
+                &real_home,
+            ) {
+                berth::session_hub::AutoHostResumeOutcome::ExpandedCagePrefix {
+                    source_prefix,
+                    target_session_id,
+                    rewritten_args,
+                } => {
+                    current_args = rewritten_args;
+                    if !json_mode {
+                        eprintln!(
+                            "[berth] expanded cage {canonical_agent} session prefix `{source_prefix}` -> `{target_session_id}` inside isolated cage `{}`",
+                            account_home.account_key
+                        );
+                    }
+                }
+                berth::session_hub::AutoHostResumeOutcome::Imported {
+                    source_session_id,
+                    target_session_id,
+                    rewritten_args,
+                    warnings,
+                } => {
+                    current_args = rewritten_args;
+                    if !json_mode {
+                        for w in &warnings {
+                            eprintln!("[berth] warning: {w}");
+                        }
+                        eprintln!(
+                            "[berth] imported & sanitized host {canonical_agent} session {source_session_id} -> {target_session_id} into isolated cage `{}`",
+                            account_home.account_key
+                        );
+                    }
+                }
+                berth::session_hub::AutoHostResumeOutcome::Ambiguous {
+                    requested_id,
+                    match_count,
+                } => {
+                    if !json_mode {
+                        eprintln!(
+                            "[berth] warning: ambiguous {canonical_agent} session prefix `{requested_id}` ({match_count} matches); leaving arguments unchanged"
+                        );
+                    }
+                }
+                berth::session_hub::AutoHostResumeOutcome::SkippedWithWarning {
+                    requested_id,
+                    reason,
+                } => {
+                    if !json_mode {
+                        eprintln!(
+                            "[berth] warning: could not auto-import host {canonical_agent} session `{requested_id}` into isolated cage ({reason}); leaving arguments unchanged"
+                        );
+                    }
+                }
+                berth::session_hub::AutoHostResumeOutcome::Unchanged => {}
+            }
+        }
+
+        // Sync Antigravity & Grok status-line sandbox configurations before launching.
+        if uses_isolated_cage_home && isolation_mode != berth::berth::IsolationMode::Vm {
+            if canonical_agent == "agy" {
+                berth::sandbox::write_agy_sandbox_config(
+                    &account_home,
+                    &real_home,
+                    &workspace_dir,
+                )?;
+            } else if canonical_agent == "grok" {
+                berth::sandbox::write_grok_sandbox_config(&account_home, &real_home)?;
+            }
+        }
 
         // If we are entering a new Cage after a 409 cross-cohort rebind, cleanly migrate
         // ONLY pure session transcript (+ single-thread goal state) into the new Cage
@@ -5992,9 +6172,17 @@ fn cmd_berth_launch_inner(
                 return Err(err);
             }
         };
+        let mut status_refresher = StatusRefreshHandle::start(
+            config.clone(),
+            resolved_auth.bearer_token.clone(),
+            shim.status_handle(),
+        );
         let status = berth::sandbox::launch_in_sandbox(&spec, &mut shim)
             .map_err(|e| std::io::Error::other(e.to_string()));
         drop(spec);
+        if let Some(ref mut refresher) = status_refresher {
+            refresher.stop();
+        }
         lease_renewer.stop();
         let rebind_signal: Option<berth::berth::RebindSignal> = if rebind_file.is_file() {
             std::fs::read_to_string(&rebind_file)

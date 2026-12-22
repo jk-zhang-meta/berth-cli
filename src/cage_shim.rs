@@ -21,22 +21,23 @@
 //! 8. Pre-commit `409 cage_rebind_required` detection writing ONLY opaque
 //!    `RebindSignal` (NEVER `lease_token`) atomically with `0600` perms.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::berth::{
-    AGS_VERSION_HEADER_VALUE, BerthError, ClientTransport, ParsedUrl, RebindSignal,
-    parse_http_status_code, read_chunked_body, write_private_file_atomic,
+    AGS_VERSION_HEADER_VALUE, BerthError, BerthLeaseStatus, BerthStatusWindow, ClientTransport,
+    ParsedUrl, RebindSignal, parse_http_status_code, read_chunked_body, write_private_file_atomic,
 };
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -67,6 +68,10 @@ pub struct CageShimConfig {
     pub exec_os: String,
     pub exec_os_version: String,
     pub exec_arch: String,
+    /// Optional initially bound account ID from the acquired lease (used for live status tracking).
+    pub initial_account_id: Option<i64>,
+    /// Canonical platform name (`"anthropic"`, `"openai"`, `"antigravity"`, `"grok"`).
+    pub platform: String,
 }
 
 impl fmt::Debug for CageShimConfig {
@@ -82,6 +87,8 @@ impl fmt::Debug for CageShimConfig {
             .field("cage_strict", &self.cage_strict)
             .field("rebind_file", &self.rebind_file)
             .field("ready_file", &self.ready_file)
+            .field("initial_account_id", &self.initial_account_id)
+            .field("platform", &self.platform)
             .finish()
     }
 }
@@ -190,6 +197,433 @@ impl ShimMetrics {
     }
 }
 
+struct LiveStatusState {
+    lease_id: String,
+    account_id: Option<i64>,
+    platform: String,
+    account_type: String,
+    auth_mode: String,
+    change_gen: u64,
+    central_snapshot: Option<BerthLeaseStatus>,
+    central_fetched_at: Option<i64>,
+    central_received_at: Option<i64>,
+    header_windows: BTreeMap<String, BerthStatusWindow>,
+    header_updated_at: BTreeMap<String, i64>,
+}
+
+struct LiveStatusCoordinator {
+    inner: Mutex<LiveStatusState>,
+    notify_cv: Condvar,
+}
+
+impl LiveStatusCoordinator {
+    fn new(lease_id: String, initial_account_id: Option<i64>, platform: String) -> Self {
+        Self {
+            inner: Mutex::new(LiveStatusState {
+                lease_id,
+                account_id: initial_account_id.filter(|&id| id > 0),
+                platform,
+                account_type: String::new(),
+                auth_mode: String::new(),
+                change_gen: 0,
+                central_snapshot: None,
+                central_fetched_at: None,
+                central_received_at: None,
+                header_windows: BTreeMap::new(),
+                header_updated_at: BTreeMap::new(),
+            }),
+            notify_cv: Condvar::new(),
+        }
+    }
+
+    fn reset_account_cached_state(guard: &mut LiveStatusState) {
+        guard.account_type.clear();
+        guard.auth_mode.clear();
+        guard.header_windows.clear();
+        guard.header_updated_at.clear();
+        guard.central_snapshot = None;
+        guard.central_fetched_at = None;
+        guard.central_received_at = None;
+        guard.change_gen = guard.change_gen.wrapping_add(1);
+    }
+
+    fn notify_all_waiters(&self) {
+        let _guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.notify_cv.notify_all();
+    }
+
+    fn on_lease_updated(&self, new_lease_id: String, new_account_id: Option<i64>) {
+        let normalized_acct = new_account_id.filter(|&id| id > 0);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let lease_changed = !new_lease_id.is_empty() && new_lease_id != guard.lease_id;
+        let acct_changed = match normalized_acct {
+            Some(id) => guard.account_id != Some(id),
+            None => lease_changed && guard.account_id.is_some(),
+        };
+        if lease_changed {
+            guard.lease_id = new_lease_id;
+        }
+        if lease_changed || acct_changed {
+            if let Some(id) = normalized_acct {
+                guard.account_id = Some(id);
+            } else if lease_changed {
+                guard.account_id = None;
+            }
+            Self::reset_account_cached_state(&mut guard);
+            self.notify_cv.notify_all();
+        }
+    }
+
+    fn sniff_response_headers(
+        &self,
+        headers: &[(String, String)],
+        now_unix: i64,
+        dispatch_lease_id: &str,
+        dispatch_gen: u64,
+        dispatch_account_id: Option<i64>,
+    ) {
+        let parsed_acct = find_header_ci(headers, "x-berth-account-id")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|&id| id > 0);
+        let parsed_windows = parse_passive_rate_limit_windows(headers, now_unix);
+        if parsed_acct.is_none() && parsed_windows.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !dispatch_lease_id.is_empty()
+            && !guard.lease_id.is_empty()
+            && guard.lease_id != dispatch_lease_id
+        {
+            return;
+        }
+        if guard.change_gen != dispatch_gen {
+            let Some(resp_acct) = parsed_acct else {
+                return;
+            };
+            if guard.account_id != Some(resp_acct) {
+                if dispatch_account_id == Some(resp_acct) {
+                    // Delayed response from the pre-switch account: never revert or pollute.
+                    return;
+                }
+                guard.account_id = Some(resp_acct);
+                Self::reset_account_cached_state(&mut guard);
+                self.notify_cv.notify_all();
+            }
+        } else if let Some(new_id) = parsed_acct
+            && guard.account_id != Some(new_id)
+        {
+            guard.account_id = Some(new_id);
+            Self::reset_account_cached_state(&mut guard);
+            self.notify_cv.notify_all();
+        }
+        for (key, win) in parsed_windows {
+            guard.header_windows.insert(key.clone(), win);
+            guard.header_updated_at.insert(key, now_unix);
+        }
+    }
+
+    fn update_central_status(
+        &self,
+        lease_id: &str,
+        expected_gen: Option<u64>,
+        snapshot: BerthLeaseStatus,
+        now_unix: i64,
+    ) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(exp) = expected_gen
+            && guard.change_gen != exp
+        {
+            return;
+        }
+        if !lease_id.is_empty() && !guard.lease_id.is_empty() && lease_id != guard.lease_id {
+            return;
+        }
+        if let Some(snap_acct) = snapshot.account_id.filter(|&id| id > 0) {
+            if guard.account_id.is_some_and(|cur| cur != snap_acct) {
+                guard.account_type.clear();
+                guard.header_windows.clear();
+                guard.header_updated_at.clear();
+            }
+            guard.account_id = Some(snap_acct);
+        }
+        if !snapshot.platform.is_empty() {
+            guard.platform = snapshot.platform.clone();
+        }
+        if !snapshot.account_type.is_empty() {
+            guard.account_type = snapshot.account_type.clone();
+        }
+        // Always overwrite `auth_mode` (including `""` for conventional OAuth) so a
+        // previous account's `"siwc"` auth mode can never stick after switching.
+        guard.auth_mode = snapshot.auth_mode.clone();
+        let fetched_ts = if snapshot.fetched_at > 0 {
+            snapshot.fetched_at
+        } else {
+            now_unix
+        };
+        guard.central_fetched_at = Some(fetched_ts);
+        guard.central_received_at = Some(now_unix);
+        guard.central_snapshot = Some(snapshot);
+    }
+
+    fn merged_status(&self, now_unix: i64) -> BerthLeaseStatus {
+        const PASSIVE_WINDOW_STALE_SECS: i64 = 1800;
+
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut merged = match &guard.central_snapshot {
+            Some(snap)
+                if guard.account_id.is_none()
+                    || snap.account_id.is_none()
+                    || snap.account_id == guard.account_id =>
+            {
+                snap.clone()
+            }
+            _ => BerthLeaseStatus {
+                account_id: guard.account_id,
+                platform: guard.platform.clone(),
+                account_type: guard.account_type.clone(),
+                auth_mode: guard.auth_mode.clone(),
+                fetched_at: 0,
+                windows: BTreeMap::new(),
+                antigravity_quota: BTreeMap::new(),
+                resets: None,
+            },
+        };
+        if let Some(acct) = guard.account_id {
+            merged.account_id = Some(acct);
+        }
+        if merged.platform.is_empty() {
+            merged.platform = guard.platform.clone();
+        }
+        if merged.account_type.is_empty() {
+            merged.account_type = guard.account_type.clone();
+        }
+        if merged.auth_mode.is_empty() {
+            merged.auth_mode = guard.auth_mode.clone();
+        }
+
+        let central_ts = guard.central_fetched_at.unwrap_or(0);
+        // Clamp Central's server timestamp to local receive time when comparing against
+        // local header timestamps so positive server clock skew never eclipses fresher live headers.
+        let central_compare_ts = match (guard.central_fetched_at, guard.central_received_at) {
+            (Some(fetched), Some(received)) => fetched.min(received),
+            (Some(fetched), None) => fetched,
+            _ => 0,
+        };
+        let mut latest_ts = central_ts;
+        for (key, hdr_win) in &guard.header_windows {
+            let hdr_ts = guard.header_updated_at.get(key).copied().unwrap_or(0);
+            if hdr_win.resets_at.is_some_and(|r| r > 0 && r <= now_unix) {
+                continue;
+            }
+            let central_has_key = merged.windows.contains_key(key);
+            if !central_has_key && now_unix.saturating_sub(hdr_ts) > PASSIVE_WINDOW_STALE_SECS {
+                continue;
+            }
+            if !central_has_key || hdr_ts >= central_compare_ts {
+                if hdr_ts > latest_ts {
+                    latest_ts = hdr_ts;
+                }
+                let mut combined = hdr_win.clone();
+                if combined.resets_at.is_none()
+                    && let Some(prev) = merged.windows.get(key)
+                {
+                    combined.resets_at = prev.resets_at;
+                }
+                merged.windows.insert(key.clone(), combined);
+            }
+        }
+        merged.fetched_at = if latest_ts > 0 { latest_ts } else { now_unix };
+        merged
+    }
+
+    fn snapshot_lease_and_gen(&self) -> (String, u64) {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.lease_id.clone(), guard.change_gen)
+    }
+
+    fn snapshot_dispatch_context(&self) -> (String, u64, Option<i64>) {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.lease_id.clone(), guard.change_gen, guard.account_id)
+    }
+
+    fn current_lease_id(&self) -> String {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lease_id
+            .clone()
+    }
+
+    fn account_change_generation(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .change_gen
+    }
+
+    fn wait_for_change_or_timeout(
+        &self,
+        since_gen: u64,
+        timeout: Duration,
+        stop: &AtomicBool,
+    ) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard_after, _) = self
+            .notify_cv
+            .wait_timeout_while(guard, timeout, |st| {
+                !stop.load(Ordering::Acquire) && st.change_gen == since_gen
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        guard_after.change_gen != since_gen
+    }
+}
+
+fn unix_timestamp_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn find_header_ci<'a>(headers: &'a [(String, String)], target: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case(target))
+        .map(|(_, v)| v.as_str())
+}
+
+fn parse_reset_timestamp(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<i64>()
+        && secs > 0
+    {
+        return Some(secs);
+    }
+    chrono::DateTime::parse_from_rfc3339(trimmed)
+        .ok()
+        .map(|dt| dt.timestamp())
+        .filter(|&ts| ts > 0)
+}
+
+fn round_percentage(val: f64) -> f64 {
+    (val * 100.0).round() / 100.0
+}
+
+fn parse_passive_rate_limit_windows(
+    headers: &[(String, String)],
+    now_unix: i64,
+) -> Vec<(String, BerthStatusWindow)> {
+    let mut out = Vec::new();
+
+    // Claude / Anthropic unified rate-limit headers (utilization is 0.0..1.0 fraction).
+    const CLAUDE_WINDOWS: &[(&str, &str, &str, i64)] = &[
+        (
+            "five_hour",
+            "anthropic-ratelimit-unified-5h-utilization",
+            "anthropic-ratelimit-unified-5h-reset",
+            300,
+        ),
+        (
+            "seven_day",
+            "anthropic-ratelimit-unified-7d-utilization",
+            "anthropic-ratelimit-unified-7d-reset",
+            10080,
+        ),
+        (
+            "seven_day_fable",
+            "anthropic-ratelimit-unified-7d_oi-utilization",
+            "anthropic-ratelimit-unified-7d_oi-reset",
+            10080,
+        ),
+        (
+            "seven_day_sonnet",
+            "anthropic-ratelimit-unified-7d_sonnet-utilization",
+            "anthropic-ratelimit-unified-7d_sonnet-reset",
+            10080,
+        ),
+    ];
+    for &(key, util_hdr, reset_hdr, win_mins) in CLAUDE_WINDOWS {
+        if let Some(raw_util) = find_header_ci(headers, util_hdr)
+            && let Ok(util) = raw_util.trim().parse::<f64>()
+            && util.is_finite()
+            && util >= 0.0
+        {
+            let resets_at = find_header_ci(headers, reset_hdr).and_then(parse_reset_timestamp);
+            out.push((
+                key.to_string(),
+                BerthStatusWindow {
+                    used_percentage: Some(round_percentage(util * 100.0)),
+                    resets_at,
+                    window_minutes: Some(win_mins),
+                },
+            ));
+        }
+    }
+
+    // Codex / OpenAI rate-limit headers (used-percent is already 0..100).
+    const CODEX_SLOTS: &[(&str, &str, &str, &str, &str, i64)] = &[
+        (
+            "x-codex-primary-used-percent",
+            "x-codex-primary-reset-at",
+            "x-codex-primary-reset-after-seconds",
+            "x-codex-primary-window-minutes",
+            "five_hour",
+            300,
+        ),
+        (
+            "x-codex-secondary-used-percent",
+            "x-codex-secondary-reset-at",
+            "x-codex-secondary-reset-after-seconds",
+            "x-codex-secondary-window-minutes",
+            "seven_day",
+            10080,
+        ),
+    ];
+    for &(pct_hdr, reset_at_hdr, reset_after_hdr, mins_hdr, default_key, default_mins) in
+        CODEX_SLOTS
+    {
+        if let Some(raw_pct) = find_header_ci(headers, pct_hdr)
+            && let Ok(pct) = raw_pct.trim().parse::<f64>()
+            && pct.is_finite()
+            && pct >= 0.0
+        {
+            let parsed_mins = find_header_ci(headers, mins_hdr)
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .filter(|&m| m > 0);
+            let key = match parsed_mins {
+                Some(m) if m <= 1440 => "five_hour",
+                Some(_) => "seven_day",
+                None => default_key,
+            };
+            let resets_at = find_header_ci(headers, reset_at_hdr)
+                .and_then(parse_reset_timestamp)
+                .or_else(|| {
+                    find_header_ci(headers, reset_after_hdr)
+                        .and_then(|v| v.trim().parse::<i64>().ok())
+                        .filter(|&secs| secs >= 0)
+                        .map(|secs| now_unix.saturating_add(secs))
+                });
+            out.push((
+                key.to_string(),
+                BerthStatusWindow {
+                    used_percentage: Some(round_percentage(pct)),
+                    resets_at,
+                    window_minutes: Some(parsed_mins.unwrap_or(default_mins)),
+                },
+            ));
+        }
+    }
+
+    out
+}
+
 struct ShimSharedState {
     bound_port: u16,
     shim_token_digest: [u8; 32],
@@ -203,6 +637,7 @@ struct ShimSharedState {
     exec_arch: String,
     rebind_signaled: AtomicBool,
     secrets: RwLock<LeaseSecrets>,
+    live_status: LiveStatusCoordinator,
     metrics: ShimMetrics,
     shutdown: AtomicBool,
     active_conns: AtomicUsize,
@@ -296,6 +731,11 @@ impl CageShim {
             exec_os_version: config.exec_os_version,
             exec_arch: config.exec_arch,
             rebind_signaled: AtomicBool::new(false),
+            live_status: LiveStatusCoordinator::new(
+                config.lease_id.clone(),
+                config.initial_account_id,
+                config.platform,
+            ),
             secrets: RwLock::new(LeaseSecrets {
                 lease_id: config.lease_id,
                 lease_token: config.lease_token,
@@ -361,12 +801,91 @@ impl LeaseTokenUpdater {
         }
     }
 
+    /// Updates lease credentials atomically and resets cached live status whenever the
+    /// lease ID or bound account ID changes.
+    pub fn update_lease(
+        &self,
+        new_lease_id: String,
+        new_token: String,
+        new_account_id: Option<i64>,
+    ) {
+        if let Ok(mut guard) = self.state.secrets.write() {
+            if !new_lease_id.is_empty() {
+                guard.lease_id = new_lease_id.clone();
+            }
+            guard.lease_token = new_token;
+        }
+        self.state
+            .live_status
+            .on_lease_updated(new_lease_id, new_account_id);
+    }
+
     /// Clears the cached lease token when background renewal is permanently rejected
     /// so the shim fails closed instead of forwarding expired/revoked bearer tokens.
     pub fn revoke_lease_token(&self) {
         if let Ok(mut guard) = self.state.secrets.write() {
             guard.lease_token.clear();
         }
+    }
+}
+
+/// Clonable handle for synchronizing Berth Central lease status snapshots with `CageShim`'s
+/// passive response-header sniffer and reacting immediately to dynamic account switches.
+#[derive(Clone)]
+pub struct LiveStatusHandle {
+    state: Arc<ShimSharedState>,
+}
+
+impl LiveStatusHandle {
+    pub fn update_central_status(&self, lease_id: &str, snapshot: BerthLeaseStatus) {
+        self.state
+            .live_status
+            .update_central_status(lease_id, None, snapshot, unix_timestamp_now());
+    }
+
+    pub fn update_central_status_for_gen(
+        &self,
+        lease_id: &str,
+        expected_gen: u64,
+        snapshot: BerthLeaseStatus,
+    ) {
+        self.state.live_status.update_central_status(
+            lease_id,
+            Some(expected_gen),
+            snapshot,
+            unix_timestamp_now(),
+        );
+    }
+
+    pub fn snapshot_lease_and_gen(&self) -> (String, u64) {
+        self.state.live_status.snapshot_lease_and_gen()
+    }
+
+    pub fn account_change_generation(&self) -> u64 {
+        self.state.live_status.account_change_generation()
+    }
+
+    pub fn current_lease_id(&self) -> String {
+        self.state.live_status.current_lease_id()
+    }
+
+    pub fn wait_for_change_or_timeout(
+        &self,
+        since_gen: u64,
+        timeout: Duration,
+        stop: &AtomicBool,
+    ) -> bool {
+        self.state
+            .live_status
+            .wait_for_change_or_timeout(since_gen, timeout, stop)
+    }
+
+    pub fn notify_waiters(&self) {
+        self.state.live_status.notify_all_waiters();
+    }
+
+    pub fn snapshot_status(&self) -> BerthLeaseStatus {
+        self.state.live_status.merged_status(unix_timestamp_now())
     }
 }
 
@@ -379,6 +898,12 @@ fn is_loopback_host(host: &str) -> bool {
 impl CageShimHandle {
     pub fn lease_token_updater(&self) -> LeaseTokenUpdater {
         LeaseTokenUpdater {
+            state: Arc::clone(&self.state),
+        }
+    }
+
+    pub fn status_handle(&self) -> LiveStatusHandle {
+        LiveStatusHandle {
             state: Arc::clone(&self.state),
         }
     }
@@ -423,6 +948,16 @@ impl CageShimHandle {
         if let Ok(mut guard) = self.state.secrets.write() {
             guard.lease_token = new_token;
         }
+    }
+
+    pub fn update_lease(
+        &self,
+        new_lease_id: String,
+        new_token: String,
+        new_account_id: Option<i64>,
+    ) {
+        self.lease_token_updater()
+            .update_lease(new_lease_id, new_token, new_account_id);
     }
 
     /// Starts private `0600` Unix Domain Socket bridges (`shim.sock` and `proxy.sock`)
@@ -494,6 +1029,7 @@ impl CageShimHandle {
     pub fn shutdown(&mut self) {
         #[cfg(unix)]
         self.stop_unix_bridges();
+        self.state.live_status.notify_all_waiters();
         if !self.state.shutdown.swap(true, Ordering::SeqCst) {
             let _ = TcpStream::connect_timeout(&self.listen_addr, Duration::from_millis(200));
             let _ = TcpStream::connect_timeout(&self.proxy_addr, Duration::from_millis(200));
@@ -732,7 +1268,39 @@ fn handle_client_connection(mut client: TcpStream, state: &ShimSharedState) -> i
         );
     }
 
-    // Control #4: Strict provider path allowlist.
+    // Control #4: Strict local control routes + provider path allowlist.
+    // Exact `/.berth/status` (no query-string bypass or path traversal, GET-only, Bearer-only).
+    if req.target == "/.berth/status" {
+        if !verify_bearer_auth(&req.headers, &state.shim_token_digest) {
+            state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+            return write_simple_response(
+                &mut client,
+                401,
+                "Unauthorized",
+                &[("WWW-Authenticate", "Bearer realm=\"ags-cage-shim\"")],
+                b"{\"error\":\"unauthorized\"}",
+            );
+        }
+        if req.method != "GET" {
+            return write_simple_response(
+                &mut client,
+                405,
+                "Method Not Allowed",
+                &[("Allow", "GET"), ("Cache-Control", "no-store")],
+                b"{\"error\":\"method_not_allowed\"}",
+            );
+        }
+        let snapshot = state.live_status.merged_status(unix_timestamp_now());
+        let body = serde_json::to_vec(&snapshot).unwrap_or_else(|_| b"{}".to_vec());
+        return write_simple_response(
+            &mut client,
+            200,
+            "OK",
+            &[("Cache-Control", "no-store")],
+            &body,
+        );
+    }
+
     let path_only = req.target.split('?').next().unwrap_or("");
     if path_only == "/healthz" {
         let lease_id = state
@@ -782,6 +1350,23 @@ fn validate_loopback_host(headers: &[(String, String)], port: u16) -> bool {
     let expected_ip = format!("127.0.0.1:{port}");
     let expected_localhost = format!("localhost:{port}");
     host == expected_ip || host.eq_ignore_ascii_case(&expected_localhost)
+}
+
+fn verify_bearer_auth(headers: &[(String, String)], expected_digest: &[u8; 32]) -> bool {
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("authorization") {
+            let mut parts = value.splitn(2, char::is_whitespace);
+            let scheme = parts.next().unwrap_or("");
+            let token = parts.next().map(str::trim).unwrap_or("");
+            if scheme.eq_ignore_ascii_case("bearer")
+                && !token.is_empty()
+                && constant_time_eq_digest(&sha256_bytes(token.as_bytes()), expected_digest)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn verify_client_auth(headers: &[(String, String)], expected_digest: &[u8; 32]) -> bool {
@@ -981,6 +1566,13 @@ fn forward_to_upstream(
             guard.cage_strict,
         )
     };
+    let (dispatch_lease_id, dispatch_gen, dispatch_account_id) =
+        state.live_status.snapshot_dispatch_context();
+    let effective_dispatch_lease_id = if !lease_id.is_empty() {
+        lease_id.as_str()
+    } else {
+        dispatch_lease_id.as_str()
+    };
 
     let mut upstream = match ClientTransport::connect_direct(&state.ingress, state.upstream_timeout) {
         Ok(conn) => conn,
@@ -1099,6 +1691,17 @@ fn forward_to_upstream(
         .metrics
         .requests_forwarded
         .fetch_add(1, Ordering::Relaxed);
+
+    // Passive zero-latency status header sniffer (non-intrusive: never mutates/strips headers).
+    if status_code != 409 {
+        state.live_status.sniff_response_headers(
+            &resp_headers,
+            unix_timestamp_now(),
+            effective_dispatch_lease_id,
+            dispatch_gen,
+            dispatch_account_id,
+        );
+    }
 
     // Branch 1: WebSocket 101 Switching Protocols bidirectional tunnel.
     if status_code == 101 {
@@ -2248,6 +2851,8 @@ mod tests {
             exec_os: String::new(),
             exec_os_version: String::new(),
             exec_arch: String::new(),
+            initial_account_id: None,
+            platform: String::new(),
         }
     }
 
@@ -3002,5 +3607,712 @@ mod tests {
         assert!(resp2.starts_with("HTTP/1.1 400 "), "resp2={resp2}");
         assert!(resp2.contains("cage_rebind_in_progress"));
         assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+    }
+
+    fn extract_http_body(raw_resp: &str) -> &str {
+        raw_resp
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body)
+            .unwrap_or("")
+    }
+
+    #[test]
+    fn berth_status_endpoint_enforces_strict_auth_host_origin_method_and_exact_path() {
+        let mut cfg = base_config("http://127.0.0.1:9".into());
+        cfg.initial_account_id = Some(26);
+        cfg.platform = "anthropic".into();
+        let shim = CageShim::start(cfg).unwrap();
+        let addr = shim.listen_addr();
+        let port = addr.port();
+        let token = shim.shim_token().to_string();
+
+        // Missing auth -> 401
+        let resp = send_raw_http(
+            addr,
+            &format!("GET /.berth/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert!(resp.starts_with("HTTP/1.1 401 "), "got: {resp}");
+
+        // Wrong Bearer -> 401
+        let resp = send_raw_http(
+            addr,
+            &format!(
+                "GET /.berth/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer wrong\r\n\r\n"
+            ),
+        );
+        assert!(resp.starts_with("HTTP/1.1 401 "), "got: {resp}");
+
+        // x-api-key alone (not Authorization: Bearer) -> 401
+        let resp = send_raw_http(
+            addr,
+            &format!("GET /.berth/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nx-api-key: {token}\r\n\r\n"),
+        );
+        assert!(resp.starts_with("HTTP/1.1 401 "), "got: {resp}");
+
+        // Non-loopback Host -> 403
+        let resp = send_raw_http(
+            addr,
+            &format!(
+                "GET /.berth/status HTTP/1.1\r\nHost: evil.example:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        );
+        assert!(resp.starts_with("HTTP/1.1 403 "), "got: {resp}");
+
+        // Origin header -> 403
+        let resp = send_raw_http(
+            addr,
+            &format!(
+                "GET /.berth/status HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        );
+        assert!(resp.starts_with("HTTP/1.1 403 "), "got: {resp}");
+
+        // Query string bypass -> 404
+        let resp = send_raw_http(
+            addr,
+            &format!(
+                "GET /.berth/status?bypass=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        );
+        assert!(resp.starts_with("HTTP/1.1 404 "), "got: {resp}");
+
+        // Non-GET method -> 405
+        let resp = send_raw_http(
+            addr,
+            &format!(
+                "POST /.berth/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\n\r\n"
+            ),
+        );
+        assert!(resp.starts_with("HTTP/1.1 405 "), "got: {resp}");
+
+        // Valid GET -> 200 OK with Cache-Control: no-store and zero secret leaks
+        let resp = send_raw_http(
+            addr,
+            &format!(
+                "GET /.berth/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        );
+        assert!(resp.starts_with("HTTP/1.1 200 "), "got: {resp}");
+        assert!(resp.contains("Content-Type: application/json"));
+        assert!(resp.contains("Cache-Control: no-store"));
+        assert!(!resp.contains("bst_real_ed25519_secret_token_do_not_leak"));
+        assert!(!resp.contains(&token));
+        let status: BerthLeaseStatus = serde_json::from_str(extract_http_body(&resp)).unwrap();
+        assert_eq!(status.account_id, Some(26));
+        assert_eq!(status.platform, "anthropic");
+        assert!(status.fetched_at > 0);
+    }
+
+    #[test]
+    fn passive_header_sniffer_merges_with_central_and_resets_on_account_switch_or_lease_update() {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let now = unix_timestamp_now();
+        let reset_5h = now + 7_200;
+        let reset_7d = now + 86_400;
+        let reset_codex_7d = now + 100_000;
+
+        let _up_thread = thread::spawn(move || {
+            // Response 1: Claude 5h/7d/7d_oi headers for account 26
+            {
+                let (mut s, _) = upstream.accept().unwrap();
+                let _ = read_http_head(&mut s);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\n\
+                     Content-Type: application/json\r\n\
+                     X-Berth-Account-ID: 26\r\n\
+                     anthropic-ratelimit-unified-5h-utilization: 0.37\r\n\
+                     anthropic-ratelimit-unified-5h-reset: {reset_5h}\r\n\
+                     anthropic-ratelimit-unified-7d-utilization: 0.61\r\n\
+                     anthropic-ratelimit-unified-7d-reset: {reset_7d}\r\n\
+                     anthropic-ratelimit-unified-7d_oi-utilization: 0.14\r\n\
+                     anthropic-ratelimit-unified-7d_oi-reset: {reset_7d}\r\n\
+                     Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+            // Response 2: Dynamic account switch to account 42 with fresh Codex headers
+            {
+                let (mut s, _) = upstream.accept().unwrap();
+                let _ = read_http_head(&mut s);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\n\
+                     Content-Type: application/json\r\n\
+                     X-Berth-Account-ID: 42\r\n\
+                     X-Codex-Primary-Used-Percent: 18.5\r\n\
+                     X-Codex-Primary-Reset-After-Seconds: 3600\r\n\
+                     X-Codex-Primary-Window-Minutes: 300\r\n\
+                     X-Codex-Secondary-Used-Percent: 52.0\r\n\
+                     X-Codex-Secondary-Reset-At: {reset_codex_7d}\r\n\
+                     X-Codex-Secondary-Window-Minutes: 10080\r\n\
+                     Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let mut cfg = base_config(format!("http://{upstream_addr}"));
+        cfg.initial_account_id = Some(26);
+        cfg.platform = "anthropic".into();
+        let shim = CageShim::start(cfg).unwrap();
+        let addr = shim.listen_addr();
+        let port = addr.port();
+        let token = shim.shim_token().to_string();
+        let status_handle = shim.status_handle();
+
+        // Seed an older Central snapshot (fetched_at = 1000) with resets + antigravity_quota + older 5h=23%.
+        let mut central_windows = BTreeMap::new();
+        central_windows.insert(
+            "five_hour".to_string(),
+            BerthStatusWindow {
+                used_percentage: Some(23.0),
+                resets_at: Some(reset_5h - 200),
+                window_minutes: Some(300),
+            },
+        );
+        let mut agy_quota = BTreeMap::new();
+        agy_quota.insert(
+            "gemini-5h".to_string(),
+            crate::berth::BerthAntigravityBucket {
+                remaining_fraction: Some(0.82),
+                reset_time: Some("2026-12-22T06:00:00Z".into()),
+            },
+        );
+        status_handle.update_central_status(
+            "lease_abc",
+            BerthLeaseStatus {
+                account_id: Some(26),
+                platform: "anthropic".into(),
+                account_type: "oauth".into(),
+                auth_mode: String::new(),
+                fetched_at: 1000,
+                windows: central_windows,
+                antigravity_quota: agy_quota,
+                resets: Some(crate::berth::BerthStatusResets {
+                    known: true,
+                    available_count: Some(2),
+                    next_title: Some("Weekly reset".into()),
+                    next_expires_at: Some(now + 500_000),
+                }),
+            },
+        );
+
+        let gen0 = status_handle.account_change_generation();
+
+        // Forward request 1 -> sniffs Claude headers (newer than Central fetched_at=1000) and forwards them untouched.
+        let r1 = send_raw_http(
+            addr,
+            &format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        );
+        assert!(r1.starts_with("HTTP/1.1 200 "));
+        assert!(r1.contains("anthropic-ratelimit-unified-5h-utilization: 0.37"));
+        assert_eq!(status_handle.account_change_generation(), gen0);
+
+        let st1_raw = send_raw_http(
+            addr,
+            &format!(
+                "GET /.berth/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        );
+        let st1: BerthLeaseStatus = serde_json::from_str(extract_http_body(&st1_raw)).unwrap();
+        assert_eq!(st1.account_id, Some(26));
+        // Fresher passive header (37.0) MUST win over older Central (23.0), while Central resets & antigravity_quota remain!
+        assert_eq!(st1.windows["five_hour"].used_percentage, Some(37.0));
+        assert_eq!(st1.windows["five_hour"].resets_at, Some(reset_5h));
+        assert_eq!(st1.windows["seven_day"].used_percentage, Some(61.0));
+        assert_eq!(st1.windows["seven_day_fable"].used_percentage, Some(14.0));
+        assert_eq!(st1.resets.as_ref().unwrap().available_count, Some(2));
+        assert_eq!(st1.antigravity_quota["gemini-5h"].remaining_fraction, Some(0.82));
+
+        // Forward request 2 -> X-Berth-Account-ID switches 26 -> 42! Must clear Central snapshot + old Claude windows and record new Codex headers!
+        let r2 = send_raw_http(
+            addr,
+            &format!(
+                "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        );
+        assert!(r2.starts_with("HTTP/1.1 200 "));
+        let gen1 = status_handle.account_change_generation();
+        assert!(gen1 > gen0, "account switch must bump change generation");
+
+        let st2_raw = send_raw_http(
+            addr,
+            &format!(
+                "GET /.berth/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        );
+        let st2: BerthLeaseStatus = serde_json::from_str(extract_http_body(&st2_raw)).unwrap();
+        assert_eq!(st2.account_id, Some(42));
+        assert!(st2.resets.is_none(), "old account Central resets must be cleared");
+        assert!(
+            st2.antigravity_quota.is_empty(),
+            "old account antigravity_quota must be cleared"
+        );
+        assert!(
+            !st2.windows.contains_key("seven_day_fable"),
+            "old account Claude windows must be cleared"
+        );
+        assert_eq!(st2.windows["five_hour"].used_percentage, Some(18.5));
+        assert_eq!(st2.windows["five_hour"].window_minutes, Some(300));
+        assert!(st2.windows["five_hour"].resets_at.is_some());
+        assert_eq!(st2.windows["seven_day"].used_percentage, Some(52.0));
+        assert_eq!(st2.windows["seven_day"].resets_at, Some(reset_codex_7d));
+
+        // Stale Central update from pre-switch gen0 must be ignored!
+        status_handle.update_central_status_for_gen(
+            "lease_abc",
+            gen0,
+            BerthLeaseStatus {
+                account_id: Some(26),
+                fetched_at: 9_999_999_999,
+                ..Default::default()
+            },
+        );
+        assert_eq!(status_handle.snapshot_status().account_id, Some(42));
+
+        // Explicit `update_lease` with a new account ID resets cache immediately and bumps generation again.
+        shim.update_lease("lease_def".into(), "new_tok".into(), Some(99));
+        assert!(status_handle.account_change_generation() > gen1);
+        let st3 = status_handle.snapshot_status();
+        assert_eq!(st3.account_id, Some(99));
+        assert!(st3.windows.is_empty());
+        assert!(st3.resets.is_none());
+    }
+
+    #[test]
+    fn delayed_response_from_previous_account_cannot_revert_switch_or_pollute_windows() {
+        let coord = LiveStatusCoordinator::new("lease_1".into(), Some(10), "anthropic".into());
+        let (lease_a, gen_a, acct_a) = coord.snapshot_dispatch_context();
+        assert_eq!(lease_a, "lease_1");
+        assert_eq!(gen_a, 0);
+        assert_eq!(acct_a, Some(10));
+
+        let now = 2_000_000_000i64;
+        let future_reset = (now + 7200).to_string();
+
+        // Request 2 (also dispatched during gen_a) completes first and establishes account B (20).
+        coord.sniff_response_headers(
+            &[
+                ("X-Berth-Account-ID".into(), "20".into()),
+                ("anthropic-ratelimit-unified-5h-utilization".into(), "0.15".into()),
+                ("anthropic-ratelimit-unified-5h-reset".into(), future_reset.clone()),
+            ],
+            now,
+            &lease_a,
+            gen_a,
+            acct_a,
+        );
+        let (_, gen_b) = coord.snapshot_lease_and_gen();
+        assert_eq!(gen_b, 1);
+        assert_eq!(coord.merged_status(now).account_id, Some(20));
+        assert_eq!(
+            coord.merged_status(now).windows["five_hour"].used_percentage,
+            Some(15.0)
+        );
+
+        // Delayed response from account A (10) WITH X-Berth-Account-ID: 10 must be ignored!
+        coord.sniff_response_headers(
+            &[
+                ("X-Berth-Account-ID".into(), "10".into()),
+                ("anthropic-ratelimit-unified-5h-utilization".into(), "0.99".into()),
+                ("anthropic-ratelimit-unified-5h-reset".into(), future_reset.clone()),
+                ("anthropic-ratelimit-unified-7d-utilization".into(), "0.88".into()),
+                ("anthropic-ratelimit-unified-7d-reset".into(), future_reset.clone()),
+            ],
+            now + 5,
+            &lease_a,
+            gen_a,
+            acct_a,
+        );
+        let after_delayed_a = coord.merged_status(now + 5);
+        assert_eq!(after_delayed_a.account_id, Some(20), "must not revert to A");
+        assert_eq!(
+            after_delayed_a.windows["five_hour"].used_percentage,
+            Some(15.0),
+            "must not overwrite B's 5h window"
+        );
+        assert!(
+            !after_delayed_a.windows.contains_key("seven_day"),
+            "must not inject A's 7d window into B"
+        );
+        assert_eq!(coord.account_change_generation(), gen_b);
+
+        // Delayed response WITHOUT X-Berth-Account-ID after generation advanced must also be ignored!
+        coord.sniff_response_headers(
+            &[
+                ("anthropic-ratelimit-unified-5h-utilization".into(), "0.77".into()),
+                ("anthropic-ratelimit-unified-5h-reset".into(), future_reset.clone()),
+            ],
+            now + 6,
+            &lease_a,
+            gen_a,
+            acct_a,
+        );
+        assert_eq!(
+            coord.merged_status(now + 6).windows["five_hour"].used_percentage,
+            Some(15.0)
+        );
+
+        // Concurrent response matching current account B (20) even with older dispatch_gen IS accepted.
+        coord.sniff_response_headers(
+            &[
+                ("X-Berth-Account-ID".into(), "20".into()),
+                ("anthropic-ratelimit-unified-5h-utilization".into(), "0.22".into()),
+                ("anthropic-ratelimit-unified-5h-reset".into(), future_reset.clone()),
+            ],
+            now + 7,
+            &lease_a,
+            gen_a,
+            acct_a,
+        );
+        assert_eq!(
+            coord.merged_status(now + 7).windows["five_hour"].used_percentage,
+            Some(22.0)
+        );
+        assert_eq!(coord.account_change_generation(), gen_b);
+
+        // Brand-new account C (30) differing from both dispatch A and current B IS allowed to switch.
+        coord.sniff_response_headers(
+            &[
+                ("X-Berth-Account-ID".into(), "30".into()),
+                ("anthropic-ratelimit-unified-5h-utilization".into(), "0.05".into()),
+                ("anthropic-ratelimit-unified-5h-reset".into(), future_reset.clone()),
+            ],
+            now + 8,
+            &lease_a,
+            gen_a,
+            acct_a,
+        );
+        let st_c = coord.merged_status(now + 8);
+        assert_eq!(st_c.account_id, Some(30));
+        assert_eq!(st_c.windows["five_hour"].used_percentage, Some(5.0));
+        assert!(coord.account_change_generation() > gen_b);
+
+        // Obsolete lease response is always ignored.
+        coord.on_lease_updated("lease_2".into(), Some(40));
+        coord.sniff_response_headers(
+            &[
+                ("X-Berth-Account-ID".into(), "50".into()),
+                ("anthropic-ratelimit-unified-5h-utilization".into(), "0.91".into()),
+                ("anthropic-ratelimit-unified-5h-reset".into(), future_reset),
+            ],
+            now + 9,
+            "lease_1",
+            gen_b,
+            Some(20),
+        );
+        assert_eq!(coord.merged_status(now + 9).account_id, Some(40));
+        assert!(coord.merged_status(now + 9).windows.is_empty());
+    }
+
+    #[test]
+    fn account_switch_clears_account_type_and_auth_mode_and_accepts_empty_oauth_from_central() {
+        let coord = LiveStatusCoordinator::new("lease_siwc".into(), Some(10), "anthropic".into());
+        let now = 2_000_000_000i64;
+        let (lease_id, gen0) = coord.snapshot_lease_and_gen();
+
+        // Account 10 is SIWC.
+        coord.update_central_status(
+            &lease_id,
+            Some(gen0),
+            BerthLeaseStatus {
+                account_id: Some(10),
+                platform: "anthropic".into(),
+                account_type: "oauth".into(),
+                auth_mode: "siwc".into(),
+                fetched_at: now,
+                ..Default::default()
+            },
+            now,
+        );
+        let st0 = coord.merged_status(now);
+        assert_eq!(st0.account_type, "oauth");
+        assert_eq!(st0.auth_mode, "siwc");
+
+        // Switch via passive header to account 20 -> account_type and auth_mode MUST clear immediately!
+        coord.sniff_response_headers(
+            &[("X-Berth-Account-ID".into(), "20".into())],
+            now + 1,
+            &lease_id,
+            gen0,
+            Some(10),
+        );
+        let st_switched = coord.merged_status(now + 1);
+        assert_eq!(st_switched.account_id, Some(20));
+        assert!(st_switched.account_type.is_empty());
+        assert!(st_switched.auth_mode.is_empty());
+
+        // Central reports account 20 as conventional OAuth (`auth_mode == ""`).
+        let (lease_after, gen1) = coord.snapshot_lease_and_gen();
+        assert_eq!(gen1, gen0 + 1);
+        coord.update_central_status(
+            &lease_after,
+            Some(gen1),
+            BerthLeaseStatus {
+                account_id: Some(20),
+                platform: "anthropic".into(),
+                account_type: "oauth".into(),
+                auth_mode: String::new(),
+                fetched_at: now + 2,
+                ..Default::default()
+            },
+            now + 2,
+        );
+        let st_oauth = coord.merged_status(now + 2);
+        assert_eq!(st_oauth.account_type, "oauth");
+        assert_eq!(st_oauth.auth_mode, "");
+
+        // Even a direct Central transition on the same account from `"siwc"` -> `""` overwrites `auth_mode`.
+        coord.update_central_status(
+            &lease_after,
+            Some(gen1),
+            BerthLeaseStatus {
+                account_id: Some(20),
+                platform: "anthropic".into(),
+                account_type: "oauth".into(),
+                auth_mode: "siwc".into(),
+                fetched_at: now + 3,
+                ..Default::default()
+            },
+            now + 3,
+        );
+        assert_eq!(coord.merged_status(now + 3).auth_mode, "siwc");
+        coord.update_central_status(
+            &lease_after,
+            Some(gen1),
+            BerthLeaseStatus {
+                account_id: Some(20),
+                platform: "anthropic".into(),
+                account_type: "oauth".into(),
+                auth_mode: String::new(),
+                fetched_at: now + 4,
+                ..Default::default()
+            },
+            now + 4,
+        );
+        assert_eq!(coord.merged_status(now + 4).auth_mode, "");
+
+        // `on_lease_updated` also clears `account_type` and `auth_mode`.
+        coord.update_central_status(
+            &lease_after,
+            Some(gen1),
+            BerthLeaseStatus {
+                account_id: Some(20),
+                platform: "anthropic".into(),
+                account_type: "oauth".into(),
+                auth_mode: "siwc".into(),
+                fetched_at: now + 5,
+                ..Default::default()
+            },
+            now + 5,
+        );
+        coord.on_lease_updated("lease_next".into(), Some(30));
+        let st_rebound = coord.merged_status(now + 6);
+        assert_eq!(st_rebound.account_id, Some(30));
+        assert!(st_rebound.account_type.is_empty());
+        assert!(st_rebound.auth_mode.is_empty());
+    }
+
+    #[test]
+    fn merged_status_suppresses_expired_or_stale_passive_windows_and_prefers_newer_passive_over_partial_failure_central() {
+        let coord = LiveStatusCoordinator::new("lease_exp".into(), Some(26), "anthropic".into());
+        let base_t = 2_000_000_000i64;
+        let (lease_id, gen0) = coord.snapshot_lease_and_gen();
+
+        // 1. Sniff passive headers at t = base_t + 500:
+        //    - five_hour resets at base_t + 1000 (will expire at base_t + 1000)
+        //    - seven_day has NO reset timestamp (will be dropped after 1800s if omitted by Central)
+        coord.sniff_response_headers(
+            &[
+                ("anthropic-ratelimit-unified-5h-utilization".into(), "0.65".into()),
+                (
+                    "anthropic-ratelimit-unified-5h-reset".into(),
+                    (base_t + 1000).to_string(),
+                ),
+                ("anthropic-ratelimit-unified-7d-utilization".into(), "0.40".into()),
+            ],
+            base_t + 500,
+            &lease_id,
+            gen0,
+            Some(26),
+        );
+
+        // 2. Partial-failure Central snapshot received at base_t + 600 whose `fetched_at` stayed
+        //    at `stale_ts = base_t + 100`, carrying older 5h=20% and omitting 7d.
+        let mut stale_central_windows = BTreeMap::new();
+        stale_central_windows.insert(
+            "five_hour".to_string(),
+            BerthStatusWindow {
+                used_percentage: Some(20.0),
+                resets_at: Some(base_t + 1000),
+                window_minutes: Some(300),
+            },
+        );
+        coord.update_central_status(
+            &lease_id,
+            Some(gen0),
+            BerthLeaseStatus {
+                account_id: Some(26),
+                platform: "anthropic".into(),
+                account_type: "oauth".into(),
+                auth_mode: String::new(),
+                fetched_at: base_t + 100,
+                windows: stale_central_windows,
+                ..Default::default()
+            },
+            base_t + 600,
+        );
+
+        // At t = base_t + 700 (before reset and within 1800s):
+        // Newer passive header (t=base_t+500 > stale Central fetched_at=base_t+100) MUST win!
+        let st_live = coord.merged_status(base_t + 700);
+        assert_eq!(st_live.windows["five_hour"].used_percentage, Some(65.0));
+        assert_eq!(st_live.windows["seven_day"].used_percentage, Some(40.0));
+
+        // At t = base_t + 1000 (5h passive window has reached resets_at):
+        // Expired passive 5h MUST be suppressed (falling back to Central's window, not stale passive),
+        // while 7d passive (500s old <= 1800s) still appears.
+        let st_after_reset = coord.merged_status(base_t + 1000);
+        assert_eq!(st_after_reset.windows["five_hour"].used_percentage, Some(20.0));
+        assert_eq!(st_after_reset.windows["seven_day"].used_percentage, Some(40.0));
+
+        // At t = base_t + 2301 (1801s after passive 7d hdr_ts=base_t+500, Central omits 7d):
+        // Stale >30m passive 7d MUST be suppressed!
+        let st_stale = coord.merged_status(base_t + 2301);
+        assert!(
+            !st_stale.windows.contains_key("seven_day"),
+            "passive window older than 1800s omitted by Central must be suppressed"
+        );
+    }
+
+    #[test]
+    fn live_status_condvar_wakes_promptly_on_change_and_stop() {
+        let coord = Arc::new(LiveStatusCoordinator::new(
+            "lease_cv".into(),
+            Some(1),
+            "openai".into(),
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (_, gen0) = coord.snapshot_lease_and_gen();
+
+        // 1. Account switch wakes waiter immediately.
+        let coord_w1 = Arc::clone(&coord);
+        let stop_w1 = Arc::clone(&stop);
+        let t1 = thread::spawn(move || {
+            coord_w1.wait_for_change_or_timeout(gen0, Duration::from_secs(5), &stop_w1)
+        });
+        thread::sleep(Duration::from_millis(25));
+        coord.on_lease_updated("lease_cv".into(), Some(2));
+        assert!(t1.join().unwrap(), "account switch must wake waiter with true");
+
+        // 2. Stop + notify_all_waiters wakes waiter immediately with false.
+        let (_, gen1) = coord.snapshot_lease_and_gen();
+        let coord_w2 = Arc::clone(&coord);
+        let stop_w2 = Arc::clone(&stop);
+        let t2 = thread::spawn(move || {
+            coord_w2.wait_for_change_or_timeout(gen1, Duration::from_secs(5), &stop_w2)
+        });
+        thread::sleep(Duration::from_millis(25));
+        stop.store(true, Ordering::Release);
+        coord.notify_all_waiters();
+        assert!(!t2.join().unwrap(), "stop must wake waiter with false");
+    }
+
+    #[test]
+    fn cage_shim_http_delayed_response_from_account_a_cannot_revert_account_b() {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let future_reset = unix_timestamp_now() + 7200;
+
+        let (req1_in_tx, req1_in_rx) = std::sync::mpsc::channel::<()>();
+        let (release_req1_tx, release_req1_rx) = std::sync::mpsc::channel::<()>();
+
+        let up_thread = thread::spawn(move || {
+            // Connection 1 (slow request for account A=10): hold until connection 2 completes.
+            let (mut s1, _) = upstream.accept().unwrap();
+            let _ = read_http_head(&mut s1);
+            let _ = req1_in_tx.send(());
+
+            // Connection 2 (fast request that switches upstream to account B=20): reply immediately!
+            let (mut s2, _) = upstream.accept().unwrap();
+            let _ = read_http_head(&mut s2);
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Type: application/json\r\n\
+                 X-Berth-Account-ID: 20\r\n\
+                 anthropic-ratelimit-unified-5h-utilization: 0.12\r\n\
+                 anthropic-ratelimit-unified-5h-reset: {future_reset}\r\n\
+                 Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            );
+            let _ = s2.write_all(resp2.as_bytes());
+            drop(s2);
+
+            // Wait until test verified B=20 is active, then release delayed response from A=10!
+            let _ = release_req1_rx.recv();
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Type: application/json\r\n\
+                 X-Berth-Account-ID: 10\r\n\
+                 anthropic-ratelimit-unified-5h-utilization: 0.94\r\n\
+                 anthropic-ratelimit-unified-5h-reset: {future_reset}\r\n\
+                 anthropic-ratelimit-unified-7d-utilization: 0.88\r\n\
+                 anthropic-ratelimit-unified-7d-reset: {future_reset}\r\n\
+                 Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            );
+            let _ = s1.write_all(resp1.as_bytes());
+        });
+
+        let mut cfg = base_config(format!("http://{upstream_addr}"));
+        cfg.initial_account_id = Some(10);
+        cfg.platform = "anthropic".into();
+        let shim = CageShim::start(cfg).unwrap();
+        let addr = shim.listen_addr();
+        let port = addr.port();
+        let token = shim.shim_token().to_string();
+        let status_handle = shim.status_handle();
+
+        // Dispatch slow Request 1 while shim is on account A=10.
+        let tok1 = token.clone();
+        let t_req1 = thread::spawn(move || {
+            send_raw_http(
+                addr,
+                &format!(
+                    "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {tok1}\r\nContent-Length: 2\r\n\r\n{{}}"
+                ),
+            )
+        });
+        req1_in_rx.recv().unwrap();
+
+        // Dispatch fast Request 2 which completes and switches shim to account B=20.
+        let r2 = send_raw_http(
+            addr,
+            &format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        );
+        assert!(r2.starts_with("HTTP/1.1 200 "));
+        let st_b = status_handle.snapshot_status();
+        assert_eq!(st_b.account_id, Some(20));
+        assert_eq!(st_b.windows["five_hour"].used_percentage, Some(12.0));
+
+        // Now release delayed Request 1 (carrying account A=10 and 94% / 88% windows).
+        let _ = release_req1_tx.send(());
+        let r1 = t_req1.join().unwrap();
+        assert!(r1.starts_with("HTTP/1.1 200 "));
+        up_thread.join().unwrap();
+
+        let st_after = status_handle.snapshot_status();
+        assert_eq!(st_after.account_id, Some(20), "delayed A response must NOT revert B");
+        assert_eq!(
+            st_after.windows["five_hour"].used_percentage,
+            Some(12.0),
+            "delayed A response must NOT overwrite B's 5h window"
+        );
+        assert!(
+            !st_after.windows.contains_key("seven_day"),
+            "delayed A response must NOT inject A's 7d window into B"
+        );
     }
 }

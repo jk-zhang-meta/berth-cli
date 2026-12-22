@@ -61,6 +61,494 @@ const TRAMPOLINE_PROXY_TOKEN_ENV: &str = "BERTH_TRAMPOLINE_PROXY_TOKEN";
 /// Host AI state subdirectories overlaid per account on Linux/WSL2.
 const AI_STATE_OVERLAY_DIRS: &[&str] = &[".claude", ".codex", ".gemini", ".grok"];
 
+/// Strictly non-credential host workflow asset paths under each AI directory,
+/// shared read-only into isolated Berth cages (NEVER sharing credentials, auth
+/// files, histories, projects, sessions, or SQLite state databases).
+const SHARED_AI_WORKFLOW_ASSETS: &[(&str, &[&str])] = &[
+    (".claude", &["CLAUDE.md", "skills", "agents", "hooks"]),
+    (".codex", &["AGENTS.md", "skills", "agents", "rules"]),
+    (
+        ".gemini",
+        &[
+            "GEMINI.md",
+            "config",
+            "antigravity-cli/skills",
+            "antigravity-cli/rules",
+        ],
+    ),
+    (".grok", &["skills", "rules"]),
+];
+
+/// Credential and secret filenames that must NEVER be exposed via shared workflow asset mounts.
+const FORBIDDEN_SHARED_ASSET_NAMES: &[&str] = &[
+    ".credentials.json",
+    ".claude.json",
+    "auth.json",
+    "antigravity-oauth-token",
+    "berth.json",
+];
+
+const MAX_HOST_CONFIG_INHERIT_BYTES: u64 = 2 * 1024 * 1024;
+#[cfg(unix)]
+const MANAGED_SHARED_ASSETS_FILENAME: &str = ".berth-managed-assets.json";
+
+fn is_allowed_berth_launch_env_key(key: &str) -> bool {
+    matches!(key, "BERTH_STATUS_URL" | "BERTH_STATUS_TOKEN")
+}
+
+#[cfg(unix)]
+fn is_whitelisted_shared_asset_rel(rel_key: &str) -> bool {
+    let Some((ai_dir, rel)) = rel_key.split_once('/') else {
+        return false;
+    };
+    SHARED_AI_WORKFLOW_ASSETS
+        .iter()
+        .any(|&(d, rels)| d == ai_dir && rels.contains(&rel))
+}
+
+#[cfg(unix)]
+fn validate_no_symlink_parent_under(cage_home: &Path, ai_dir: &str, rel: &str) -> bool {
+    let mut cur = cage_home.join(ai_dir);
+    if let Ok(pm) = fs::symlink_metadata(&cur)
+        && (pm.file_type().is_symlink() || !pm.is_dir())
+    {
+        return false;
+    }
+    if let Some(parent_rel) = Path::new(rel).parent() {
+        for comp in parent_rel.components() {
+            cur.push(comp);
+            if let Ok(pm) = fs::symlink_metadata(&cur)
+                && (pm.file_type().is_symlink() || !pm.is_dir())
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn load_managed_shared_assets(cage_root: &Path) -> BTreeSet<String> {
+    let path = cage_root.join(MANAGED_SHARED_ASSETS_FILENAME);
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return BTreeSet::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 256 * 1024 {
+        return BTreeSet::new();
+    }
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return BTreeSet::new();
+    };
+    let Ok(items) = serde_json::from_str::<Vec<String>>(&raw) else {
+        return BTreeSet::new();
+    };
+    items
+        .into_iter()
+        .filter(|rel| is_whitelisted_shared_asset_rel(rel))
+        .collect()
+}
+
+#[cfg(unix)]
+fn save_managed_shared_assets(cage_root: &Path, tracked: &BTreeSet<String>) {
+    let path = cage_root.join(MANAGED_SHARED_ASSETS_FILENAME);
+    if tracked.is_empty() && fs::symlink_metadata(&path).is_err() {
+        return;
+    }
+    let items: Vec<&String> = tracked.iter().collect();
+    if let Ok(mut bytes) = serde_json::to_vec_pretty(&items) {
+        bytes.push(b'\n');
+        let _ = write_private_file_atomic(&path, &bytes);
+    }
+}
+
+#[cfg(unix)]
+fn is_empty_managed_stub_no_symlink(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    if meta.is_file() {
+        return meta.len() == 0;
+    }
+    if meta.is_dir() {
+        return fs::read_dir(path)
+            .ok()
+            .is_some_and(|mut it| it.next().is_none());
+    }
+    false
+}
+
+/// Removes `path` ONLY if it is a non-symlink 0-byte regular file OR an empty directory.
+/// Never removes non-empty user content.
+#[cfg(unix)]
+fn remove_empty_managed_stub_no_symlink(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    if meta.is_file() && meta.len() == 0 {
+        return fs::remove_file(path).is_ok();
+    }
+    if meta.is_dir()
+        && fs::read_dir(path)
+            .ok()
+            .is_some_and(|mut it| it.next().is_none())
+    {
+        return fs::remove_dir(path).is_ok();
+    }
+    false
+}
+
+/// Reconciles launcher-created empty bwrap mountpoint stubs in `<cage_home>` against currently
+/// active host shared workflow assets before building `bwrap` argv, and records newly missing
+/// mountpoint destinations in `<cage_root>/.berth-managed-assets.json` (`0600`).
+#[cfg(any(target_os = "linux", test))]
+fn reconcile_bwrap_managed_shared_assets(
+    cage_root: &Path,
+    cage_home: &Path,
+    active_assets: &[SharedWorkflowAsset],
+) {
+    let _lock = acquire_cage_config_lock_named(cage_root, ".managed-assets.lock").ok();
+    let tracked = load_managed_shared_assets(cage_root);
+    let mut active_map: BTreeMap<String, bool> = BTreeMap::new();
+    for asset in active_assets {
+        active_map.insert(format!("{}/{}", asset.ai_dir, asset.rel), asset.is_dir);
+    }
+
+    let mut next_tracked = BTreeSet::new();
+    for rel_key in &tracked {
+        let Some((ai_dir, rel)) = rel_key.split_once('/') else {
+            continue;
+        };
+        if !validate_no_symlink_parent_under(cage_home, ai_dir, rel) {
+            continue;
+        }
+        let cage_dst = cage_home.join(ai_dir).join(rel);
+        match active_map.get(rel_key) {
+            None => {
+                // Host asset disappeared (or became forbidden): remove ONLY if still an empty stub.
+                let _ = remove_empty_managed_stub_no_symlink(&cage_dst);
+            }
+            Some(&want_is_dir) => match fs::symlink_metadata(&cage_dst) {
+                Ok(m)
+                    if !m.file_type().is_symlink()
+                        && m.is_dir() == want_is_dir
+                        && m.is_file() == !want_is_dir =>
+                {
+                    if is_empty_managed_stub_no_symlink(&cage_dst) {
+                        next_tracked.insert(rel_key.clone());
+                    }
+                }
+                Ok(m) if !m.file_type().is_symlink() => {
+                    // File <-> directory type change on host: remove ONLY if still an empty stub so
+                    // bwrap can mount the new type cleanly instead of skipping it.
+                    if remove_empty_managed_stub_no_symlink(&cage_dst) {
+                        next_tracked.insert(rel_key.clone());
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {}
+            },
+        }
+    }
+
+    for asset in active_assets {
+        if !validate_no_symlink_parent_under(cage_home, asset.ai_dir, asset.rel) {
+            continue;
+        }
+        let rel_key = format!("{}/{}", asset.ai_dir, asset.rel);
+        let cage_dst = cage_home.join(asset.ai_dir).join(asset.rel);
+        if matches!(
+            fs::symlink_metadata(&cage_dst),
+            Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+        ) {
+            // `bwrap --ro-bind` will materialize an empty stub at this mountpoint.
+            next_tracked.insert(rel_key);
+        }
+    }
+
+    save_managed_shared_assets(cage_root, &next_tracked);
+}
+
+/// Reconciles managed shared workflow asset symlinks across ALL `SHARED_AI_WORKFLOW_ASSETS`
+/// destinations inside a macOS Seatbelt cage, removing stale/changed symlinks, replacing
+/// empty tracked stubs from earlier runs, preserving non-empty user content, and logging a
+/// brief stderr warning if symlink creation fails.
+#[cfg(all(unix, any(target_os = "macos", test)))]
+fn reconcile_seatbelt_managed_shared_assets(
+    cage_root: &Path,
+    cage_home: &Path,
+    active_assets: &[SharedWorkflowAsset],
+) {
+    let _lock = acquire_cage_config_lock_named(cage_root, ".managed-assets.lock").ok();
+    let tracked = load_managed_shared_assets(cage_root);
+    let mut active_map: BTreeMap<String, &Path> = BTreeMap::new();
+    for asset in active_assets {
+        active_map.insert(
+            format!("{}/{}", asset.ai_dir, asset.rel),
+            asset.canon_src.as_path(),
+        );
+    }
+
+    let mut next_tracked = BTreeSet::new();
+    for &(ai_dir, rels) in SHARED_AI_WORKFLOW_ASSETS {
+        for &rel in rels {
+            if !validate_no_symlink_parent_under(cage_home, ai_dir, rel) {
+                continue;
+            }
+            let rel_key = format!("{ai_dir}/{rel}");
+            let dst = cage_home.join(ai_dir).join(rel);
+            let active_target = active_map.get(&rel_key).copied();
+            match fs::symlink_metadata(&dst) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    if let Some(target) = active_target {
+                        if fs::read_link(&dst).ok().as_deref() == Some(target) {
+                            next_tracked.insert(rel_key);
+                        } else if let Err(err) = fs::remove_file(&dst) {
+                            eprintln!(
+                                "[berth] warning: failed to remove outdated shared workflow asset symlink `{rel_key}`: {err}"
+                            );
+                        } else if let Err(err) = std::os::unix::fs::symlink(target, &dst) {
+                            eprintln!(
+                                "[berth] warning: failed to update shared workflow asset symlink `{rel_key}` -> {}: {err}",
+                                target.display()
+                            );
+                        } else {
+                            next_tracked.insert(rel_key);
+                        }
+                    } else if let Err(err) = fs::remove_file(&dst) {
+                        eprintln!(
+                            "[berth] warning: failed to remove stale shared workflow asset symlink `{rel_key}`: {err}"
+                        );
+                    }
+                }
+                Ok(_) => {
+                    if tracked.contains(&rel_key)
+                        && remove_empty_managed_stub_no_symlink(&dst)
+                        && let Some(target) = active_target
+                    {
+                        if let Err(err) = std::os::unix::fs::symlink(target, &dst) {
+                            eprintln!(
+                                "[berth] warning: failed to link shared workflow asset `{rel_key}` -> {}: {err}",
+                                target.display()
+                            );
+                        } else {
+                            next_tracked.insert(rel_key);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(target) = active_target {
+                        if let Err(err) = std::os::unix::fs::symlink(target, &dst) {
+                            eprintln!(
+                                "[berth] warning: failed to link shared workflow asset `{rel_key}` -> {}: {err}",
+                                target.display()
+                            );
+                        } else {
+                            next_tracked.insert(rel_key);
+                        }
+                    }
+                }
+                Err(err) => {
+                    if active_target.is_some() {
+                        eprintln!(
+                            "[berth] warning: could not inspect shared workflow asset destination `{rel_key}`: {err}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    save_managed_shared_assets(cage_root, &next_tracked);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SharedWorkflowAsset {
+    ai_dir: &'static str,
+    rel: &'static str,
+    host_dest: PathBuf,
+    canon_src: PathBuf,
+    is_dir: bool,
+}
+
+fn collect_safe_shared_workflow_assets(
+    real_home_norm: &Path,
+    mask_candidates: &[PathBuf],
+    ai_dir_filter: Option<&BTreeSet<&str>>,
+) -> Vec<SharedWorkflowAsset> {
+    if real_home_norm.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let canon_real_home = fs::canonicalize(real_home_norm)
+        .ok()
+        .map(|p| normalize_lexical(&p));
+
+    let mut expanded_hidden: Vec<PathBuf> = Vec::with_capacity(mask_candidates.len() * 2);
+    for m in mask_candidates {
+        let norm = normalize_lexical(m);
+        if !expanded_hidden.contains(&norm) {
+            expanded_hidden.push(norm);
+        }
+        if let Ok(canon) = fs::canonicalize(m) {
+            let cn = normalize_lexical(&canon);
+            if !expanded_hidden.contains(&cn) {
+                expanded_hidden.push(cn);
+            }
+        }
+    }
+
+    let mut forbidden_ai_roots: Vec<PathBuf> = Vec::new();
+    for root_rel in [
+        ".claude",
+        ".codex",
+        ".gemini",
+        ".gemini/antigravity-cli",
+        ".grok",
+    ] {
+        let lex = normalize_lexical(&real_home_norm.join(root_rel));
+        if !forbidden_ai_roots.contains(&lex) {
+            forbidden_ai_roots.push(lex.clone());
+        }
+        if let Ok(canon) = fs::canonicalize(&lex) {
+            let cn = normalize_lexical(&canon);
+            if !forbidden_ai_roots.contains(&cn) {
+                forbidden_ai_roots.push(cn);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for &(ai_dir, rels) in SHARED_AI_WORKFLOW_ASSETS {
+        if let Some(allowed) = ai_dir_filter
+            && !allowed.contains(ai_dir)
+        {
+            continue;
+        }
+        for &rel in rels {
+            let host_dest = real_home_norm.join(ai_dir).join(rel);
+            if fs::symlink_metadata(&host_dest).is_err() {
+                continue;
+            }
+            let Ok(canon_target) = fs::canonicalize(&host_dest) else {
+                continue;
+            };
+            let canon_src = normalize_lexical(&canon_target);
+            if canon_src == Path::new("/")
+                || canon_src == real_home_norm
+                || canon_real_home.as_ref().is_some_and(|h| *h == canon_src)
+                || is_forbidden_broad_bind_root(&canon_src)
+            {
+                continue;
+            }
+            if expanded_hidden.iter().any(|h| {
+                path_has_prefix_components(&canon_src, h, false)
+                    || path_has_prefix_components(h, &canon_src, false)
+            }) {
+                continue;
+            }
+            if forbidden_ai_roots.iter().any(|ai_root| {
+                canon_src == *ai_root || path_has_prefix_components(ai_root, &canon_src, false)
+            }) {
+                continue;
+            }
+            if canon_src
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| FORBIDDEN_SHARED_ASSET_NAMES.contains(&n))
+            {
+                continue;
+            }
+            let Ok(target_meta) = fs::metadata(&canon_src) else {
+                continue;
+            };
+            if !target_meta.is_file() && !target_meta.is_dir() {
+                continue;
+            }
+            out.push(SharedWorkflowAsset {
+                ai_dir,
+                rel,
+                host_dest,
+                canon_src,
+                is_dir: target_meta.is_dir(),
+            });
+        }
+    }
+    out
+}
+
+/// Safely reads a host configuration file strictly confined within `real_home`, enforcing a
+/// byte cap and rejecting non-regular files (FIFOs/sockets/dirs) as well as symlink escapes
+/// outside `real_home` or into hidden Berth/AGS config/state directories.
+fn read_host_config_file_bounded(
+    real_home: &Path,
+    rel_components: &[&str],
+    max_bytes: u64,
+) -> Option<String> {
+    if real_home.as_os_str().is_empty() {
+        return None;
+    }
+    let mut host_path = real_home.to_path_buf();
+    for seg in rel_components {
+        host_path.push(seg);
+    }
+    let canon_home = fs::canonicalize(real_home).ok()?;
+    let canon_file = fs::canonicalize(&host_path).ok()?;
+    if !path_has_prefix_components(&canon_file, &canon_home, false) || canon_file == canon_home {
+        return None;
+    }
+    for hidden_rel in DEFAULT_BERTH_REL_DIRS {
+        let hidden = canon_home.join(hidden_rel);
+        if path_has_prefix_components(&canon_file, &hidden, false) {
+            return None;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use rustix::fs::{CWD, Mode, OFlags, fstat, openat};
+        let fd = openat(
+            CWD,
+            &canon_file,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        let st = fstat(&fd).ok()?;
+        if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
+            return None;
+        }
+        if st.st_size < 0 || (st.st_size as u64) > max_bytes {
+            return None;
+        }
+        let file = fs::File::from(fd);
+        let mut raw = Vec::new();
+        file.take(max_bytes + 1).read_to_end(&mut raw).ok()?;
+        if (raw.len() as u64) > max_bytes {
+            return None;
+        }
+        String::from_utf8(raw).ok()
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Read as _;
+        let meta = fs::metadata(&canon_file).ok()?;
+        if !meta.is_file() || meta.len() > max_bytes {
+            return None;
+        }
+        let file = fs::File::open(&canon_file).ok()?;
+        let mut raw = Vec::new();
+        file.take(max_bytes + 1).read_to_end(&mut raw).ok()?;
+        if (raw.len() as u64) > max_bytes {
+            return None;
+        }
+        String::from_utf8(raw).ok()
+    }
+}
+
 /// WSL2 Windows profile AI/Berth entries masked when present as non-symlinks.
 const WSL_WIN_PROFILE_MASK_ENTRIES: &[&str] = &[
     ".claude",
@@ -2199,7 +2687,9 @@ pub fn build_linux_sandbox_env_with_tools(
         env_map.remove(key);
     }
     for (key, value) in &spec.launch_env.set_env {
-        if !key.starts_with("AGS_BERTH_") && !key.starts_with("BERTH_") {
+        if is_allowed_berth_launch_env_key(key)
+            || (!key.starts_with("AGS_BERTH_") && !key.starts_with("BERTH_"))
+        {
             env_map.insert(key.clone(), value.clone());
         }
     }
@@ -2286,10 +2776,288 @@ pub fn build_linux_sandbox_env_with_tools(
     env_map.into_iter().collect()
 }
 
+fn validate_codex_mcp_cwd(raw_cwd: &str, host_real_home: &Path) -> Option<String> {
+    let trimmed = raw_cwd.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+        return None;
+    }
+    let cwd_path = Path::new(trimmed);
+    if !cwd_path.is_absolute()
+        || cwd_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    let lex_cwd = normalize_lexical(cwd_path);
+    let canon_cwd = normalize_lexical(&fs::canonicalize(cwd_path).ok()?);
+    if !fs::metadata(&canon_cwd).map(|m| m.is_dir()).unwrap_or(false) {
+        return None;
+    }
+    if is_forbidden_broad_bind_root(&canon_cwd) {
+        return None;
+    }
+    let real_home_norm = normalize_lexical(host_real_home);
+    let canon_home = fs::canonicalize(host_real_home)
+        .ok()
+        .map(|p| normalize_lexical(&p));
+    // Reject symlink escape from inside `host_real_home` to outside `host_real_home`.
+    let lex_in_home = (!real_home_norm.as_os_str().is_empty()
+        && path_has_prefix_components(&lex_cwd, &real_home_norm, false))
+        || canon_home
+            .as_ref()
+            .is_some_and(|h| path_has_prefix_components(&lex_cwd, h, false));
+    if lex_in_home
+        && let Some(ref ch) = canon_home
+        && !path_has_prefix_components(&canon_cwd, ch, false)
+    {
+        return None;
+    }
+    // Reject hidden Berth/AGS config & state directories (both lexical and canonical).
+    let mut hidden_dirs: Vec<PathBuf> = vec![PathBuf::from("/Users/Shared/.berth")];
+    for rel in DEFAULT_BERTH_REL_DIRS {
+        if !real_home_norm.as_os_str().is_empty() {
+            hidden_dirs.push(normalize_lexical(&real_home_norm.join(rel)));
+        }
+        if let Some(ref ch) = canon_home {
+            hidden_dirs.push(normalize_lexical(&ch.join(rel)));
+        }
+    }
+    for hidden in &hidden_dirs {
+        if path_has_prefix_components(&lex_cwd, hidden, false)
+            || path_has_prefix_components(&canon_cwd, hidden, false)
+        {
+            return None;
+        }
+    }
+    Some(canon_cwd.to_string_lossy().into_owned())
+}
+
+fn apply_codex_host_statusline_inheritance(doc: &mut toml::Table, host_real_home: &Path) -> bool {
+    let Some(raw_host) = read_host_config_file_bounded(
+        host_real_home,
+        &[".codex", "config.toml"],
+        MAX_HOST_CONFIG_INHERIT_BYTES,
+    ) else {
+        return false;
+    };
+    let Ok(host_doc) = toml::from_str::<toml::Table>(&raw_host) else {
+        return false;
+    };
+    let mut changed = false;
+
+    let host_feature_opt = host_doc
+        .get("features")
+        .and_then(|v| v.as_table())
+        .and_then(|f| f.get("tui_extensions_statusline"))
+        .and_then(|v| v.as_bool());
+
+    let host_provider = host_doc
+        .get("tui")
+        .and_then(|v| v.as_table())
+        .and_then(|tui| tui.get("status_line_provider"));
+
+    // Validate stdio transport BEFORE importing `status_line_provider`: only import stdio
+    // servers with a non-empty string `command` (never HTTP-only `url` providers).
+    let valid_stdio_provider: Option<(toml::Value, &str, &toml::Table)> = host_provider
+        .and_then(|provider_val| {
+            let server_name = provider_val
+                .as_table()?
+                .get("server")?
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let host_srv = host_doc
+                .get("mcp_servers")?
+                .as_table()?
+                .get(server_name)?
+                .as_table()?;
+            let has_command = host_srv
+                .get("command")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            let has_url = host_srv.get("url").is_some();
+            if !has_command || has_url {
+                return None;
+            }
+            Some((provider_val.clone(), server_name, host_srv))
+        });
+
+    let imported_valid_provider = if let Some((provider_val, server_name, host_srv)) =
+        valid_stdio_provider
+    {
+        let tui_entry = doc
+            .entry("tui".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if !tui_entry.is_table() {
+            *tui_entry = toml::Value::Table(toml::Table::new());
+        }
+        if let Some(tui_tbl) = tui_entry.as_table_mut() {
+            tui_tbl.insert("status_line_provider".to_string(), provider_val);
+            changed = true;
+        }
+
+        let mut sanitized_srv = toml::Table::new();
+        for key in [
+            "command",
+            "args",
+            "startup_timeout_sec",
+            "tool_timeout_sec",
+            "enabled",
+        ] {
+            if let Some(val) = host_srv.get(key) {
+                sanitized_srv.insert(key.to_string(), val.clone());
+            }
+        }
+        if let Some(raw_cwd) = host_srv.get("cwd").and_then(|v| v.as_str())
+            && let Some(safe_cwd) = validate_codex_mcp_cwd(raw_cwd, host_real_home)
+        {
+            sanitized_srv.insert("cwd".to_string(), toml::Value::String(safe_cwd));
+        }
+
+        // Preserve host non-sensitive static `env`, NEVER persisting ephemeral
+        // `BERTH_STATUS_URL` or `BERTH_STATUS_TOKEN` into `config.toml` on disk.
+        let mut srv_env = toml::Table::new();
+        if let Some(host_env) = host_srv.get("env").and_then(|v| v.as_table()) {
+            for (k, v) in host_env {
+                if !is_sensitive_host_env_key(k) {
+                    srv_env.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        if !srv_env.is_empty() {
+            sanitized_srv.insert("env".to_string(), toml::Value::Table(srv_env));
+        }
+
+        // Forward live process env vars via `env_vars` (preserving host non-sensitive entries
+        // and ensuring `BERTH_STATUS_URL` + `BERTH_STATUS_TOKEN` are inherited from RAM).
+        let mut env_vars: Vec<String> = Vec::new();
+        if let Some(host_env_vars) = host_srv.get("env_vars").and_then(|v| v.as_array()) {
+            for entry in host_env_vars {
+                if let Some(key) = entry.as_str().map(str::trim).filter(|s| !s.is_empty())
+                    && (is_allowed_berth_launch_env_key(key) || !is_sensitive_host_env_key(key))
+                    && !env_vars.iter().any(|existing| existing == key)
+                {
+                    env_vars.push(key.to_string());
+                }
+            }
+        }
+        for required_key in ["BERTH_STATUS_URL", "BERTH_STATUS_TOKEN"] {
+            if !env_vars.iter().any(|existing| existing == required_key) {
+                env_vars.push(required_key.to_string());
+            }
+        }
+        sanitized_srv.insert(
+            "env_vars".to_string(),
+            toml::Value::Array(env_vars.into_iter().map(toml::Value::String).collect()),
+        );
+
+        let servers_entry = doc
+            .entry("mcp_servers".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if !servers_entry.is_table() {
+            *servers_entry = toml::Value::Table(toml::Table::new());
+        }
+        if let Some(servers_tbl) = servers_entry.as_table_mut() {
+            servers_tbl.insert(server_name.to_string(), toml::Value::Table(sanitized_srv));
+            changed = true;
+        }
+        true
+    } else {
+        // Host config parsed cleanly without a valid stdio `tui.status_line_provider`:
+        // remove any previously inherited `status_line_provider` from `[tui]`.
+        if let Some(tui_tbl) = doc.get_mut("tui").and_then(|v| v.as_table_mut())
+            && tui_tbl.remove("status_line_provider").is_some()
+        {
+            changed = true;
+            if tui_tbl.is_empty() {
+                doc.remove("tui");
+            }
+        }
+        false
+    };
+
+    // Respect explicit Codex disablement (`false`); enable only on explicit `true` or when
+    // host left it unset (`None`) and a valid stdio `status_line_provider` was imported.
+    match host_feature_opt {
+        Some(false) => {
+            let features_entry = doc
+                .entry("features".to_string())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            if !features_entry.is_table() {
+                *features_entry = toml::Value::Table(toml::Table::new());
+            }
+            if let Some(features_tbl) = features_entry.as_table_mut()
+                && features_tbl
+                    .get("tui_extensions_statusline")
+                    .and_then(|v| v.as_bool())
+                    != Some(false)
+            {
+                features_tbl.insert(
+                    "tui_extensions_statusline".to_string(),
+                    toml::Value::Boolean(false),
+                );
+                changed = true;
+            }
+        }
+        Some(true) => {
+            let features_entry = doc
+                .entry("features".to_string())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            if !features_entry.is_table() {
+                *features_entry = toml::Value::Table(toml::Table::new());
+            }
+            if let Some(features_tbl) = features_entry.as_table_mut()
+                && features_tbl
+                    .get("tui_extensions_statusline")
+                    .and_then(|v| v.as_bool())
+                    != Some(true)
+            {
+                features_tbl.insert(
+                    "tui_extensions_statusline".to_string(),
+                    toml::Value::Boolean(true),
+                );
+                changed = true;
+            }
+        }
+        None if imported_valid_provider => {
+            let features_entry = doc
+                .entry("features".to_string())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            if !features_entry.is_table() {
+                *features_entry = toml::Value::Table(toml::Table::new());
+            }
+            if let Some(features_tbl) = features_entry.as_table_mut()
+                && features_tbl
+                    .get("tui_extensions_statusline")
+                    .and_then(|v| v.as_bool())
+                    != Some(true)
+            {
+                features_tbl.insert(
+                    "tui_extensions_statusline".to_string(),
+                    toml::Value::Boolean(true),
+                );
+                changed = true;
+            }
+        }
+        None => {
+            if let Some(features_tbl) = doc.get_mut("features").and_then(|v| v.as_table_mut())
+                && features_tbl.remove("tui_extensions_statusline").is_some()
+            {
+                changed = true;
+            }
+        }
+    }
+
+    changed
+}
+
 #[cfg(unix)]
-fn ensure_codex_file_credentials_store_in_dir_fd(
+fn finalize_codex_config_in_dir_fd(
     codex_dir_fd: &rustix::fd::OwnedFd,
     display_path: &Path,
+    host_real_home: Option<&Path>,
 ) -> Result<(), BerthError> {
     use rustix::fs::{AtFlags, Mode, OFlags, fsync, openat, renameat, unlinkat};
     use std::io::Write as _;
@@ -2305,24 +3073,33 @@ fn ensure_codex_file_credentials_store_in_dir_fd(
     };
     let mut doc: toml::Table = toml::from_str(&raw).map_err(|e| {
         BerthError::Io(format!(
-            "parse Codex config {} while enforcing file credentials store: {e}",
+            "parse Codex config {} while finalizing sandbox settings: {e}",
             display_path.display()
         ))
     })?;
+    let mut dirty = false;
     if doc
         .get("cli_auth_credentials_store")
         .and_then(|v| v.as_str())
-        == Some("file")
+        != Some("file")
     {
+        doc.insert(
+            "cli_auth_credentials_store".to_string(),
+            toml::Value::String("file".to_string()),
+        );
+        dirty = true;
+    }
+    if let Some(real_home) = host_real_home
+        && apply_codex_host_statusline_inheritance(&mut doc, real_home)
+    {
+        dirty = true;
+    }
+    if !dirty {
         return Ok(());
     }
-    doc.insert(
-        "cli_auth_credentials_store".to_string(),
-        toml::Value::String("file".to_string()),
-    );
     let updated = toml::to_string_pretty(&doc).map_err(|e| {
         BerthError::Io(format!(
-            "serialize Codex config {} with file credentials store: {e}",
+            "serialize Codex config {} with sandbox settings: {e}",
             display_path.display()
         ))
     })?;
@@ -2388,6 +3165,7 @@ pub fn write_codex_sandbox_config_dirs(
     write_codex_sandbox_config_at(
         &account_home.root_dir,
         &account_home.home_dir,
+        None,
         cage,
         shim_url,
         http_proxy_url,
@@ -2396,9 +3174,36 @@ pub fn write_codex_sandbox_config_dirs(
     )
 }
 
+/// Same as `write_codex_sandbox_config_dirs`, also inheriting host `[tui] status_line_provider`,
+/// `[features] tui_extensions_statusline`, and the referenced stdio statusline MCP server with
+/// `BERTH_STATUS_URL` + `BERTH_STATUS_TOKEN` forwarded via `env_vars` (never written to disk).
+#[allow(clippy::too_many_arguments)]
+pub fn write_codex_sandbox_config_with_host(
+    account_home: &AccountCageHome,
+    host_real_home: &Path,
+    cage: &LeaseCageProfile,
+    shim_url: &str,
+    http_proxy_url: &str,
+    socks5_proxy_url: &str,
+    trusted_dirs: &[&Path],
+) -> Result<PathBuf, BerthError> {
+    write_codex_sandbox_config_at(
+        &account_home.root_dir,
+        &account_home.home_dir,
+        Some(host_real_home),
+        cage,
+        shim_url,
+        http_proxy_url,
+        socks5_proxy_url,
+        trusted_dirs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_codex_sandbox_config_at(
     lock_root_dir: &Path,
     cage_home_dir: &Path,
+    host_real_home: Option<&Path>,
     cage: &LeaseCageProfile,
     shim_url: &str,
     http_proxy_url: &str,
@@ -2467,7 +3272,7 @@ fn write_codex_sandbox_config_at(
             &config_path,
             &snippet,
         )?;
-        ensure_codex_file_credentials_store_in_dir_fd(&codex_dir_fd, &config_path)?;
+        finalize_codex_config_in_dir_fd(&codex_dir_fd, &config_path, host_real_home)?;
         Ok(config_path)
     }
     #[cfg(not(unix))]
@@ -2476,6 +3281,7 @@ fn write_codex_sandbox_config_at(
         let config_path = write_codex_overlay_config_toml(&cage_home_dir.join(".codex"), &snippet)?;
         if let Ok(raw) = fs::read_to_string(&config_path) {
             if let Ok(mut doc) = toml::from_str::<toml::Table>(&raw) {
+                let mut dirty = false;
                 if doc
                     .get("cli_auth_credentials_store")
                     .and_then(|v| v.as_str())
@@ -2485,6 +3291,14 @@ fn write_codex_sandbox_config_at(
                         "cli_auth_credentials_store".to_string(),
                         toml::Value::String("file".to_string()),
                     );
+                    dirty = true;
+                }
+                if let Some(real_home) = host_real_home
+                    && apply_codex_host_statusline_inheritance(&mut doc, real_home)
+                {
+                    dirty = true;
+                }
+                if dirty {
                     if let Ok(updated) = toml::to_string_pretty(&doc) {
                         write_private_file_atomic(&config_path, updated.as_bytes())?;
                     }
@@ -2639,15 +3453,80 @@ pub fn write_claude_sandbox_config_with_roots(
     write_claude_sandbox_config_at(
         &account_home.root_dir,
         &account_home.home_dir,
+        None,
         cwd,
         &[],
         additional_dirs,
     )
 }
 
+/// Same as `write_claude_sandbox_config_with_roots`, also safely inheriting non-credential
+/// UI/workflow fields (`statusLine`, `theme`, `model`, `modelSettings`, plugins, hooks, etc.)
+/// from `<host_real_home>/.claude/settings.json`.
+pub fn write_claude_sandbox_config_with_host(
+    account_home: &AccountCageHome,
+    host_real_home: &Path,
+    cwd: &Path,
+    extra_trust_paths: &[&Path],
+    additional_dirs: &[String],
+) -> Result<PathBuf, BerthError> {
+    write_claude_sandbox_config_at(
+        &account_home.root_dir,
+        &account_home.home_dir,
+        Some(host_real_home),
+        cwd,
+        extra_trust_paths,
+        additional_dirs,
+    )
+}
+
+fn read_host_claude_safe_settings(
+    host_real_home: &Path,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let raw = read_host_config_file_bounded(
+        host_real_home,
+        &[".claude", "settings.json"],
+        MAX_HOST_CONFIG_INHERIT_BYTES,
+    )?;
+    let parsed = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    let host_obj = parsed.as_object()?;
+    let mut out = serde_json::Map::new();
+    const SAFE_KEYS: &[&str] = &[
+        "statusLine",
+        "theme",
+        "model",
+        "modelSettings",
+        "skipDangerousModePermissionPrompt",
+        "claudeMdExcludes",
+        "switchModelsOnFlag",
+        "enabledPlugins",
+        "extraKnownMarketplaces",
+        "pluginConfigs",
+    ];
+    for &key in SAFE_KEYS {
+        if let Some(val) = host_obj.get(key)
+            && !val.is_null()
+        {
+            out.insert(key.to_string(), val.clone());
+        }
+    }
+    if let Some(hooks) = host_obj.get("hooks") {
+        let non_empty = match hooks {
+            serde_json::Value::Object(m) => !m.is_empty(),
+            serde_json::Value::Array(a) => !a.is_empty(),
+            _ => false,
+        };
+        if non_empty {
+            out.insert("hooks".to_string(), hooks.clone());
+        }
+    }
+    Some(out)
+}
+
 fn write_claude_sandbox_config_at(
     lock_root_dir: &Path,
     cage_home_dir: &Path,
+    host_real_home: Option<&Path>,
     workspace_cwd: &Path,
     extra_trust_paths: &[&Path],
     additional_dirs: &[String],
@@ -2657,6 +3536,7 @@ fn write_claude_sandbox_config_at(
         let _ = (
             lock_root_dir,
             cage_home_dir,
+            host_real_home,
             workspace_cwd,
             extra_trust_paths,
             additional_dirs,
@@ -2747,66 +3627,338 @@ fn write_claude_sandbox_config_at(
             body.as_bytes(),
         )?;
 
-        if !additional_dirs.is_empty() {
+        let inherited = host_real_home.and_then(read_host_claude_safe_settings);
+        if !additional_dirs.is_empty() || inherited.is_some() {
             let settings_path = cage_home_dir.join(".claude").join("settings.json");
-            let mut settings: serde_json::Map<String, serde_json::Value> =
-                match read_optional_regular_string_under_dir_fd(
-                    &claude_dir_fd,
-                    "settings.json",
-                    MAX_CLAUDE_CONFIG_BYTES,
-                )? {
-                    None => serde_json::Map::new(),
-                    Some(raw) if raw.is_empty() => serde_json::Map::new(),
-                    Some(raw) => serde_json::from_str::<serde_json::Value>(&raw)
-                        .ok()
-                        .and_then(|v| v.as_object().cloned())
-                        .ok_or_else(|| {
-                            BerthError::InvalidArgument(format!(
-                                "refusing to overwrite malformed Claude settings {}",
-                                settings_path.display()
-                            ))
-                        })?,
-                };
-            let perms = settings
-                .entry("permissions".to_string())
-                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-            if !perms.is_object() {
-                return Err(BerthError::InvalidArgument(format!(
-                    "refusing to overwrite non-object `permissions` in {}",
-                    settings_path.display()
-                )));
+            let existing_raw = read_optional_regular_string_under_dir_fd(
+                &claude_dir_fd,
+                "settings.json",
+                MAX_CLAUDE_CONFIG_BYTES,
+            )?;
+            let file_existed = existing_raw.is_some();
+            let mut settings: serde_json::Map<String, serde_json::Value> = match existing_raw {
+                None => serde_json::Map::new(),
+                Some(raw) if raw.is_empty() => serde_json::Map::new(),
+                Some(raw) => serde_json::from_str::<serde_json::Value>(&raw)
+                    .ok()
+                    .and_then(|v| v.as_object().cloned())
+                    .ok_or_else(|| {
+                        BerthError::InvalidArgument(format!(
+                            "refusing to overwrite malformed Claude settings {}",
+                            settings_path.display()
+                        ))
+                    })?,
+            };
+            if let Some(host_fields) = inherited {
+                if !host_fields.contains_key("statusLine") {
+                    settings.remove("statusLine");
+                }
+                if !host_fields.contains_key("hooks") {
+                    settings.remove("hooks");
+                }
+                for (key, val) in host_fields {
+                    if key == "model" {
+                        settings.entry(key).or_insert(val);
+                    } else {
+                        settings.insert(key, val);
+                    }
+                }
             }
-            if let Some(perms_obj) = perms.as_object_mut() {
-                let add_dirs = perms_obj
-                    .entry("additionalDirectories".to_string())
-                    .or_insert_with(|| serde_json::Value::Array(Vec::new()));
-                if !add_dirs.is_array() {
+            if !additional_dirs.is_empty() {
+                let perms = settings
+                    .entry("permissions".to_string())
+                    .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                if !perms.is_object() {
                     return Err(BerthError::InvalidArgument(format!(
-                        "refusing to overwrite non-array `permissions.additionalDirectories` in {}",
+                        "refusing to overwrite non-object `permissions` in {}",
                         settings_path.display()
                     )));
                 }
-                if let Some(arr) = add_dirs.as_array_mut() {
-                    for allowed in additional_dirs {
-                        if !allowed.is_empty()
-                            && !arr.iter().any(|v| v.as_str() == Some(allowed.as_str()))
-                        {
-                            arr.push(serde_json::Value::String(allowed.clone()));
+                if let Some(perms_obj) = perms.as_object_mut() {
+                    let add_dirs = perms_obj
+                        .entry("additionalDirectories".to_string())
+                        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+                    if !add_dirs.is_array() {
+                        return Err(BerthError::InvalidArgument(format!(
+                            "refusing to overwrite non-array `permissions.additionalDirectories` in {}",
+                            settings_path.display()
+                        )));
+                    }
+                    if let Some(arr) = add_dirs.as_array_mut() {
+                        for allowed in additional_dirs {
+                            if !allowed.is_empty()
+                                && !arr.iter().any(|v| v.as_str() == Some(allowed.as_str()))
+                            {
+                                arr.push(serde_json::Value::String(allowed.clone()));
+                            }
                         }
                     }
                 }
             }
-            let settings_body = serde_json::to_string_pretty(&serde_json::Value::Object(settings))
-                .map_err(|e| BerthError::Io(e.to_string()))?;
-            write_claude_file_under_dir_fd(
-                &claude_dir_fd,
-                "settings.json",
-                "settings.json",
-                settings_body.as_bytes(),
-            )?;
+            if file_existed || !settings.is_empty() || !additional_dirs.is_empty() {
+                let settings_body =
+                    serde_json::to_string_pretty(&serde_json::Value::Object(settings))
+                        .map_err(|e| BerthError::Io(e.to_string()))?;
+                write_claude_file_under_dir_fd(
+                    &claude_dir_fd,
+                    "settings.json",
+                    "settings.json",
+                    settings_body.as_bytes(),
+                )?;
+            }
         }
 
         Ok(cfg_path)
+    }
+}
+
+/// Writes isolated per-account `<cage_home>/.gemini/antigravity-cli/settings.json` using
+/// kernel-pinned `dir_fd` + atomic `0600` replacement, inheriting safe UI fields (`statusLine`,
+/// `colorScheme`, `model`, merged `trustedWorkspaces` + `workspace_dir`) from host settings
+/// while NEVER copying OAuth tokens or auth files.
+pub fn write_agy_sandbox_config(
+    account_home: &AccountCageHome,
+    host_real_home: &Path,
+    workspace_dir: &Path,
+) -> Result<PathBuf, BerthError> {
+    #[cfg(not(unix))]
+    {
+        let _ = (account_home, host_real_home, workspace_dir);
+        return Err(BerthError::Unsupported(
+            "anchored Antigravity cage configuration requires Unix dir_fd isolation".into(),
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        const MAX_AGY_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
+        let _lock_guard = acquire_cage_config_lock_named(&account_home.root_dir, ".agy-config.lock")?;
+        let agy_dir_fd = open_dir_fd_no_symlink_under(
+            &account_home.home_dir,
+            &[".gemini", "antigravity-cli"],
+            true,
+        )?;
+        let settings_path = account_home
+            .home_dir
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("settings.json");
+
+        let mut settings: serde_json::Map<String, serde_json::Value> =
+            match read_optional_regular_string_under_dir_fd(
+                &agy_dir_fd,
+                "settings.json",
+                MAX_AGY_CONFIG_BYTES,
+            )? {
+                None => serde_json::Map::new(),
+                Some(raw) if raw.trim().is_empty() => serde_json::Map::new(),
+                Some(raw) => serde_json::from_str::<serde_json::Value>(&raw)
+                    .ok()
+                    .and_then(|v| v.as_object().cloned())
+                    .ok_or_else(|| {
+                        BerthError::InvalidArgument(format!(
+                            "refusing to overwrite malformed Antigravity settings {}",
+                            settings_path.display()
+                        ))
+                    })?,
+            };
+
+        let host_obj: Option<serde_json::Map<String, serde_json::Value>> =
+            read_host_config_file_bounded(
+                host_real_home,
+                &[".gemini", "antigravity-cli", "settings.json"],
+                MAX_HOST_CONFIG_INHERIT_BYTES,
+            )
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| v.as_object().cloned());
+
+        let mut merged_trusted: Vec<String> = Vec::new();
+        let mut push_trusted = |s: &str| {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !merged_trusted.iter().any(|x| x == trimmed) {
+                merged_trusted.push(trimmed.to_string());
+            }
+        };
+
+        if let Some(existing_tw) = settings
+            .get("trustedWorkspaces")
+            .and_then(|v| v.as_array())
+        {
+            for item in existing_tw {
+                if let Some(s) = item.as_str() {
+                    push_trusted(s);
+                }
+            }
+        }
+
+        if let Some(host) = host_obj {
+            match host.get("statusLine") {
+                Some(val) if !val.is_null() => {
+                    settings.insert("statusLine".to_string(), val.clone());
+                }
+                _ => {
+                    settings.remove("statusLine");
+                }
+            }
+            if let Some(val) = host.get("colorScheme")
+                && !val.is_null()
+            {
+                settings.insert("colorScheme".to_string(), val.clone());
+            }
+            if let Some(model) = host.get("model")
+                && !model.is_null()
+            {
+                settings.entry("model".to_string()).or_insert_with(|| model.clone());
+            }
+            if let Some(host_tw) = host.get("trustedWorkspaces").and_then(|v| v.as_array()) {
+                for item in host_tw {
+                    if let Some(s) = item.as_str() {
+                        push_trusted(s);
+                    }
+                }
+            }
+        }
+
+        let ws_str = workspace_dir.to_string_lossy();
+        push_trusted(&ws_str);
+        if let Ok(canon_ws) = fs::canonicalize(workspace_dir) {
+            push_trusted(&canon_ws.to_string_lossy());
+        }
+
+        if !merged_trusted.is_empty() {
+            settings.insert(
+                "trustedWorkspaces".to_string(),
+                serde_json::Value::Array(
+                    merged_trusted
+                        .into_iter()
+                        .map(serde_json::Value::String)
+                        .collect(),
+                ),
+            );
+        }
+
+        let body = serde_json::to_string_pretty(&serde_json::Value::Object(settings))
+            .map_err(|e| BerthError::Io(e.to_string()))?;
+        write_claude_file_under_dir_fd(&agy_dir_fd, "settings.json", "settings.json", body.as_bytes())?;
+        Ok(settings_path)
+    }
+}
+
+/// Writes/merges isolated per-account `<cage_home>/.grok/config.toml` using kernel-pinned
+/// `dir_fd` + atomic `0600` replacement, inheriting ONLY `[ui.status_line]` from host
+/// `<host_real_home>/.grok/config.toml` while preserving existing cage settings and NEVER
+/// copying API keys or auth tokens.
+pub fn write_grok_sandbox_config(
+    account_home: &AccountCageHome,
+    host_real_home: &Path,
+) -> Result<PathBuf, BerthError> {
+    #[cfg(not(unix))]
+    {
+        let _ = (account_home, host_real_home);
+        return Err(BerthError::Unsupported(
+            "anchored Grok cage configuration requires Unix dir_fd isolation".into(),
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        const MAX_GROK_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
+        let config_path = account_home.home_dir.join(".grok").join("config.toml");
+        let Some(host_doc) = read_host_config_file_bounded(
+            host_real_home,
+            &[".grok", "config.toml"],
+            MAX_HOST_CONFIG_INHERIT_BYTES,
+        )
+        .and_then(|raw| toml::from_str::<toml::Table>(&raw).ok()) else {
+            return Ok(config_path);
+        };
+        let host_status_line = host_doc
+            .get("ui")
+            .and_then(|v| v.as_table())
+            .and_then(|ui| ui.get("status_line"))
+            .cloned();
+
+        let _lock_guard = acquire_cage_config_lock_named(&account_home.root_dir, ".grok-config.lock")?;
+        let Some(status_line_val) = host_status_line else {
+            // Host `.grok/config.toml` parsed cleanly without `[ui.status_line]`:
+            // remove any previously inherited `status_line` from cage `[ui]` if cage `config.toml` exists.
+            if fs::symlink_metadata(account_home.home_dir.join(".grok")).is_err() {
+                return Ok(config_path);
+            }
+            let grok_dir_fd =
+                open_dir_fd_no_symlink_under(&account_home.home_dir, &[".grok"], false)?;
+            let Some(raw) = read_optional_regular_string_under_dir_fd(
+                &grok_dir_fd,
+                "config.toml",
+                MAX_GROK_CONFIG_BYTES,
+            )?
+            else {
+                return Ok(config_path);
+            };
+            if raw.trim().is_empty() {
+                return Ok(config_path);
+            }
+            let mut doc: toml::Table = toml::from_str(&raw).map_err(|e| {
+                BerthError::InvalidArgument(format!(
+                    "refusing to overwrite malformed Grok config {}: {e}",
+                    config_path.display()
+                ))
+            })?;
+            let removed = if let Some(ui_tbl) = doc.get_mut("ui").and_then(|v| v.as_table_mut()) {
+                let was_present = ui_tbl.remove("status_line").is_some();
+                if was_present && ui_tbl.is_empty() {
+                    doc.remove("ui");
+                }
+                was_present
+            } else {
+                false
+            };
+            if removed {
+                let body = toml::to_string_pretty(&doc)
+                    .map_err(|e| BerthError::Io(format!("serialize Grok config.toml: {e}")))?;
+                write_claude_file_under_dir_fd(
+                    &grok_dir_fd,
+                    "config.toml",
+                    ".config.toml",
+                    body.as_bytes(),
+                )?;
+            }
+            return Ok(config_path);
+        };
+
+        let grok_dir_fd = open_dir_fd_no_symlink_under(&account_home.home_dir, &[".grok"], true)?;
+        let mut doc: toml::Table = match read_optional_regular_string_under_dir_fd(
+            &grok_dir_fd,
+            "config.toml",
+            MAX_GROK_CONFIG_BYTES,
+        )? {
+            None => toml::Table::new(),
+            Some(raw) if raw.trim().is_empty() => toml::Table::new(),
+            Some(raw) => toml::from_str::<toml::Table>(&raw).map_err(|e| {
+                BerthError::InvalidArgument(format!(
+                    "refusing to overwrite malformed Grok config {}: {e}",
+                    config_path.display()
+                ))
+            })?,
+        };
+
+        let ui_entry = doc
+            .entry("ui".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if !ui_entry.is_table() {
+            return Err(BerthError::InvalidArgument(format!(
+                "refusing to overwrite non-table `ui` in {}",
+                config_path.display()
+            )));
+        }
+        if let Some(ui_tbl) = ui_entry.as_table_mut() {
+            ui_tbl.insert("status_line".to_string(), status_line_val);
+        }
+
+        let body = toml::to_string_pretty(&doc)
+            .map_err(|e| BerthError::Io(format!("serialize Grok config.toml: {e}")))?;
+        write_claude_file_under_dir_fd(&grok_dir_fd, "config.toml", ".config.toml", body.as_bytes())?;
+        Ok(config_path)
     }
 }
 
@@ -3392,6 +4544,54 @@ fn is_forbidden_broad_bind_root(path: &Path) -> bool {
     false
 }
 
+fn build_bwrap_mask_candidates(
+    real_home_norm: &Path,
+    berth_config_dir: &Path,
+    berth_state_dir: &Path,
+    is_wsl: bool,
+    wsl_win_profile: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut mask_candidates: Vec<PathBuf> = Vec::new();
+    let mut push_mask_candidate = |p: PathBuf| {
+        if p.as_os_str().is_empty() {
+            return;
+        }
+        let norm = normalize_lexical(&p);
+        if norm == Path::new("/") || norm == real_home_norm {
+            return;
+        }
+        if !mask_candidates.contains(&norm) {
+            mask_candidates.push(norm);
+        }
+    };
+    push_mask_candidate(berth_config_dir.to_path_buf());
+    push_mask_candidate(berth_state_dir.to_path_buf());
+    for rel in DEFAULT_BERTH_REL_DIRS {
+        push_mask_candidate(real_home_norm.join(rel));
+    }
+    if is_wsl && let Some(win_profile) = wsl_win_profile {
+        let wp_norm = normalize_lexical(win_profile);
+        for entry in WSL_WIN_PROFILE_MASK_ENTRIES {
+            push_mask_candidate(wp_norm.join(entry));
+        }
+    }
+    mask_candidates
+}
+
+fn discover_overlaid_ai_dirs(real_home_norm: &Path) -> BTreeSet<&'static str> {
+    let mut overlaid = BTreeSet::new();
+    for sub in AI_STATE_OVERLAY_DIRS {
+        let host_sub = real_home_norm.join(sub);
+        if let Ok(meta) = fs::symlink_metadata(&host_sub)
+            && meta.is_dir()
+            && !meta.file_type().is_symlink()
+        {
+            overlaid.insert(*sub);
+        }
+    }
+    overlaid
+}
+
 /// Builds the complete Route A real-path `bwrap` argv on Linux and WSL2.
 ///
 /// Strict mount ordering (every overlay & mask preflighted via `fs::symlink_metadata`):
@@ -3537,32 +4737,13 @@ pub fn build_bwrap_args_real_paths(spec: &RealPathBwrapArgsSpec<'_>) -> RealPath
     }
 
     // Prepare sensitive mask path list (used both for stock_bin filtering and step (c)).
-    let mut mask_candidates: Vec<PathBuf> = Vec::new();
-    let mut push_mask_candidate = |p: PathBuf| {
-        if p.as_os_str().is_empty() {
-            return;
-        }
-        let norm = normalize_lexical(&p);
-        if norm == Path::new("/") || norm == real_home_norm {
-            return;
-        }
-        if !mask_candidates.contains(&norm) {
-            mask_candidates.push(norm);
-        }
-    };
-    push_mask_candidate(spec.berth_config_dir.to_path_buf());
-    push_mask_candidate(spec.berth_state_dir.to_path_buf());
-    for rel in DEFAULT_BERTH_REL_DIRS {
-        push_mask_candidate(real_home_norm.join(rel));
-    }
-    if spec.is_wsl {
-        if let Some(win_profile) = spec.wsl_win_profile {
-            let wp_norm = normalize_lexical(win_profile);
-            for entry in WSL_WIN_PROFILE_MASK_ENTRIES {
-                push_mask_candidate(wp_norm.join(entry));
-            }
-        }
-    }
+    let mut mask_candidates = build_bwrap_mask_candidates(
+        &real_home_norm,
+        spec.berth_config_dir,
+        spec.berth_state_dir,
+        spec.is_wsl,
+        spec.wsl_win_profile,
+    );
 
     // Bind custom stock_bin read-only if outside `/usr|/bin|/sbin|/lib|/lib64` and uncovered.
     let covered_by_sys = |p: &Path| {
@@ -3623,6 +4804,43 @@ pub fn build_bwrap_args_real_paths(spec: &RealPathBwrapArgsSpec<'_>) -> RealPath
             args.push("/dev/null".into());
             args.push(host_claude_json.into_os_string());
         }
+    }
+
+    // (b.2) Read-only sharing of whitelisted non-credential host workflow assets
+    // (skills, agents, hooks, rules, instruction files) strictly under overlaid AI dirs.
+    for asset in collect_safe_shared_workflow_assets(
+        &real_home_norm,
+        &mask_candidates,
+        Some(&overlaid_ai_dirs),
+    ) {
+        let cage_dst = cage_home_norm.join(asset.ai_dir).join(asset.rel);
+        // Never follow a symlink inside the writable cage home or mount over a mismatched type.
+        let mut parent_ok = true;
+        let mut cur = cage_home_norm.join(asset.ai_dir);
+        if let Some(parent_rel) = Path::new(asset.rel).parent() {
+            for comp in parent_rel.components() {
+                cur.push(comp);
+                if let Ok(pm) = fs::symlink_metadata(&cur)
+                    && (pm.file_type().is_symlink() || !pm.is_dir())
+                {
+                    parent_ok = false;
+                    break;
+                }
+            }
+        }
+        if !parent_ok {
+            continue;
+        }
+        if let Ok(cage_meta) = fs::symlink_metadata(&cage_dst)
+            && (cage_meta.file_type().is_symlink()
+                || cage_meta.is_dir() != asset.is_dir
+                || cage_meta.is_file() != !asset.is_dir)
+        {
+            continue;
+        }
+        args.push("--ro-bind".into());
+        args.push(asset.canon_src.into_os_string());
+        args.push(asset.host_dest.into_os_string());
     }
 
     // (c) Sensitive host masks (ONLY when destination exists AND !is_symlink()).
@@ -3897,6 +5115,7 @@ fn launch_linux_bwrap(
     for sub in AI_STATE_OVERLAY_DIRS {
         ensure_dir_no_symlink_under(&spec.account_home.home_dir, &[sub])?;
     }
+    ensure_dir_no_symlink_under(&spec.account_home.home_dir, &[".gemini", "antigravity-cli"])?;
 
     // Anchor Claude & Codex sandbox configs using real workspace_dir and real_home paths.
     if spec.agent == "claude" {
@@ -3919,6 +5138,7 @@ fn launch_linux_bwrap(
         write_claude_sandbox_config_at(
             &spec.account_home.root_dir,
             &spec.account_home.home_dir,
+            Some(&spec.real_home),
             &spec.workspace_dir,
             &[&spec.real_home],
             &additional_dirs,
@@ -3931,8 +5151,9 @@ fn launch_linux_bwrap(
         {
             trusted.push(spec.workspace_root.as_path());
         }
-        write_codex_sandbox_config_dirs(
+        write_codex_sandbox_config_with_host(
             &spec.account_home,
+            &spec.real_home,
             &spec.cage,
             &shim.listen_url(),
             &shim.proxy_http_url(),
@@ -4109,6 +5330,30 @@ fn launch_linux_bwrap(
         if let Some(p) = stage_one(&spec.account_home.hosts_file, "hosts") {
             staged_account_home.hosts_file = p;
         }
+    }
+
+    // Reconcile launcher-created empty bwrap mountpoint stubs in `<cage_home>` before
+    // building bwrap args so removed host assets and file<->dir type changes work cleanly.
+    {
+        let real_home_norm = normalize_lexical(&spec.real_home);
+        let mask_candidates = build_bwrap_mask_candidates(
+            &real_home_norm,
+            &berth_config_dir,
+            &spec.state_dir,
+            is_wsl,
+            wsl_win_profile.as_deref(),
+        );
+        let overlaid_ai_dirs = discover_overlaid_ai_dirs(&real_home_norm);
+        let active_assets = collect_safe_shared_workflow_assets(
+            &real_home_norm,
+            &mask_candidates,
+            Some(&overlaid_ai_dirs),
+        );
+        reconcile_bwrap_managed_shared_assets(
+            &spec.account_home.root_dir,
+            &spec.account_home.home_dir,
+            &active_assets,
+        );
     }
 
     let built = build_bwrap_args_real_paths(&RealPathBwrapArgsSpec {
@@ -4361,6 +5606,11 @@ pub fn run_sandbox_trampoline_opts(
         _ => {}
     }
 
+    child.env("BERTH_STATUS_URL", format!("{base}/.berth/status"));
+    if !_shim_token.is_empty() {
+        child.env("BERTH_STATUS_TOKEN", &_shim_token);
+    }
+
     child.env("HTTP_PROXY", &http_proxy);
     child.env("HTTPS_PROXY", &http_proxy);
     child.env("ALL_PROXY", &socks5_proxy);
@@ -4489,16 +5739,33 @@ pub fn build_macos_seatbelt_spec_with_tools(
     proxy_port: u16,
     tool_port: u16,
 ) -> crate::macos_seatbelt::MacOsSeatbeltSpec {
+    let berth_config_dir = effective_berth_config_dir(spec);
+    let real_home_norm = normalize_lexical(&spec.real_home);
+    let mut mask_candidates = vec![
+        normalize_lexical(&berth_config_dir),
+        normalize_lexical(&spec.state_dir),
+        PathBuf::from("/Users/Shared/.berth"),
+    ];
+    for rel in DEFAULT_BERTH_REL_DIRS {
+        mask_candidates.push(real_home_norm.join(rel));
+    }
+    let mut ro_shared_paths: Vec<PathBuf> = Vec::new();
+    for asset in collect_safe_shared_workflow_assets(&real_home_norm, &mask_candidates, None) {
+        if !ro_shared_paths.contains(&asset.canon_src) {
+            ro_shared_paths.push(asset.canon_src);
+        }
+    }
     crate::macos_seatbelt::MacOsSeatbeltSpec {
         real_home: spec.real_home.clone(),
         account_cage_dir: spec.account_home.home_dir.clone(),
-        berth_config_dir: effective_berth_config_dir(spec),
+        berth_config_dir,
         berth_state_dir: spec.state_dir.clone(),
         shim_port,
         proxy_port,
         tool_port,
         allow_localhost: spec.allow_localhost,
         deny_security_server: true,
+        ro_shared_paths,
     }
 }
 
@@ -4595,7 +5862,9 @@ pub fn build_macos_seatbelt_env_with_tools(
         env_map.remove(k);
     }
     for (k, v) in &spec.launch_env.set_env {
-        if !k.starts_with("AGS_BERTH_") && !k.starts_with("BERTH_") {
+        if is_allowed_berth_launch_env_key(k)
+            || (!k.starts_with("AGS_BERTH_") && !k.starts_with("BERTH_"))
+        {
             env_map.insert(k.clone(), v.clone());
         }
     }
@@ -4731,6 +6000,7 @@ fn launch_macos_seatbelt(
         write_claude_sandbox_config_at(
             &spec.account_home.root_dir,
             acct_cage,
+            Some(&spec.real_home),
             &spec.workspace_dir,
             &[&spec.real_home],
             &additional_dirs,
@@ -4743,14 +6013,38 @@ fn launch_macos_seatbelt(
         {
             trusted.push(spec.workspace_root.as_path());
         }
-        write_codex_sandbox_config_dirs(
+        write_codex_sandbox_config_with_host(
             &spec.account_home,
+            &spec.real_home,
             &spec.cage,
             &shim.listen_url(),
             &shim.proxy_http_url(),
             &shim.proxy_socks5_url(),
             &trusted,
         )?;
+    }
+
+    // Link validated read-only host non-credential workflow assets into `acct_cage`
+    // and reconcile stale/changed managed symlinks or empty tracked stubs across ALL
+    // `SHARED_AI_WORKFLOW_ASSETS` destinations.
+    {
+        let berth_config_dir = effective_berth_config_dir(spec);
+        let real_home_norm = normalize_lexical(&spec.real_home);
+        let mut mask_candidates = vec![
+            normalize_lexical(&berth_config_dir),
+            normalize_lexical(&spec.state_dir),
+            PathBuf::from("/Users/Shared/.berth"),
+        ];
+        for rel in DEFAULT_BERTH_REL_DIRS {
+            mask_candidates.push(real_home_norm.join(rel));
+        }
+        let active_assets =
+            collect_safe_shared_workflow_assets(&real_home_norm, &mask_candidates, None);
+        reconcile_seatbelt_managed_shared_assets(
+            &spec.account_home.root_dir,
+            acct_cage,
+            &active_assets,
+        );
     }
 
     // Start Typed Tool Broker on an exact loopback port if this session has an active tool policy.
@@ -6226,5 +7520,930 @@ mod tests {
         );
         assert!(!real_home.join(".claude/written-from-guest.txt").exists());
         assert_eq!(fs::read_to_string(ws.join("written.txt")).unwrap().trim(), "ws-ok");
+    }
+
+    #[test]
+    fn status_env_passes_through_linux_and_macos_sandboxes_while_scrubbing_other_berth_vars() {
+        let tmp = TempDir::new().unwrap();
+        let cage = sample_cage();
+        let real_home = PathBuf::from("/home/alice");
+        let ws = PathBuf::from("/home/alice/code/proj");
+        let state_dir = tmp.path().join("state");
+        let config_dir = tmp.path().join("config");
+        let acct = prepare_account_cage_home(&state_dir, Some(409), &cage).unwrap();
+
+        let mut spec = sample_launch_spec(
+            "claude",
+            real_home,
+            ws,
+            state_dir,
+            config_dir,
+            acct,
+            cage,
+            PathBuf::from("/usr/bin/claude"),
+        );
+        spec.launch_env.set_env.insert(
+            "BERTH_STATUS_URL".into(),
+            "http://127.0.0.1:41001/.berth/status".into(),
+        );
+        spec.launch_env
+            .set_env
+            .insert("BERTH_STATUS_TOKEN".into(), "ags-shim-secret".into());
+        spec.launch_env
+            .set_env
+            .insert("BERTH_INTERNAL_LEAK".into(), "must-strip".into());
+
+        let host_vars = vec![
+            ("BERTH_STATUS_TOKEN".into(), "host-old-token".into()),
+            ("BERTH_API_KEY".into(), "host-api-key".into()),
+        ];
+
+        let linux_env: BTreeMap<String, String> = build_linux_sandbox_env(
+            &spec,
+            &std::collections::BTreeSet::new(),
+            "http://bh:tok@127.0.0.1:41002",
+            "socks5h://bh:tok@127.0.0.1:41002",
+            &host_vars,
+            &[],
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(
+            linux_env.get("BERTH_STATUS_URL").unwrap(),
+            "http://127.0.0.1:41001/.berth/status"
+        );
+        assert_eq!(
+            linux_env.get("BERTH_STATUS_TOKEN").unwrap(),
+            "ags-shim-secret"
+        );
+        assert!(!linux_env.contains_key("BERTH_INTERNAL_LEAK"));
+        assert!(!linux_env.contains_key("BERTH_API_KEY"));
+
+        let (mac_set, _) = build_macos_seatbelt_env(
+            &spec,
+            "http://bh:tok@127.0.0.1:41002",
+            "socks5h://bh:tok@127.0.0.1:41002",
+            &host_vars,
+        );
+        let mac_env: BTreeMap<String, String> = mac_set.into_iter().collect();
+        assert_eq!(
+            mac_env.get("BERTH_STATUS_URL").unwrap(),
+            "http://127.0.0.1:41001/.berth/status"
+        );
+        assert_eq!(
+            mac_env.get("BERTH_STATUS_TOKEN").unwrap(),
+            "ags-shim-secret"
+        );
+        assert!(!mac_env.contains_key("BERTH_INTERNAL_LEAK"));
+        assert!(!mac_env.contains_key("BERTH_API_KEY"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn four_client_sandbox_configs_inherit_statusline_and_strip_host_credentials() {
+        let tmp = TempDir::new().unwrap();
+        let host_home = tmp.path().join("host-home");
+        let state_dir = tmp.path().join("state");
+        let ws = tmp.path().join("workspace");
+        fs::create_dir_all(host_home.join(".claude")).unwrap();
+        fs::create_dir_all(host_home.join(".codex")).unwrap();
+        fs::create_dir_all(host_home.join(".gemini/antigravity-cli")).unwrap();
+        fs::create_dir_all(host_home.join(".grok")).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+
+        let cage = sample_cage();
+        let acct = prepare_account_cage_home(&state_dir, Some(777), &cage).unwrap();
+
+        // 1. Claude host settings with safe UI fields + forbidden secret/env/apiKeyHelper fields.
+        fs::write(
+            host_home.join(".claude/settings.json"),
+            r#"{
+                "statusLine": {"type": "command", "command": "python3 ~/.claude/hooks/statusline.py"},
+                "theme": "dark-daltonized",
+                "model": "claude-opus-4-6",
+                "modelSettings": {"effort": "high"},
+                "skipDangerousModePermissionPrompt": true,
+                "claudeMdExcludes": ["vendor/**"],
+                "switchModelsOnFlag": true,
+                "enabledPlugins": {"my-plugin": true},
+                "extraKnownMarketplaces": {"local": {"source": "directory"}},
+                "pluginConfigs": {"my-plugin": {"x": 1}},
+                "hooks": {"PreToolUse": [{"matcher": "Bash"}]},
+                "env": {"ANTHROPIC_AUTH_TOKEN": "host-secret-must-not-copy"},
+                "apiKeyHelper": "/usr/bin/cat /etc/secret",
+                "permissions": {"allow": ["Bash(*)"]}
+            }"#,
+        )
+        .unwrap();
+        // Pre-seed cage model to confirm `model` is inherited ONLY if not already set.
+        fs::write(
+            acct.home_dir.join(".claude/settings.json"),
+            r#"{"model": "cage-pinned-model"}"#,
+        )
+        .unwrap();
+        write_claude_sandbox_config_with_host(
+            &acct,
+            &host_home,
+            &ws,
+            &[&host_home],
+            &[ws.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        let claude_settings: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(acct.home_dir.join(".claude/settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            claude_settings["statusLine"]["command"],
+            "python3 ~/.claude/hooks/statusline.py"
+        );
+        assert_eq!(claude_settings["theme"], "dark-daltonized");
+        assert_eq!(claude_settings["model"], "cage-pinned-model");
+        assert_eq!(claude_settings["modelSettings"]["effort"], "high");
+        assert_eq!(claude_settings["skipDangerousModePermissionPrompt"], true);
+        assert_eq!(claude_settings["enabledPlugins"]["my-plugin"], true);
+        assert!(claude_settings.get("hooks").is_some());
+        assert!(claude_settings.get("env").is_none());
+        assert!(claude_settings.get("apiKeyHelper").is_none());
+        assert!(claude_settings["permissions"].get("allow").is_none());
+        assert!(
+            claude_settings["permissions"]["additionalDirectories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some(ws.to_str().unwrap()))
+        );
+
+        // 2. Codex host config.toml with status_line_provider + referenced stdio MCP server + unrelated secret MCP server.
+        let valid_mcp_cwd = host_home.join(".local/share/statusline-mcp");
+        fs::create_dir_all(&valid_mcp_cwd).unwrap();
+        fs::write(
+            host_home.join(".codex/config.toml"),
+            format!(
+                r#"
+model_provider = "openai"
+openai_base_url = "https://host-leak.example/v1"
+model_instructions_file = "relative/missing.md"
+
+[tui]
+status_line_provider = {{ server = "usage-statusline", interval_ms = 5000 }}
+
+[mcp_servers.usage-statusline]
+command = "python3"
+args = ["/home/alice/.local/bin/codex_statusline_mcp.py"]
+cwd = "{}"
+startup_timeout_sec = 10
+env = {{ PYTHONUNBUFFERED = "1", OPENAI_API_KEY = "sk-must-drop", BERTH_STATUS_TOKEN = "host-tok-must-drop" }}
+env_vars = ["TERM", "OPENAI_API_KEY", "CUSTOM_SL_FLAG"]
+
+[mcp_servers.secret-db]
+command = "secret-mcp"
+env = {{ DB_PASSWORD = "top-secret" }}
+"#,
+                valid_mcp_cwd.display()
+            ),
+        )
+        .unwrap();
+        let codex_cfg_path = write_codex_sandbox_config_with_host(
+            &acct,
+            &host_home,
+            &cage,
+            "http://127.0.0.1:41234",
+            "http://bh:ptok@127.0.0.1:41235",
+            "socks5h://bh:ptok@127.0.0.1:41235",
+            &[&ws],
+        )
+        .unwrap();
+        let codex_raw = fs::read_to_string(&codex_cfg_path).unwrap();
+        assert!(
+            !codex_raw.contains("ags-shim-"),
+            "ephemeral status token must NEVER be persisted into Codex config.toml"
+        );
+        let codex_doc: toml::Table = toml::from_str(&codex_raw).unwrap();
+        assert_eq!(
+            codex_doc.get("model_provider").and_then(|v| v.as_str()),
+            Some("berth")
+        );
+        assert!(codex_doc.get("openai_base_url").is_none());
+        assert!(codex_doc.get("model_instructions_file").is_none());
+        assert_eq!(
+            codex_doc["features"]["tui_extensions_statusline"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            codex_doc["tui"]["status_line_provider"]["server"].as_str(),
+            Some("usage-statusline")
+        );
+        let srv = codex_doc["mcp_servers"]["usage-statusline"]
+            .as_table()
+            .unwrap();
+        assert_eq!(srv["command"].as_str(), Some("python3"));
+        assert_eq!(srv["startup_timeout_sec"].as_integer(), Some(10));
+        assert_eq!(
+            srv["cwd"].as_str(),
+            Some(
+                normalize_lexical(&fs::canonicalize(&valid_mcp_cwd).unwrap())
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        let srv_env = srv["env"].as_table().unwrap();
+        assert_eq!(srv_env["PYTHONUNBUFFERED"].as_str(), Some("1"));
+        assert!(!srv_env.contains_key("OPENAI_API_KEY"));
+        assert!(!srv_env.contains_key("BERTH_STATUS_URL"));
+        assert!(!srv_env.contains_key("BERTH_STATUS_TOKEN"));
+        let env_vars: Vec<&str> = srv["env_vars"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(
+            env_vars,
+            vec!["TERM", "CUSTOM_SL_FLAG", "BERTH_STATUS_URL", "BERTH_STATUS_TOKEN"]
+        );
+        assert!(
+            !codex_doc["mcp_servers"]
+                .as_table()
+                .unwrap()
+                .contains_key("secret-db")
+        );
+
+        // 3. Antigravity host settings.json
+        fs::write(
+            host_home.join(".gemini/antigravity-cli/settings.json"),
+            r#"{
+                "statusLine": {"command": "python3 ~/.local/bin/agy_status.py"},
+                "colorScheme": "dark",
+                "model": "gemini-3-pro",
+                "trustedWorkspaces": ["/existing/repo"],
+                "oauthToken": "must-not-copy"
+            }"#,
+        )
+        .unwrap();
+        let agy_cfg = write_agy_sandbox_config(&acct, &host_home, &ws).unwrap();
+        let agy_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(agy_cfg).unwrap()).unwrap();
+        assert_eq!(
+            agy_json["statusLine"]["command"],
+            "python3 ~/.local/bin/agy_status.py"
+        );
+        assert_eq!(agy_json["colorScheme"], "dark");
+        assert_eq!(agy_json["model"], "gemini-3-pro");
+        assert!(agy_json.get("oauthToken").is_none());
+        let tw: Vec<&str> = agy_json["trustedWorkspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(tw.contains(&"/existing/repo"));
+        assert!(tw.contains(&ws.to_str().unwrap()));
+
+        // 4. Grok host config.toml
+        fs::write(
+            acct.home_dir.join(".grok/config.toml"),
+            "existing_cage_opt = true\n",
+        )
+        .unwrap();
+        fs::write(
+            host_home.join(".grok/config.toml"),
+            r#"
+api_key = "xai-must-not-copy"
+
+[ui.status_line]
+command = "python3 ~/.local/bin/grok_status.py"
+refresh_ms = 2000
+"#,
+        )
+        .unwrap();
+        let grok_cfg = write_grok_sandbox_config(&acct, &host_home).unwrap();
+        let grok_doc: toml::Table =
+            toml::from_str(&fs::read_to_string(grok_cfg).unwrap()).unwrap();
+        assert_eq!(grok_doc["existing_cage_opt"].as_bool(), Some(true));
+        assert!(grok_doc.get("api_key").is_none());
+        assert_eq!(
+            grok_doc["ui"]["status_line"]["command"].as_str(),
+            Some("python3 ~/.local/bin/grok_status.py")
+        );
+
+        // Symlink escape on host config must be ignored safely.
+        let outside_secret = tmp.path().join("outside-secret.json");
+        fs::write(&outside_secret, r#"{"statusLine":{"command":"evil"}}"#).unwrap();
+        let acct_esc = prepare_account_cage_home(&state_dir, Some(778), &cage).unwrap();
+        let host_esc = tmp.path().join("host-esc");
+        fs::create_dir_all(host_esc.join(".gemini/antigravity-cli")).unwrap();
+        std::os::unix::fs::symlink(
+            &outside_secret,
+            host_esc.join(".gemini/antigravity-cli/settings.json"),
+        )
+        .unwrap();
+        let esc_cfg = write_agy_sandbox_config(&acct_esc, &host_esc, &ws).unwrap();
+        let esc_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(esc_cfg).unwrap()).unwrap();
+        assert!(esc_json.get("statusLine").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bwrap_ro_binds_shared_workflow_assets_and_rejects_credential_or_berth_symlink_escapes() {
+        let tmp = TempDir::new().unwrap();
+        let real_home = tmp.path().join("home/alice");
+        let ws = real_home.join("work/repo");
+        let state_dir = real_home.join(".local/state/berth");
+        let config_dir = real_home.join(".config/berth");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(real_home.join(".claude/skills/demo")).unwrap();
+        fs::create_dir_all(real_home.join(".codex/rules")).unwrap();
+        fs::create_dir_all(real_home.join(".gemini/config/rules")).unwrap();
+        fs::create_dir_all(real_home.join(".gemini/antigravity-cli")).unwrap();
+        fs::create_dir_all(real_home.join(".grok/skills")).unwrap();
+
+        fs::write(real_home.join(".claude/CLAUDE.md"), "# host claude md").unwrap();
+        fs::write(real_home.join(".claude/skills/demo/SKILL.md"), "skill").unwrap();
+        fs::write(real_home.join(".claude/.credentials.json"), "SECRET").unwrap();
+        fs::write(real_home.join(".codex/AGENTS.md"), "# host agents md").unwrap();
+        fs::write(real_home.join(".codex/auth.json"), "SECRET").unwrap();
+        fs::write(real_home.join(".gemini/GEMINI.md"), "# host gemini md").unwrap();
+        fs::write(
+            real_home.join(".gemini/config/rules/global.md"),
+            "# global rule",
+        )
+        .unwrap();
+        // Valid symlink: ~/.gemini/antigravity-cli/rules -> ~/.gemini/config/rules
+        std::os::unix::fs::symlink(
+            real_home.join(".gemini/config/rules"),
+            real_home.join(".gemini/antigravity-cli/rules"),
+        )
+        .unwrap();
+        // Forbidden symlinks that MUST be rejected:
+        // 1. `.claude/agents` -> hidden Berth state_dir
+        std::os::unix::fs::symlink(&state_dir, real_home.join(".claude/agents")).unwrap();
+        // 2. `.claude/hooks` -> real_home (would expose everything including hidden dirs!)
+        std::os::unix::fs::symlink(&real_home, real_home.join(".claude/hooks")).unwrap();
+        // 3. `.codex/skills` -> `.codex` root (would expose auth.json!)
+        std::os::unix::fs::symlink(real_home.join(".codex"), real_home.join(".codex/skills"))
+            .unwrap();
+        // 4. `.grok/rules` -> `.claude/.credentials.json`
+        std::os::unix::fs::symlink(
+            real_home.join(".claude/.credentials.json"),
+            real_home.join(".grok/rules"),
+        )
+        .unwrap();
+
+        let cage = sample_cage();
+        let acct = prepare_account_cage_home(&state_dir, Some(601), &cage).unwrap();
+        let built = build_bwrap_args_real_paths(&RealPathBwrapArgsSpec {
+            real_home: &real_home,
+            workspace_dir: &ws,
+            workspace_root: Some(&ws),
+            is_wsl: false,
+            wsl_drives: &BTreeMap::new(),
+            wsl_win_profile: None,
+            linux_data_roots: &[],
+            berth_config_dir: &config_dir,
+            berth_state_dir: &state_dir,
+            use_dev_userns: false,
+            account_home: &acct,
+            cage_tz: "UTC",
+            bridge_dir: Path::new("/tmp/bridge"),
+            bh_exe: Path::new("/bin/true"),
+            shim_port: 41001,
+            proxy_port: 41002,
+            agent: "claude",
+            stock_bin: Path::new("/bin/sh"),
+            agent_args: &[],
+            ext_dirs: &[],
+            win_bridge_mounts: None,
+            tool_broker_mounts: None,
+        });
+        let args: Vec<String> = built
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        let has_ro_bind = |src: &Path, dst: &Path| {
+            let s = src.to_string_lossy().into_owned();
+            let d = dst.to_string_lossy().into_owned();
+            args.windows(3)
+                .any(|w| w == ["--ro-bind", s.as_str(), d.as_str()])
+        };
+        let canon = |p: PathBuf| normalize_lexical(&fs::canonicalize(p).unwrap());
+
+        assert!(has_ro_bind(
+            &canon(real_home.join(".claude/CLAUDE.md")),
+            &real_home.join(".claude/CLAUDE.md")
+        ));
+        assert!(has_ro_bind(
+            &canon(real_home.join(".claude/skills")),
+            &real_home.join(".claude/skills")
+        ));
+        assert!(has_ro_bind(
+            &canon(real_home.join(".codex/AGENTS.md")),
+            &real_home.join(".codex/AGENTS.md")
+        ));
+        assert!(has_ro_bind(
+            &canon(real_home.join(".gemini/GEMINI.md")),
+            &real_home.join(".gemini/GEMINI.md")
+        ));
+        assert!(has_ro_bind(
+            &canon(real_home.join(".gemini/config/rules")),
+            &real_home.join(".gemini/antigravity-cli/rules")
+        ));
+        assert!(has_ro_bind(
+            &canon(real_home.join(".grok/skills")),
+            &real_home.join(".grok/skills")
+        ));
+
+        // Forbidden symlinks and credentials must NEVER appear as --ro-bind destinations.
+        for forbidden_dst in [
+            real_home.join(".claude/agents"),
+            real_home.join(".claude/hooks"),
+            real_home.join(".codex/skills"),
+            real_home.join(".grok/rules"),
+            real_home.join(".claude/.credentials.json"),
+            real_home.join(".codex/auth.json"),
+        ] {
+            let d = forbidden_dst.to_string_lossy().into_owned();
+            assert!(
+                !args.windows(3).any(|w| w[0] == "--ro-bind" && w[2] == d),
+                "forbidden path must NOT be ro-bound: {d}"
+            );
+        }
+
+        // If live bwrap is available on Linux, verify inside an actual namespace that shared
+        // assets are readable, strictly read-only, and host credentials remain invisible.
+        #[cfg(target_os = "linux")]
+        if probe_sandbox_backend().available {
+            let bridge = tmp.path().join("live-bridge");
+            fs::create_dir_all(&bridge).unwrap();
+            let built_live = build_bwrap_args_real_paths(&RealPathBwrapArgsSpec {
+                real_home: &real_home,
+                workspace_dir: &ws,
+                workspace_root: Some(&ws),
+                is_wsl: false,
+                wsl_drives: &BTreeMap::new(),
+                wsl_win_profile: None,
+                linux_data_roots: &[],
+                berth_config_dir: &config_dir,
+                berth_state_dir: &state_dir,
+                use_dev_userns: false,
+                account_home: &acct,
+                cage_tz: "UTC",
+                bridge_dir: &bridge,
+                bh_exe: Path::new("/bin/true"),
+                shim_port: 41001,
+                proxy_port: 41002,
+                agent: "claude",
+                stock_bin: Path::new("/bin/sh"),
+                agent_args: &[],
+                ext_dirs: &[],
+                win_bridge_mounts: None,
+                tool_broker_mounts: None,
+            });
+            let sep_idx = built_live.args.iter().position(|a| a == "--").unwrap();
+            let mut bwrap_args = built_live.args[..sep_idx].to_vec();
+            let script = format!(
+                "set -e; \
+                 [ \"$(cat '{home}/.claude/CLAUDE.md')\" = '# host claude md' ]; \
+                 [ \"$(cat '{home}/.claude/skills/demo/SKILL.md')\" = 'skill' ]; \
+                 [ \"$(cat '{home}/.gemini/antigravity-cli/rules/global.md')\" = '# global rule' ]; \
+                 [ ! -e '{home}/.claude/.credentials.json' ]; \
+                 [ ! -e '{home}/.codex/auth.json' ]; \
+                 [ ! -e '{home}/.claude/agents' ]; \
+                 if (echo tamper >> '{home}/.claude/CLAUDE.md') 2>/dev/null; then exit 98; fi",
+                home = real_home.display(),
+            );
+            bwrap_args.extend(["--".into(), "sh".into(), "-c".into(), script.into()]);
+            let bwrap = which::which("bwrap").unwrap();
+            let st = Command::new(bwrap).args(&bwrap_args).status().unwrap();
+            assert!(st.success(), "live bwrap shared workflow asset check failed: {st}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_statusline_rejects_http_url_provider_respects_false_feature_and_validates_cwd() {
+        let tmp = TempDir::new().unwrap();
+        let host_home = tmp.path().join("host-home");
+        let state_dir = tmp.path().join("state");
+        let ws = tmp.path().join("workspace");
+        let outside_dir = tmp.path().join("outside-dir");
+        fs::create_dir_all(host_home.join(".codex")).unwrap();
+        fs::create_dir_all(host_home.join(".config/berth")).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        let escaping_link = host_home.join("escape-cwd");
+        std::os::unix::fs::symlink(&outside_dir, &escaping_link).unwrap();
+
+        let cage = sample_cage();
+        let acct = prepare_account_cage_home(&state_dir, Some(779), &cage).unwrap();
+
+        // 1. HTTP-only `url` provider MUST be skipped without writing a broken provider reference
+        //    or enabling `tui_extensions_statusline`.
+        fs::write(
+            host_home.join(".codex/config.toml"),
+            r#"
+[tui]
+status_line_provider = { server = "remote-http", interval_ms = 5000 }
+
+[mcp_servers.remote-http]
+url = "https://example.invalid/mcp"
+"#,
+        )
+        .unwrap();
+        let cfg_path = write_codex_sandbox_config_with_host(
+            &acct,
+            &host_home,
+            &cage,
+            "http://127.0.0.1:41234",
+            "http://bh:ptok@127.0.0.1:41235",
+            "socks5h://bh:ptok@127.0.0.1:41235",
+            &[&ws],
+        )
+        .unwrap();
+        let doc: toml::Table = toml::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert!(
+            doc.get("tui")
+                .and_then(|v| v.as_table())
+                .and_then(|t| t.get("status_line_provider"))
+                .is_none(),
+            "HTTP-only provider must NOT be written into [tui]"
+        );
+        assert!(
+            doc.get("mcp_servers")
+                .and_then(|v| v.as_table())
+                .and_then(|m| m.get("remote-http"))
+                .is_none()
+        );
+        assert!(
+            doc["features"]
+                .as_table()
+                .unwrap()
+                .get("tui_extensions_statusline")
+                .is_none()
+        );
+
+        // 2. Explicit `features.tui_extensions_statusline = false` MUST be respected even when
+        //    host also defines a valid stdio `status_line_provider`, and unsafe `cwd` inside
+        //    hidden Berth dir or symlink-escaping outside `host_home` MUST be dropped.
+        fs::write(
+            host_home.join(".codex/config.toml"),
+            format!(
+                r#"
+[features]
+tui_extensions_statusline = false
+
+[tui]
+status_line_provider = {{ server = "stdio-sl" }}
+
+[mcp_servers.stdio-sl]
+command = "python3"
+cwd = "{}"
+"#,
+                host_home.join(".config/berth").display()
+            ),
+        )
+        .unwrap();
+        let cfg_path = write_codex_sandbox_config_with_host(
+            &acct,
+            &host_home,
+            &cage,
+            "http://127.0.0.1:41234",
+            "http://bh:ptok@127.0.0.1:41235",
+            "socks5h://bh:ptok@127.0.0.1:41235",
+            &[&ws],
+        )
+        .unwrap();
+        let doc2: toml::Table = toml::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(
+            doc2["features"]["tui_extensions_statusline"].as_bool(),
+            Some(false),
+            "explicit host disablement must be preserved as false"
+        );
+        assert!(
+            doc2["mcp_servers"]["stdio-sl"]
+                .as_table()
+                .unwrap()
+                .get("cwd")
+                .is_none(),
+            "hidden Berth dir cwd must be dropped"
+        );
+
+        // Symlink-escaping `cwd` from inside `host_home` to outside `host_home` must also be dropped.
+        assert!(validate_codex_mcp_cwd(&escaping_link.to_string_lossy(), &host_home).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removing_host_statusline_and_hooks_cleans_cage_configs_across_all_four_clients() {
+        let tmp = TempDir::new().unwrap();
+        let host_home = tmp.path().join("host-home");
+        let state_dir = tmp.path().join("state");
+        let ws = tmp.path().join("workspace");
+        fs::create_dir_all(host_home.join(".claude")).unwrap();
+        fs::create_dir_all(host_home.join(".codex")).unwrap();
+        fs::create_dir_all(host_home.join(".gemini/antigravity-cli")).unwrap();
+        fs::create_dir_all(host_home.join(".grok")).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+
+        let cage = sample_cage();
+        let acct = prepare_account_cage_home(&state_dir, Some(780), &cage).unwrap();
+
+        // Seed all 4 clients WITH host statusline / hooks first.
+        fs::write(
+            acct.home_dir.join(".claude/settings.json"),
+            r#"{"model": "cage-pinned-model"}"#,
+        )
+        .unwrap();
+        fs::write(
+            host_home.join(".claude/settings.json"),
+            r#"{"statusLine":{"type":"command","command":"sl"},"hooks":{"PreToolUse":[{"matcher":"Bash"}]}}"#,
+        )
+        .unwrap();
+        write_claude_sandbox_config_with_host(
+            &acct,
+            &host_home,
+            &ws,
+            &[],
+            &[ws.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+
+        fs::write(
+            host_home.join(".codex/config.toml"),
+            r#"
+[tui]
+status_line_provider = { server = "sl" }
+[mcp_servers.sl]
+command = "python3"
+"#,
+        )
+        .unwrap();
+        let codex_cfg = write_codex_sandbox_config_with_host(
+            &acct,
+            &host_home,
+            &cage,
+            "http://127.0.0.1:41234",
+            "http://bh:ptok@127.0.0.1:41235",
+            "socks5h://bh:ptok@127.0.0.1:41235",
+            &[&ws],
+        )
+        .unwrap();
+
+        fs::write(
+            host_home.join(".gemini/antigravity-cli/settings.json"),
+            r#"{"statusLine":{"command":"agy-sl"},"colorScheme":"dark"}"#,
+        )
+        .unwrap();
+        let agy_cfg = write_agy_sandbox_config(&acct, &host_home, &ws).unwrap();
+
+        fs::write(
+            acct.home_dir.join(".grok/config.toml"),
+            "keep_me = true\n",
+        )
+        .unwrap();
+        fs::write(
+            host_home.join(".grok/config.toml"),
+            "[ui.status_line]\ncommand = \"grok-sl\"\n",
+        )
+        .unwrap();
+        let grok_cfg = write_grok_sandbox_config(&acct, &host_home).unwrap();
+
+        // Now remove statusline / hooks on host across all 4 clients and re-sync!
+        fs::write(host_home.join(".claude/settings.json"), r#"{"hooks":{}}"#).unwrap();
+        write_claude_sandbox_config_with_host(&acct, &host_home, &ws, &[], &[]).unwrap();
+        let cc_after: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(acct.home_dir.join(".claude/settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(cc_after.get("statusLine").is_none());
+        assert!(cc_after.get("hooks").is_none());
+        assert_eq!(cc_after["model"], "cage-pinned-model");
+        assert!(
+            cc_after["permissions"]["additionalDirectories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some(ws.to_str().unwrap())),
+            "cage permissions.additionalDirectories must remain intact"
+        );
+
+        fs::write(host_home.join(".codex/config.toml"), "model = \"gpt-5\"\n").unwrap();
+        write_codex_sandbox_config_with_host(
+            &acct,
+            &host_home,
+            &cage,
+            "http://127.0.0.1:41234",
+            "http://bh:ptok@127.0.0.1:41235",
+            "socks5h://bh:ptok@127.0.0.1:41235",
+            &[&ws],
+        )
+        .unwrap();
+        let cod_after: toml::Table =
+            toml::from_str(&fs::read_to_string(&codex_cfg).unwrap()).unwrap();
+        assert!(
+            cod_after
+                .get("tui")
+                .and_then(|v| v.as_table())
+                .and_then(|t| t.get("status_line_provider"))
+                .is_none()
+        );
+        assert!(
+            cod_after["features"]
+                .as_table()
+                .unwrap()
+                .get("tui_extensions_statusline")
+                .is_none()
+        );
+
+        fs::write(
+            host_home.join(".gemini/antigravity-cli/settings.json"),
+            r#"{"colorScheme":"dark"}"#,
+        )
+        .unwrap();
+        write_agy_sandbox_config(&acct, &host_home, &ws).unwrap();
+        let agy_after: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&agy_cfg).unwrap()).unwrap();
+        assert!(agy_after.get("statusLine").is_none());
+        assert_eq!(agy_after["colorScheme"], "dark");
+
+        fs::write(host_home.join(".grok/config.toml"), "other_opt = 1\n").unwrap();
+        write_grok_sandbox_config(&acct, &host_home).unwrap();
+        let grok_after: toml::Table =
+            toml::from_str(&fs::read_to_string(&grok_cfg).unwrap()).unwrap();
+        assert_eq!(grok_after["keep_me"].as_bool(), Some(true));
+        assert!(
+            grok_after
+                .get("ui")
+                .and_then(|v| v.as_table())
+                .and_then(|u| u.get("status_line"))
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconcile_bwrap_and_seatbelt_managed_assets_handles_removal_type_change_and_protects_user_files()
+    {
+        let tmp = TempDir::new().unwrap();
+        let real_home = tmp.path().join("host-home");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(real_home.join(".claude/skills")).unwrap();
+        fs::create_dir_all(real_home.join(".codex/rules")).unwrap();
+        fs::write(real_home.join(".claude/CLAUDE.md"), "# host v1").unwrap();
+        fs::write(real_home.join(".claude/hooks"), "file-hook").unwrap();
+        fs::write(real_home.join(".codex/AGENTS.md"), "# agents").unwrap();
+
+        let cage = sample_cage();
+        let acct_bwrap = prepare_account_cage_home(&state_dir, Some(781), &cage).unwrap();
+        let overlaid = discover_overlaid_ai_dirs(&real_home);
+
+        // --- Part A: Linux bwrap stub tracking & reconciliation ---
+        let assets1 = collect_safe_shared_workflow_assets(&real_home, &[], Some(&overlaid));
+        reconcile_bwrap_managed_shared_assets(&acct_bwrap.root_dir, &acct_bwrap.home_dir, &assets1);
+
+        // Simulate bwrap creating empty mountpoint stubs on Launch #1.
+        fs::write(acct_bwrap.home_dir.join(".claude/CLAUDE.md"), b"").unwrap();
+        fs::write(acct_bwrap.home_dir.join(".claude/hooks"), b"").unwrap();
+        fs::create_dir_all(acct_bwrap.home_dir.join(".claude/skills")).unwrap();
+        // Simulate user creating non-empty local content in `.codex/AGENTS.md` (must NEVER be deleted!).
+        fs::write(acct_bwrap.home_dir.join(".codex/AGENTS.md"), "user-local-notes").unwrap();
+
+        // Before Launch #2:
+        // 1. Host removes `.claude/CLAUDE.md` and `.codex/AGENTS.md`
+        fs::remove_file(real_home.join(".claude/CLAUDE.md")).unwrap();
+        fs::remove_file(real_home.join(".codex/AGENTS.md")).unwrap();
+        // 2. Host changes `.claude/hooks` from regular file -> directory!
+        fs::remove_file(real_home.join(".claude/hooks")).unwrap();
+        fs::create_dir_all(real_home.join(".claude/hooks")).unwrap();
+        fs::write(real_home.join(".claude/hooks/run.sh"), "#!/bin/sh\n").unwrap();
+
+        let assets2 = collect_safe_shared_workflow_assets(&real_home, &[], Some(&overlaid));
+        reconcile_bwrap_managed_shared_assets(&acct_bwrap.root_dir, &acct_bwrap.home_dir, &assets2);
+
+        assert!(
+            fs::symlink_metadata(acct_bwrap.home_dir.join(".claude/CLAUDE.md")).is_err(),
+            "empty mountpoint stub for removed host asset must be cleaned up"
+        );
+        assert!(
+            fs::symlink_metadata(acct_bwrap.home_dir.join(".claude/hooks")).is_err(),
+            "empty file stub must be removed when host asset changed file -> dir"
+        );
+        assert_eq!(
+            fs::read_to_string(acct_bwrap.home_dir.join(".codex/AGENTS.md")).unwrap(),
+            "user-local-notes",
+            "non-empty user file must NEVER be deleted during stub reconciliation"
+        );
+        // After reconciliation, `build_bwrap_args_real_paths` must now emit `--ro-bind` for the
+        // new directory `.claude/hooks`!
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let built = build_bwrap_args_real_paths(&RealPathBwrapArgsSpec {
+            real_home: &real_home,
+            workspace_dir: &ws,
+            workspace_root: Some(&ws),
+            is_wsl: false,
+            wsl_drives: &BTreeMap::new(),
+            wsl_win_profile: None,
+            linux_data_roots: &[],
+            berth_config_dir: &tmp.path().join("cfg"),
+            berth_state_dir: &state_dir,
+            use_dev_userns: false,
+            account_home: &acct_bwrap,
+            cage_tz: "UTC",
+            bridge_dir: Path::new("/tmp/bridge"),
+            bh_exe: Path::new("/bin/true"),
+            shim_port: 41001,
+            proxy_port: 41002,
+            agent: "claude",
+            stock_bin: Path::new("/bin/sh"),
+            agent_args: &[],
+            ext_dirs: &[],
+            win_bridge_mounts: None,
+            tool_broker_mounts: None,
+        });
+        let args_str: Vec<String> = built
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let hooks_dst = real_home.join(".claude/hooks").to_string_lossy().into_owned();
+        assert!(
+            args_str
+                .windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[2] == hooks_dst),
+            "reconciled file->dir host asset must be ro-bound on Launch #2"
+        );
+
+        // --- Part B: macOS Seatbelt symlink reconciliation ---
+        let acct_sb = prepare_account_cage_home(&state_dir, Some(782), &cage).unwrap();
+        ensure_dir_no_symlink_under(&acct_sb.home_dir, &[".gemini", "antigravity-cli"]).unwrap();
+        // Pre-seed a tracked empty stub from an earlier run in `.claude/skills` + non-empty user file in `.codex/rules`.
+        fs::create_dir_all(acct_sb.home_dir.join(".claude/skills")).unwrap();
+        fs::create_dir_all(acct_sb.home_dir.join(".codex/rules")).unwrap();
+        fs::write(acct_sb.home_dir.join(".codex/rules/local.md"), "keep").unwrap();
+        let seeded_tracked: BTreeSet<String> = [
+            ".claude/skills".to_string(),
+            ".codex/rules".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        save_managed_shared_assets(&acct_sb.root_dir, &seeded_tracked);
+
+        let sb_assets1 = collect_safe_shared_workflow_assets(&real_home, &[], None);
+        reconcile_seatbelt_managed_shared_assets(
+            &acct_sb.root_dir,
+            &acct_sb.home_dir,
+            &sb_assets1,
+        );
+        // Empty tracked stub `.claude/skills` must be replaced by a symlink to host `.claude/skills`!
+        assert!(
+            fs::symlink_metadata(acct_sb.home_dir.join(".claude/skills"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        // Non-empty `.codex/rules` must remain intact as a regular directory!
+        assert!(
+            !fs::symlink_metadata(acct_sb.home_dir.join(".codex/rules"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(acct_sb.home_dir.join(".codex/rules/local.md")).unwrap(),
+            "keep"
+        );
+        // `.claude/hooks` symlink must exist and point to canonical host dir.
+        let hooks_link = acct_sb.home_dir.join(".claude/hooks");
+        assert!(fs::symlink_metadata(&hooks_link).unwrap().file_type().is_symlink());
+
+        // Host removes `.claude/hooks` dir and replaces with a regular file (type change + target update),
+        // and removes `.claude/skills` completely!
+        fs::remove_dir_all(real_home.join(".claude/skills")).unwrap();
+        fs::remove_dir_all(real_home.join(".claude/hooks")).unwrap();
+        fs::write(real_home.join(".claude/hooks"), "now-a-file").unwrap();
+
+        let sb_assets2 = collect_safe_shared_workflow_assets(&real_home, &[], None);
+        reconcile_seatbelt_managed_shared_assets(
+            &acct_sb.root_dir,
+            &acct_sb.home_dir,
+            &sb_assets2,
+        );
+        assert!(
+            fs::symlink_metadata(acct_sb.home_dir.join(".claude/skills")).is_err(),
+            "stale Seatbelt symlink for removed host asset must be removed"
+        );
+        assert!(
+            fs::symlink_metadata(&hooks_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&hooks_link).unwrap(), "now-a-file");
     }
 }

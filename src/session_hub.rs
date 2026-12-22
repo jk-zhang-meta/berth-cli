@@ -1213,6 +1213,428 @@ pub fn materialize_session_into_cage(
     })
 }
 
+/// Parsed explicit session-resume argument extracted from raw agent CLI args.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplicitResumeArg {
+    pub session_id: String,
+    pub token_index: usize,
+    pub inline_prefix: Option<String>,
+}
+
+/// Extracts an explicit resume session ID argument from raw CLI arguments for
+/// `claude`, `codex`, `agy`, or `grok` (leaving interactive pickers like bare
+/// `--resume` or `codex resume --last` untouched).
+pub fn extract_explicit_resume_arg(
+    canonical_agent: &str,
+    args: &[String],
+) -> Option<ExplicitResumeArg> {
+    let parse_flag_with_value = |flags_with_values: &[&str],
+                                 target_flags: &[&str],
+                                 args: &[String]|
+     -> Option<ExplicitResumeArg> {
+        let mut i = 0usize;
+        while i < args.len() {
+            let tok = args[i].as_str();
+            if tok == "--" {
+                break;
+            }
+            for &flag in target_flags {
+                if let Some(rest) = tok.strip_prefix(flag).and_then(|s| s.strip_prefix('=')) {
+                    if !rest.is_empty() && !rest.starts_with('-') {
+                        return Some(ExplicitResumeArg {
+                            session_id: rest.to_string(),
+                            token_index: i,
+                            inline_prefix: Some(format!("{flag}=")),
+                        });
+                    }
+                    return None;
+                }
+                if tok == flag {
+                    let next = args.get(i + 1).map(String::as_str)?;
+                    if !next.is_empty() && !next.starts_with('-') {
+                        return Some(ExplicitResumeArg {
+                            session_id: next.to_string(),
+                            token_index: i + 1,
+                            inline_prefix: None,
+                        });
+                    }
+                    return None;
+                }
+            }
+            if flags_with_values.contains(&tok) {
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+        None
+    };
+
+    match canonical_agent {
+        "claude" => parse_flag_with_value(
+            &[
+                "--prompt",
+                "--model",
+                "--fallback-model",
+                "--append-system-prompt",
+                "--system-prompt",
+                "--add-dir",
+                "--permission-mode",
+                "--output-format",
+                "--input-format",
+                "--max-turns",
+                "--effort",
+                "--mcp-config",
+                "--settings",
+                "--session-id",
+                "--allowedTools",
+                "--disallowedTools",
+                "--tools",
+            ],
+            &["--resume", "-r"],
+            args,
+        ),
+        "grok" => parse_flag_with_value(
+            &["-p", "--prompt", "--model", "--cwd", "--max-turns"],
+            &["--resume", "-r"],
+            args,
+        ),
+        "agy" => parse_flag_with_value(
+            &["-p", "--prompt", "--model", "--effort", "--cwd", "--workspace"],
+            &["--conversation"],
+            args,
+        ),
+        "codex" => {
+            const CODEX_VAL_FLAGS: &[&str] = &[
+                "-c",
+                "--config",
+                "-m",
+                "--model",
+                "-p",
+                "--profile",
+                "-C",
+                "--cd",
+                "-s",
+                "--sandbox",
+                "-a",
+                "--ask-for-approval",
+                "--add-dir",
+                "-i",
+                "--image",
+                "-o",
+                "--output-last-message",
+                "--enable",
+                "--disable",
+                "--color",
+                "--local-provider",
+            ];
+            let mut i = 0usize;
+            let mut saw_exec = false;
+            let mut resume_idx: Option<usize> = None;
+            while i < args.len() {
+                let tok = args[i].as_str();
+                if tok == "--" {
+                    return None;
+                }
+                if CODEX_VAL_FLAGS.contains(&tok) {
+                    i += 2;
+                    continue;
+                }
+                if tok.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                if tok == "resume" {
+                    resume_idx = Some(i);
+                    break;
+                }
+                if tok == "exec" && !saw_exec {
+                    saw_exec = true;
+                    i += 1;
+                    continue;
+                }
+                return None;
+            }
+            let start = resume_idx? + 1;
+            let mut j = start;
+            let mut first_pos: Option<(usize, String)> = None;
+            while j < args.len() {
+                let tok = args[j].as_str();
+                if tok == "--" {
+                    break;
+                }
+                if tok == "--last" {
+                    return None;
+                }
+                if CODEX_VAL_FLAGS.contains(&tok) {
+                    j += 2;
+                    continue;
+                }
+                if tok.starts_with('-') {
+                    j += 1;
+                    continue;
+                }
+                if first_pos.is_none() && !tok.is_empty() {
+                    first_pos = Some((j, tok.to_string()));
+                }
+                j += 1;
+            }
+            first_pos.map(|(token_index, session_id)| ExplicitResumeArg {
+                session_id,
+                token_index,
+                inline_prefix: None,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Replaces ONLY the matched session ID token in `args`, preserving all other flags and prompts.
+pub fn rewrite_explicit_resume_arg(
+    args: &[String],
+    found: &ExplicitResumeArg,
+    new_session_id: &str,
+) -> Vec<String> {
+    let mut out = args.to_vec();
+    if let Some(slot) = out.get_mut(found.token_index) {
+        *slot = match &found.inline_prefix {
+            Some(prefix) => format!("{prefix}{new_session_id}"),
+            None => new_session_id.to_string(),
+        };
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CageSessionLookup {
+    Exact,
+    UniquePrefix(String),
+    Ambiguous(usize),
+    NotFound,
+}
+
+fn resolve_cage_session_id_in_rows(
+    rows: &[UnifiedSessionRow],
+    requested_id: &str,
+) -> CageSessionLookup {
+    if rows.iter().any(|r| r.session_id == requested_id) {
+        return CageSessionLookup::Exact;
+    }
+    if requested_id.len() >= 8 {
+        let mut unique_matches: std::collections::BTreeSet<&str> =
+            std::collections::BTreeSet::new();
+        for r in rows {
+            if r.session_id.starts_with(requested_id) {
+                unique_matches.insert(r.session_id.as_str());
+            }
+        }
+        return match unique_matches.len() {
+            0 => CageSessionLookup::NotFound,
+            1 => CageSessionLookup::UniquePrefix(
+                unique_matches.into_iter().next().unwrap_or_default().to_string(),
+            ),
+            n => CageSessionLookup::Ambiguous(n),
+        };
+    }
+    CageSessionLookup::NotFound
+}
+
+/// Checks whether `requested_id` already resides inside `account_home`: exact match first,
+/// then unique or ambiguous >=8-char prefix match.
+pub fn resolve_cage_session_id(
+    account_home: &AccountCageHome,
+    canonical_agent: &str,
+    requested_id: &str,
+) -> CageSessionLookup {
+    let slug = provider_slug_for_agent(canonical_agent);
+    let mut rows = Vec::new();
+    let empty_cloud = std::collections::HashMap::new();
+    let empty_labels = SessionLabelsStore::default();
+    collect_provider_homes(
+        &account_home.home_dir,
+        &SessionOrigin::Cage(account_home.account_key.clone()),
+        None,
+        None,
+        Some(slug),
+        &empty_cloud,
+        &empty_labels,
+        &mut rows,
+    );
+    resolve_cage_session_id_in_rows(&rows, requested_id)
+}
+
+#[derive(Debug)]
+pub enum HostSessionMatch<'a> {
+    NotFound,
+    Unique(&'a UnifiedSessionRow),
+    Ambiguous(usize),
+}
+
+/// Matches a requested session ID strictly against `SessionOrigin::Host` rows for
+/// `canonical_agent`: exact match first, falling back to a unique >=8-char prefix match.
+pub fn resolve_unique_host_session<'a>(
+    rows: &'a [UnifiedSessionRow],
+    canonical_agent: &str,
+    requested_id: &str,
+) -> HostSessionMatch<'a> {
+    let host_rows: Vec<&UnifiedSessionRow> = rows
+        .iter()
+        .filter(|r| {
+            matches!(r.origin, SessionOrigin::Host)
+                && canonical_agent_name(&r.provider).ok() == Some(canonical_agent)
+        })
+        .collect();
+    let exact: Vec<&UnifiedSessionRow> = host_rows
+        .iter()
+        .copied()
+        .filter(|r| r.session_id == requested_id)
+        .collect();
+    if exact.len() == 1 {
+        return HostSessionMatch::Unique(exact[0]);
+    }
+    if exact.len() > 1 {
+        return HostSessionMatch::Ambiguous(exact.len());
+    }
+    if requested_id.len() >= 8 {
+        let prefix: Vec<&UnifiedSessionRow> = host_rows
+            .iter()
+            .copied()
+            .filter(|r| r.session_id.starts_with(requested_id))
+            .collect();
+        if prefix.len() == 1 {
+            return HostSessionMatch::Unique(prefix[0]);
+        }
+        if prefix.len() > 1 {
+            return HostSessionMatch::Ambiguous(prefix.len());
+        }
+    }
+    HostSessionMatch::NotFound
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoHostResumeOutcome {
+    Unchanged,
+    ExpandedCagePrefix {
+        source_prefix: String,
+        target_session_id: String,
+        rewritten_args: Vec<String>,
+    },
+    Imported {
+        source_session_id: String,
+        target_session_id: String,
+        rewritten_args: Vec<String>,
+        warnings: Vec<String>,
+    },
+    Ambiguous {
+        requested_id: String,
+        match_count: usize,
+    },
+    SkippedWithWarning {
+        requested_id: String,
+        reason: String,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn auto_import_host_resume_with_rows(
+    paths: &BerthPaths,
+    canonical_agent: &str,
+    current_args: &[String],
+    found: &ExplicitResumeArg,
+    rows: &[UnifiedSessionRow],
+    guest_cwd: &Path,
+    account_home: &AccountCageHome,
+    real_home: &Path,
+) -> AutoHostResumeOutcome {
+    let Ok(target_agent) = canonical_agent_name(canonical_agent) else {
+        return AutoHostResumeOutcome::Unchanged;
+    };
+    match resolve_unique_host_session(rows, target_agent, &found.session_id) {
+        HostSessionMatch::NotFound => AutoHostResumeOutcome::Unchanged,
+        HostSessionMatch::Ambiguous(match_count) => AutoHostResumeOutcome::Ambiguous {
+            requested_id: found.session_id.clone(),
+            match_count,
+        },
+        HostSessionMatch::Unique(matched_row) => {
+            match materialize_session_into_cage(
+                paths,
+                matched_row,
+                target_agent,
+                guest_cwd,
+                account_home,
+                real_home,
+                &BundleDecryption::None,
+            ) {
+                Ok(prepared) => {
+                    let rewritten_args = rewrite_explicit_resume_arg(
+                        current_args,
+                        found,
+                        &prepared.target_session_id,
+                    );
+                    AutoHostResumeOutcome::Imported {
+                        source_session_id: matched_row.session_id.clone(),
+                        target_session_id: prepared.target_session_id,
+                        rewritten_args,
+                        warnings: prepared.warnings,
+                    }
+                }
+                Err(err) => AutoHostResumeOutcome::SkippedWithWarning {
+                    requested_id: found.session_id.clone(),
+                    reason: err.to_string(),
+                },
+            }
+        }
+    }
+}
+
+/// H1 auto-sanitized host session resume: when `current_args` specifies an explicit resume
+/// session ID that does NOT already live inside `account_home`, locates a unique matching
+/// `SessionOrigin::Host` session locally (`include_cloud = false`), materializes a fresh,
+/// sanitized copy strictly into `account_home` (never writing to host), and rewrites ONLY
+/// the session ID token in `current_args`.
+pub fn auto_import_host_resume_if_needed(
+    paths: &BerthPaths,
+    canonical_agent: &str,
+    current_args: &[String],
+    guest_cwd: &Path,
+    account_home: &AccountCageHome,
+    real_home: &Path,
+) -> AutoHostResumeOutcome {
+    let Some(found) = extract_explicit_resume_arg(canonical_agent, current_args) else {
+        return AutoHostResumeOutcome::Unchanged;
+    };
+    match resolve_cage_session_id(account_home, canonical_agent, &found.session_id) {
+        CageSessionLookup::Exact => return AutoHostResumeOutcome::Unchanged,
+        CageSessionLookup::UniquePrefix(full_id) => {
+            let rewritten_args = rewrite_explicit_resume_arg(current_args, &found, &full_id);
+            return AutoHostResumeOutcome::ExpandedCagePrefix {
+                source_prefix: found.session_id,
+                target_session_id: full_id,
+                rewritten_args,
+            };
+        }
+        CageSessionLookup::Ambiguous(match_count) => {
+            return AutoHostResumeOutcome::Ambiguous {
+                requested_id: found.session_id,
+                match_count,
+            };
+        }
+        CageSessionLookup::NotFound => {}
+    }
+    let provider_slug = provider_slug_for_agent(canonical_agent);
+    let discovered = discover_unified_sessions(paths, false, Some(provider_slug));
+    auto_import_host_resume_with_rows(
+        paths,
+        canonical_agent,
+        current_args,
+        &found,
+        &discovered.rows,
+        guest_cwd,
+        account_home,
+        real_home,
+    )
+}
+
 fn safe_staged_id_segment(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -2318,6 +2740,451 @@ mod tests {
         assert_eq!(
             loaded.session_id, "team+one",
             "staged Antigravity transcript.jsonl must retain exact authoritative session ID even when staging sanitizes special chars"
+        );
+    }
+
+    #[test]
+    fn extract_and_rewrite_explicit_resume_args_across_all_four_clients() {
+        // Claude: --resume, --resume=, -r, -r=, bare --resume (ignored), after -- (ignored)
+        let cc_args = vec![
+            "--dangerously-skip-permissions".into(),
+            "--resume".into(),
+            "abc12345-1111-2222-3333-444455556666".into(),
+            "--model".into(),
+            "opus".into(),
+        ];
+        let found = extract_explicit_resume_arg("claude", &cc_args).unwrap();
+        assert_eq!(found.session_id, "abc12345-1111-2222-3333-444455556666");
+        let rewritten = rewrite_explicit_resume_arg(&cc_args, &found, "fresh-uuid-999");
+        assert_eq!(
+            rewritten,
+            vec![
+                "--dangerously-skip-permissions",
+                "--resume",
+                "fresh-uuid-999",
+                "--model",
+                "opus",
+            ]
+        );
+
+        let cc_eq = vec!["--resume=deadbeef-0000".into(), "hello".into()];
+        let found_eq = extract_explicit_resume_arg("claude", &cc_eq).unwrap();
+        assert_eq!(
+            rewrite_explicit_resume_arg(&cc_eq, &found_eq, "new-id"),
+            vec!["--resume=new-id", "hello"]
+        );
+
+        let cc_short = vec!["-r=deadbeef-0000".into()];
+        let found_short = extract_explicit_resume_arg("claude", &cc_short).unwrap();
+        assert_eq!(
+            rewrite_explicit_resume_arg(&cc_short, &found_short, "new-id"),
+            vec!["-r=new-id"]
+        );
+
+        assert!(extract_explicit_resume_arg("claude", &["--resume".into()]).is_none());
+        assert!(
+            extract_explicit_resume_arg(
+                "claude",
+                &["--resume".into(), "--dangerously-skip-permissions".into()]
+            )
+            .is_none()
+        );
+        // `-p` (`--print`) in Claude Code is a boolean flag: `claude -p --resume <id> "continue"` MUST extract `<id>`!
+        let cc_print = vec![
+            "-p".into(),
+            "--resume".into(),
+            "deadbeef-1111-2222-3333-444455556666".into(),
+            "continue".into(),
+        ];
+        let found_print = extract_explicit_resume_arg("claude", &cc_print).unwrap();
+        assert_eq!(found_print.session_id, "deadbeef-1111-2222-3333-444455556666");
+        assert_eq!(
+            rewrite_explicit_resume_arg(&cc_print, &found_print, "fresh-id"),
+            vec!["-p", "--resume", "fresh-id", "continue"]
+        );
+        // True value-consuming flags like `--system-prompt` still consume their value token.
+        assert!(
+            extract_explicit_resume_arg(
+                "claude",
+                &["--system-prompt".into(), "--resume".into(), "not-a-flag".into()]
+            )
+            .is_none()
+        );
+        assert!(
+            extract_explicit_resume_arg(
+                "claude",
+                &["--".into(), "--resume".into(), "abc12345".into()]
+            )
+            .is_none()
+        );
+
+        // Codex: `resume <id>`, `exec resume <id>`, `exec resume --all <id>`, `--last` ignored
+        let cod_args = vec![
+            "resume".into(),
+            "019c3eae-94c3-7d73-9b2a-9edb18f1563b".into(),
+            "continue fixing tests".into(),
+        ];
+        let found_cod = extract_explicit_resume_arg("codex", &cod_args).unwrap();
+        assert_eq!(found_cod.session_id, "019c3eae-94c3-7d73-9b2a-9edb18f1563b");
+        assert_eq!(
+            rewrite_explicit_resume_arg(&cod_args, &found_cod, "new-cod-id"),
+            vec!["resume", "new-cod-id", "continue fixing tests"]
+        );
+        let cod_exec = vec!["exec".into(), "resume".into(), "019c3eae-1111".into()];
+        let found_cod_exec = extract_explicit_resume_arg("codex", &cod_exec).unwrap();
+        assert_eq!(
+            rewrite_explicit_resume_arg(&cod_exec, &found_cod_exec, "new-exec-id"),
+            vec!["exec", "resume", "new-exec-id"]
+        );
+        // `--all` is a boolean flag in Codex `resume` / `exec resume` and MUST NOT mask `<id>`.
+        let cod_exec_all = vec![
+            "exec".into(),
+            "resume".into(),
+            "--all".into(),
+            "019c3eae-94c3-7d73-9b2a-9edb18f1563b".into(),
+            "continue".into(),
+        ];
+        let found_cod_all = extract_explicit_resume_arg("codex", &cod_exec_all).unwrap();
+        assert_eq!(found_cod_all.session_id, "019c3eae-94c3-7d73-9b2a-9edb18f1563b");
+        assert_eq!(
+            rewrite_explicit_resume_arg(&cod_exec_all, &found_cod_all, "new-all-id"),
+            vec!["exec", "resume", "--all", "new-all-id", "continue"]
+        );
+        assert!(
+            extract_explicit_resume_arg(
+                "codex",
+                &["resume".into(), "--last".into(), "fix bug".into()]
+            )
+            .is_none()
+        );
+        assert!(extract_explicit_resume_arg("codex", &["resume".into(), "--all".into()]).is_none());
+        assert!(
+            extract_explicit_resume_arg(
+                "codex",
+                &["exec".into(), "resume".into(), "--all".into(), "--last".into()]
+            )
+            .is_none()
+        );
+
+        // Antigravity: `--conversation <id>` and `--conversation=<id>`
+        let agy_args = vec!["--model".into(), "pro".into(), "--conversation=conv-12345678".into()];
+        let found_agy = extract_explicit_resume_arg("agy", &agy_args).unwrap();
+        assert_eq!(
+            rewrite_explicit_resume_arg(&agy_args, &found_agy, "fresh-conv"),
+            vec!["--model", "pro", "--conversation=fresh-conv"]
+        );
+
+        // Grok: `--resume <id>` / `-r <id>`
+        let grok_args = vec!["-r".into(), "grok-12345678".into(), "--model".into(), "grok-4".into()];
+        let found_grok = extract_explicit_resume_arg("grok", &grok_args).unwrap();
+        assert_eq!(
+            rewrite_explicit_resume_arg(&grok_args, &found_grok, "fresh-grok"),
+            vec!["-r", "fresh-grok", "--model", "grok-4"]
+        );
+    }
+
+    #[test]
+    fn h1_auto_import_sanitizes_host_claude_and_codex_sessions_without_touching_host_originals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_home = tmp.path().join("host-home");
+        let state_dir = tmp.path().join("state");
+        let cfg_file = tmp.path().join("config/berth.json");
+        let guest_ws = tmp.path().join("project-ws");
+        fs::create_dir_all(&guest_ws).unwrap();
+        let paths = BerthPaths::new(cfg_file, state_dir.clone());
+        let cage = crate::berth::LeaseCageProfile {
+            cage_id: "cage-h1".into(),
+            gate_epoch: 1,
+            timezone: "UTC".into(),
+            country_code: "US".into(),
+            locale: "en_US.UTF-8".into(),
+            accept_language: "en-US".into(),
+            asn_class: "residential".into(),
+            strict_mode: true,
+        };
+        let acct = crate::sandbox::prepare_account_cage_home(&state_dir, Some(808), &cage).unwrap();
+
+        // 1. Host Claude session carrying cross-account signature & original sessionId
+        let host_cc_id = "11111111-2222-3333-4444-555555555555";
+        let host_cc_dir = host_home.join(".claude/projects/-old-host-path");
+        fs::create_dir_all(&host_cc_dir).unwrap();
+        let host_cc_file = host_cc_dir.join(format!("{host_cc_id}.jsonl"));
+        let host_cc_content = format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "type": "user",
+                "sessionId": host_cc_id,
+                "cwd": "/old/host/path",
+                "uuid": "u1",
+                "timestamp": "2026-12-20T01:00:00.000Z",
+                "message": {"role": "user", "content": "Review the statusline design"}
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": host_cc_id,
+                "cwd": "/old/host/path",
+                "uuid": "a1",
+                "timestamp": "2026-12-20T01:00:05.000Z",
+                "message": {
+                    "id": "msg_host_orig_999",
+                    "role": "assistant",
+                    "model": "claude-opus-4-6",
+                    "content": [
+                        {"type": "thinking", "thinking": "secret chain", "signature": "HOST_THINKING_SIGNATURE_SECRET"},
+                        {"type": "text", "text": "Here is the statusline plan."}
+                    ]
+                }
+            })
+        );
+        fs::write(&host_cc_file, &host_cc_content).unwrap();
+
+        // Collect host rows from our isolated fake host_home
+        let mut host_rows = Vec::new();
+        collect_provider_homes(
+            &host_home,
+            &SessionOrigin::Host,
+            None,
+            None,
+            Some("claude-code"),
+            &std::collections::HashMap::new(),
+            &SessionLabelsStore::default(),
+            &mut host_rows,
+        );
+        assert_eq!(host_rows.len(), 1);
+
+        let args = vec![
+            "--dangerously-skip-permissions".into(),
+            "--resume".into(),
+            "11111111-2222".into(),
+        ];
+        let found = extract_explicit_resume_arg("claude", &args).unwrap();
+        assert_eq!(
+            resolve_cage_session_id(&acct, "claude", &found.session_id),
+            CageSessionLookup::NotFound
+        );
+
+        let outcome = auto_import_host_resume_with_rows(
+            &paths,
+            "claude",
+            &args,
+            &found,
+            &host_rows,
+            &guest_ws,
+            &acct,
+            &host_home,
+        );
+        let AutoHostResumeOutcome::Imported {
+            source_session_id,
+            target_session_id,
+            rewritten_args,
+            ..
+        } = outcome
+        else {
+            panic!("expected Imported outcome, got {outcome:?}");
+        };
+        assert_eq!(source_session_id, host_cc_id);
+        assert_ne!(target_session_id, host_cc_id, "must mint a fresh session ID");
+        assert_eq!(
+            rewritten_args,
+            vec!["--dangerously-skip-permissions", "--resume", &target_session_id]
+        );
+        // Host original MUST remain byte-for-byte untouched!
+        assert_eq!(fs::read_to_string(&host_cc_file).unwrap(), host_cc_content);
+        // Newly imported session now exists in THIS cage (exact match and unique prefix expansion)!
+        assert_eq!(
+            resolve_cage_session_id(&acct, "claude", &target_session_id),
+            CageSessionLookup::Exact
+        );
+        let prefix8 = &target_session_id[..8];
+        assert_eq!(
+            resolve_cage_session_id(&acct, "claude", prefix8),
+            CageSessionLookup::UniquePrefix(target_session_id.clone())
+        );
+
+        // Inspect cage transcript: fresh ID, rewritten cwd, zero host signature or msg_host_orig_999!
+        let cage_files: Vec<PathBuf> = walkdir::WalkDir::new(acct.home_dir.join(".claude/projects"))
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.into_path())
+            .collect();
+        assert_eq!(cage_files.len(), 1);
+        let cage_raw = fs::read_to_string(&cage_files[0]).unwrap();
+        assert!(cage_raw.contains(&target_session_id));
+        assert!(cage_raw.contains(&guest_ws.to_string_lossy().into_owned()));
+        assert!(!cage_raw.contains(host_cc_id));
+        assert!(!cage_raw.contains("HOST_THINKING_SIGNATURE_SECRET"));
+        assert!(!cage_raw.contains("msg_host_orig_999"));
+
+        // 2. Host Codex session carrying cross-account `encrypted_content`
+        let host_cod_id = "019c3eae-94c3-7d73-9b2a-9edb18f1563b";
+        let host_cod_dir = host_home.join(".codex/sessions/2026/12/20");
+        fs::create_dir_all(&host_cod_dir).unwrap();
+        let host_cod_file = host_cod_dir.join(format!("rollout-2026-12-20T01-00-00-{host_cod_id}.jsonl"));
+        let host_cod_content = format!(
+            "{}\n{}\n{}\n",
+            serde_json::json!({
+                "type": "session_meta",
+                "timestamp": "2026-12-20T01:00:00.000Z",
+                "payload": {"id": host_cod_id, "cwd": "/old/codex/ws", "model_provider": "openai"}
+            }),
+            serde_json::json!({
+                "type": "event_msg",
+                "timestamp": "2026-12-20T01:00:01.000Z",
+                "payload": {"type": "user_message", "message": "Implement statusline"}
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": "2026-12-20T01:00:02.000Z",
+                "payload": {
+                    "type": "reasoning",
+                    "encrypted_content": "CROSS_ACCOUNT_ENCRYPTED_REASONING_BLOB",
+                    "summary": [{"type": "summary_text", "text": "thinking"}]
+                }
+            })
+        );
+        fs::write(&host_cod_file, &host_cod_content).unwrap();
+
+        let mut cod_rows = Vec::new();
+        collect_provider_homes(
+            &host_home,
+            &SessionOrigin::Host,
+            None,
+            None,
+            Some("codex"),
+            &std::collections::HashMap::new(),
+            &SessionLabelsStore::default(),
+            &mut cod_rows,
+        );
+        let cod_args = vec!["resume".into(), host_cod_id.into(), "--full-auto".into()];
+        let cod_found = extract_explicit_resume_arg("codex", &cod_args).unwrap();
+        let cod_outcome = auto_import_host_resume_with_rows(
+            &paths,
+            "codex",
+            &cod_args,
+            &cod_found,
+            &cod_rows,
+            &guest_ws,
+            &acct,
+            &host_home,
+        );
+        let AutoHostResumeOutcome::Imported {
+            target_session_id: new_cod_id,
+            rewritten_args: new_cod_args,
+            ..
+        } = cod_outcome
+        else {
+            panic!("expected Codex Imported outcome, got {cod_outcome:?}");
+        };
+        assert_ne!(new_cod_id, host_cod_id);
+        assert_eq!(new_cod_args, vec!["resume", &new_cod_id, "--full-auto"]);
+        assert_eq!(fs::read_to_string(&host_cod_file).unwrap(), host_cod_content);
+        let cage_cod_files: Vec<PathBuf> = walkdir::WalkDir::new(acct.home_dir.join(".codex/sessions"))
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.into_path())
+            .collect();
+        assert_eq!(cage_cod_files.len(), 1);
+        let cage_cod_raw = fs::read_to_string(&cage_cod_files[0]).unwrap();
+        assert!(cage_cod_raw.contains(&new_cod_id));
+        assert!(cage_cod_raw.contains("\"model_provider\":\"berth\""));
+        assert!(!cage_cod_raw.contains("CROSS_ACCOUNT_ENCRYPTED_REASONING_BLOB"));
+        assert!(!cage_cod_raw.contains(host_cod_id));
+    }
+
+    #[test]
+    fn cage_prefix_resolution_expands_unique_prefix_and_stops_on_ambiguous_without_host_fallthrough()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_home = tmp.path().join("host-home");
+        let state_dir = tmp.path().join("state");
+        let cfg_file = tmp.path().join("config/berth.json");
+        let guest_ws = tmp.path().join("project-ws");
+        fs::create_dir_all(&host_home).unwrap();
+        fs::create_dir_all(&guest_ws).unwrap();
+        let paths = BerthPaths::new(cfg_file, state_dir.clone());
+        let cage = crate::berth::LeaseCageProfile {
+            cage_id: "cage-prefix".into(),
+            gate_epoch: 1,
+            timezone: "UTC".into(),
+            country_code: "US".into(),
+            locale: "en_US.UTF-8".into(),
+            accept_language: "en-US".into(),
+            asn_class: "residential".into(),
+            strict_mode: true,
+        };
+        let acct = crate::sandbox::prepare_account_cage_home(&state_dir, Some(809), &cage).unwrap();
+
+        let cage_cc_dir = acct.home_dir.join(".claude/projects/-workspace");
+        fs::create_dir_all(&cage_cc_dir).unwrap();
+        let id_one = "aaaaaaaa-1111-2222-3333-444444444444";
+        let id_two = "aaaaaaaa-9999-2222-3333-444444444444";
+        let write_cc = |id: &str| {
+            let body = serde_json::json!({
+                "type": "user",
+                "sessionId": id,
+                "cwd": guest_ws.to_string_lossy(),
+                "uuid": "u1",
+                "timestamp": "2026-12-20T01:00:00.000Z",
+                "message": {"role": "user", "content": "hi"}
+            });
+            fs::write(cage_cc_dir.join(format!("{id}.jsonl")), format!("{body}\n")).unwrap();
+        };
+        write_cc(id_one);
+
+        // 1. Exact cage match -> Unchanged
+        let exact_args = vec!["--resume".into(), id_one.into()];
+        assert_eq!(
+            auto_import_host_resume_if_needed(
+                &paths,
+                "claude",
+                &exact_args,
+                &guest_ws,
+                &acct,
+                &host_home,
+            ),
+            AutoHostResumeOutcome::Unchanged
+        );
+
+        // 2. Unique >=8-char cage prefix -> ExpandedCagePrefix with rewritten full UUID!
+        let unique_prefix_args = vec!["-p".into(), "--resume".into(), "aaaaaaaa-1111".into(), "go".into()];
+        assert_eq!(
+            auto_import_host_resume_if_needed(
+                &paths,
+                "claude",
+                &unique_prefix_args,
+                &guest_ws,
+                &acct,
+                &host_home,
+            ),
+            AutoHostResumeOutcome::ExpandedCagePrefix {
+                source_prefix: "aaaaaaaa-1111".into(),
+                target_session_id: id_one.into(),
+                rewritten_args: vec!["-p".into(), "--resume".into(), id_one.into(), "go".into()],
+            }
+        );
+
+        // 3. Add a second cage session sharing the 8-char prefix `aaaaaaaa` -> Ambiguous (must NOT fall through to host!)
+        write_cc(id_two);
+        assert_eq!(
+            resolve_cage_session_id(&acct, "claude", "aaaaaaaa"),
+            CageSessionLookup::Ambiguous(2)
+        );
+        let ambig_args = vec!["--resume".into(), "aaaaaaaa".into()];
+        assert_eq!(
+            auto_import_host_resume_if_needed(
+                &paths,
+                "claude",
+                &ambig_args,
+                &guest_ws,
+                &acct,
+                &host_home,
+            ),
+            AutoHostResumeOutcome::Ambiguous {
+                requested_id: "aaaaaaaa".into(),
+                match_count: 2,
+            }
         );
     }
 }

@@ -193,7 +193,7 @@ fn cli_berth_lease_and_launch_e2e_with_mock_central_ingress_and_stock_codex() {
                 }
                 let body = r#"{"ok":true,"from":"berth-edge"}"#;
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Berth-Account-ID: 26\r\nX-Codex-Primary-Used-Percent: 31.5\r\nX-Codex-Primary-Window-Minutes: 300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
@@ -202,13 +202,17 @@ fn cli_berth_lease_and_launch_e2e_with_mock_central_ingress_and_stock_codex() {
         }
     });
 
-    // Mock Berth Central server answering 2 POST /api/v1/ags/leases + 2 DELETE /api/v1/ags/leases/lease_e2e.
+    // Mock Berth Central server answering 2 POST /api/v1/ags/leases, optional GET /status,
+    // and 2 DELETE /api/v1/ags/leases/lease_e2e.
     let central = TcpListener::bind("127.0.0.1:0").unwrap();
     let central_addr = central.local_addr().unwrap();
     let released_count = Arc::new(AtomicUsize::new(0));
     let released_clone = Arc::clone(&released_count);
     let central_thread = thread::spawn(move || {
-        for _ in 0..4 {
+        for _ in 0..16 {
+            if released_clone.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
             let (mut s, _) = central.accept().unwrap();
             let mut reader = BufReader::new(s.try_clone().unwrap());
             let mut req_line = String::new();
@@ -253,6 +257,30 @@ fn cli_berth_lease_and_launch_e2e_with_mock_central_ingress_and_stock_codex() {
                             "probe_url": format!("http://{ingress_addr}/healthz"),
                             "weight": 100
                         }]
+                    }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                s.write_all(resp.as_bytes()).unwrap();
+            } else if req_line.starts_with("GET /api/v1/ags/leases/lease_e2e/status ") {
+                let payload = serde_json::json!({
+                    "code": 0,
+                    "data": {
+                        "account_id": 26,
+                        "platform": "openai",
+                        "account_type": "oauth",
+                        "fetched_at": 1700000000,
+                        "windows": {
+                            "five_hour": {
+                                "used_percentage": 23.0,
+                                "resets_at": 1797997200,
+                                "window_minutes": 300
+                            }
+                        }
                     }
                 })
                 .to_string();
@@ -309,6 +337,15 @@ fn cli_berth_lease_and_launch_e2e_with_mock_central_ingress_and_stock_codex() {
     let canonical_ws = fs::canonicalize(&ws_dir).unwrap_or_else(|_| ws_dir.clone());
     let dry_json: serde_json::Value = serde_json::from_str(&dry_out).unwrap();
     assert_eq!(dry_json["set_env"]["TZ"], "Asia/Tokyo");
+    assert_eq!(
+        dry_json["set_env"]["BERTH_STATUS_TOKEN"],
+        "<ephemeral-shim-token>"
+    );
+    assert!(
+        dry_json["set_env"]["BERTH_STATUS_URL"]
+            .as_str()
+            .is_some_and(|s| s.ends_with("/.berth/status"))
+    );
     assert_eq!(dry_json["isolation"]["mode"], "sandbox");
     assert_eq!(dry_json["isolation_mode"], "sandbox");
     assert_eq!(dry_json["real_home"], home.to_string_lossy().as_ref());
@@ -340,6 +377,8 @@ set -euo pipefail
   echo "LC_ALL=${LC_ALL:-}"
   echo "OPENAI_BASE_URL=${OPENAI_BASE_URL:-}"
   echo "OPENAI_API_KEY=${OPENAI_API_KEY:-}"
+  echo "BERTH_STATUS_URL=${BERTH_STATUS_URL:-}"
+  echo "BERTH_STATUS_TOKEN=${BERTH_STATUS_TOKEN:-}"
   echo "HTTPS_PROXY=${HTTPS_PROXY:-}"
   echo "NO_PROXY=${NO_PROXY:-}"
   echo "PATH=${PATH:-}"
@@ -351,6 +390,10 @@ curl -fsS -X POST "${OPENAI_BASE_URL}/responses" \
   -H "Authorization: Bearer ${OPENAI_API_KEY}" \
   -H "Content-Type: application/json" \
   -d '{"hello":"berth"}' >> child-report.txt
+echo "" >> child-report.txt
+echo -n "STATUS_JSON=" >> child-report.txt
+curl -fsS -H "Authorization: Bearer ${BERTH_STATUS_TOKEN}" "${BERTH_STATUS_URL}" >> child-report.txt
+echo "" >> child-report.txt
 "#,
     )
     .unwrap();
@@ -430,6 +473,15 @@ curl -fsS -X POST "${OPENAI_BASE_URL}/responses" \
     assert!(report.contains("AUTH_EXISTS=no"), "report:\n{report}");
     assert!(report.contains("CONFIG_HAS_POLICY=1") || report.contains("CONFIG_HAS_POLICY=2"), "report:\n{report}");
     assert!(report.contains(r#""from":"berth-edge""#), "report:\n{report}");
+    assert!(report.contains("BERTH_STATUS_URL=http://127.0.0.1:"), "report:\n{report}");
+    assert!(report.contains("/.berth/status"), "report:\n{report}");
+    assert!(report.contains("BERTH_STATUS_TOKEN=ags-shim-"), "report:\n{report}");
+    assert!(
+        report.contains("STATUS_JSON=")
+            && report.contains(r#""account_id":26"#)
+            && report.contains(r#""used_percentage":31.5"#),
+        "live status endpoint failed inside bwrap sandbox:\n{report}"
+    );
     assert!(saw_real_lease_token.load(Ordering::SeqCst));
     assert_eq!(released_count.load(Ordering::SeqCst), 2);
 }
