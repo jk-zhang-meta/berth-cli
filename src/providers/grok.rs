@@ -132,6 +132,120 @@ impl Grok {
         };
         list_sessions_in(&root)
     }
+
+    /// Writes a canonical session strictly inside a Berth Sandbox cage home using kernel-pinned
+    /// `dir_fd` (`openat`/`mkdirat`/`O_DIRECTORY|O_NOFOLLOW` + `O_CREAT|O_EXCL|O_NOFOLLOW`),
+    /// refusing symlinks at every path component and never shelling out to host `grok export`.
+    pub fn write_session_to_cage_home(
+        &self,
+        cage_home_dir: &Path,
+        session: &CanonicalSession,
+        _opts: &WriteOptions,
+    ) -> anyhow::Result<WrittenSession> {
+        let workspace = session.workspace.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing target workspace path (pass `--workspace <DIR>` instead of defaulting to /tmp)"
+            )
+        })?;
+        let (group_name, shortened) = group_dir_name(workspace);
+        let target_id = uuid::Uuid::new_v4().to_string();
+
+        let updates = build_updates(session, &target_id)?;
+        let mut summary = build_summary(session, &target_id, workspace, updates.len());
+        // Strip cross-account parent session lineage before writing into an isolated cage.
+        if let Some(obj) = summary.as_object_mut() {
+            obj.remove("parent_session_id");
+        }
+        let summary_bytes =
+            serde_json::to_vec_pretty(&summary).context("failed to serialize Grok summary")?;
+        let updates_bytes = format!("{}\n", updates.join("\n")).into_bytes();
+
+        if shortened {
+            let workspace_text = workspace.to_string_lossy();
+            let cwd_marker_path = cage_home_dir
+                .join(".grok")
+                .join("sessions")
+                .join(&group_name)
+                .join(".cwd");
+            match crate::sandbox::read_optional_regular_file_under_anchor(
+                cage_home_dir,
+                &cwd_marker_path,
+                64 * 1024,
+            )? {
+                Some(existing) => {
+                    let existing_str = String::from_utf8_lossy(&existing);
+                    if existing_str.trim() != workspace_text {
+                        anyhow::bail!(
+                            "Grok workspace marker {} belongs to a different path",
+                            cwd_marker_path.display()
+                        );
+                    }
+                }
+                None => {
+                    if let Err(err) = crate::sandbox::write_new_file_under_cage_dir(
+                        cage_home_dir,
+                        &[".grok", "sessions", &group_name],
+                        ".cwd",
+                        workspace_text.as_bytes(),
+                    ) {
+                        // Tolerate benign concurrent creation of `.cwd` with identical workspace.
+                        match crate::sandbox::read_optional_regular_file_under_anchor(
+                            cage_home_dir,
+                            &cwd_marker_path,
+                            64 * 1024,
+                        ) {
+                            Ok(Some(existing))
+                                if String::from_utf8_lossy(&existing).trim() == workspace_text => {}
+                            _ => return Err(err),
+                        }
+                    }
+                }
+            }
+        }
+
+        let rel_session_dirs = [".grok", "sessions", &group_name, &target_id];
+        let summary_path = crate::sandbox::write_new_file_under_cage_dir(
+            cage_home_dir,
+            &rel_session_dirs,
+            "summary.json",
+            &summary_bytes,
+        )?;
+        let updates_path = match crate::sandbox::write_new_file_under_cage_dir(
+            cage_home_dir,
+            &rel_session_dirs,
+            "updates.jsonl",
+            &updates_bytes,
+        ) {
+            Ok(path) => path,
+            Err(err) => {
+                let _ = crate::sandbox::remove_optional_file_under_cage_dir(
+                    cage_home_dir,
+                    &rel_session_dirs,
+                    "summary.json",
+                );
+                let _ = crate::sandbox::remove_empty_dir_under_cage_dir(
+                    cage_home_dir,
+                    &[".grok", "sessions", &group_name],
+                    &target_id,
+                );
+                return Err(err);
+            }
+        };
+
+        info!(
+            target_session_id = %target_id,
+            path = %updates_path.display(),
+            messages = session.messages.len(),
+            "Grok session written into isolated cage home"
+        );
+        Ok(WrittenSession {
+            paths: vec![updates_path, summary_path],
+            session_id: target_id.clone(),
+            resume_command: self.resume_command(&target_id),
+            backups: Vec::new(),
+            warnings: Vec::new(),
+        })
+    }
 }
 
 /// Enumerate `(session_id, updates.jsonl path)` under a sessions root.
@@ -172,7 +286,7 @@ fn list_sessions_in(root: &Path) -> SessionListing {
 ///
 /// Prefers a `.cwd` file inside the group directory (written by the CLI when
 /// the encoded name would exceed 255 bytes), then percent-decoding the name.
-fn decode_group_cwd(group_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn decode_group_cwd(group_dir: &Path) -> Option<PathBuf> {
     let cwd_file = group_dir.join(".cwd");
     if cwd_file.is_file()
         && let Ok(content) = std::fs::read_to_string(&cwd_file)
@@ -190,7 +304,7 @@ fn decode_group_cwd(group_dir: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(decoded.into_owned()))
 }
 
-fn group_dir_name(cwd: &Path) -> (String, bool) {
+pub(crate) fn group_dir_name(cwd: &Path) -> (String, bool) {
     let encoded = urlencoding::encode(&cwd.to_string_lossy()).into_owned();
     if encoded.len() <= 255 {
         return (encoded, false);
@@ -1872,5 +1986,141 @@ mod tests {
             .write_session(&session, &WriteOptions { force: false })
             .expect_err("grok must refuse writes without its official CLI");
         assert_eq!(err.to_string(), GROK_WRITE_REFUSAL);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_session_to_cage_home_sanitizes_refuses_symlinks_and_round_trips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cage_home = tmp.path().join("cage-home");
+        std::fs::create_dir_all(&cage_home).unwrap();
+        let workspace = PathBuf::from("/work/berth/demo");
+
+        let session = CanonicalSession {
+            session_id: "host-orig-grok-id-999".to_string(),
+            provider_slug: "grok".to_string(),
+            workspace: Some(workspace.clone()),
+            title: Some("Fix cage sync".to_string()),
+            started_at: Some(1_766_000_000_000),
+            ended_at: Some(1_766_000_060_000),
+            messages: vec![
+                CanonicalMessage {
+                    idx: 0,
+                    role: MessageRole::User,
+                    content: "Implement Grok cage writer".to_string(),
+                    timestamp: Some(1_766_000_000_000),
+                    author: None,
+                    tool_calls: vec![],
+                    tool_results: vec![],
+                    extra: serde_json::Value::Null,
+                },
+                CanonicalMessage {
+                    idx: 1,
+                    role: MessageRole::Assistant,
+                    content: "Done with pinned dir_fd writes.".to_string(),
+                    timestamp: Some(1_766_000_060_000),
+                    author: Some("grok-4".to_string()),
+                    tool_calls: vec![],
+                    tool_results: vec![],
+                    extra: serde_json::Value::Null,
+                },
+            ],
+            metadata: json!({
+                "parent_session_id": "host-parent-secret-777",
+                "git_remotes": ["https://x-access-token:ghp_secret@github.com/org/repo.git"]
+            }),
+            source_path: PathBuf::from("/host/.grok/sessions/old/updates.jsonl"),
+            model_name: Some("grok-4".to_string()),
+        };
+
+        // Missing workspace must fail closed.
+        let mut no_ws = session.clone();
+        no_ws.workspace = None;
+        assert!(
+            Grok.write_session_to_cage_home(&cage_home, &no_ws, &WriteOptions { force: false })
+                .is_err()
+        );
+
+        // Normal sanitized cage write without host `grok` binary.
+        let written = Grok
+            .write_session_to_cage_home(&cage_home, &session, &WriteOptions { force: false })
+            .expect("cage write succeeds");
+        assert_ne!(written.session_id, session.session_id);
+        assert_eq!(written.paths.len(), 2);
+        for p in &written.paths {
+            assert!(p.starts_with(&cage_home));
+            assert!(p.is_file());
+        }
+        let updates_path = written
+            .paths
+            .iter()
+            .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("updates.jsonl"))
+            .unwrap();
+        let summary_path = written
+            .paths
+            .iter()
+            .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("summary.json"))
+            .unwrap();
+
+        // Sanitized files must contain zero host session ID, zero parent_session_id, zero secrets.
+        let summary_raw = std::fs::read_to_string(summary_path).unwrap();
+        let updates_raw = std::fs::read_to_string(updates_path).unwrap();
+        assert!(!summary_raw.contains("host-orig-grok-id-999"));
+        assert!(!summary_raw.contains("host-parent-secret-777"));
+        assert!(!summary_raw.contains("ghp_secret"));
+        assert!(!updates_raw.contains("host-orig-grok-id-999"));
+
+        // Round-trip read via Grok::read_session.
+        let reread = Grok.read_session(updates_path).expect("round-trip read");
+        assert_eq!(reread.session_id, written.session_id);
+        assert_eq!(reread.workspace.as_deref(), Some(workspace.as_path()));
+        assert_eq!(reread.title.as_deref(), Some("Fix cage sync"));
+        assert_eq!(reread.messages.len(), 2);
+        assert_eq!(reread.messages[0].content, "Implement Grok cage writer");
+        assert_eq!(reread.messages[1].content, "Done with pinned dir_fd writes.");
+
+        // Long workspace path (>255 bytes encoded) creates `.cwd` safely under pinned dir_fd.
+        let long_ws = PathBuf::from(format!(
+            "/work/long/{}/{}/{}",
+            "a".repeat(90),
+            "b".repeat(90),
+            "c".repeat(90)
+        ));
+        let mut long_sess = session.clone();
+        long_sess.workspace = Some(long_ws.clone());
+        let long_written = Grok
+            .write_session_to_cage_home(&cage_home, &long_sess, &WriteOptions { force: false })
+            .expect("long workspace cage write");
+        let (long_group, shortened) = group_dir_name(&long_ws);
+        assert!(shortened);
+        let cwd_marker = cage_home
+            .join(".grok")
+            .join("sessions")
+            .join(&long_group)
+            .join(".cwd");
+        assert_eq!(
+            std::fs::read_to_string(&cwd_marker).unwrap(),
+            long_ws.to_string_lossy()
+        );
+        let long_reread = Grok.read_session(&long_written.paths[0]).unwrap();
+        assert_eq!(long_reread.workspace.as_deref(), Some(long_ws.as_path()));
+
+        // Symlinked `.grok` or `sessions` directory MUST be refused (no escape!).
+        let evil_cage = tmp.path().join("evil-cage");
+        let outside = tmp.path().join("outside-target");
+        std::fs::create_dir_all(&evil_cage).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, evil_cage.join(".grok")).unwrap();
+        let err = Grok
+            .write_session_to_cage_home(&evil_cage, &session, &WriteOptions { force: false })
+            .expect_err("symlinked .grok must be refused");
+        assert!(
+            err.to_string().contains("symlink")
+                || err.to_string().contains("ELOOP")
+                || err.to_string().contains("Too many levels of symbolic links")
+                || err.to_string().contains("refusing"),
+            "unexpected symlink error: {err}"
+        );
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
     }
 }

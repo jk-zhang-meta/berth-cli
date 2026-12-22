@@ -193,6 +193,9 @@ enum BerthCommand {
         /// Disable Typed Tool Broker for this launch.
         #[arg(long = "no-tools")]
         no_tools: bool,
+        /// Disable automatic sanitized sync of host workspace sessions into the isolated cage.
+        #[arg(long = "no-host-sessions")]
+        no_host_sessions: bool,
         /// Optional work session ID.
         #[arg(long)]
         session_id: Option<String>,
@@ -431,6 +434,9 @@ struct AgentLaunchArgs {
     /// Disable Typed Tool Broker for this launch.
     #[arg(long = "no-tools")]
     no_tools: bool,
+    /// Disable automatic sanitized sync of host workspace sessions into the isolated cage.
+    #[arg(long = "no-host-sessions")]
+    no_host_sessions: bool,
     /// Optional Berth work session ID (renamed from --session-id to avoid confusion with Claude).
     #[arg(long = "work-session")]
     work_session: Option<String>,
@@ -3400,6 +3406,7 @@ fn cmd_berth(command: BerthCommand, json_mode: bool) -> anyhow::Result<ExitCode>
             allow_mh,
             tools_mode,
             no_tools,
+            no_host_sessions,
             session_id,
             dry_run,
             auto_rebind,
@@ -3417,6 +3424,7 @@ fn cmd_berth(command: BerthCommand, json_mode: bool) -> anyhow::Result<ExitCode>
                 tools_mode,
                 no_tools,
             },
+            no_host_sessions,
             session_id.as_deref(),
             dry_run,
             auto_rebind,
@@ -3446,6 +3454,7 @@ fn cmd_top_level_launch(
             tools_mode: args.tools_mode,
             no_tools: args.no_tools,
         },
+        args.no_host_sessions,
         args.work_session.as_deref(),
         args.dry_run,
         args.auto_rebind,
@@ -4710,6 +4719,7 @@ fn cmd_session_resume_native(
             isolation,
             allow_localhost,
             ToolLaunchCliOptions::default(),
+            false,
             None,
             false,
             auto_rebind,
@@ -5380,6 +5390,7 @@ fn cmd_berth_launch(
     isolation_override: Option<&str>,
     allow_localhost: bool,
     tool_opts: ToolLaunchCliOptions,
+    no_host_sessions: bool,
     session_id: Option<&str>,
     dry_run: bool,
     auto_rebind: bool,
@@ -5395,6 +5406,7 @@ fn cmd_berth_launch(
         isolation_override,
         allow_localhost,
         tool_opts,
+        no_host_sessions,
         session_id,
         dry_run,
         auto_rebind,
@@ -5414,6 +5426,7 @@ fn cmd_berth_launch_inner(
     isolation_override: Option<&str>,
     allow_localhost: bool,
     tool_opts: ToolLaunchCliOptions,
+    no_host_sessions: bool,
     session_id: Option<&str>,
     dry_run: bool,
     auto_rebind: bool,
@@ -5712,6 +5725,8 @@ fn cmd_berth_launch_inner(
                 "guest_cwd": guest_cwd,
                 "isolation_mode": isolation_mode.to_string(),
                 "allow_localhost": allow_localhost,
+                "auto_host_sessions": !no_host_sessions
+                    && berth::session_hub::auto_import_host_sessions_enabled(),
                 "daemon_socket": daemon_socket,
                 "sandbox": sandbox_probe,
                 "isolation": launch_env.isolation,
@@ -5864,10 +5879,55 @@ fn cmd_berth_launch_inner(
             }
         };
 
+        // Automatic Sanitized Workspace Host-Session Sync (v7.3.0):
+        // Incrementally sync recent host sessions for this workspace into the isolated cage
+        // BEFORE H1 explicit `--resume` resolution (preventing duplicate copies) AND strictly
+        // BEFORE `launch_started_at` (so `rebind_continue` never confuses untouched imported
+        // history with live turns created during this launch).
+        if attempt == 0
+            && uses_isolated_cage_home
+            && !dry_run
+            && !no_host_sessions
+            && berth::session_hub::auto_import_host_sessions_enabled()
+            && let Ok(sync_agent) = berth::session_hub::canonical_agent_name(canonical_agent)
+        {
+            let sync_limit = berth::session_hub::host_session_sync_limit_from_env();
+            let protected_resume_id =
+                berth::session_hub::extract_explicit_resume_arg(canonical_agent, &current_args)
+                    .map(|r| r.session_id);
+            let sync_report = berth::session_hub::sync_workspace_host_sessions_into_cage(
+                paths,
+                sync_agent,
+                &workspace_dir,
+                &guest_cwd,
+                &account_home,
+                &real_home,
+                sync_limit,
+                protected_resume_id.as_deref(),
+            );
+            if (sync_report.imported > 0 || sync_report.refreshed > 0) && !json_mode {
+                if sync_report.refreshed > 0 {
+                    eprintln!(
+                        "[berth] synced {} host {} session(s) (+{} refreshed) for this workspace into isolated cage `{}`",
+                        sync_report.imported,
+                        canonical_agent,
+                        sync_report.refreshed,
+                        account_home.account_key
+                    );
+                } else {
+                    eprintln!(
+                        "[berth] synced {} host {} session(s) for this workspace into isolated cage `{}`",
+                        sync_report.imported, canonical_agent, account_home.account_key
+                    );
+                }
+            }
+        }
+
         // H1 Auto-Sanitized Host Session Resume: when launching directly with an explicit
-        // resume session ID that is absent from this isolated cage, find a unique matching
-        // host session, materialize a freshly sanitized copy into this cage (never writing
-        // to the host original), and rewrite ONLY the session ID token in `current_args`.
+        // resume session ID that is absent from this isolated cage, first reuse any already-synced
+        // cage copy from the sync ledger, otherwise find a unique matching host session,
+        // materialize a freshly sanitized copy into this cage (never writing to the host
+        // original), and rewrite ONLY the session ID token in `current_args`.
         if attempt == 0 && !used_pre_materialize && uses_isolated_cage_home {
             match berth::session_hub::auto_import_host_resume_if_needed(
                 paths,
@@ -5886,6 +5946,19 @@ fn cmd_berth_launch_inner(
                     if !json_mode {
                         eprintln!(
                             "[berth] expanded cage {canonical_agent} session prefix `{source_prefix}` -> `{target_session_id}` inside isolated cage `{}`",
+                            account_home.account_key
+                        );
+                    }
+                }
+                berth::session_hub::AutoHostResumeOutcome::MappedSyncedHostSession {
+                    source_session_id,
+                    target_session_id,
+                    rewritten_args,
+                } => {
+                    current_args = rewritten_args;
+                    if !json_mode {
+                        eprintln!(
+                            "[berth] mapped synced host {canonical_agent} session {source_session_id} -> {target_session_id} inside isolated cage `{}`",
                             account_home.account_key
                         );
                     }

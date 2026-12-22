@@ -1456,6 +1456,64 @@ pub fn write_or_replace_file_under_cage_dir(
     }
 }
 
+#[cfg(unix)]
+fn open_existing_dir_fd_no_symlink_under(
+    base: &Path,
+    rel_components: &[&str],
+) -> Result<Option<rustix::fd::OwnedFd>, BerthError> {
+    use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, openat, statat};
+    use rustix::io::Errno;
+
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut cur_fd = match openat(CWD, base, dir_flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::NOTDIR) => {
+            if fs::symlink_metadata(base)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err(BerthError::Io(format!(
+                    "refusing symlinked cage base directory {}",
+                    base.display()
+                )));
+            }
+            return Ok(None);
+        }
+        Err(e) => {
+            return Err(BerthError::Io(format!(
+                "open cage base directory {} without symlinks: {e}",
+                base.display()
+            )));
+        }
+    };
+    for seg in rel_components {
+        validate_rel_segment(seg)?;
+        cur_fd = match openat(&cur_fd, *seg, dir_flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(Errno::NOTDIR) => {
+                if let Ok(st) = statat(&cur_fd, *seg, AtFlags::SYMLINK_NOFOLLOW)
+                    && FileType::from_raw_mode(st.st_mode) == FileType::Symlink
+                {
+                    return Err(BerthError::Io(format!(
+                        "refusing symlinked cage component `{seg}` under {}",
+                        base.display()
+                    )));
+                }
+                return Ok(None);
+            }
+            Err(e) => {
+                return Err(BerthError::Io(format!(
+                    "open cage directory component `{seg}` under {} without symlinks: {e}",
+                    base.display()
+                )));
+            }
+        };
+    }
+    Ok(Some(cur_fd))
+}
+
 /// Unlinks an optional regular file strictly inside `anchor_dir / rel_dirs... / filename` via
 /// pinned `dir_fd` (`unlinkat`), ignoring missing intermediate dirs or missing leaves.
 pub fn remove_optional_file_under_cage_dir(
@@ -1471,7 +1529,9 @@ pub fn remove_optional_file_under_cage_dir(
     {
         use rustix::fs::{AtFlags, unlinkat};
         use rustix::io::Errno;
-        let Ok(dir_fd) = open_dir_fd_no_symlink_under(anchor_dir, rel_dirs, false) else {
+        let Some(dir_fd) = open_existing_dir_fd_no_symlink_under(anchor_dir, rel_dirs)
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+        else {
             return Ok(());
         };
         match unlinkat(&dir_fd, filename, AtFlags::empty()) {
@@ -1489,6 +1549,190 @@ pub fn remove_optional_file_under_cage_dir(
             anchor_dir.display()
         )
     }
+}
+
+/// Removes an optional empty directory strictly inside `anchor_dir / rel_dirs... / dirname`
+/// via pinned `dir_fd` (`unlinkat(..., AT_REMOVEDIR)`), silently ignoring missing, non-empty,
+/// or non-directory targets without ever following symlinks, while returning `Err` on
+/// unexpected parent-open errors (such as symlink traversal or permission failures).
+pub fn remove_empty_dir_under_cage_dir(
+    anchor_dir: &Path,
+    rel_dirs: &[&str],
+    dirname: &str,
+) -> anyhow::Result<()> {
+    validate_rel_segment(dirname).map_err(|e| anyhow::anyhow!("{e}"))?;
+    for seg in rel_dirs {
+        validate_rel_segment(seg).map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, unlinkat};
+        use rustix::io::Errno;
+        let Some(dir_fd) = open_existing_dir_fd_no_symlink_under(anchor_dir, rel_dirs)
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+        else {
+            return Ok(());
+        };
+        match unlinkat(&dir_fd, dirname, AtFlags::REMOVEDIR) {
+            Ok(())
+            | Err(Errno::NOENT)
+            | Err(Errno::NOTEMPTY)
+            | Err(Errno::EXIST)
+            | Err(Errno::NOTDIR) => Ok(()),
+            Err(e) => Err(anyhow::anyhow!(
+                "unlinkat(REMOVEDIR) optional cage dir `{dirname}` under {}: {e}",
+                anchor_dir.display()
+            )),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (anchor_dir, rel_dirs, dirname);
+        Ok(())
+    }
+}
+
+/// Sets the modification time (`mtime`) of an existing regular file strictly beneath `anchor_dir`
+/// without following symlinks at any intermediate directory or leaf, and returns the updated
+/// file metadata from the same pinned file handle.
+pub fn set_regular_file_mtime_under_anchor(
+    anchor_dir: &Path,
+    target_path: &Path,
+    mtime: std::time::SystemTime,
+) -> anyhow::Result<fs::Metadata> {
+    let rel = target_path.strip_prefix(anchor_dir).map_err(|_| {
+        anyhow::anyhow!(
+            "refusing to update mtime for {} outside pinned anchor {}",
+            target_path.display(),
+            anchor_dir.display()
+        )
+    })?;
+    let mut comps: Vec<String> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_str().ok_or_else(|| {
+                    anyhow::anyhow!("non-UTF-8 path component in {}", target_path.display())
+                })?;
+                validate_rel_segment(s).map_err(|e| anyhow::anyhow!("{e}"))?;
+                comps.push(s.to_string());
+            }
+            _ => {
+                anyhow::bail!(
+                    "refusing non-normal path component while setting mtime on {} under {}",
+                    target_path.display(),
+                    anchor_dir.display()
+                );
+            }
+        }
+    }
+    let Some((filename, rel_dirs)) = comps.split_last() else {
+        anyhow::bail!(
+            "refusing to set mtime on directory anchor {} as file",
+            anchor_dir.display()
+        );
+    };
+
+    #[cfg(unix)]
+    {
+        use rustix::fs::{CWD, Mode, OFlags, fcntl_setfl, fstat, openat};
+
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut dir_fd = openat(CWD, anchor_dir, dir_flags, Mode::empty()).map_err(|e| {
+            anyhow::anyhow!(
+                "open cage anchor directory {} without symlinks: {e}",
+                anchor_dir.display()
+            )
+        })?;
+        for seg in rel_dirs {
+            dir_fd = openat(&dir_fd, seg.as_str(), dir_flags, Mode::empty()).map_err(|e| {
+                anyhow::anyhow!(
+                    "refusing symlinked or non-directory cage component `{seg}` under {}: {e}",
+                    anchor_dir.display()
+                )
+            })?;
+        }
+        let file_fd = openat(
+            &dir_fd,
+            filename.as_str(),
+            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "refusing symlinked or unwritable cage file `{filename}` under {}: {e}",
+                anchor_dir.display()
+            )
+        })?;
+        let st = fstat(&file_fd).map_err(|e| anyhow::anyhow!("fstat cage file: {e}"))?;
+        if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::RegularFile {
+            anyhow::bail!(
+                "refusing non-regular cage file `{filename}` under {}",
+                anchor_dir.display()
+            );
+        }
+        let _ = fcntl_setfl(&file_fd, OFlags::empty());
+        let file = fs::File::from(file_fd);
+        file.set_modified(mtime).map_err(|e| {
+            anyhow::anyhow!(
+                "set_modified on pinned cage file {}: {e}",
+                target_path.display()
+            )
+        })?;
+        let meta = file.metadata()?;
+        Ok(meta)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (filename, rel_dirs, mtime);
+        anyhow::bail!(
+            "refusing unpinned non-Unix cage file mtime update {} under {}; handle-relative O_NOFOLLOW isolation requires Linux/WSL bwrap or macOS Seatbelt/Micro-VM",
+            target_path.display(),
+            anchor_dir.display()
+        )
+    }
+}
+
+/// Acquires an exclusive advisory flock on host-only `<root_dir>/<lock_filename>`
+/// (outside guest-mounted `home/`, created `0600` on Unix) for cross-process coordination.
+pub fn acquire_cage_named_exclusive_lock(
+    root_dir: &Path,
+    lock_filename: &str,
+) -> anyhow::Result<fs::File> {
+    validate_rel_segment(lock_filename).map_err(|e| anyhow::anyhow!("{e}"))?;
+    if let Ok(meta) = fs::symlink_metadata(root_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            anyhow::bail!(
+                "refusing symlinked or non-directory cage root for lock: {}",
+                root_dir.display()
+            );
+        }
+    } else {
+        create_private_dir_all_0700(root_dir)?;
+    }
+    let lock_path = root_dir.join(lock_filename);
+    if let Ok(meta) = fs::symlink_metadata(&lock_path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        anyhow::bail!(
+            "refusing symlinked or non-regular cage lock file: {}",
+            lock_path.display()
+        );
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(&lock_path)
+        .map_err(|e| anyhow::anyhow!("open cage lock `{lock_filename}`: {e}"))?;
+    file.lock()
+        .map_err(|e| anyhow::anyhow!("acquire exclusive cage lock `{lock_filename}`: {e}"))?;
+    Ok(file)
 }
 
 /// Opens an existing regular file strictly beneath `anchor_dir` without ever following any

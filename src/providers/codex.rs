@@ -279,10 +279,21 @@ impl Codex {
     ) -> anyhow::Result<WrittenSession> {
         let target_session_id = uuid::Uuid::new_v4().to_string();
         let now = chrono::Utc::now();
-        let year = now.format("%Y").to_string();
-        let month = now.format("%m").to_string();
-        let day = now.format("%d").to_string();
-        let ts_part = now.format("%Y-%m-%dT%H-%M-%S").to_string();
+        let max_ts = now - chrono::Duration::seconds(5);
+        let valid_ts = |ms: i64| {
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+                .filter(|dt| dt.timestamp() > 0)
+        };
+        let effective_ts = session
+            .ended_at
+            .and_then(valid_ts)
+            .or_else(|| session.started_at.and_then(valid_ts))
+            .map(|dt| dt.min(max_ts))
+            .unwrap_or(max_ts);
+        let year = effective_ts.format("%Y").to_string();
+        let month = effective_ts.format("%m").to_string();
+        let day = effective_ts.format("%d").to_string();
+        let ts_part = effective_ts.format("%Y-%m-%dT%H-%M-%S").to_string();
         let filename = format!("rollout-{ts_part}-{target_session_id}.jsonl");
 
         let cwd = session
@@ -296,16 +307,16 @@ impl Codex {
             .to_string_lossy()
             .to_string();
 
-        let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let meta_iso = effective_ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let mut lines: Vec<String> = Vec::with_capacity(session.messages.len() + 1);
         lines.push(serde_json::to_string(&serde_json::json!({
             "type": "session_meta",
-            "timestamp": now_iso,
+            "timestamp": meta_iso,
             "payload": {
                 "id": target_session_id,
                 "session_id": target_session_id,
                 "cwd": cwd,
-                "timestamp": now_iso,
+                "timestamp": meta_iso,
                 "originator": "codex_cli_rs",
                 "cli_version": env!("CARGO_PKG_VERSION"),
                 "source": "cli",
@@ -318,7 +329,7 @@ impl Codex {
             let msg_iso = msg
                 .timestamp
                 .and_then(chrono::DateTime::from_timestamp_millis)
-                .unwrap_or(now)
+                .unwrap_or(effective_ts)
                 .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             for event in codex_events_for_message(msg, &msg_iso) {
                 lines.push(serde_json::to_string(&event)?);
@@ -3071,5 +3082,117 @@ not json
         );
         assert!(joined.contains("KEPT SUMMARY TASK"), "got: {joined}");
         assert!(joined.contains("POST answer"), "got: {joined}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cage_writer_validates_and_clamps_missing_invalid_and_future_timestamps() {
+        use crate::model::CanonicalSession;
+        use crate::providers::WrittenSession;
+        use std::fs;
+        use std::path::PathBuf;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cage_home = tmp.path().join("cage-home");
+        fs::create_dir_all(&cage_home).unwrap();
+
+        let make_session = |started_at: Option<i64>, ended_at: Option<i64>| CanonicalSession {
+            session_id: "src-codex-ts".to_string(),
+            provider_slug: "codex".to_string(),
+            workspace: Some(PathBuf::from("/tmp/codex-ts-ws")),
+            title: Some("ts test".to_string()),
+            started_at,
+            ended_at,
+            messages: vec![CanonicalMessage {
+                idx: 0,
+                role: MessageRole::User,
+                content: "hello".to_string(),
+                timestamp: None,
+                author: None,
+                tool_calls: vec![],
+                tool_results: vec![],
+                extra: json!(null),
+            }],
+            metadata: json!({}),
+            source_path: PathBuf::from("/tmp/src.jsonl"),
+            model_name: None,
+        };
+
+        let parse_meta_ts = |written: &WrittenSession| -> chrono::DateTime<chrono::Utc> {
+            let raw = fs::read_to_string(&written.paths[0]).unwrap();
+            let first: serde_json::Value =
+                serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+            let iso = first["timestamp"].as_str().unwrap();
+            chrono::DateTime::parse_from_rfc3339(iso)
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+        };
+
+        // 1. Missing both started_at and ended_at -> fallback <= now - 5s (max_ts, NOT now)
+        let before = chrono::Utc::now();
+        let w_missing = Codex
+            .write_session_to_cage_home_with_provider(&cage_home, &make_session(None, None), "berth")
+            .unwrap();
+        let after = chrono::Utc::now();
+        let ts_missing = parse_meta_ts(&w_missing);
+        assert!(
+            ts_missing <= after - chrono::Duration::seconds(4),
+            "missing timestamp must fall back to max_ts (now - 5s), got {ts_missing} vs before={before} after={after}"
+        );
+
+        // 2. Invalid ended_at (out-of-range / non-positive) with valid started_at -> uses started_at!
+        let valid_hist_ms = 1_700_000_000_000i64; // 2023-11-14T22:13:20.000Z
+        for bad_ended in [i64::MAX, 0, -5000] {
+            let w_fallback = Codex
+                .write_session_to_cage_home_with_provider(
+                    &cage_home,
+                    &make_session(Some(valid_hist_ms), Some(bad_ended)),
+                    "berth",
+                )
+                .unwrap();
+            let ts_fallback = parse_meta_ts(&w_fallback);
+            assert_eq!(
+                ts_fallback.timestamp_millis(),
+                valid_hist_ms,
+                "invalid ended_at={bad_ended} must fall back to valid started_at"
+            );
+            assert!(
+                w_fallback.paths[0]
+                    .to_string_lossy()
+                    .contains("/2023/11/14/"),
+                "rollout date path should reflect started_at: {}",
+                w_fallback.paths[0].display()
+            );
+        }
+
+        // 3. Both invalid -> fallback to max_ts (<= now - 5s)
+        let w_both_bad = Codex
+            .write_session_to_cage_home_with_provider(
+                &cage_home,
+                &make_session(Some(-1), Some(i64::MAX)),
+                "berth",
+            )
+            .unwrap();
+        let after_bad = chrono::Utc::now();
+        assert!(
+            parse_meta_ts(&w_both_bad) <= after_bad - chrono::Duration::seconds(4),
+            "both invalid timestamps must fall back to max_ts (now - 5s)"
+        );
+
+        // 4. Future-dated ended_at -> clamped to <= max_ts (now - 5s)
+        let future_ms = (chrono::Utc::now() + chrono::Duration::days(3)).timestamp_millis();
+        let w_future = Codex
+            .write_session_to_cage_home_with_provider(
+                &cage_home,
+                &make_session(None, Some(future_ms)),
+                "berth",
+            )
+            .unwrap();
+        let after_future = chrono::Utc::now();
+        let ts_future = parse_meta_ts(&w_future);
+        assert!(
+            ts_future <= after_future - chrono::Duration::seconds(4),
+            "future timestamp must clamp to max_ts (now - 5s), got {ts_future}"
+        );
     }
 }

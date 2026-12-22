@@ -4156,3 +4156,144 @@ fn tools_cli_command_and_peer_allow_deny_roundtrip() {
     assert!(human_stdout.contains("effective_active=false"));
     assert!(human_stdout.contains("active_pins      (none)"));
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_auto_host_sessions_flag_and_env_opt_out_reflected_in_dry_run_json() {
+    let probe = berth::sandbox::probe_sandbox_backend();
+    if !probe.available {
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let xdg_config = tmp.path().join("xdg-config");
+    let xdg_state = tmp.path().join("xdg-state");
+    let repo = home.join("projects/sync-test");
+    for d in [&home, &xdg_config, &xdg_state, &repo] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let central = TcpListener::bind("127.0.0.1:0").unwrap();
+    let central_addr = central.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let central_thread = thread::spawn(move || {
+        let _ = central.set_nonblocking(true);
+        while !stop_bg.load(Ordering::Relaxed) {
+            match central.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let body = if head.starts_with("POST /api/v1/ags/leases") {
+                        r#"{
+                            "lease_id":"lease_sync_01",
+                            "lease_token":"tok_sync_01",
+                            "work_session_id":"ws_sync_01",
+                            "account_id":922,
+                            "expires_at":"2099-01-01T00:00:00Z",
+                            "cage":{"cage_id":"cage_sync","gate_epoch":1,"timezone":"UTC","country_code":"US","locale":"en_US.UTF-8","strict_mode":true},
+                            "zone":{"zone_slug":"overseas","ingress_candidates":[{"node_id":"la-1","url":"http://127.0.0.1:9","weight":100}]}
+                        }"#
+                    } else {
+                        r#"{"released":true}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let init = Command::new(ags_bin())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env_remove("BERTH_CONFIG_DIR")
+        .env_remove("BERTH_STATE_DIR")
+        .env_remove("AGENT_SESSION_STATE_DIR")
+        .args([
+            "init",
+            "--url",
+            &format!("http://{central_addr}"),
+            "--key",
+            "sk-sync-e2e",
+            "--allow-insecure-http-for-tests",
+        ])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "init: {}", String::from_utf8_lossy(&init.stderr));
+
+    let run_dry = |args: &[&str], env_opt_out: Option<&str>| -> serde_json::Value {
+        let mut cmd = Command::new(ags_bin());
+        cmd.current_dir(&repo)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg_config)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .env_remove("BERTH_STATE_DIR")
+            .env_remove("AGENT_SESSION_STATE_DIR")
+            .env_remove("BERTH_AUTO_IMPORT_HOST_SESSIONS");
+        if let Some(val) = env_opt_out {
+            cmd.env("BERTH_AUTO_IMPORT_HOST_SESSIONS", val);
+        }
+        let out = cmd.args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "bh {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    // Default enabled across top-level launch commands and legacy `berth launch`
+    for args in [
+        vec!["--json", "claude", "--dry-run"],
+        vec!["--json", "codex", "--dry-run"],
+        vec!["--json", "agy", "--dry-run"],
+        vec!["--json", "grok", "--dry-run"],
+        vec!["--json", "berth", "launch", "--agent", "claude", "--dry-run"],
+    ] {
+        let v = run_dry(&args, None);
+        assert_eq!(v["dry_run"], true);
+        assert_eq!(v["auto_host_sessions"], true, "expected default true for {args:?}");
+    }
+
+    // Explicit `--no-host-sessions` disables auto sync
+    for args in [
+        vec!["--json", "claude", "--no-host-sessions", "--dry-run"],
+        vec!["--json", "codex", "--no-host-sessions", "--dry-run"],
+        vec!["--json", "grok", "--no-host-sessions", "--dry-run"],
+        vec![
+            "--json",
+            "berth",
+            "launch",
+            "--agent",
+            "codex",
+            "--no-host-sessions",
+            "--dry-run",
+        ],
+    ] {
+        let v = run_dry(&args, None);
+        assert_eq!(
+            v["auto_host_sessions"], false,
+            "expected false with --no-host-sessions for {args:?}"
+        );
+    }
+
+    // `BERTH_AUTO_IMPORT_HOST_SESSIONS=0` disables auto sync without CLI flag
+    let v_env = run_dry(&["--json", "claude", "--dry-run"], Some("0"));
+    assert_eq!(v_env["auto_host_sessions"], false);
+
+    stop.store(true, Ordering::Relaxed);
+    central_thread.join().unwrap();
+}

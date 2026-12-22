@@ -323,6 +323,62 @@ fn has_other_active_launch_lock(lock_dir: &Path, agent_prefix: &str, self_path: 
     false
 }
 
+/// Read-only check for whether ANY live `CageActiveLaunchGuard` is currently active under
+/// `<cage_root>/.active-launches`. Returns `false` when the directory does not exist or
+/// contains only stale/unlocked lock files; fails CLOSED (`true`) on symlinked/unreadable
+/// lock directories or unexpected lock errors.
+pub fn has_any_active_launch(cage_root: &Path) -> bool {
+    let lock_dir = cage_root.join(".active-launches");
+    match fs::symlink_metadata(&lock_dir) {
+        Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {}
+        Ok(_) => return true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    }
+    let rd = match fs::read_dir(&lock_dir) {
+        Ok(rd) => rd,
+        Err(_) => return true,
+    };
+    for ent_res in rd {
+        let ent = match ent_res {
+            Ok(e) => e,
+            Err(_) => return true,
+        };
+        let p = ent.path();
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            return true;
+        };
+        if !name.ends_with(".lock") {
+            continue;
+        }
+        match fs::OpenOptions::new().read(true).write(true).open(&p) {
+            Ok(f) => match f.try_lock() {
+                Err(std::fs::TryLockError::WouldBlock) => return true,
+                Ok(()) => drop(f),
+                Err(std::fs::TryLockError::Error(_)) => return true,
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+fn cage_root_for_home(old_home: &Path) -> Option<&Path> {
+    if old_home.file_name().and_then(|n| n.to_str()) == Some("home") {
+        old_home.parent()
+    } else {
+        None
+    }
+}
+
+fn is_untouched_synced_host_candidate(old_home: &Path, candidate: &Path) -> bool {
+    let Some(cage_root) = cage_root_for_home(old_home) else {
+        return false;
+    };
+    crate::session_hub::is_untouched_synced_host_file(cage_root, old_home, candidate)
+}
+
 /// Canonical per-account cage home environment variables for all stock CLIs.
 /// - Claude: `CLAUDE_CONFIG_DIR = <cage_home>/.claude`
 /// - Codex: `CODEX_HOME = <cage_home>/.codex`
@@ -959,6 +1015,7 @@ fn inspect_claude_cage(
             p.extension().and_then(|e| e.to_str()) == Some("jsonl")
         }));
     }
+    candidates.retain(|p| !is_untouched_synced_host_candidate(old_home, p));
     if candidates.len() > 1 {
         return DetectedCageSession {
             agent: "claude".into(),
@@ -1179,7 +1236,7 @@ fn inspect_codex_cage(
 ) -> DetectedCageSession {
     let codex_home = old_home.join(".codex");
     let sessions_dir = codex_home.join("sessions");
-    let candidates = matching_files(&sessions_dir, min_mtime, |p| {
+    let mut candidates = matching_files(&sessions_dir, min_mtime, |p| {
         if !p
             .file_name()
             .and_then(|n| n.to_str())
@@ -1194,6 +1251,7 @@ fn inspect_codex_cage(
         };
         workspace_paths_match(&rollout_cwd, workspace)
     });
+    candidates.retain(|p| !is_untouched_synced_host_candidate(old_home, p));
     if candidates.len() > 1 {
         return DetectedCageSession {
             agent: "codex".into(),
@@ -1678,6 +1736,7 @@ fn inspect_grok_cage(
     // to contain that prompt (rejecting any concurrent sibling's unrelated conversation).
     // Fail CLOSED if any candidate's transcript cannot be read!
     if evidence.explicit_resume_id.is_none() {
+        candidates.retain(|p| !is_untouched_synced_host_candidate(old_home, p));
         if let Some(ref prompt) = evidence.expected_prompt {
             let mut matched = Vec::with_capacity(candidates.len());
             for p in candidates {
@@ -2027,12 +2086,14 @@ fn inspect_agy_cage(old_home: &Path, min_mtime: Option<SystemTime>) -> DetectedC
     let conv_dir = agy_root.join("conversations");
     let brain_dir = agy_root.join("brain");
 
-    let db_cands = matching_files(&conv_dir, min_mtime, |p| {
+    let mut db_cands = matching_files(&conv_dir, min_mtime, |p| {
         p.extension().and_then(|e| e.to_str()) == Some("db")
     });
-    let transcript_cands = matching_files(&brain_dir, min_mtime, |p| {
+    let mut transcript_cands = matching_files(&brain_dir, min_mtime, |p| {
         p.file_name().and_then(|n| n.to_str()) == Some("transcript.jsonl")
     });
+    db_cands.retain(|p| !is_untouched_synced_host_candidate(old_home, p));
+    transcript_cands.retain(|p| !is_untouched_synced_host_candidate(old_home, p));
     let mut distinct_ids = BTreeSet::new();
     for db in &db_cands {
         if let Some(id) = db.file_stem().and_then(|s| s.to_str()) {
