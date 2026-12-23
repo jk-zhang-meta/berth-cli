@@ -3785,7 +3785,7 @@ fn write_claude_sandbox_config_at(
             extra_trust_paths,
             additional_dirs,
         );
-        return Err(BerthError::Unsupported(
+        return Err(BerthError::StrictIsolationUnavailable(
             "anchored Claude cage configuration requires Unix dir_fd isolation (Linux/WSL bwrap or macOS Seatbelt/Micro-VM)".into(),
         ));
     }
@@ -3968,7 +3968,7 @@ pub fn write_agy_sandbox_config(
     #[cfg(not(unix))]
     {
         let _ = (account_home, host_real_home, workspace_dir);
-        return Err(BerthError::Unsupported(
+        return Err(BerthError::StrictIsolationUnavailable(
             "anchored Antigravity cage configuration requires Unix dir_fd isolation".into(),
         ));
     }
@@ -4099,7 +4099,7 @@ pub fn write_grok_sandbox_config(
     #[cfg(not(unix))]
     {
         let _ = (account_home, host_real_home);
-        return Err(BerthError::Unsupported(
+        return Err(BerthError::StrictIsolationUnavailable(
             "anchored Grok cage configuration requires Unix dir_fd isolation".into(),
         ));
     }

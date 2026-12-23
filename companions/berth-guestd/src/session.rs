@@ -1,0 +1,4563 @@
+//! Per-session `mntns + netns` isolation supervisor (Landmine #1 defense).
+//!
+//! Each `StartSession` allocates an isolated [`SessionContext`] with:
+//! - Private staging directories bound via `CLONE_NEWNS` to neutral guest paths:
+//!   - `/run/sys-state` (root-owned `0755`, read-only `0444` files — zero sibling visibility)
+//!   - `/tmp/inbox` (`0400` read-only attachments)
+//!   - `/workspace` and `/mnt/workstation/<alias>`
+//! - Private network namespace (`CLONE_NEWNET`) with its own `tun0` device wired
+//!   exclusively to THIS session's [`ChannelKind::NetFrame`] stream — making
+//!   cross-session `10.200.0.10:22` misrouting structurally impossible.
+//! - POSIX PTY allocation, `TIOCSWINSZ` + `SIGWINCH` resize, signal/cancel
+//!   forwarding, and clean `SessionExited` reporting.
+//! - Atomic, fail-closed `WorkflowAssetSync` read-only generation projection
+//!   rejecting symlink escapes and forbidden credential filenames.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use berth_protocol::{BarrierPhase, MuxStream, SyncedAssetFile};
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::task::JoinHandle;
+use tracing::{debug, info, warn};
+
+use crate::fuse_watchdog::{FuseWatchdog, FuseWatchdogError, RevokeOutcome, discover_fuse_conn_id};
+use crate::init::{
+    GUEST_HOME_DIR, GUEST_INBOX_DIR, GUEST_SYS_STATE_DIR, GUEST_WORKSPACE_DIR,
+    GUEST_WORKSTATION_MNT_DIR, GuestOsOps, InitError, ManagedPidRegistry, MountFlags, MountSpec,
+    PROC_MOUNTINFO_PATH, contains_forbidden_guest_brand, global_pid_registry,
+};
+use crate::session_sync::sha256_hex;
+use crate::status::{
+    StatusError, StatusRegistry, atomic_write_readonly, publish_workstation_metadata,
+    publish_workstation_prompt,
+};
+
+/// Default session-local IPv4 CIDR assigned to each isolated `netns`'s `tun0`.
+pub const SESSION_TUN_IFNAME: &str = "tun0";
+pub const SESSION_TUN_IPV4_CIDR: &str = "10.200.0.2/24";
+pub const SESSION_TUN_MTU: u32 = 1500;
+
+/// Default host-side SFTP VIP reachable inside each session's isolated `netns`.
+pub const SESSION_SSHFS_HOST: &str = "10.200.0.10";
+pub const SESSION_SSHFS_PORT: u16 = 22;
+pub const DEFAULT_SSHFS_BIN: &str = "/usr/bin/sshfs";
+pub const DEFAULT_SSHFS_READY_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Initial JSON header sent as the first frame on `ChannelKind::Pty` and
+/// `ChannelKind::NetFrame` streams to bind the stream to an exact `session_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamBind {
+    pub session_id: String,
+}
+
+impl StreamBind {
+    pub fn encode_bytes(&self) -> Result<Bytes, SessionError> {
+        let raw =
+            serde_json::to_vec(self).map_err(|e| SessionError::InvalidStreamBind(e.to_string()))?;
+        Ok(Bytes::from(raw))
+    }
+
+    pub fn decode_bytes(bytes: &[u8]) -> Result<Self, SessionError> {
+        if bytes.len() > 4096 {
+            return Err(SessionError::InvalidStreamBind(
+                "stream bind header exceeds 4 KiB".to_string(),
+            ));
+        }
+        let bind: Self = serde_json::from_slice(bytes)
+            .map_err(|e| SessionError::InvalidStreamBind(e.to_string()))?;
+        validate_session_id(&bind.session_id)?;
+        Ok(bind)
+    }
+}
+
+/// Controls whether sessions enter real Linux kernel namespaces (`CLONE_NEWNS | CLONE_NEWNET`)
+/// or simulate namespace isolation against per-session staging directories (for unprivileged tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamespaceMode {
+    /// Real Linux Micro-VM mode: enters `CLONE_NEWNS | CLONE_NEWNET`, applies
+    /// private bind mounts, creates `tun0`, and drops to `dev_uid:dev_gid`.
+    LinuxKernel,
+    /// Unprivileged test/simulation mode: records namespace & mount operations
+    /// via [`GuestOsOps`] while isolating files into per-session staging trees.
+    Simulated,
+}
+
+/// Errors produced by session isolation, PTY, inbox, mount, or workflow asset ops.
+#[derive(Debug, Error)]
+pub enum SessionError {
+    #[error("invalid session_id '{0}'")]
+    InvalidSessionId(String),
+
+    #[error("session already exists: {0}")]
+    DuplicateSession(String),
+
+    #[error("unknown session: {0}")]
+    UnknownSession(String),
+
+    #[error("invalid session argv: {0}")]
+    InvalidArgv(String),
+
+    #[error("invalid guest path '{path}': {reason}")]
+    InvalidGuestPath { path: String, reason: String },
+
+    #[error("invalid inbox attachment '{filename}': {reason}")]
+    InvalidInboxAttachment { filename: String, reason: String },
+
+    #[error("workflow asset rejected ({rel_path}): {reason}")]
+    WorkflowAssetRejected { rel_path: String, reason: String },
+
+    #[error("stale workflow asset generation: received {received}, current {current}")]
+    StaleWorkflowGeneration { received: u64, current: u64 },
+
+    #[error("invalid stream bind header: {0}")]
+    InvalidStreamBind(String),
+
+    #[error("PTY error: {0}")]
+    Pty(String),
+
+    #[error("process spawn error: {0}")]
+    Spawn(String),
+
+    #[error("mount runner error: {0}")]
+    MountRunner(String),
+
+    #[error("workstation barrier failed for session '{session_id}': {reason}")]
+    BarrierFailed { session_id: String, reason: String },
+
+    #[error("session network readiness failed: {0}")]
+    NetSetup(String),
+
+    #[error("OS error: {0}")]
+    Os(#[from] InitError),
+
+    #[error("status publisher error: {0}")]
+    Status(#[from] StatusError),
+
+    #[error("FUSE watchdog error: {0}")]
+    Fuse(#[from] FuseWatchdogError),
+
+    #[error("I/O error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// Per-session isolated staging directories backing the session's mount namespace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionPaths {
+    pub root: PathBuf,
+    pub sys_state_dir: PathBuf,
+    pub inbox_dir: PathBuf,
+    pub workspace_dir: PathBuf,
+    pub workstation_dir: PathBuf,
+    pub workflow_dir: PathBuf,
+}
+
+/// Inputs for starting an isolated session (mirrors `ControlMessage::StartSession`).
+#[derive(Debug, Clone)]
+pub struct StartSessionSpec {
+    pub session_id: String,
+    pub agent: String,
+    pub argv: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub guest_cwd: String,
+    pub term: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub workstation_enabled: bool,
+    pub read_only_workspace: bool,
+    pub prompt_file_path: Option<String>,
+    pub prompt_content: Option<String>,
+    pub gateway_loopback_port: u16,
+}
+
+/// Notification emitted when a session's child process exits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionExitEvent {
+    pub session_id: String,
+    pub exit_code: i32,
+    pub signal: Option<i32>,
+}
+
+/// Active mount metadata published inside a session's neutral `workstation.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMountMeta {
+    pub mount_id: String,
+    pub mount_point: String,
+    pub export_name: String,
+    pub read_only: bool,
+}
+
+/// Parameters for granting a session FUSE/SSHFS mount.
+#[derive(Clone)]
+pub struct MountGrantSpec {
+    pub session_id: String,
+    pub mount_id: String,
+    pub mount_point: String,
+    pub export_name: String,
+    pub read_only: bool,
+    pub ssh_user: String,
+    pub ssh_private_key_openssh: String,
+    pub ssh_host_pubkey_openssh: String,
+    pub explicit_conn_id: Option<u64>,
+}
+
+impl fmt::Debug for MountGrantSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MountGrantSpec")
+            .field("session_id", &self.session_id)
+            .field("mount_id", &self.mount_id)
+            .field("mount_point", &self.mount_point)
+            .field("export_name", &self.export_name)
+            .field("read_only", &self.read_only)
+            .field("ssh_user", &self.ssh_user)
+            .field("ssh_private_key_openssh", &"[REDACTED]")
+            .field("ssh_host_pubkey_openssh", &self.ssh_host_pubkey_openssh)
+            .field("explicit_conn_id", &self.explicit_conn_id)
+            .finish()
+    }
+}
+
+/// Request passed to [`MountRunner::mount_sshfs`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct SshfsMountRequest {
+    pub session_id: String,
+    pub mount_id: String,
+    pub mount_point: PathBuf,
+    pub staged_mount_point: PathBuf,
+    pub session_root: PathBuf,
+    pub namespace_pid: u32,
+    pub export_name: String,
+    pub read_only: bool,
+    pub ssh_user: String,
+    pub ssh_private_key_openssh: String,
+    pub ssh_host_pubkey_openssh: String,
+    pub remote_host: String,
+    pub remote_port: u16,
+    pub dev_uid: u32,
+    pub dev_gid: u32,
+}
+
+impl fmt::Debug for SshfsMountRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshfsMountRequest")
+            .field("session_id", &self.session_id)
+            .field("mount_id", &self.mount_id)
+            .field("mount_point", &self.mount_point)
+            .field("staged_mount_point", &self.staged_mount_point)
+            .field("session_root", &self.session_root)
+            .field("namespace_pid", &self.namespace_pid)
+            .field("export_name", &self.export_name)
+            .field("read_only", &self.read_only)
+            .field("ssh_user", &self.ssh_user)
+            .field("ssh_private_key_openssh", &"[REDACTED]")
+            .field("ssh_host_pubkey_openssh", &self.ssh_host_pubkey_openssh)
+            .field("remote_host", &self.remote_host)
+            .field("remote_port", &self.remote_port)
+            .field("dev_uid", &self.dev_uid)
+            .field("dev_gid", &self.dev_gid)
+            .finish()
+    }
+}
+
+/// Handle representing a verified, active FUSE/SSHFS mount owned by a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountedSshfsHandle {
+    pub session_id: String,
+    pub mount_id: String,
+    pub mount_point: PathBuf,
+    pub export_name: String,
+    pub read_only: bool,
+    pub namespace_pid: u32,
+    pub namespace_path: Option<PathBuf>,
+    pub mountinfo_path: PathBuf,
+    pub sshfs_pid: Option<u32>,
+    pub conn_id: Option<u64>,
+    pub key_dir: Option<PathBuf>,
+}
+
+/// Abstracts mounting, cache-coherence barrier draining/invalidation, and
+/// unmounting of per-session FUSE/SSHFS mounts.
+pub trait MountRunner: Send + Sync {
+    fn mount_sshfs(&self, req: &SshfsMountRequest) -> Result<MountedSshfsHandle, SessionError>;
+
+    fn drain_and_invalidate(
+        &self,
+        handle: &MountedSshfsHandle,
+        phase: BarrierPhase,
+        changed_paths: &[String],
+        overflow_subtree: Option<&str>,
+    ) -> Result<u64, SessionError>;
+
+    fn unmount(&self, handle: &MountedSshfsHandle) -> Result<(), SessionError>;
+}
+
+/// Real Linux `/usr/bin/sshfs` mount runner.
+///
+/// Writes ephemeral client private key (`0600`) + host pubkey (`0600`) inside
+/// session-private tmpfs, invokes `/usr/bin/sshfs` with `--host-pubkey`,
+/// `--identity`, `--notify-ready-fd`, and read-only option when requested,
+/// waits for readiness on `ready-fd`, verifies the mount appears in `mountinfo`
+/// BEFORE succeeding, and wipes ephemeral key material on failure and exit.
+pub struct LinuxSshfsMountRunner {
+    sshfs_bin: PathBuf,
+    mountinfo_override: Option<PathBuf>,
+    enter_namespaces: bool,
+    ready_timeout: Duration,
+    os_ops: Arc<dyn GuestOsOps>,
+    children: Mutex<BTreeMap<(String, String), std::process::Child>>,
+    barrier_seqs: Mutex<BTreeMap<(String, String), u64>>,
+}
+
+impl LinuxSshfsMountRunner {
+    #[must_use]
+    pub fn new(os_ops: Arc<dyn GuestOsOps>) -> Self {
+        Self {
+            sshfs_bin: PathBuf::from(DEFAULT_SSHFS_BIN),
+            mountinfo_override: None,
+            enter_namespaces: true,
+            ready_timeout: DEFAULT_SSHFS_READY_TIMEOUT,
+            os_ops,
+            children: Mutex::new(BTreeMap::new()),
+            barrier_seqs: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Creates a configurable [`LinuxSshfsMountRunner`] (e.g. for unprivileged
+    /// tests against a fake `sshfs` executable and temporary `mountinfo` file).
+    #[must_use]
+    pub fn with_options(
+        sshfs_bin: PathBuf,
+        mountinfo_override: Option<PathBuf>,
+        enter_namespaces: bool,
+        ready_timeout: Duration,
+        os_ops: Arc<dyn GuestOsOps>,
+    ) -> Self {
+        Self {
+            sshfs_bin,
+            mountinfo_override,
+            enter_namespaces,
+            ready_timeout,
+            os_ops,
+            children: Mutex::new(BTreeMap::new()),
+            barrier_seqs: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn resolve_mountinfo_path(&self, namespace_pid: u32) -> PathBuf {
+        if let Some(p) = &self.mountinfo_override {
+            return p.clone();
+        }
+        if self.enter_namespaces && namespace_pid > 0 {
+            PathBuf::from(format!("/proc/{namespace_pid}/mountinfo"))
+        } else {
+            PathBuf::from(PROC_MOUNTINFO_PATH)
+        }
+    }
+}
+
+struct KeyDirCleanupGuard {
+    dir: PathBuf,
+    armed: bool,
+}
+
+impl KeyDirCleanupGuard {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for KeyDirCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            shred_and_remove_key_dir(&self.dir);
+        }
+    }
+}
+
+fn write_secret_file_0600(path: &Path, content: &[u8]) -> Result<(), SessionError> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|source| SessionError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    file.write_all(content).map_err(|source| SessionError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    file.sync_all().map_err(|source| SessionError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    drop(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|source| {
+            SessionError::Io {
+                path: path.to_path_buf(),
+                source,
+            }
+        })?;
+    }
+    Ok(())
+}
+
+fn shred_and_remove_key_dir(dir: &Path) {
+    for name in ["identity", "host.pub"] {
+        let p = dir.join(name);
+        if let Ok(meta) = fs::symlink_metadata(&p)
+            && meta.is_file()
+        {
+            if let Ok(mut f) = OpenOptions::new().write(true).open(&p) {
+                let zeros = vec![0u8; meta.len().min(65_536) as usize];
+                let _ = f.write_all(&zeros);
+                let _ = f.sync_all();
+            }
+            let _ = fs::remove_file(&p);
+        }
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+impl MountRunner for LinuxSshfsMountRunner {
+    fn mount_sshfs(&self, req: &SshfsMountRequest) -> Result<MountedSshfsHandle, SessionError> {
+        validate_mount_id(&req.mount_id)?;
+        validate_ssh_mount_credentials(
+            &req.ssh_user,
+            &req.ssh_private_key_openssh,
+            &req.ssh_host_pubkey_openssh,
+            &req.export_name,
+        )?;
+
+        let key_dir = req.session_root.join(".sshfs-keys").join(&req.mount_id);
+        fs::create_dir_all(&key_dir).map_err(|source| SessionError::Io {
+            path: key_dir.clone(),
+            source,
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&key_dir, fs::Permissions::from_mode(0o700)).map_err(|source| {
+                SessionError::Io {
+                    path: key_dir.clone(),
+                    source,
+                }
+            })?;
+        }
+        let mut key_guard = KeyDirCleanupGuard::new(key_dir.clone());
+
+        let identity_path = key_dir.join("identity");
+        let host_pubkey_path = key_dir.join("host.pub");
+        write_secret_file_0600(&identity_path, req.ssh_private_key_openssh.as_bytes())?;
+        write_secret_file_0600(&host_pubkey_path, req.ssh_host_pubkey_openssh.as_bytes())?;
+
+        let remote_dir = if req.export_name.starts_with('/') {
+            req.export_name.clone()
+        } else {
+            format!("/{}", req.export_name)
+        };
+        let remote_spec = format!("{}@{}:{}", req.ssh_user, req.remote_host, remote_dir);
+
+        let mountinfo_path = self.resolve_mountinfo_path(req.namespace_pid);
+        let namespace_path = if self.enter_namespaces && req.namespace_pid > 0 {
+            Some(PathBuf::from(format!("/proc/{}/ns/mnt", req.namespace_pid)))
+        } else {
+            None
+        };
+
+        #[cfg(target_os = "linux")]
+        let mut child = pty_unix::spawn_sshfs_and_wait_ready(
+            &self.sshfs_bin,
+            &remote_spec,
+            &req.mount_point,
+            req.remote_port,
+            &identity_path,
+            &host_pubkey_path,
+            req.read_only,
+            req.dev_uid,
+            req.dev_gid,
+            self.enter_namespaces.then_some(req.namespace_pid),
+            self.ready_timeout,
+        )?;
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (&remote_spec, &mountinfo_path, &namespace_path);
+            return Err(SessionError::MountRunner(
+                "LinuxSshfsMountRunner requires Linux".to_string(),
+            ));
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let sshfs_pid = child.id();
+            // Verify mount actually appears in `mountinfo` BEFORE returning success.
+            let mut conn_id = None;
+            for attempt in 0..5 {
+                match discover_fuse_conn_id(&mountinfo_path, &req.mount_point) {
+                    Ok(Some(id)) => {
+                        conn_id = Some(id);
+                        break;
+                    }
+                    Ok(None) => {
+                        if attempt < 4 {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+                    Err(err) => {
+                        pty_unix::terminate_and_reap_child(&mut child);
+                        return Err(SessionError::MountRunner(format!(
+                            "failed to verify mountinfo {}: {err}",
+                            mountinfo_path.display()
+                        )));
+                    }
+                }
+            }
+
+            let Some(verified_conn_id) = conn_id else {
+                pty_unix::terminate_and_reap_child(&mut child);
+                return Err(SessionError::MountRunner(format!(
+                    "sshfs signaled ready but mount {} did not appear in {}",
+                    req.mount_point.display(),
+                    mountinfo_path.display()
+                )));
+            };
+
+            // Ephemeral key material has already been loaded by sshfs prior to READY;
+            // wipe and remove it immediately so private keys never linger in tmpfs.
+            key_guard.disarm();
+            shred_and_remove_key_dir(&key_dir);
+
+            let key = (req.session_id.clone(), req.mount_id.clone());
+            self.children
+                .lock()
+                .expect("sshfs children lock")
+                .insert(key, child);
+
+            Ok(MountedSshfsHandle {
+                session_id: req.session_id.clone(),
+                mount_id: req.mount_id.clone(),
+                mount_point: req.mount_point.clone(),
+                export_name: req.export_name.clone(),
+                read_only: req.read_only,
+                namespace_pid: req.namespace_pid,
+                namespace_path,
+                mountinfo_path,
+                sshfs_pid: Some(sshfs_pid),
+                conn_id: Some(verified_conn_id),
+                key_dir: Some(key_dir),
+            })
+        }
+    }
+
+    fn drain_and_invalidate(
+        &self,
+        handle: &MountedSshfsHandle,
+        phase: BarrierPhase,
+        changed_paths: &[String],
+        overflow_subtree: Option<&str>,
+    ) -> Result<u64, SessionError> {
+        let Some(expected_conn_id) = handle.conn_id else {
+            return Err(SessionError::MountRunner(format!(
+                "mount '{}' has no verified FUSE connection id",
+                handle.mount_id
+            )));
+        };
+
+        let current_conn = discover_fuse_conn_id(&handle.mountinfo_path, &handle.mount_point)
+            .map_err(|e| SessionError::MountRunner(e.to_string()))?;
+        if current_conn != Some(expected_conn_id) {
+            return Err(SessionError::MountRunner(format!(
+                "FUSE mount '{}' at {} is not active in {} (expected conn_id={}, found={current_conn:?})",
+                handle.mount_id,
+                handle.mount_point.display(),
+                handle.mountinfo_path.display(),
+                expected_conn_id
+            )));
+        }
+
+        // Verify the sshfs child daemon is still alive before executing the barrier.
+        let key = (handle.session_id.clone(), handle.mount_id.clone());
+        if let Some(child) = self
+            .children
+            .lock()
+            .expect("sshfs children lock")
+            .get_mut(&key)
+        {
+            let pid = child.id();
+            if global_pid_registry().peek_reaped_status(pid).is_some() {
+                return Err(SessionError::MountRunner(format!(
+                    "sshfs daemon (pid={pid}) for mount '{}' already exited",
+                    handle.mount_id
+                )));
+            }
+            if let Ok(Some(st)) = child.try_wait() {
+                return Err(SessionError::MountRunner(format!(
+                    "sshfs daemon (pid={pid}) for mount '{}' exited prematurely ({st})",
+                    handle.mount_id
+                )));
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        pty_unix::execute_linux_fuse_barrier(
+            &handle.mount_point,
+            self.enter_namespaces.then_some(handle.namespace_pid),
+            phase,
+            changed_paths,
+            overflow_subtree,
+        )?;
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (phase, changed_paths, overflow_subtree);
+            return Err(SessionError::MountRunner(
+                "LinuxSshfsMountRunner requires Linux".to_string(),
+            ));
+        }
+
+        // Confirm mount did not abort mid-barrier.
+        let post_conn = discover_fuse_conn_id(&handle.mountinfo_path, &handle.mount_point)
+            .map_err(|e| SessionError::MountRunner(e.to_string()))?;
+        if post_conn != Some(expected_conn_id) {
+            return Err(SessionError::MountRunner(format!(
+                "FUSE mount '{}' disappeared during {phase:?} barrier",
+                handle.mount_id
+            )));
+        }
+
+        let mut seqs = self.barrier_seqs.lock().expect("barrier seqs lock");
+        let entry = seqs.entry(key).or_insert(0);
+        *entry = entry.saturating_add(1);
+        Ok(*entry)
+    }
+
+    fn unmount(&self, handle: &MountedSshfsHandle) -> Result<(), SessionError> {
+        if let Some(dir) = &handle.key_dir {
+            shred_and_remove_key_dir(dir);
+        }
+
+        let key = (handle.session_id.clone(), handle.mount_id.clone());
+        let child = self
+            .children
+            .lock()
+            .expect("sshfs children lock")
+            .remove(&key);
+        #[cfg(target_os = "linux")]
+        if let Some(mut c) = child {
+            pty_unix::terminate_and_reap_child(&mut c);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = child;
+
+        if let Some(pid) = handle.sshfs_pid {
+            global_pid_registry().unregister(pid);
+        }
+
+        // Idempotent targeted detach if still present in mountinfo.
+        if let Ok(Some(_)) = discover_fuse_conn_id(&handle.mountinfo_path, &handle.mount_point) {
+            let _ = self.os_ops.umount_in_namespace(
+                &handle.mount_point,
+                true,
+                true,
+                (handle.namespace_pid > 0).then_some(handle.namespace_pid),
+                handle.namespace_path.as_deref(),
+            );
+        }
+
+        self.barrier_seqs
+            .lock()
+            .expect("barrier seqs lock")
+            .remove(&key);
+        Ok(())
+    }
+}
+
+/// Recorded `mount_sshfs` call captured by [`MockMountRunner`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedMountCall {
+    pub session_id: String,
+    pub mount_id: String,
+    pub mount_point: PathBuf,
+    pub export_name: String,
+    pub read_only: bool,
+    pub ssh_user: String,
+    pub ssh_private_key_openssh: String,
+    pub ssh_host_pubkey_openssh: String,
+    pub remote_host: String,
+    pub remote_port: u16,
+    pub namespace_pid: u32,
+}
+
+/// Recorded `drain_and_invalidate` call captured by [`MockMountRunner`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedBarrierCall {
+    pub session_id: String,
+    pub mount_id: String,
+    pub mount_point: PathBuf,
+    pub phase: BarrierPhase,
+    pub changed_paths: Vec<String>,
+    pub overflow_subtree: Option<String>,
+    pub returned_seq: u64,
+}
+
+/// Recorded `unmount` call captured by [`MockMountRunner`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedUnmountCall {
+    pub session_id: String,
+    pub mount_id: String,
+    pub mount_point: PathBuf,
+    pub conn_id: Option<u64>,
+}
+
+#[derive(Default)]
+struct MockMountState {
+    mount_calls: Vec<RecordedMountCall>,
+    barrier_calls: Vec<RecordedBarrierCall>,
+    unmount_calls: Vec<RecordedUnmountCall>,
+    active_mounts: BTreeMap<(String, String), MountedSshfsHandle>,
+    barrier_seqs: BTreeMap<(String, String), u64>,
+    fail_mounts: BTreeMap<String, String>,
+    fail_barriers: BTreeMap<String, String>,
+    fail_unmounts: BTreeMap<String, String>,
+}
+
+/// Deterministic test double for [`MountRunner`] recording mount calls, SSH
+/// keys, barrier drain/invalidation calls, and unmount calls.
+pub struct MockMountRunner {
+    mountinfo_path: PathBuf,
+    state: Mutex<MockMountState>,
+}
+
+impl MockMountRunner {
+    #[must_use]
+    pub fn new(mountinfo_path: PathBuf) -> Self {
+        Self {
+            mountinfo_path,
+            state: Mutex::new(MockMountState::default()),
+        }
+    }
+
+    pub fn fail_mount_for(&self, mount_id: impl Into<String>, reason: impl Into<String>) {
+        self.state
+            .lock()
+            .expect("mock mount lock")
+            .fail_mounts
+            .insert(mount_id.into(), reason.into());
+    }
+
+    pub fn clear_fail_mount_for(&self, mount_id: &str) {
+        self.state
+            .lock()
+            .expect("mock mount lock")
+            .fail_mounts
+            .remove(mount_id);
+    }
+
+    pub fn fail_barrier_for(&self, session_id: impl Into<String>, reason: impl Into<String>) {
+        self.state
+            .lock()
+            .expect("mock mount lock")
+            .fail_barriers
+            .insert(session_id.into(), reason.into());
+    }
+
+    pub fn clear_fail_barrier_for(&self, session_id: &str) {
+        self.state
+            .lock()
+            .expect("mock mount lock")
+            .fail_barriers
+            .remove(session_id);
+    }
+
+    pub fn fail_unmount_for(&self, mount_id: impl Into<String>, reason: impl Into<String>) {
+        self.state
+            .lock()
+            .expect("mock mount lock")
+            .fail_unmounts
+            .insert(mount_id.into(), reason.into());
+    }
+
+    #[must_use]
+    pub fn mount_calls(&self) -> Vec<RecordedMountCall> {
+        self.state
+            .lock()
+            .expect("mock mount lock")
+            .mount_calls
+            .clone()
+    }
+
+    #[must_use]
+    pub fn barrier_calls(&self) -> Vec<RecordedBarrierCall> {
+        self.state
+            .lock()
+            .expect("mock mount lock")
+            .barrier_calls
+            .clone()
+    }
+
+    #[must_use]
+    pub fn unmount_calls(&self) -> Vec<RecordedUnmountCall> {
+        self.state
+            .lock()
+            .expect("mock mount lock")
+            .unmount_calls
+            .clone()
+    }
+}
+
+impl MountRunner for MockMountRunner {
+    fn mount_sshfs(&self, req: &SshfsMountRequest) -> Result<MountedSshfsHandle, SessionError> {
+        validate_mount_id(&req.mount_id)?;
+        validate_ssh_mount_credentials(
+            &req.ssh_user,
+            &req.ssh_private_key_openssh,
+            &req.ssh_host_pubkey_openssh,
+            &req.export_name,
+        )?;
+
+        let conn_id = discover_fuse_conn_id(&self.mountinfo_path, &req.mount_point)
+            .ok()
+            .flatten();
+
+        let mut st = self.state.lock().expect("mock mount lock");
+        st.mount_calls.push(RecordedMountCall {
+            session_id: req.session_id.clone(),
+            mount_id: req.mount_id.clone(),
+            mount_point: req.mount_point.clone(),
+            export_name: req.export_name.clone(),
+            read_only: req.read_only,
+            ssh_user: req.ssh_user.clone(),
+            ssh_private_key_openssh: req.ssh_private_key_openssh.clone(),
+            ssh_host_pubkey_openssh: req.ssh_host_pubkey_openssh.clone(),
+            remote_host: req.remote_host.clone(),
+            remote_port: req.remote_port,
+            namespace_pid: req.namespace_pid,
+        });
+        if let Some(reason) = st.fail_mounts.get(&req.mount_id) {
+            return Err(SessionError::MountRunner(reason.clone()));
+        }
+
+        let namespace_path = (req.namespace_pid > 0)
+            .then(|| PathBuf::from(format!("/proc/{}/ns/mnt", req.namespace_pid)));
+        let handle = MountedSshfsHandle {
+            session_id: req.session_id.clone(),
+            mount_id: req.mount_id.clone(),
+            mount_point: req.mount_point.clone(),
+            export_name: req.export_name.clone(),
+            read_only: req.read_only,
+            namespace_pid: req.namespace_pid,
+            namespace_path,
+            mountinfo_path: self.mountinfo_path.clone(),
+            sshfs_pid: None,
+            conn_id,
+            key_dir: None,
+        };
+        st.active_mounts.insert(
+            (req.session_id.clone(), req.mount_id.clone()),
+            handle.clone(),
+        );
+        Ok(handle)
+    }
+
+    fn drain_and_invalidate(
+        &self,
+        handle: &MountedSshfsHandle,
+        phase: BarrierPhase,
+        changed_paths: &[String],
+        overflow_subtree: Option<&str>,
+    ) -> Result<u64, SessionError> {
+        let mut st = self.state.lock().expect("mock mount lock");
+        let key = (handle.session_id.clone(), handle.mount_id.clone());
+        if !st.active_mounts.contains_key(&key) {
+            return Err(SessionError::MountRunner(format!(
+                "mount '{}' for session '{}' is not mounted",
+                handle.mount_id, handle.session_id
+            )));
+        }
+        if let Some(reason) = st.fail_barriers.get(&handle.session_id) {
+            return Err(SessionError::MountRunner(reason.clone()));
+        }
+        let seq_entry = st.barrier_seqs.entry(key).or_insert(0);
+        *seq_entry = seq_entry.saturating_add(1);
+        let seq = *seq_entry;
+        st.barrier_calls.push(RecordedBarrierCall {
+            session_id: handle.session_id.clone(),
+            mount_id: handle.mount_id.clone(),
+            mount_point: handle.mount_point.clone(),
+            phase,
+            changed_paths: changed_paths.to_vec(),
+            overflow_subtree: overflow_subtree.map(str::to_string),
+            returned_seq: seq,
+        });
+        Ok(seq)
+    }
+
+    fn unmount(&self, handle: &MountedSshfsHandle) -> Result<(), SessionError> {
+        let mut st = self.state.lock().expect("mock mount lock");
+        if let Some(reason) = st.fail_unmounts.get(&handle.mount_id) {
+            return Err(SessionError::MountRunner(reason.clone()));
+        }
+        let key = (handle.session_id.clone(), handle.mount_id.clone());
+        st.active_mounts.remove(&key);
+        st.barrier_seqs.remove(&key);
+        st.unmount_calls.push(RecordedUnmountCall {
+            session_id: handle.session_id.clone(),
+            mount_id: handle.mount_id.clone(),
+            mount_point: handle.mount_point.clone(),
+            conn_id: handle.conn_id,
+        });
+        Ok(())
+    }
+}
+
+/// Guest-side handle to a session's isolated `tun0` packet queues (used in tests
+/// and by the Linux `tun0` device driver loop).
+pub struct SessionNetEndpoint {
+    /// Packets emitted by processes inside this session's `netns` toward host.
+    pub tx_to_host: mpsc::Sender<Bytes>,
+    /// Packets arriving from this session's `ChannelKind::NetFrame` into `netns`.
+    pub rx_from_host: mpsc::Receiver<Bytes>,
+}
+
+struct SessionNetRouter {
+    /// Queue carrying packets from guest `tun0` to this session's `NetFrame` stream.
+    from_guest_rx: Arc<AsyncMutex<mpsc::Receiver<Bytes>>>,
+    /// Queue delivering packets from this session's `NetFrame` stream to guest `tun0`.
+    to_guest_tx: mpsc::Sender<Bytes>,
+    /// Optional guest-side endpoint kept available until claimed by `tun0` or a test.
+    guest_endpoint: Mutex<Option<SessionNetEndpoint>>,
+    pump_task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl SessionNetRouter {
+    fn new() -> Self {
+        let (from_guest_tx, from_guest_rx) = mpsc::channel(256);
+        let (to_guest_tx, to_guest_rx) = mpsc::channel(256);
+        Self {
+            from_guest_rx: Arc::new(AsyncMutex::new(from_guest_rx)),
+            to_guest_tx,
+            guest_endpoint: Mutex::new(Some(SessionNetEndpoint {
+                tx_to_host: from_guest_tx,
+                rx_from_host: to_guest_rx,
+            })),
+            pump_task: Mutex::new(None),
+        }
+    }
+
+    fn take_guest_endpoint(&self) -> Option<SessionNetEndpoint> {
+        self.guest_endpoint
+            .lock()
+            .expect("net endpoint lock")
+            .take()
+    }
+
+    fn is_ready(&self) -> bool {
+        !self.to_guest_tx.is_closed()
+    }
+
+    fn attach_stream(&self, session_id: String, stream: MuxStream) {
+        let (reader, writer) = stream.split();
+        let from_guest_rx = Arc::clone(&self.from_guest_rx);
+        let to_guest_tx = self.to_guest_tx.clone();
+
+        let task = tokio::spawn(async move {
+            let sid_in = session_id.clone();
+            let inbound = async move {
+                while let Ok(Some(pkt)) = reader.recv().await {
+                    if to_guest_tx.send(pkt).await.is_err() {
+                        break;
+                    }
+                }
+                debug!(session_id = %sid_in, "NetFrame inbound loop ended");
+            };
+
+            let sid_out = session_id;
+            let outbound = async move {
+                let mut rx = from_guest_rx.lock().await;
+                while let Some(pkt) = rx.recv().await {
+                    if writer.send_message(pkt).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = writer.finish().await;
+                debug!(session_id = %sid_out, "NetFrame outbound loop ended");
+            };
+
+            tokio::select! {
+                () = inbound => {}
+                () = outbound => {}
+            }
+        });
+
+        let mut slot = self.pump_task.lock().expect("net pump lock");
+        if let Some(prev) = slot.replace(task) {
+            prev.abort();
+        }
+    }
+
+    fn shutdown(&self) {
+        if let Some(task) = self.pump_task.lock().expect("net pump lock").take() {
+            task.abort();
+        }
+    }
+}
+
+/// Active isolated session context managed by [`SessionManager`].
+pub struct SessionContext {
+    pub session_id: String,
+    pub pid: u32,
+    pub paths: SessionPaths,
+    pub workstation_enabled: bool,
+    pub read_only_workspace: bool,
+    pub gateway_loopback_port: u16,
+    pty_master: Option<Arc<pty_unix::PtyMaster>>,
+    pty_pump_task: Mutex<Option<JoinHandle<()>>>,
+    tun_pump_task: Mutex<Option<JoinHandle<()>>>,
+    net_router: Arc<SessionNetRouter>,
+    net_ready: bool,
+    mounts: Mutex<BTreeMap<String, SessionMountMeta>>,
+    mounted_handles: Mutex<BTreeMap<String, MountedSshfsHandle>>,
+    last_workflow_generation: Mutex<Option<u64>>,
+    barrier_seq: Mutex<u64>,
+    exited: Mutex<bool>,
+}
+
+impl SessionContext {
+    /// Returns `true` when this session's isolated `netns`/`tun0` path and pump
+    /// passed readiness verification prior to `SessionStarted`.
+    #[must_use]
+    pub fn is_net_ready(&self) -> bool {
+        self.net_ready
+    }
+
+    /// Returns a snapshot of currently active FUSE/SSHFS mount handles for this session.
+    #[must_use]
+    pub fn mounted_handles(&self) -> Vec<MountedSshfsHandle> {
+        self.mounted_handles
+            .lock()
+            .expect("mounted handles lock")
+            .values()
+            .cloned()
+            .collect()
+    }
+    /// Claims the guest-side `tun0` packet endpoint for this session's isolated
+    /// `netns` (usable by the real `tun0` driver or unit/integration tests).
+    #[must_use]
+    pub fn take_net_endpoint(&self) -> Option<SessionNetEndpoint> {
+        self.net_router.take_guest_endpoint()
+    }
+
+    /// Attaches a `ChannelKind::NetFrame` stream exclusively to this session's
+    /// private `tun0` bridge.
+    pub fn attach_net_stream(&self, stream: MuxStream) {
+        self.net_router
+            .attach_stream(self.session_id.clone(), stream);
+    }
+
+    /// Attaches a `ChannelKind::Pty` stream bidirectionally to this session's PTY.
+    pub fn attach_pty_stream(&self, stream: MuxStream) -> Result<(), SessionError> {
+        let Some(master) = self.pty_master.as_ref().map(Arc::clone) else {
+            return Err(SessionError::Pty(
+                "session has no active PTY master".to_string(),
+            ));
+        };
+        let sid = self.session_id.clone();
+        let task = tokio::spawn(async move {
+            pty_unix::pump_pty_stream(sid, master, stream).await;
+        });
+        let mut slot = self.pty_pump_task.lock().expect("pty pump lock");
+        if let Some(prev) = slot.replace(task) {
+            prev.abort();
+        }
+        Ok(())
+    }
+
+    /// Resizes the session's PTY and delivers `SIGWINCH`.
+    pub fn resize_pty(&self, cols: u16, rows: u16) -> Result<(), SessionError> {
+        if let Some(master) = &self.pty_master {
+            master.resize(cols, rows)?;
+        }
+        if !*self.exited.lock().expect("exited lock") && self.pid > 0 {
+            pty_unix::signal_process_group(self.pid, libc::SIGWINCH)?;
+        }
+        Ok(())
+    }
+
+    /// Forwards a POSIX signal to the session process group.
+    pub fn send_signal(&self, signal: i32) -> Result<(), SessionError> {
+        if signal <= 0 || signal > 64 {
+            return Err(SessionError::Pty(format!("invalid signal number {signal}")));
+        }
+        if *self.exited.lock().expect("exited lock") || self.pid == 0 {
+            return Ok(());
+        }
+        pty_unix::signal_process_group(self.pid, signal)
+    }
+
+    /// Delivers a verified read-only (`0400`) file into this session's private
+    /// `/tmp/inbox` view. Returns the neutral guest path `/tmp/inbox/<filename>`.
+    pub fn deliver_inbox_file(
+        &self,
+        filename: &str,
+        sha256_expected: &str,
+        size_bytes: u64,
+        data_b64: &str,
+    ) -> Result<String, SessionError> {
+        validate_inbox_filename(filename)?;
+
+        let decoded =
+            BASE64_STD
+                .decode(data_b64)
+                .map_err(|e| SessionError::InvalidInboxAttachment {
+                    filename: filename.to_string(),
+                    reason: format!("invalid base64 payload: {e}"),
+                })?;
+        if decoded.len() as u64 != size_bytes {
+            return Err(SessionError::InvalidInboxAttachment {
+                filename: filename.to_string(),
+                reason: format!(
+                    "size mismatch: header declares {size_bytes}, decoded {} bytes",
+                    decoded.len()
+                ),
+            });
+        }
+        let actual_sha = sha256_hex(&decoded);
+        if !actual_sha.eq_ignore_ascii_case(sha256_expected) {
+            return Err(SessionError::InvalidInboxAttachment {
+                filename: filename.to_string(),
+                reason: format!(
+                    "SHA-256 mismatch: expected {sha256_expected}, computed {actual_sha}"
+                ),
+            });
+        }
+
+        fs::create_dir_all(&self.paths.inbox_dir).map_err(|source| SessionError::Io {
+            path: self.paths.inbox_dir.clone(),
+            source,
+        })?;
+        atomic_write_readonly(&self.paths.inbox_dir, filename, &decoded, 0o400)?;
+
+        Ok(format!("{GUEST_INBOX_DIR}/{filename}"))
+    }
+
+    /// Purges all attachments from this session's private `/tmp/inbox` directory.
+    pub fn purge_inbox(&self) -> Result<usize, SessionError> {
+        let mut removed = 0usize;
+        if !self.paths.inbox_dir.exists() {
+            return Ok(0);
+        }
+        for entry in fs::read_dir(&self.paths.inbox_dir).map_err(|source| SessionError::Io {
+            path: self.paths.inbox_dir.clone(),
+            source,
+        })? {
+            let entry = entry.map_err(|source| SessionError::Io {
+                path: self.paths.inbox_dir.clone(),
+                source,
+            })?;
+            let path = entry.path();
+            if path.is_file() || path.is_symlink() {
+                fs::remove_file(&path).map_err(|source| SessionError::Io { path, source })?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Applies an atomic, fail-closed `WorkflowAssetSync` read-only generation
+    /// projection into this session's workflow asset directory.
+    ///
+    /// Rejects:
+    /// - stale/out-of-order generations,
+    /// - path traversal (`..`, absolute paths, backslashes, NUL),
+    /// - symlink modes (`S_IFLNK`), special file modes, setuid/setgid bits,
+    /// - pre-existing symlinks escaping the projection root,
+    /// - forbidden credential filenames, extensions, directories, or PEM private key headers,
+    /// - base64 / SHA-256 integrity mismatches.
+    pub fn apply_workflow_assets(
+        &self,
+        generation: u64,
+        files: &[SyncedAssetFile],
+    ) -> Result<PathBuf, SessionError> {
+        let mut gen_guard = self
+            .last_workflow_generation
+            .lock()
+            .expect("workflow generation lock");
+        if let Some(prev) = *gen_guard
+            && generation <= prev
+        {
+            return Err(SessionError::StaleWorkflowGeneration {
+                received: generation,
+                current: prev,
+            });
+        }
+
+        // Phase 1: Validate every file in-memory before touching disk.
+        let mut validated = Vec::with_capacity(files.len());
+        let mut seen_paths = BTreeSet::new();
+        for f in files {
+            let rel_path = validate_workflow_rel_path(&f.rel_path)?;
+            if !seen_paths.insert(rel_path.clone()) {
+                return Err(SessionError::WorkflowAssetRejected {
+                    rel_path: f.rel_path.clone(),
+                    reason: "duplicate relative path in asset batch".to_string(),
+                });
+            }
+            if is_forbidden_credential_path(&rel_path) {
+                return Err(SessionError::WorkflowAssetRejected {
+                    rel_path: f.rel_path.clone(),
+                    reason: "forbidden credential filename or directory".to_string(),
+                });
+            }
+            let safe_mode = sanitize_readonly_asset_mode(&f.rel_path, f.mode)?;
+            let decoded = BASE64_STD.decode(&f.data_b64).map_err(|e| {
+                SessionError::WorkflowAssetRejected {
+                    rel_path: f.rel_path.clone(),
+                    reason: format!("invalid base64 data: {e}"),
+                }
+            })?;
+            let actual_sha = sha256_hex(&decoded);
+            if !actual_sha.eq_ignore_ascii_case(&f.sha256_hex) {
+                return Err(SessionError::WorkflowAssetRejected {
+                    rel_path: f.rel_path.clone(),
+                    reason: format!(
+                        "SHA-256 mismatch: expected {}, got {actual_sha}",
+                        f.sha256_hex
+                    ),
+                });
+            }
+            if contains_private_key_pem(&decoded) {
+                return Err(SessionError::WorkflowAssetRejected {
+                    rel_path: f.rel_path.clone(),
+                    reason: "payload contains PEM private key material".to_string(),
+                });
+            }
+            validated.push((rel_path, safe_mode, decoded));
+        }
+
+        // Phase 2: Ensure workflow root exists and contains zero escaping symlinks.
+        fs::create_dir_all(&self.paths.workflow_dir).map_err(|source| SessionError::Io {
+            path: self.paths.workflow_dir.clone(),
+            source,
+        })?;
+        verify_no_escaping_symlinks(&self.paths.workflow_dir)?;
+
+        let staging_dir = self
+            .paths
+            .workflow_dir
+            .join(format!(".staging-gen-{generation}"));
+        if staging_dir.exists() {
+            make_tree_writable_for_cleanup(&staging_dir);
+            let _ = fs::remove_dir_all(&staging_dir);
+        }
+        fs::create_dir_all(&staging_dir).map_err(|source| SessionError::Io {
+            path: staging_dir.clone(),
+            source,
+        })?;
+        let canonical_staging =
+            fs::canonicalize(&staging_dir).map_err(|source| SessionError::Io {
+                path: staging_dir.clone(),
+                source,
+            })?;
+
+        let stage_result: Result<(), SessionError> = (|| {
+            let mut created_dirs = Vec::new();
+            for (rel_path, mode, bytes) in &validated {
+                let target = staging_dir.join(rel_path);
+                if let Some(parent) = target.parent() {
+                    ensure_no_symlink_components(&staging_dir, parent)?;
+                    fs::create_dir_all(parent).map_err(|source| SessionError::Io {
+                        path: parent.to_path_buf(),
+                        source,
+                    })?;
+                    let canon_parent =
+                        fs::canonicalize(parent).map_err(|source| SessionError::Io {
+                            path: parent.to_path_buf(),
+                            source,
+                        })?;
+                    if !canon_parent.starts_with(&canonical_staging) {
+                        return Err(SessionError::WorkflowAssetRejected {
+                            rel_path: rel_path.display().to_string(),
+                            reason: "resolved parent escapes staging root".to_string(),
+                        });
+                    }
+                    created_dirs.push(parent.to_path_buf());
+                }
+
+                // Also verify that if a target already exists under live `current`,
+                // no pre-planted escaping symlink was placed at the same relative path.
+                let live_current = self.paths.workflow_dir.join("current");
+                if live_current.exists() {
+                    let live_candidate = live_current.join(rel_path);
+                    if let Ok(meta) = fs::symlink_metadata(&live_candidate)
+                        && meta.file_type().is_symlink()
+                    {
+                        return Err(SessionError::WorkflowAssetRejected {
+                            rel_path: rel_path.display().to_string(),
+                            reason: "symlink detected at live projection target".to_string(),
+                        });
+                    }
+                }
+
+                let mut opts = OpenOptions::new();
+                opts.write(true).create_new(true);
+                let mut file = opts.open(&target).map_err(|source| SessionError::Io {
+                    path: target.clone(),
+                    source,
+                })?;
+                file.write_all(bytes).map_err(|source| SessionError::Io {
+                    path: target.clone(),
+                    source,
+                })?;
+                file.sync_all().map_err(|source| SessionError::Io {
+                    path: target.clone(),
+                    source,
+                })?;
+                drop(file);
+
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&target, fs::Permissions::from_mode(*mode)).map_err(
+                        |source| SessionError::Io {
+                            path: target.clone(),
+                            source,
+                        },
+                    )?;
+                }
+                #[cfg(not(unix))]
+                let _ = mode;
+            }
+
+            // Lock staged subdirectories to read-only (0o555), deepest first.
+            created_dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+            created_dirs.dedup();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                for dir in &created_dirs {
+                    if dir != &staging_dir {
+                        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o555));
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = stage_result {
+            make_tree_writable_for_cleanup(&staging_dir);
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
+
+        // Phase 3: Atomic flip to `gen-<generation>` and `current` symlink.
+        let gen_name = format!("gen-{generation}");
+        let gen_dir = self.paths.workflow_dir.join(&gen_name);
+        if gen_dir.exists() {
+            make_tree_writable_for_cleanup(&gen_dir);
+            let _ = fs::remove_dir_all(&gen_dir);
+        }
+        fs::rename(&staging_dir, &gen_dir).map_err(|source| SessionError::Io {
+            path: gen_dir.clone(),
+            source,
+        })?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&gen_dir, fs::Permissions::from_mode(0o555));
+
+            let tmp_link = self
+                .paths
+                .workflow_dir
+                .join(format!(".current.tmp.{generation}"));
+            let _ = fs::remove_file(&tmp_link);
+            std::os::unix::fs::symlink(&gen_name, &tmp_link).map_err(|source| {
+                SessionError::Io {
+                    path: tmp_link.clone(),
+                    source,
+                }
+            })?;
+            let live_link = self.paths.workflow_dir.join("current");
+            fs::rename(&tmp_link, &live_link).map_err(|source| SessionError::Io {
+                path: live_link,
+                source,
+            })?;
+        }
+
+        // Prune older generations cleanly.
+        if let Ok(entries) = fs::read_dir(&self.paths.workflow_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with("gen-") && name_str != gen_name {
+                    let old_path = entry.path();
+                    make_tree_writable_for_cleanup(&old_path);
+                    let _ = fs::remove_dir_all(&old_path);
+                }
+            }
+        }
+
+        *gen_guard = Some(generation);
+        Ok(gen_dir)
+    }
+
+    fn publish_workstation_state(&self) -> Result<(), SessionError> {
+        let mounts: Vec<SessionMountMeta> = self
+            .mounts
+            .lock()
+            .expect("mounts lock")
+            .values()
+            .cloned()
+            .collect();
+        let doc = serde_json::json!({
+            "enabled": self.workstation_enabled,
+            "read_only_workspace": self.read_only_workspace,
+            "workspace_path": GUEST_WORKSPACE_DIR,
+            "mount_root": GUEST_WORKSTATION_MNT_DIR,
+            "mounts": mounts,
+        });
+        publish_workstation_metadata(&self.paths.sys_state_dir, &doc)?;
+        Ok(())
+    }
+
+    fn record_mount(
+        &self,
+        meta: SessionMountMeta,
+        handle: MountedSshfsHandle,
+    ) -> Result<(), SessionError> {
+        self.mounts
+            .lock()
+            .expect("mounts lock")
+            .insert(meta.mount_id.clone(), meta);
+        self.mounted_handles
+            .lock()
+            .expect("mounted handles lock")
+            .insert(handle.mount_id.clone(), handle);
+        self.publish_workstation_state()
+    }
+
+    fn get_mounted_handle(&self, mount_id: &str) -> Option<MountedSshfsHandle> {
+        self.mounted_handles
+            .lock()
+            .expect("mounted handles lock")
+            .get(mount_id)
+            .cloned()
+    }
+
+    fn take_all_mounted_handles(&self) -> Vec<MountedSshfsHandle> {
+        let mut map = self.mounted_handles.lock().expect("mounted handles lock");
+        let handles: Vec<_> = map.values().cloned().collect();
+        map.clear();
+        handles
+    }
+
+    fn remove_mount(&self, mount_id: &str) -> Result<(), SessionError> {
+        self.mounts.lock().expect("mounts lock").remove(mount_id);
+        self.mounted_handles
+            .lock()
+            .expect("mounted handles lock")
+            .remove(mount_id);
+        self.publish_workstation_state()
+    }
+
+    fn advance_barrier_seq(&self, runner_seq: u64) -> u64 {
+        let mut seq = self.barrier_seq.lock().expect("barrier lock");
+        *seq = seq.saturating_add(1).max(runner_seq);
+        *seq
+    }
+
+    fn mark_exited(&self) {
+        *self.exited.lock().expect("exited lock") = true;
+        self.net_router.shutdown();
+        if let Some(task) = self.tun_pump_task.lock().expect("tun pump lock").take() {
+            task.abort();
+        }
+        // `pty_pump_task` finishes naturally once the PTY master reaches EOF/EIO
+        // and the peer acknowledges stream close (bounded internally).
+    }
+}
+
+/// Manages all concurrent isolated sessions inside `berth-guestd`.
+pub struct SessionManager {
+    sessions_base_dir: PathBuf,
+    namespace_mode: NamespaceMode,
+    dev_uid: u32,
+    dev_gid: u32,
+    os_ops: Arc<dyn GuestOsOps>,
+    status_registry: Arc<StatusRegistry>,
+    fuse_watchdog: Arc<FuseWatchdog>,
+    mount_runner: Arc<dyn MountRunner>,
+    pid_registry: Arc<ManagedPidRegistry>,
+    exit_tx: mpsc::Sender<SessionExitEvent>,
+    sessions: Mutex<BTreeMap<String, Arc<SessionContext>>>,
+}
+
+impl SessionManager {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        sessions_base_dir: PathBuf,
+        namespace_mode: NamespaceMode,
+        dev_uid: u32,
+        dev_gid: u32,
+        os_ops: Arc<dyn GuestOsOps>,
+        status_registry: Arc<StatusRegistry>,
+        fuse_watchdog: Arc<FuseWatchdog>,
+        exit_tx: mpsc::Sender<SessionExitEvent>,
+    ) -> Self {
+        let mount_runner: Arc<dyn MountRunner> = match namespace_mode {
+            NamespaceMode::LinuxKernel => Arc::new(LinuxSshfsMountRunner::new(Arc::clone(&os_ops))),
+            NamespaceMode::Simulated => {
+                Arc::new(MockMountRunner::new(PathBuf::from(PROC_MOUNTINFO_PATH)))
+            }
+        };
+        Self::with_mount_runner(
+            sessions_base_dir,
+            namespace_mode,
+            dev_uid,
+            dev_gid,
+            os_ops,
+            status_registry,
+            fuse_watchdog,
+            mount_runner,
+            exit_tx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_mount_runner(
+        sessions_base_dir: PathBuf,
+        namespace_mode: NamespaceMode,
+        dev_uid: u32,
+        dev_gid: u32,
+        os_ops: Arc<dyn GuestOsOps>,
+        status_registry: Arc<StatusRegistry>,
+        fuse_watchdog: Arc<FuseWatchdog>,
+        mount_runner: Arc<dyn MountRunner>,
+        exit_tx: mpsc::Sender<SessionExitEvent>,
+    ) -> Self {
+        Self {
+            sessions_base_dir,
+            namespace_mode,
+            dev_uid,
+            dev_gid,
+            os_ops,
+            status_registry,
+            fuse_watchdog,
+            mount_runner,
+            pid_registry: Arc::clone(global_pid_registry()),
+            exit_tx,
+            sessions: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    #[must_use]
+    pub fn mount_runner(&self) -> &Arc<dyn MountRunner> {
+        &self.mount_runner
+    }
+
+    #[must_use]
+    pub fn pid_registry(&self) -> &Arc<ManagedPidRegistry> {
+        &self.pid_registry
+    }
+
+    /// Allocates isolated session directories, namespace mount/network plan,
+    /// status publisher, workstation prompt, spawns the session's PTY child,
+    /// and verifies `tun0` netns configuration + pump task readiness BEFORE
+    /// returning `Ok(ctx)` (so `SessionStarted` is never emitted prematurely).
+    pub async fn start_session(
+        self: &Arc<Self>,
+        spec: StartSessionSpec,
+    ) -> Result<Arc<SessionContext>, SessionError> {
+        validate_session_id(&spec.session_id)?;
+        if spec.argv.is_empty() || spec.argv[0].trim().is_empty() {
+            return Err(SessionError::InvalidArgv(
+                "argv must contain a non-empty program name".to_string(),
+            ));
+        }
+
+        // Prevent duplicate session IDs.
+        {
+            let map = self.sessions.lock().expect("sessions lock");
+            if map.contains_key(&spec.session_id) {
+                return Err(SessionError::DuplicateSession(spec.session_id));
+            }
+        }
+
+        let paths = self.prepare_session_dirs(&spec.session_id)?;
+
+        // Register per-session atomic status publisher pointing at THIS session's
+        // isolated sys-state directory (never shared with sibling sessions!).
+        self.status_registry
+            .register_session(&spec.session_id, paths.sys_state_dir.clone())?;
+
+        // Publish optional workstation prompt atomically to neutral
+        // `/run/sys-state/workstation-prompt.txt` (`0444`).
+        if let Some(prompt_text) = &spec.prompt_content
+            && let Err(err) = publish_workstation_prompt(&paths.sys_state_dir, prompt_text)
+        {
+            self.status_registry.unregister_session(&spec.session_id);
+            return Err(err.into());
+        }
+
+        // Record & verify namespace + `tun0` setup when running in Simulated mode
+        // BEFORE spawning or emitting `SessionStarted`.
+        if self.namespace_mode == NamespaceMode::Simulated {
+            let sim_res: Result<(), SessionError> = (|| {
+                self.os_ops.unshare_mnt_net()?;
+                self.record_simulated_namespace_mounts(&paths, spec.read_only_workspace)?;
+                self.os_ops
+                    .configure_tun_interface(
+                        SESSION_TUN_IFNAME,
+                        SESSION_TUN_IPV4_CIDR,
+                        SESSION_TUN_MTU,
+                    )
+                    .map_err(|e| SessionError::NetSetup(e.to_string()))?;
+                Ok(())
+            })();
+            if let Err(err) = sim_res {
+                self.status_registry.unregister_session(&spec.session_id);
+                return Err(err);
+            }
+        }
+
+        // Build strictly neutral child environment (ZERO `berth` env vars,
+        // ZERO leaked `session_token`).
+        let child_env = sanitize_guest_env(&spec.env, &spec.term, GUEST_HOME_DIR);
+
+        // Resolve working directory safely.
+        let spawn_cwd = match self.resolve_spawn_cwd(&paths, &spec.guest_cwd) {
+            Ok(cwd) => cwd,
+            Err(err) => {
+                self.status_registry.unregister_session(&spec.session_id);
+                return Err(err);
+            }
+        };
+
+        // Spawn PTY-attached child process under `pid_registry.lock_spawn()` so
+        // PID-1 `reap_zombies()` can NEVER reap this child before registration!
+        let spawn_res = {
+            let _spawn_guard = self.pid_registry.lock_spawn();
+            pty_unix::spawn_pty_process(
+                &spec.argv,
+                &child_env,
+                &spawn_cwd,
+                spec.cols.max(1),
+                spec.rows.max(1),
+                self.namespace_mode,
+                &paths,
+                spec.read_only_workspace,
+                self.dev_uid,
+                self.dev_gid,
+            )
+            .map(|(pid, pty_master, child)| {
+                let managed_exit_rx = self.pid_registry.register_locked(pid);
+                (pid, pty_master, child, managed_exit_rx)
+            })
+        };
+        let (pid, pty_master, mut child, mut managed_exit_rx) = match spawn_res {
+            Ok(tup) => tup,
+            Err(err) => {
+                self.status_registry.unregister_session(&spec.session_id);
+                return Err(err);
+            }
+        };
+
+        let net_router = Arc::new(SessionNetRouter::new());
+
+        // Verify `tun0` netns configuration and pump task readiness BEFORE
+        // registering the session or sending `SessionStarted` (fail closed!).
+        #[cfg(target_os = "linux")]
+        let tun_pump_task = if self.namespace_mode == NamespaceMode::LinuxKernel {
+            if pid == 0 {
+                self.cleanup_failed_start(&spec.session_id, pid, &mut child)
+                    .await;
+                return Err(SessionError::NetSetup(
+                    "spawned session has invalid pid 0".to_string(),
+                ));
+            }
+            let tun_setup = tokio::task::spawn_blocking(move || {
+                pty_unix::open_tun_in_pid_netns(
+                    pid,
+                    SESSION_TUN_IFNAME,
+                    SESSION_TUN_IPV4_CIDR,
+                    SESSION_TUN_MTU,
+                )
+            })
+            .await
+            .map_err(|e| SessionError::NetSetup(format!("tun setup join error: {e}")))
+            .and_then(|r| r);
+
+            let tun_fd = match tun_setup {
+                Ok(fd) => fd,
+                Err(err) => {
+                    self.cleanup_failed_start(&spec.session_id, pid, &mut child)
+                        .await;
+                    return Err(err);
+                }
+            };
+
+            let Some(ep) = net_router.take_guest_endpoint() else {
+                self.cleanup_failed_start(&spec.session_id, pid, &mut child)
+                    .await;
+                return Err(SessionError::NetSetup(
+                    "session net router endpoint unavailable".to_string(),
+                ));
+            };
+
+            match pty_unix::spawn_linux_tun_pump(spec.session_id.clone(), tun_fd, ep).await {
+                Ok(handle) => Some(handle),
+                Err(err) => {
+                    self.cleanup_failed_start(&spec.session_id, pid, &mut child)
+                        .await;
+                    return Err(err);
+                }
+            }
+        } else {
+            if !net_router.is_ready() {
+                self.cleanup_failed_start(&spec.session_id, pid, &mut child)
+                    .await;
+                return Err(SessionError::NetSetup(
+                    "simulated session net router is not ready".to_string(),
+                ));
+            }
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let tun_pump_task: Option<JoinHandle<()>> = {
+            if self.namespace_mode == NamespaceMode::LinuxKernel {
+                self.cleanup_failed_start(&spec.session_id, pid, &mut child)
+                    .await;
+                return Err(SessionError::NetSetup(
+                    "LinuxKernel netns tun0 requires Linux".to_string(),
+                ));
+            }
+            if !net_router.is_ready() {
+                self.cleanup_failed_start(&spec.session_id, pid, &mut child)
+                    .await;
+                return Err(SessionError::NetSetup(
+                    "simulated session net router is not ready".to_string(),
+                ));
+            }
+            None
+        };
+
+        let ctx = Arc::new(SessionContext {
+            session_id: spec.session_id.clone(),
+            pid,
+            paths,
+            workstation_enabled: spec.workstation_enabled,
+            read_only_workspace: spec.read_only_workspace,
+            gateway_loopback_port: spec.gateway_loopback_port,
+            pty_master: Some(Arc::new(pty_master)),
+            pty_pump_task: Mutex::new(None),
+            tun_pump_task: Mutex::new(tun_pump_task),
+            net_router,
+            net_ready: true,
+            mounts: Mutex::new(BTreeMap::new()),
+            mounted_handles: Mutex::new(BTreeMap::new()),
+            last_workflow_generation: Mutex::new(None),
+            barrier_seq: Mutex::new(0),
+            exited: Mutex::new(false),
+        });
+        if let Err(err) = ctx.publish_workstation_state() {
+            ctx.mark_exited();
+            self.cleanup_failed_start(&spec.session_id, pid, &mut child)
+                .await;
+            return Err(err);
+        }
+
+        {
+            let mut map = self.sessions.lock().expect("sessions lock");
+            map.insert(spec.session_id.clone(), Arc::clone(&ctx));
+        }
+
+        // Spawn background exit reaper coordinated with `ManagedPidRegistry` so
+        // PID-1 `reap_zombies()` NEVER steals or drops exit status from `child.wait()`.
+        let mgr = Arc::clone(self);
+        let sid = spec.session_id.clone();
+        let ctx_weak = Arc::downgrade(&ctx);
+        let exit_tx = self.exit_tx.clone();
+        let pid_registry = Arc::clone(&self.pid_registry);
+        tokio::spawn(async move {
+            let (exit_code, signal) = tokio::select! {
+                status = child.wait() => {
+                    match status {
+                        Ok(st) => decode_exit_status(st),
+                        Err(err) => {
+                            if let Some(reaped) = pid_registry.take_reaped_status(pid) {
+                                (reaped.exit_code, reaped.signal)
+                            } else if let Ok(reaped) = managed_exit_rx.await {
+                                (reaped.exit_code, reaped.signal)
+                            } else {
+                                warn!(session_id = %sid, pid, error = %err, "failed waiting for session child");
+                                (1, None)
+                            }
+                        }
+                    }
+                }
+                Ok(reaped) = &mut managed_exit_rx => {
+                    // Central PID-1 reaper captured this managed child's exact status.
+                    let _ = child.try_wait();
+                    (reaped.exit_code, reaped.signal)
+                }
+            };
+            pid_registry.unregister(pid);
+
+            let remaining_handles = if let Some(c) = ctx_weak.upgrade() {
+                c.mark_exited();
+                c.take_all_mounted_handles()
+            } else {
+                Vec::new()
+            };
+            let _ = mgr.fuse_watchdog.abort_session_mounts(&sid);
+            if !remaining_handles.is_empty() {
+                let runner = Arc::clone(&mgr.mount_runner);
+                let _ = tokio::task::spawn_blocking(move || {
+                    for handle in remaining_handles {
+                        let _ = runner.unmount(&handle);
+                    }
+                })
+                .await;
+            }
+            mgr.sessions.lock().expect("sessions lock").remove(&sid);
+            let _ = exit_tx
+                .send(SessionExitEvent {
+                    session_id: sid.clone(),
+                    exit_code,
+                    signal,
+                })
+                .await;
+            info!(session_id = %sid, exit_code, ?signal, "session exited");
+        });
+
+        Ok(ctx)
+    }
+
+    async fn cleanup_failed_start(
+        &self,
+        session_id: &str,
+        pid: u32,
+        child: &mut tokio::process::Child,
+    ) {
+        if pid > 0 {
+            let _ = pty_unix::signal_process_group(pid, libc::SIGKILL);
+        }
+        let _ = child.kill().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        self.pid_registry.unregister(pid);
+        self.status_registry.unregister_session(session_id);
+    }
+
+    /// Looks up an active session by ID.
+    #[must_use]
+    pub fn get(&self, session_id: &str) -> Option<Arc<SessionContext>> {
+        self.sessions
+            .lock()
+            .expect("sessions lock")
+            .get(session_id)
+            .cloned()
+    }
+
+    /// Returns IDs of all currently active sessions.
+    #[must_use]
+    pub fn active_session_ids(&self) -> Vec<String> {
+        self.sessions
+            .lock()
+            .expect("sessions lock")
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// Grants a workstation/workspace mount for a session by invoking the real
+    /// [`MountRunner`], verifying mount readiness, and registering the mount +
+    /// owning mount namespace in [`FuseWatchdog`].
+    pub fn grant_mount(&self, spec: MountGrantSpec) -> Result<MountedSshfsHandle, SessionError> {
+        validate_mount_id(&spec.mount_id)?;
+        validate_guest_mount_point(&spec.mount_point)?;
+        validate_ssh_mount_credentials(
+            &spec.ssh_user,
+            &spec.ssh_private_key_openssh,
+            &spec.ssh_host_pubkey_openssh,
+            &spec.export_name,
+        )?;
+        let ctx = self
+            .get(&spec.session_id)
+            .ok_or_else(|| SessionError::UnknownSession(spec.session_id.clone()))?;
+
+        if ctx.get_mounted_handle(&spec.mount_id).is_some() {
+            return Err(SessionError::MountRunner(format!(
+                "mount_id '{}' is already active on session '{}'",
+                spec.mount_id, spec.session_id
+            )));
+        }
+
+        // Ensure target directory exists inside session staging tree.
+        let staged_target = map_guest_mount_to_session_path(&ctx.paths, &spec.mount_point)?;
+        fs::create_dir_all(&staged_target).map_err(|source| SessionError::Io {
+            path: staged_target.clone(),
+            source,
+        })?;
+
+        let mount_req = SshfsMountRequest {
+            session_id: spec.session_id.clone(),
+            mount_id: spec.mount_id.clone(),
+            mount_point: PathBuf::from(&spec.mount_point),
+            staged_mount_point: staged_target,
+            session_root: ctx.paths.root.clone(),
+            namespace_pid: ctx.pid,
+            export_name: spec.export_name.clone(),
+            read_only: spec.read_only,
+            ssh_user: spec.ssh_user,
+            ssh_private_key_openssh: spec.ssh_private_key_openssh,
+            ssh_host_pubkey_openssh: spec.ssh_host_pubkey_openssh,
+            remote_host: SESSION_SSHFS_HOST.to_string(),
+            remote_port: SESSION_SSHFS_PORT,
+            dev_uid: self.dev_uid,
+            dev_gid: self.dev_gid,
+        };
+
+        let mut handle = self.mount_runner.mount_sshfs(&mount_req)?;
+        if handle.conn_id.is_none() {
+            handle.conn_id = spec.explicit_conn_id;
+        }
+
+        let tracked = match self.fuse_watchdog.register_mount_in_namespace(
+            &spec.session_id,
+            &spec.mount_id,
+            handle.mount_point.clone(),
+            handle.conn_id,
+            (handle.namespace_pid > 0).then_some(handle.namespace_pid),
+            handle.namespace_path.clone(),
+        ) {
+            Ok(t) => t,
+            Err(err) => {
+                let _ = self.mount_runner.unmount(&handle);
+                return Err(err.into());
+            }
+        };
+        if handle.conn_id.is_none() {
+            handle.conn_id = tracked.conn_id;
+        }
+
+        if let Err(err) = ctx.record_mount(
+            SessionMountMeta {
+                mount_id: spec.mount_id.clone(),
+                mount_point: spec.mount_point,
+                export_name: spec.export_name,
+                read_only: spec.read_only,
+            },
+            handle.clone(),
+        ) {
+            let _ = self
+                .fuse_watchdog
+                .revoke_mount(&spec.session_id, &spec.mount_id, true);
+            let _ = self.mount_runner.unmount(&handle);
+            return Err(err);
+        }
+
+        Ok(handle)
+    }
+
+    /// Revokes a mount grant via [`FuseWatchdog`] and cleans up the [`MountRunner`] handle.
+    ///
+    /// If FUSE abort/detach fails, the mount remains tracked in both
+    /// [`FuseWatchdog`] and [`SessionContext`] so retries can finish cleanup.
+    pub fn revoke_mount(
+        &self,
+        session_id: &str,
+        mount_id: &str,
+        force_abort_fuse: bool,
+    ) -> Result<RevokeOutcome, SessionError> {
+        let outcome = self
+            .fuse_watchdog
+            .revoke_mount(session_id, mount_id, force_abort_fuse)?;
+        if let Some(ctx) = self.get(session_id) {
+            if let Some(handle) = ctx.get_mounted_handle(mount_id) {
+                self.mount_runner.unmount(&handle)?;
+            }
+            ctx.remove_mount(mount_id)?;
+        }
+        Ok(outcome)
+    }
+
+    /// Executes a real two-phase cache coherence barrier (`PreDrain` / `PostInvalidate`)
+    /// through the session's mounted FUSE [`MountRunner`].
+    ///
+    /// Fails explicitly if the session has no active FUSE mounts or if the FUSE
+    /// runner fails to drain/invalidate — NEVER fake-ACKs by `stat()`ing staging dirs.
+    pub fn handle_workstation_barrier(
+        &self,
+        session_id: &str,
+        phase: BarrierPhase,
+        changed_paths: &[String],
+        overflow_subtree: Option<&str>,
+    ) -> Result<u64, SessionError> {
+        let ctx = self
+            .get(session_id)
+            .ok_or_else(|| SessionError::UnknownSession(session_id.to_string()))?;
+
+        for rel in changed_paths {
+            let _ = validate_workflow_rel_path(rel)?;
+        }
+        if let Some(sub) = overflow_subtree {
+            let trimmed = sub.trim_end_matches('/');
+            if !trimmed.is_empty() {
+                let _ = validate_workflow_rel_path(trimmed)?;
+            }
+        }
+
+        let handles = ctx.mounted_handles();
+        if handles.is_empty() {
+            return Err(SessionError::BarrierFailed {
+                session_id: session_id.to_string(),
+                reason: "no active FUSE mount granted for session".to_string(),
+            });
+        }
+
+        let mut confirmed_seq = 0u64;
+        for handle in &handles {
+            let seq = self
+                .mount_runner
+                .drain_and_invalidate(handle, phase, changed_paths, overflow_subtree)
+                .map_err(|err| SessionError::BarrierFailed {
+                    session_id: session_id.to_string(),
+                    reason: format!("mount '{}' ({phase:?}) failed: {err}", handle.mount_id),
+                })?;
+            confirmed_seq = confirmed_seq.max(seq);
+        }
+
+        if phase == BarrierPhase::PreDrain {
+            let _ = ctx.publish_workstation_state();
+        }
+
+        Ok(ctx.advance_barrier_seq(confirmed_seq))
+    }
+
+    /// Cancels an active session: sends `SIGTERM`, aborts its FUSE mounts, and
+    /// schedules `SIGKILL` escalation if it does not exit promptly.
+    pub fn cancel_session(&self, session_id: &str) -> Result<(), SessionError> {
+        let ctx = self
+            .get(session_id)
+            .ok_or_else(|| SessionError::UnknownSession(session_id.to_string()))?;
+        let _ = ctx.send_signal(libc::SIGTERM);
+        let _ = self.fuse_watchdog.abort_session_mounts(session_id);
+
+        let ctx_kill = Arc::clone(&ctx);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if !*ctx_kill.exited.lock().expect("exited lock") {
+                let _ = ctx_kill.send_signal(libc::SIGKILL);
+            }
+        });
+        Ok(())
+    }
+
+    /// Drains all active sessions during graceful shutdown up to `grace_ms`,
+    /// escalating remaining processes to `SIGKILL`.
+    pub async fn drain_all_sessions(&self, grace_ms: u64) -> usize {
+        let active: Vec<Arc<SessionContext>> = self
+            .sessions
+            .lock()
+            .expect("sessions lock")
+            .values()
+            .cloned()
+            .collect();
+        let initial_count = active.len();
+        if initial_count == 0 {
+            return 0;
+        }
+
+        for ctx in &active {
+            let _ = ctx.send_signal(libc::SIGTERM);
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(grace_ms.min(30_000));
+        while tokio::time::Instant::now() < deadline {
+            if self.sessions.lock().expect("sessions lock").is_empty() {
+                return initial_count;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let remaining: Vec<Arc<SessionContext>> = self
+            .sessions
+            .lock()
+            .expect("sessions lock")
+            .values()
+            .cloned()
+            .collect();
+        for ctx in remaining {
+            let _ = ctx.send_signal(libc::SIGKILL);
+            ctx.mark_exited();
+        }
+        // Brief pause for child reapers to finalize.
+        for _ in 0..10 {
+            if self.sessions.lock().expect("sessions lock").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        initial_count
+    }
+
+    fn prepare_session_dirs(&self, session_id: &str) -> Result<SessionPaths, SessionError> {
+        let root = self.sessions_base_dir.join(session_id);
+        let sys_state_dir = root.join("sys-state");
+        let inbox_dir = root.join("inbox");
+        let workspace_dir = root.join("workspace");
+        let workstation_dir = root.join("workstation");
+        let workflow_dir = sys_state_dir.join("workflow");
+
+        for (dir, mode) in [
+            (&root, 0o755),
+            (&sys_state_dir, 0o755),
+            (&inbox_dir, 0o755),
+            (&workspace_dir, 0o755),
+            (&workstation_dir, 0o755),
+            (&workflow_dir, 0o755),
+        ] {
+            fs::create_dir_all(dir).map_err(|source| SessionError::Io {
+                path: dir.clone(),
+                source,
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(dir, fs::Permissions::from_mode(mode)).map_err(|source| {
+                    SessionError::Io {
+                        path: dir.clone(),
+                        source,
+                    }
+                })?;
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
+        }
+
+        // In LinuxKernel mode, enforce root:root ownership on sys-state so `dev`
+        // user cannot unlink or replace `quota.json` / `workstation.json`.
+        if self.namespace_mode == NamespaceMode::LinuxKernel {
+            self.os_ops.chown(&sys_state_dir, 0, 0)?;
+            self.os_ops.chown(&inbox_dir, self.dev_uid, self.dev_gid)?;
+        }
+
+        Ok(SessionPaths {
+            root,
+            sys_state_dir,
+            inbox_dir,
+            workspace_dir,
+            workstation_dir,
+            workflow_dir,
+        })
+    }
+
+    fn record_simulated_namespace_mounts(
+        &self,
+        paths: &SessionPaths,
+        read_only_workspace: bool,
+    ) -> Result<(), SessionError> {
+        self.os_ops.mount(&MountSpec {
+            source: paths.sys_state_dir.display().to_string(),
+            target: PathBuf::from(GUEST_SYS_STATE_DIR),
+            fstype: None,
+            flags: MountFlags::BIND | MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV,
+            options: None,
+        })?;
+        self.os_ops.mount(&MountSpec {
+            source: paths.inbox_dir.display().to_string(),
+            target: PathBuf::from(GUEST_INBOX_DIR),
+            fstype: None,
+            flags: MountFlags::BIND | MountFlags::NOSUID | MountFlags::NODEV,
+            options: None,
+        })?;
+        let mut ws_flags = MountFlags::BIND | MountFlags::NOSUID | MountFlags::NODEV;
+        if read_only_workspace {
+            ws_flags |= MountFlags::RDONLY;
+        }
+        self.os_ops.mount(&MountSpec {
+            source: paths.workspace_dir.display().to_string(),
+            target: PathBuf::from(GUEST_WORKSPACE_DIR),
+            fstype: None,
+            flags: ws_flags,
+            options: None,
+        })?;
+        self.os_ops.mount(&MountSpec {
+            source: paths.workstation_dir.display().to_string(),
+            target: PathBuf::from(GUEST_WORKSTATION_MNT_DIR),
+            fstype: None,
+            flags: MountFlags::BIND | MountFlags::NOSUID | MountFlags::NODEV,
+            options: None,
+        })?;
+        Ok(())
+    }
+
+    fn resolve_spawn_cwd(
+        &self,
+        paths: &SessionPaths,
+        guest_cwd: &str,
+    ) -> Result<PathBuf, SessionError> {
+        if contains_forbidden_guest_brand(guest_cwd) {
+            return Err(SessionError::InvalidGuestPath {
+                path: guest_cwd.to_string(),
+                reason: "path violates guest neutrality invariant".to_string(),
+            });
+        }
+        if self.namespace_mode == NamespaceMode::LinuxKernel {
+            let p = PathBuf::from(guest_cwd);
+            if p.is_absolute() {
+                return Ok(p);
+            }
+            return Ok(PathBuf::from(GUEST_WORKSPACE_DIR));
+        }
+
+        // Simulated mode: map neutral guest paths into this session's staging tree.
+        if guest_cwd == GUEST_WORKSPACE_DIR || guest_cwd.starts_with("/workspace/") {
+            let suffix = guest_cwd
+                .strip_prefix(GUEST_WORKSPACE_DIR)
+                .unwrap_or("")
+                .trim_start_matches('/');
+            let dir = if suffix.is_empty() {
+                paths.workspace_dir.clone()
+            } else {
+                let rel = validate_workflow_rel_path(suffix)?;
+                paths.workspace_dir.join(rel)
+            };
+            fs::create_dir_all(&dir).map_err(|source| SessionError::Io {
+                path: dir.clone(),
+                source,
+            })?;
+            return Ok(dir);
+        }
+
+        Ok(paths.workspace_dir.clone())
+    }
+}
+
+fn decode_exit_status(st: std::process::ExitStatus) -> (i32, Option<i32>) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        let sig = st.signal();
+        let code = st.code().unwrap_or_else(|| sig.map_or(1, |s| 128 + s));
+        (code, sig)
+    }
+    #[cfg(not(unix))]
+    {
+        (st.code().unwrap_or(1), None)
+    }
+}
+
+fn validate_mount_id(mount_id: &str) -> Result<(), SessionError> {
+    if mount_id.is_empty()
+        || mount_id.len() > 128
+        || mount_id == "."
+        || mount_id == ".."
+        || !mount_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(SessionError::MountRunner(format!(
+            "invalid mount_id '{mount_id}'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_ssh_mount_credentials(
+    ssh_user: &str,
+    ssh_private_key_openssh: &str,
+    ssh_host_pubkey_openssh: &str,
+    export_name: &str,
+) -> Result<(), SessionError> {
+    if ssh_user.is_empty()
+        || ssh_user.len() > 64
+        || ssh_user
+            .bytes()
+            .any(|b| matches!(b, b'@' | b':' | b'/' | b'\\' | 0 | b'\r' | b'\n' | b' '))
+    {
+        return Err(SessionError::MountRunner(format!(
+            "invalid ssh_user '{ssh_user}'"
+        )));
+    }
+    if export_name.is_empty()
+        || export_name.contains('\0')
+        || export_name.contains('\n')
+        || export_name.contains('\r')
+        || export_name.split('/').any(|seg| seg == "..")
+    {
+        return Err(SessionError::MountRunner(format!(
+            "invalid export_name '{export_name}'"
+        )));
+    }
+    if ssh_private_key_openssh.trim().is_empty() || ssh_private_key_openssh.contains('\0') {
+        return Err(SessionError::MountRunner(
+            "missing or invalid ssh_private_key_openssh".to_string(),
+        ));
+    }
+    if ssh_host_pubkey_openssh.trim().is_empty() || ssh_host_pubkey_openssh.contains('\0') {
+        return Err(SessionError::MountRunner(
+            "missing or invalid ssh_host_pubkey_openssh".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates that a `session_id` is safe as a single directory component and
+/// contains no path traversal or forbidden brand identifiers.
+pub fn validate_session_id(session_id: &str) -> Result<(), SessionError> {
+    if session_id.is_empty() || session_id.len() > 128 {
+        return Err(SessionError::InvalidSessionId(session_id.to_string()));
+    }
+    if session_id == "." || session_id == ".." {
+        return Err(SessionError::InvalidSessionId(session_id.to_string()));
+    }
+    if !session_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(SessionError::InvalidSessionId(session_id.to_string()));
+    }
+    Ok(())
+}
+
+/// Filters and constructs a strictly neutral environment for the guest child.
+///
+/// Any key containing `"berth"` (case-insensitive) or `"session_token"` is
+/// unconditionally stripped so no product branding or supervisor secret ever
+/// enters the guest process environment.
+#[must_use]
+pub fn sanitize_guest_env(
+    requested: &BTreeMap<String, String>,
+    term: &str,
+    home_dir: &str,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home_dir.to_string());
+    env.insert(
+        "PATH".to_string(),
+        "/opt/tools/bin:/usr/local/bin:/usr/bin:/bin".to_string(),
+    );
+    env.insert(
+        "TERM".to_string(),
+        if term.trim().is_empty() {
+            "xterm-256color".to_string()
+        } else {
+            term.to_string()
+        },
+    );
+    env.insert("LANG".to_string(), "C.UTF-8".to_string());
+
+    for (k, v) in requested {
+        if k.is_empty()
+            || k.contains('=')
+            || k.contains('\0')
+            || v.contains('\0')
+            || contains_forbidden_guest_brand(k)
+            || k.eq_ignore_ascii_case("SESSION_TOKEN")
+        {
+            continue;
+        }
+        env.insert(k.clone(), v.clone());
+    }
+    env
+}
+
+/// Validates an inbox attachment filename (single safe basename, no traversal).
+pub fn validate_inbox_filename(filename: &str) -> Result<(), SessionError> {
+    if filename.is_empty()
+        || filename.len() > 255
+        || filename == "."
+        || filename == ".."
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains('\0')
+        || filename.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(SessionError::InvalidInboxAttachment {
+            filename: filename.to_string(),
+            reason: "invalid filename (must be a single safe basename)".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Validates a guest mount point is strictly neutral and under `/workspace` or
+/// `/mnt/workstation/<alias>`.
+pub fn validate_guest_mount_point(mount_point: &str) -> Result<(), SessionError> {
+    if contains_forbidden_guest_brand(mount_point) {
+        return Err(SessionError::InvalidGuestPath {
+            path: mount_point.to_string(),
+            reason: "mount point violates guest neutrality invariant".to_string(),
+        });
+    }
+    if mount_point == GUEST_WORKSPACE_DIR {
+        return Ok(());
+    }
+    if let Some(alias) = mount_point.strip_prefix("/mnt/workstation/")
+        && !alias.is_empty()
+        && !alias.contains('/')
+        && !alias.contains('\\')
+        && !alias.contains('\0')
+        && alias != "."
+        && alias != ".."
+    {
+        return Ok(());
+    }
+    Err(SessionError::InvalidGuestPath {
+        path: mount_point.to_string(),
+        reason: "mount point must be /workspace or /mnt/workstation/<alias>".to_string(),
+    })
+}
+
+fn map_guest_mount_to_session_path(
+    paths: &SessionPaths,
+    mount_point: &str,
+) -> Result<PathBuf, SessionError> {
+    if mount_point == GUEST_WORKSPACE_DIR {
+        return Ok(paths.workspace_dir.clone());
+    }
+    if let Some(alias) = mount_point.strip_prefix("/mnt/workstation/") {
+        return Ok(paths.workstation_dir.join(alias));
+    }
+    Err(SessionError::InvalidGuestPath {
+        path: mount_point.to_string(),
+        reason: "unsupported mount point".to_string(),
+    })
+}
+
+/// Validates a relative path for `WorkflowAssetSync` and workstation barriers.
+pub fn validate_workflow_rel_path(rel_path: &str) -> Result<PathBuf, SessionError> {
+    if rel_path.is_empty()
+        || rel_path.contains('\0')
+        || rel_path.contains('\\')
+        || rel_path.starts_with('/')
+    {
+        return Err(SessionError::WorkflowAssetRejected {
+            rel_path: rel_path.to_string(),
+            reason: "path must be a clean relative POSIX path".to_string(),
+        });
+    }
+
+    let mut clean = PathBuf::new();
+    for seg in rel_path.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(SessionError::WorkflowAssetRejected {
+                rel_path: rel_path.to_string(),
+                reason: "path contains traversal or empty/dot component".to_string(),
+            });
+        }
+        clean.push(seg);
+    }
+
+    for comp in clean.components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(SessionError::WorkflowAssetRejected {
+                rel_path: rel_path.to_string(),
+                reason: "path contains non-normal component".to_string(),
+            });
+        }
+    }
+    Ok(clean)
+}
+
+/// Returns `true` if `rel_path` matches any forbidden credential filename,
+/// sensitive extension, or credential directory segment.
+#[must_use]
+pub fn is_forbidden_credential_path(rel_path: &Path) -> bool {
+    const FORBIDDEN_DIRS: &[&str] = &[
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".kube",
+        ".docker",
+        ".password-store",
+    ];
+    const FORBIDDEN_FILENAMES: &[&str] = &[
+        ".env",
+        "credentials",
+        "credentials.json",
+        ".credentials.json",
+        "credentials.yaml",
+        "credentials.yml",
+        "credentials.toml",
+        "auth.json",
+        "oauth.json",
+        "token",
+        "token.json",
+        "tokens.json",
+        "secrets.json",
+        "secrets.yaml",
+        "secrets.yml",
+        "secrets.toml",
+        "secret.txt",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        "authorized_keys",
+        "known_hosts",
+        ".netrc",
+        "_netrc",
+        ".npmrc",
+        ".pypirc",
+        ".dockercfg",
+        ".git-credentials",
+        ".pgpass",
+        ".my.cnf",
+        "kubeconfig",
+        "cookies.txt",
+        "cookies.sqlite",
+        "vault.key",
+        "master.key",
+        "private.key",
+        "privkey.pem",
+        "service-account.json",
+        "gcloud_credentials.json",
+        "aws_credentials",
+    ];
+    const FORBIDDEN_EXTS: &[&str] = &[
+        "pem",
+        "key",
+        "p12",
+        "pfx",
+        "jks",
+        "keystore",
+        "kdbx",
+        "ppk",
+        "age",
+        "gpg",
+        "asc",
+        "secret",
+        "token",
+        "cred",
+        "credentials",
+        "env",
+    ];
+
+    for comp in rel_path.components() {
+        let Component::Normal(os) = comp else {
+            return true;
+        };
+        let lower = os.to_string_lossy().to_ascii_lowercase();
+        if FORBIDDEN_DIRS.contains(&lower.as_str()) {
+            return true;
+        }
+    }
+
+    let Some(name) = rel_path.file_name().and_then(|n| n.to_str()) else {
+        return true;
+    };
+    let lower = name.to_ascii_lowercase();
+
+    if FORBIDDEN_FILENAMES.contains(&lower.as_str())
+        || lower.starts_with(".env.")
+        || lower.ends_with(".env")
+        || lower.starts_with("id_rsa.")
+        || lower.starts_with("id_ed25519.")
+        || lower.contains("credentials")
+        || lower.contains("secret")
+    {
+        return true;
+    }
+
+    if let Some(ext) = rel_path.extension().and_then(|e| e.to_str()) {
+        let ext_lower = ext.to_ascii_lowercase();
+        if FORBIDDEN_EXTS.contains(&ext_lower.as_str()) {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn sanitize_readonly_asset_mode(rel_path: &str, mode: Option<u32>) -> Result<u32, SessionError> {
+    let Some(raw) = mode else {
+        return Ok(0o444);
+    };
+    let file_type = raw & 0o170_000;
+    if file_type != 0 && file_type != 0o100_000 {
+        return Err(SessionError::WorkflowAssetRejected {
+            rel_path: rel_path.to_string(),
+            reason: format!("non-regular file mode {raw:#o} (symlink/special file rejected)"),
+        });
+    }
+    if (raw & 0o6000) != 0 {
+        return Err(SessionError::WorkflowAssetRejected {
+            rel_path: rel_path.to_string(),
+            reason: format!("setuid/setgid bit rejected in mode {raw:#o}"),
+        });
+    }
+    // Strip all write bits; allow executable read-only (0o555) only if exec bit was requested.
+    if (raw & 0o111) != 0 {
+        Ok(0o555)
+    } else {
+        Ok(0o444)
+    }
+}
+
+fn contains_private_key_pem(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    text.contains("-----BEGIN OPENSSH PRIVATE KEY-----")
+        || text.contains("-----BEGIN RSA PRIVATE KEY-----")
+        || text.contains("-----BEGIN EC PRIVATE KEY-----")
+        || text.contains("-----BEGIN PRIVATE KEY-----")
+        || text.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----")
+}
+
+/// Walks `root` recursively and fails closed if any symlink inside `root`
+/// resolves outside `root` (or has an absolute target).
+pub fn verify_no_escaping_symlinks(root: &Path) -> Result<(), SessionError> {
+    let canonical_root = fs::canonicalize(root).map_err(|source| SessionError::Io {
+        path: root.to_path_buf(),
+        source,
+    })?;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(source) => return Err(SessionError::Io { path: dir, source }),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|source| SessionError::Io {
+                path: dir.clone(),
+                source,
+            })?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(|source| SessionError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            if meta.file_type().is_symlink() {
+                let target = fs::read_link(&path).map_err(|source| SessionError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+                if target.is_absolute() {
+                    return Err(SessionError::WorkflowAssetRejected {
+                        rel_path: path.display().to_string(),
+                        reason: format!(
+                            "escaping absolute symlink detected: -> {}",
+                            target.display()
+                        ),
+                    });
+                }
+                let joined = dir.join(&target);
+                let resolved =
+                    fs::canonicalize(&joined).map_err(|_| SessionError::WorkflowAssetRejected {
+                        rel_path: path.display().to_string(),
+                        reason: format!(
+                            "dangling or escaping symlink detected: -> {}",
+                            target.display()
+                        ),
+                    })?;
+                if !resolved.starts_with(&canonical_root) {
+                    return Err(SessionError::WorkflowAssetRejected {
+                        rel_path: path.display().to_string(),
+                        reason: format!(
+                            "symlink escapes projection root: -> {}",
+                            resolved.display()
+                        ),
+                    });
+                }
+            } else if meta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_no_symlink_components(root: &Path, target_dir: &Path) -> Result<(), SessionError> {
+    let Ok(rel) = target_dir.strip_prefix(root) else {
+        return Err(SessionError::WorkflowAssetRejected {
+            rel_path: target_dir.display().to_string(),
+            reason: "target directory is outside staging root".to_string(),
+        });
+    };
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return Err(SessionError::WorkflowAssetRejected {
+                rel_path: cur.display().to_string(),
+                reason: "symlink component encountered inside projection path".to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn make_tree_writable_for_cleanup(root: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(p) = stack.pop() {
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o700));
+                    if let Ok(rd) = fs::read_dir(&p) {
+                        for entry in rd.flatten() {
+                            stack.push(entry.path());
+                        }
+                    }
+                } else {
+                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = root;
+}
+
+/// Isolated POSIX PTY, signal, and Linux namespace child-setup wrappers.
+#[cfg(unix)]
+mod pty_unix {
+    #![allow(unsafe_code)]
+
+    use std::collections::BTreeMap;
+    use std::ffi::CString;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(target_os = "linux")]
+    use std::os::unix::process::CommandExt as StdCommandExt;
+    use std::path::Path;
+    use std::process::Stdio;
+    use std::sync::Arc;
+    #[cfg(target_os = "linux")]
+    use std::time::{Duration, Instant};
+
+    #[cfg(target_os = "linux")]
+    use berth_protocol::BarrierPhase;
+    use berth_protocol::MuxStream;
+    use bytes::Bytes;
+    use tokio::io::unix::AsyncFd;
+    use tokio::process::{Child, Command};
+    use tracing::debug;
+
+    use super::{NamespaceMode, SessionError, SessionPaths};
+    #[cfg(target_os = "linux")]
+    use crate::init::global_pid_registry;
+    use crate::init::{
+        GUEST_INBOX_DIR, GUEST_SYS_STATE_DIR, GUEST_WORKSPACE_DIR, GUEST_WORKSTATION_MNT_DIR,
+    };
+
+    pub(crate) struct PtyMaster {
+        async_fd: AsyncFd<OwnedFd>,
+    }
+
+    impl PtyMaster {
+        pub(crate) fn resize(&self, cols: u16, rows: u16) -> Result<(), SessionError> {
+            set_pty_winsize(self.async_fd.as_raw_fd(), cols, rows)
+        }
+
+        async fn read_chunk(&self, buf: &mut [u8]) -> io::Result<usize> {
+            loop {
+                let mut guard = self.async_fd.readable().await?;
+                let fd = self.async_fd.as_raw_fd();
+                // SAFETY: `fd` is an open non-blocking PTY master fd and `buf` is valid writable memory.
+                let rc = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                if rc >= 0 {
+                    return Ok(rc as usize);
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    guard.clear_ready();
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                // Linux PTY masters return EIO once the slave side closes.
+                if err.raw_os_error() == Some(libc::EIO) {
+                    return Ok(0);
+                }
+                return Err(err);
+            }
+        }
+
+        async fn write_all(&self, mut data: &[u8]) -> io::Result<()> {
+            while !data.is_empty() {
+                let mut guard = self.async_fd.writable().await?;
+                let fd = self.async_fd.as_raw_fd();
+                // SAFETY: `fd` is an open non-blocking PTY master fd and `data` is valid readable memory.
+                let rc = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
+                if rc >= 0 {
+                    data = &data[rc as usize..];
+                    continue;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    guard.clear_ready();
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            Ok(())
+        }
+    }
+
+    pub(crate) async fn pump_pty_stream(
+        session_id: String,
+        master: Arc<PtyMaster>,
+        stream: MuxStream,
+    ) {
+        let (reader, writer) = stream.split();
+        let m_in = Arc::clone(&master);
+        let m_out = master;
+
+        let sid_in = session_id.clone();
+        let host_to_pty = async move {
+            while let Ok(Some(chunk)) = reader.recv().await {
+                if m_in.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+            debug!(session_id = %sid_in, "PTY host->guest loop ended");
+        };
+
+        let sid_out = session_id;
+        let pty_to_host = async move {
+            let mut buf = vec![0u8; 8192];
+            loop {
+                match m_out.read_chunk(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if writer
+                            .send(Bytes::copy_from_slice(&buf[..n]))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = writer.finish().await;
+            debug!(session_id = %sid_out, "PTY guest->host loop ended");
+        };
+
+        let mut host_task = tokio::spawn(host_to_pty);
+        pty_to_host.await;
+        // Keep the reader half alive briefly after sending `FIN` so `StreamMux`
+        // flushes all queued PTY output + `FIN` frames before the stream handle
+        // drops (avoiding an urgent `CANCEL` purge if the peer hasn't sent `FIN` yet).
+        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut host_task)
+            .await
+            .is_err()
+        {
+            host_task.abort();
+        }
+    }
+
+    fn set_pty_winsize(fd: RawFd, cols: u16, rows: u16) -> Result<(), SessionError> {
+        let ws = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: `fd` is a valid PTY fd and `ws` matches `struct winsize`.
+        let rc = unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &ws) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(SessionError::Pty(format!(
+                "TIOCSWINSZ failed: {}",
+                io::Error::last_os_error()
+            )))
+        }
+    }
+
+    pub(crate) fn signal_process_group(pid: u32, signal: i32) -> Result<(), SessionError> {
+        let pid_t = libc::pid_t::try_from(pid)
+            .map_err(|_| SessionError::Pty(format!("pid {pid} out of range")))?;
+        // SAFETY: Sending signal to the child's session process group (`-pid`).
+        let rc = unsafe { libc::kill(-pid_t, signal) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            // Fall back to direct PID in case process group changed or already exited.
+            // SAFETY: Direct kill(pid, signal).
+            let rc2 = unsafe { libc::kill(pid_t, signal) };
+            if rc2 == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                return Ok(());
+            }
+            return Err(SessionError::Pty(format!(
+                "kill({pid}, {signal}) failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        Err(SessionError::Pty(format!(
+            "kill(-{pid}, {signal}) failed: {err}"
+        )))
+    }
+
+    fn open_pty_pair(cols: u16, rows: u16) -> Result<(OwnedFd, OwnedFd), SessionError> {
+        // SAFETY: POSIX PTY allocation sequence.
+        let master_raw =
+            unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+        if master_raw < 0 {
+            return Err(SessionError::Pty(format!(
+                "posix_openpt failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: `master_raw` is a newly opened valid fd.
+        let master_fd = unsafe { OwnedFd::from_raw_fd(master_raw) };
+
+        // SAFETY: `master_fd` is open.
+        if unsafe { libc::grantpt(master_fd.as_raw_fd()) } != 0 {
+            return Err(SessionError::Pty(format!(
+                "grantpt failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: `master_fd` is open.
+        if unsafe { libc::unlockpt(master_fd.as_raw_fd()) } != 0 {
+            return Err(SessionError::Pty(format!(
+                "unlockpt failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+
+        #[cfg(target_os = "linux")]
+        let slave_name = {
+            let mut buf = [0u8; 256];
+            // SAFETY: `ptsname_r` writes a NUL-terminated path into `buf`.
+            let rc = unsafe {
+                libc::ptsname_r(master_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
+            };
+            if rc != 0 {
+                return Err(SessionError::Pty(format!(
+                    "ptsname_r failed: {}",
+                    io::Error::from_raw_os_error(rc)
+                )));
+            }
+            let nul_pos = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            CString::new(&buf[..nul_pos])
+                .map_err(|_| SessionError::Pty("invalid slave pty path".to_string()))?
+        };
+
+        #[cfg(not(target_os = "linux"))]
+        let slave_name = {
+            // SAFETY: `ptsname` returns a NUL-terminated path string.
+            let ptr = unsafe { libc::ptsname(master_fd.as_raw_fd()) };
+            if ptr.is_null() {
+                return Err(SessionError::Pty(format!(
+                    "ptsname failed: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+            // SAFETY: `ptr` is non-null and NUL-terminated.
+            unsafe { std::ffi::CStr::from_ptr(ptr) }.to_owned()
+        };
+
+        // SAFETY: Opening the allocated slave PTY path.
+        let slave_raw = unsafe {
+            libc::open(
+                slave_name.as_ptr(),
+                libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+            )
+        };
+        if slave_raw < 0 {
+            return Err(SessionError::Pty(format!(
+                "open slave pty failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: `slave_raw` is a newly opened valid fd.
+        let slave_fd = unsafe { OwnedFd::from_raw_fd(slave_raw) };
+
+        set_pty_winsize(master_fd.as_raw_fd(), cols, rows)?;
+
+        // Configure master fd as non-blocking for Tokio `AsyncFd`.
+        // SAFETY: Valid `fcntl` calls on `master_fd`.
+        let flags = unsafe { libc::fcntl(master_fd.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 {
+            return Err(SessionError::Pty(format!(
+                "fcntl(F_GETFL) failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: Valid `fcntl` call on `master_fd`.
+        if unsafe {
+            libc::fcntl(
+                master_fd.as_raw_fd(),
+                libc::F_SETFL,
+                flags | libc::O_NONBLOCK,
+            )
+        } < 0
+        {
+            return Err(SessionError::Pty(format!(
+                "fcntl(F_SETFL, O_NONBLOCK) failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+
+        Ok((master_fd, slave_fd))
+    }
+
+    fn dup_fd(fd: RawFd) -> Result<OwnedFd, SessionError> {
+        // SAFETY: `fd` is an open file descriptor.
+        let duped = unsafe { libc::dup(fd) };
+        if duped < 0 {
+            return Err(SessionError::Pty(format!(
+                "dup failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: `duped` is a newly duplicated valid fd.
+        Ok(unsafe { OwnedFd::from_raw_fd(duped) })
+    }
+
+    #[cfg(target_os = "linux")]
+    struct PreExecNsBind {
+        source: CString,
+        target: CString,
+        read_only: bool,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_pty_process(
+        argv: &[String],
+        env: &BTreeMap<String, String>,
+        cwd: &Path,
+        cols: u16,
+        rows: u16,
+        namespace_mode: NamespaceMode,
+        paths: &SessionPaths,
+        read_only_workspace: bool,
+        dev_uid: u32,
+        dev_gid: u32,
+    ) -> Result<(u32, PtyMaster, Child), SessionError> {
+        let (master_fd, slave_fd) = open_pty_pair(cols, rows)?;
+        let stdin_fd = dup_fd(slave_fd.as_raw_fd())?;
+        let stdout_fd = dup_fd(slave_fd.as_raw_fd())?;
+        let stderr_fd = dup_fd(slave_fd.as_raw_fd())?;
+
+        // Pre-allocate all CStrings BEFORE fork so `pre_exec` performs ZERO
+        // heap allocations (strictly async-signal-safe!).
+        let cwd_c = CString::new(cwd.as_os_str().as_bytes())
+            .map_err(|_| SessionError::Spawn("cwd contains interior NUL".to_string()))?;
+
+        #[cfg(target_os = "linux")]
+        let (root_c, ns_binds) = if namespace_mode == NamespaceMode::LinuxKernel {
+            let mk_c = |p: &Path| {
+                CString::new(p.as_os_str().as_bytes())
+                    .map_err(|_| SessionError::Spawn("path contains interior NUL".to_string()))
+            };
+            let root = CString::new("/").expect("valid cstr");
+            let binds = vec![
+                PreExecNsBind {
+                    source: mk_c(&paths.sys_state_dir)?,
+                    target: CString::new(GUEST_SYS_STATE_DIR).expect("valid cstr"),
+                    read_only: true,
+                },
+                PreExecNsBind {
+                    source: mk_c(&paths.inbox_dir)?,
+                    target: CString::new(GUEST_INBOX_DIR).expect("valid cstr"),
+                    read_only: false,
+                },
+                PreExecNsBind {
+                    source: mk_c(&paths.workspace_dir)?,
+                    target: CString::new(GUEST_WORKSPACE_DIR).expect("valid cstr"),
+                    read_only: read_only_workspace,
+                },
+                PreExecNsBind {
+                    source: mk_c(&paths.workstation_dir)?,
+                    target: CString::new(GUEST_WORKSTATION_MNT_DIR).expect("valid cstr"),
+                    read_only: false,
+                },
+            ];
+            (Some(root), binds)
+        } else {
+            (None, Vec::new())
+        };
+        #[cfg(not(target_os = "linux"))]
+        let _ = (namespace_mode, paths, read_only_workspace, dev_uid, dev_gid);
+
+        // Intentionally do NOT call `cmd.current_dir(cwd)` here: Rust runs
+        // `Command::current_dir` BEFORE `pre_exec`, which would resolve `cwd`
+        // in the root mount namespace rather than after `CLONE_NEWNS` bind-mounts!
+        // Instead, `libc::chdir(cwd_c)` runs strictly AFTER namespace bind-mounts
+        // inside `pre_exec`.
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..]);
+        cmd.env_clear();
+        cmd.envs(env);
+        cmd.stdin(Stdio::from(stdin_fd));
+        cmd.stdout(Stdio::from(stdout_fd));
+        cmd.stderr(Stdio::from(stderr_fd));
+
+        // SAFETY: Inside `pre_exec`, only async-signal-safe syscalls are called
+        // using pre-allocated CStrings.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // Attach controlling terminal to fd 0 (stdin = slave PTY).
+                if libc::ioctl(0, libc::TIOCSCTTY as libc::Ioctl, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+
+                #[cfg(target_os = "linux")]
+                if let Some(root) = &root_c {
+                    if libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWNET) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if libc::mount(
+                        std::ptr::null(),
+                        root.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_REC | libc::MS_PRIVATE,
+                        std::ptr::null(),
+                    ) < 0
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    for bind in &ns_binds {
+                        if libc::mount(
+                            bind.source.as_ptr(),
+                            bind.target.as_ptr(),
+                            std::ptr::null(),
+                            libc::MS_BIND,
+                            std::ptr::null(),
+                        ) < 0
+                        {
+                            return Err(io::Error::last_os_error());
+                        }
+                        if bind.read_only {
+                            let ro_flags = libc::MS_BIND
+                                | libc::MS_REMOUNT
+                                | libc::MS_RDONLY
+                                | libc::MS_NOSUID
+                                | libc::MS_NODEV
+                                | libc::MS_NOEXEC;
+                            if libc::mount(
+                                std::ptr::null(),
+                                bind.target.as_ptr(),
+                                std::ptr::null(),
+                                ro_flags,
+                                std::ptr::null(),
+                            ) < 0
+                            {
+                                return Err(io::Error::last_os_error());
+                            }
+                        }
+                    }
+                    if dev_gid > 0 && libc::setgid(dev_gid) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if dev_uid > 0 && libc::setuid(dev_uid) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+
+                // Enter guest_cwd AFTER `CLONE_NEWNS` bind-mounts (and privilege drop)
+                // so the child resolves its working directory inside the isolated mount view.
+                if libc::chdir(cwd_c.as_ptr()) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+
+                Ok(())
+            });
+        }
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| SessionError::Spawn(format!("failed to spawn {}: {e}", argv[0])))?;
+        // Close parent's copy of slave PTY immediately so master sees clean EOF on exit.
+        drop(slave_fd);
+
+        let pid = child.id().unwrap_or(0);
+        // SAFETY: `master_fd` is a uniquely owned, valid, non-blocking PTY master fd.
+        let async_fd = unsafe { AsyncFd::register(master_fd) }
+            .map_err(|e| SessionError::Pty(format!("AsyncFd registration failed: {e}")))?;
+        Ok((pid, PtyMaster { async_fd }, child))
+    }
+
+    /// Opens a Linux `/dev/net/tun` interface (`IFF_TUN | IFF_NO_PI`) inside
+    /// the current network namespace.
+    #[cfg(target_os = "linux")]
+    fn open_linux_tun(ifname: &str) -> Result<OwnedFd, SessionError> {
+        #[repr(C)]
+        struct IfReq {
+            ifr_name: [libc::c_char; libc::IFNAMSIZ],
+            ifr_flags: libc::c_short,
+            _pad: [u8; 22],
+        }
+        // Linux `_IOW('T', 202, int)` = 0x400454CA.
+        const TUNSETIFF: libc::Ioctl = 0x4004_54CA_u32 as libc::Ioctl;
+        const IFF_TUN: libc::c_short = 0x0001;
+        const IFF_NO_PI: libc::c_short = 0x1000;
+
+        if ifname.is_empty() || ifname.len() >= libc::IFNAMSIZ {
+            return Err(SessionError::Pty(format!(
+                "invalid tun interface name: {ifname}"
+            )));
+        }
+        let dev_tun = CString::new("/dev/net/tun").expect("valid cstr");
+        // SAFETY: Opening `/dev/net/tun`.
+        let raw_fd = unsafe {
+            libc::open(
+                dev_tun.as_ptr(),
+                libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            return Err(SessionError::Pty(format!(
+                "open /dev/net/tun failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: `raw_fd` is a newly opened valid fd.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+        let mut req = IfReq {
+            ifr_name: [0; libc::IFNAMSIZ],
+            ifr_flags: IFF_TUN | IFF_NO_PI,
+            _pad: [0; 22],
+        };
+        for (dst, &src) in req.ifr_name.iter_mut().zip(ifname.as_bytes()) {
+            *dst = src as libc::c_char;
+        }
+        // SAFETY: `fd` is `/dev/net/tun` and `req` matches `struct ifreq`.
+        if unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF, &mut req) } < 0 {
+            return Err(SessionError::Pty(format!(
+                "TUNSETIFF({ifname}) failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        Ok(fd)
+    }
+
+    /// Enters the child session's `/proc/<pid>/ns/net` on a dedicated short-lived
+    /// OS thread, verifies namespace isolation, allocates `tun0`, assigns
+    /// `ipv4_cidr` + `mtu`, verifies `tun0` is UP with the configured address,
+    /// and returns the `tun0` fd bound permanently to that session's netns.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_tun_in_pid_netns(
+        pid: u32,
+        ifname: &str,
+        ipv4_cidr: &str,
+        mtu: u32,
+    ) -> Result<OwnedFd, SessionError> {
+        use std::os::unix::fs::MetadataExt;
+
+        let ifname = ifname.to_string();
+        let ipv4_cidr = ipv4_cidr.to_string();
+        std::thread::spawn(move || {
+            let self_net_meta = std::fs::metadata("/proc/self/ns/net").map_err(|e| {
+                SessionError::NetSetup(format!("stat /proc/self/ns/net failed: {e}"))
+            })?;
+            let child_ns_str = format!("/proc/{pid}/ns/net");
+            let child_net_meta = std::fs::metadata(&child_ns_str)
+                .map_err(|e| SessionError::NetSetup(format!("stat {child_ns_str} failed: {e}")))?;
+            if self_net_meta.ino() == child_net_meta.ino()
+                && self_net_meta.dev() == child_net_meta.dev()
+            {
+                return Err(SessionError::NetSetup(format!(
+                    "child pid {pid} shares host network namespace; refusing to configure {ifname}"
+                )));
+            }
+
+            let ns_path = CString::new(child_ns_str.as_str())
+                .map_err(|_| SessionError::NetSetup("invalid netns path".to_string()))?;
+            // SAFETY: Opening `/proc/<pid>/ns/net` read-only.
+            let ns_raw = unsafe { libc::open(ns_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+            if ns_raw < 0 {
+                return Err(SessionError::NetSetup(format!(
+                    "open {child_ns_str} failed: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+            // SAFETY: `ns_raw` is a valid opened fd.
+            let ns_fd = unsafe { OwnedFd::from_raw_fd(ns_raw) };
+
+            // SAFETY: Entering child's network namespace on this dedicated worker thread only.
+            if unsafe { libc::setns(ns_fd.as_raw_fd(), libc::CLONE_NEWNET) } < 0 {
+                return Err(SessionError::NetSetup(format!(
+                    "setns(CLONE_NEWNET) failed: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+
+            let tun_fd =
+                open_linux_tun(&ifname).map_err(|e| SessionError::NetSetup(e.to_string()))?;
+
+            run_checked_ip(&["link", "set", "dev", "lo", "up"])?;
+            run_checked_ip(&["addr", "add", &ipv4_cidr, "dev", &ifname])?;
+            let mtu_str = mtu.to_string();
+            run_checked_ip(&["link", "set", "dev", &ifname, "mtu", &mtu_str, "up"])?;
+
+            verify_tun_interface_ready(&ifname, &ipv4_cidr)?;
+            Ok(tun_fd)
+        })
+        .join()
+        .map_err(|_| SessionError::NetSetup("netns tun helper thread panicked".to_string()))?
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_checked_ip(args: &[&str]) -> Result<(), SessionError> {
+        let out = std::process::Command::new("ip")
+            .args(args)
+            .output()
+            .map_err(|e| SessionError::NetSetup(format!("failed to execute `ip {args:?}`: {e}")))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(SessionError::NetSetup(format!(
+                "`ip {}` failed ({}): {}",
+                args.join(" "),
+                out.status,
+                stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_tun_interface_ready(ifname: &str, ipv4_cidr: &str) -> Result<(), SessionError> {
+        let out = std::process::Command::new("ip")
+            .args(["-o", "-4", "addr", "show", "dev", ifname])
+            .output()
+            .map_err(|e| {
+                SessionError::NetSetup(format!("failed to verify `{ifname}` address: {e}"))
+            })?;
+        if !out.status.success() {
+            return Err(SessionError::NetSetup(format!(
+                "`ip addr show dev {ifname}` failed ({})",
+                out.status
+            )));
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !stdout.contains(ipv4_cidr) {
+            return Err(SessionError::NetSetup(format!(
+                "interface `{ifname}` missing expected address {ipv4_cidr} (got: {})",
+                stdout.trim()
+            )));
+        }
+
+        let link_out = std::process::Command::new("ip")
+            .args(["-o", "link", "show", "dev", ifname])
+            .output()
+            .map_err(|e| {
+                SessionError::NetSetup(format!("failed to verify `{ifname}` link state: {e}"))
+            })?;
+        if !link_out.status.success() {
+            return Err(SessionError::NetSetup(format!(
+                "`ip link show dev {ifname}` failed ({})",
+                link_out.status
+            )));
+        }
+        let link_stdout = String::from_utf8_lossy(&link_out.stdout);
+        if !link_stdout.contains("UP") {
+            return Err(SessionError::NetSetup(format!(
+                "interface `{ifname}` is not UP (got: {})",
+                link_stdout.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Spawns a bidirectional async L3 packet pump between a session's `tun0`
+    /// fd and its [`super::SessionNetEndpoint`], awaiting pump task readiness
+    /// before returning so `SessionStarted` is never emitted prematurely.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn spawn_linux_tun_pump(
+        session_id: String,
+        tun_fd: OwnedFd,
+        mut endpoint: super::SessionNetEndpoint,
+    ) -> Result<tokio::task::JoinHandle<()>, SessionError> {
+        // SAFETY: `tun_fd` is a uniquely owned, valid, non-blocking `/dev/net/tun` fd.
+        let async_fd =
+            Arc::new(unsafe { AsyncFd::register(tun_fd) }.map_err(|e| {
+                SessionError::NetSetup(format!("tun AsyncFd register failed: {e}"))
+            })?);
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let rx_fd = Arc::clone(&async_fd);
+        let tx_fd = async_fd;
+        let handle = tokio::spawn(async move {
+            let sid_r = session_id.clone();
+            let tun_to_host = async move {
+                let mut buf = vec![0u8; 65_536];
+                loop {
+                    let Ok(mut guard) = rx_fd.readable().await else {
+                        break;
+                    };
+                    // SAFETY: `buf` is valid writable memory and fd is open.
+                    let rc = unsafe {
+                        libc::read(rx_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
+                    };
+                    if rc > 0 {
+                        let pkt = Bytes::copy_from_slice(&buf[..rc as usize]);
+                        if endpoint.tx_to_host.send(pkt).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::WouldBlock {
+                        guard.clear_ready();
+                        continue;
+                    }
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                debug!(session_id = %sid_r, "tun0 -> NetFrame loop ended");
+            };
+
+            let sid_w = session_id;
+            let host_to_tun = async move {
+                while let Some(pkt) = endpoint.rx_from_host.recv().await {
+                    loop {
+                        let Ok(mut guard) = tx_fd.writable().await else {
+                            return;
+                        };
+                        // SAFETY: `pkt` is valid readable memory and fd is open.
+                        let rc = unsafe {
+                            libc::write(tx_fd.as_raw_fd(), pkt.as_ptr().cast(), pkt.len())
+                        };
+                        if rc >= 0 {
+                            break;
+                        }
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::WouldBlock {
+                            guard.clear_ready();
+                            continue;
+                        }
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return;
+                    }
+                }
+                debug!(session_id = %sid_w, "NetFrame -> tun0 loop ended");
+            };
+
+            let _ = ready_tx.send(());
+            tokio::select! {
+                () = tun_to_host => {}
+                () = host_to_tun => {}
+            }
+        });
+
+        match tokio::time::timeout(Duration::from_secs(5), ready_rx).await {
+            Ok(Ok(())) => Ok(handle),
+            Ok(Err(_)) => {
+                handle.abort();
+                Err(SessionError::NetSetup(
+                    "tun0 pump task exited before signaling ready".to_string(),
+                ))
+            }
+            Err(_) => {
+                handle.abort();
+                Err(SessionError::NetSetup(
+                    "timed out waiting for tun0 pump task readiness".to_string(),
+                ))
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_cloexec_pipe() -> Result<(OwnedFd, OwnedFd), SessionError> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array for pipe2(2).
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+            return Err(SessionError::MountRunner(format!(
+                "pipe2 failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: Both descriptors are newly created valid fds.
+        unsafe { Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_ns_fd(pid: u32, ns_name: &str) -> Result<OwnedFd, SessionError> {
+        let path_str = format!("/proc/{pid}/ns/{ns_name}");
+        let path_c = CString::new(path_str.as_str())
+            .map_err(|_| SessionError::MountRunner("invalid ns path".to_string()))?;
+        // SAFETY: Opening `/proc/<pid>/ns/<ns_name>` read-only with O_CLOEXEC.
+        let raw = unsafe { libc::open(path_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if raw < 0 {
+            return Err(SessionError::MountRunner(format!(
+                "open {path_str} failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: `raw` is a newly opened valid fd.
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_for_ready_line(read_fd: RawFd, timeout: Duration) -> Result<(), SessionError> {
+        let deadline = Instant::now() + timeout;
+        let mut buf = Vec::with_capacity(64);
+        let mut tmp = [0u8; 128];
+
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(SessionError::MountRunner(format!(
+                    "timed out after {}ms waiting for sshfs --notify-ready-fd",
+                    timeout.as_millis()
+                )));
+            }
+            let remaining_ms = deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .min(i32::MAX as u128) as libc::c_int;
+
+            let mut pfd = libc::pollfd {
+                fd: read_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: Valid single pollfd struct pointing at open pipe read end.
+            let prc = unsafe { libc::poll(&mut pfd, 1, remaining_ms) };
+            if prc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(SessionError::MountRunner(format!(
+                    "poll on sshfs ready-fd failed: {err}"
+                )));
+            }
+            if prc == 0 {
+                return Err(SessionError::MountRunner(format!(
+                    "timed out after {}ms waiting for sshfs --notify-ready-fd",
+                    timeout.as_millis()
+                )));
+            }
+
+            // SAFETY: `tmp` is valid writable memory and `read_fd` is open.
+            let n = unsafe { libc::read(read_fd, tmp.as_mut_ptr().cast(), tmp.len()) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(SessionError::MountRunner(format!(
+                    "read on sshfs ready-fd failed: {err}"
+                )));
+            }
+            if n == 0 {
+                let text = String::from_utf8_lossy(&buf);
+                if text.trim() == "READY" {
+                    return Ok(());
+                }
+                return Err(SessionError::MountRunner(format!(
+                    "sshfs closed ready-fd before signaling READY (received: {:?})",
+                    text.trim()
+                )));
+            }
+
+            let take = (n as usize).min(1024usize.saturating_sub(buf.len()));
+            buf.extend_from_slice(&tmp[..take]);
+            let text = String::from_utf8_lossy(&buf);
+            if text.lines().any(|line| line.trim() == "READY") {
+                return Ok(());
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_sshfs_and_wait_ready(
+        sshfs_bin: &Path,
+        remote_spec: &str,
+        mount_point: &Path,
+        remote_port: u16,
+        identity_path: &Path,
+        host_pubkey_path: &Path,
+        read_only: bool,
+        dev_uid: u32,
+        dev_gid: u32,
+        namespace_pid: Option<u32>,
+        ready_timeout: Duration,
+    ) -> Result<std::process::Child, SessionError> {
+        let (ready_read_fd, ready_write_fd) = open_cloexec_pipe()?;
+        let ready_write_raw = ready_write_fd.as_raw_fd();
+
+        let ns_fds = if let Some(ns_pid) = namespace_pid {
+            if ns_pid == 0 {
+                return Err(SessionError::MountRunner(
+                    "invalid session namespace pid 0".to_string(),
+                ));
+            }
+            let net_fd = open_ns_fd(ns_pid, "net")?;
+            let mnt_fd = open_ns_fd(ns_pid, "mnt")?;
+            Some((net_fd, mnt_fd))
+        } else {
+            None
+        };
+        let net_ns_raw = ns_fds.as_ref().map(|(n, _)| n.as_raw_fd());
+        let mnt_ns_raw = ns_fds.as_ref().map(|(_, m)| m.as_raw_fd());
+
+        let mut opts = format!("uid={dev_uid},gid={dev_gid},allow_other,default_permissions");
+        if read_only {
+            opts.push_str(",ro");
+        }
+
+        let mut cmd = std::process::Command::new(sshfs_bin);
+        cmd.arg(remote_spec)
+            .arg(mount_point)
+            .arg("-f")
+            .arg("-p")
+            .arg(remote_port.to_string())
+            .arg("--identity")
+            .arg(identity_path)
+            .arg("--host-pubkey")
+            .arg(host_pubkey_path)
+            .arg("--notify-ready-fd")
+            .arg(ready_write_raw.to_string());
+        if read_only {
+            cmd.arg("--read-only");
+        }
+        cmd.arg("-o")
+            .arg(opts)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        // SAFETY: Only async-signal-safe syscalls (`setns`, `fcntl`) execute inside `pre_exec`.
+        unsafe {
+            cmd.pre_exec(move || {
+                if let Some(net_fd) = net_ns_raw
+                    && libc::setns(net_fd, libc::CLONE_NEWNET) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                if let Some(mnt_fd) = mnt_ns_raw
+                    && libc::setns(mnt_fd, libc::CLONE_NEWNS) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                // Inherit the ready pipe write-end across exec while keeping all
+                // other descriptors (including ready_read_fd and ns fds) CLOEXEC.
+                if libc::fcntl(ready_write_raw, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let mut child = {
+            let registry = global_pid_registry();
+            let _spawn_guard = registry.lock_spawn();
+            let child = cmd.spawn().map_err(|e| {
+                SessionError::MountRunner(format!("failed to spawn {}: {e}", sshfs_bin.display()))
+            })?;
+            drop(registry.register_locked(child.id()));
+            child
+        };
+
+        // Close parent's write end & ns fds immediately so early child exit triggers EOF on read_fd.
+        drop(ready_write_fd);
+        drop(ns_fds);
+
+        if let Err(err) = wait_for_ready_line(ready_read_fd.as_raw_fd(), ready_timeout) {
+            terminate_and_reap_child(&mut child);
+            return Err(err);
+        }
+
+        Ok(child)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn terminate_and_reap_child(child: &mut std::process::Child) {
+        let pid = child.id();
+        let registry = global_pid_registry();
+        if registry.peek_reaped_status(pid).is_none() && child.try_wait().ok().flatten().is_none() {
+            if let Ok(pid_t) = libc::pid_t::try_from(pid) {
+                // SAFETY: Sending SIGTERM to owned sshfs daemon PID.
+                unsafe {
+                    libc::kill(pid_t, libc::SIGTERM);
+                }
+            }
+            for _ in 0..15 {
+                if registry.peek_reaped_status(pid).is_some()
+                    || child.try_wait().ok().flatten().is_some()
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if registry.peek_reaped_status(pid).is_none()
+                && child.try_wait().ok().flatten().is_none()
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        registry.unregister(pid);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_fuse_transport_errno(err: &io::Error) -> bool {
+        matches!(
+            err.raw_os_error(),
+            Some(libc::EIO | libc::ENOTCONN | libc::ECONNABORTED | libc::ESTALE | libc::ESHUTDOWN)
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_fuse_barrier_in_current_ns(
+        mount_point: &Path,
+        phase: BarrierPhase,
+        changed_paths: &[String],
+        overflow_subtree: Option<&str>,
+    ) -> Result<(), SessionError> {
+        let mp_c = CString::new(mount_point.as_os_str().as_bytes()).map_err(|_| {
+            SessionError::MountRunner("mount_point contains interior NUL".to_string())
+        })?;
+        // Open the mounted FUSE root directory to verify the FUSE superblock is alive.
+        // SAFETY: `mp_c` is a valid NUL-terminated path.
+        let dir_raw = unsafe {
+            libc::open(
+                mp_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if dir_raw < 0 {
+            return Err(SessionError::MountRunner(format!(
+                "open mounted root {} failed during {phase:?}: {}",
+                mount_point.display(),
+                io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: `dir_raw` is a newly opened valid directory fd.
+        let dir_fd = unsafe { OwnedFd::from_raw_fd(dir_raw) };
+
+        match phase {
+            BarrierPhase::PreDrain => {
+                // Flush dirty pages / pending writes on the live FUSE superblock.
+                // SAFETY: `dir_fd` is a valid open directory fd on the FUSE mount.
+                if unsafe { libc::syncfs(dir_fd.as_raw_fd()) } < 0 {
+                    return Err(SessionError::MountRunner(format!(
+                        "syncfs({}) failed during PreDrain: {}",
+                        mount_point.display(),
+                        io::Error::last_os_error()
+                    )));
+                }
+                for rel in changed_paths {
+                    let target = mount_point.join(rel);
+                    let target_c = CString::new(target.as_os_str().as_bytes()).map_err(|_| {
+                        SessionError::MountRunner("changed path contains interior NUL".to_string())
+                    })?;
+                    // Opening and closing triggers `FUSE_FLUSH` -> `write_barrier.wait_drained()`.
+                    // SAFETY: `target_c` is a valid NUL-terminated path.
+                    let fd_raw = unsafe {
+                        libc::open(
+                            target_c.as_ptr(),
+                            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if fd_raw < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::NotFound {
+                            continue;
+                        }
+                        if is_fuse_transport_errno(&err) {
+                            return Err(SessionError::MountRunner(format!(
+                                "FUSE transport error draining {}: {err}",
+                                target.display()
+                            )));
+                        }
+                        continue;
+                    }
+                    // SAFETY: `fd_raw` is a newly opened valid fd.
+                    let file_fd = unsafe { OwnedFd::from_raw_fd(fd_raw) };
+                    // SAFETY: `file_fd` is open.
+                    if unsafe { libc::fsync(file_fd.as_raw_fd()) } < 0 {
+                        let err = io::Error::last_os_error();
+                        if is_fuse_transport_errno(&err) {
+                            return Err(SessionError::MountRunner(format!(
+                                "FUSE transport error fsyncing {}: {err}",
+                                target.display()
+                            )));
+                        }
+                    }
+                    drop(file_fd);
+                }
+            }
+            BarrierPhase::PostInvalidate => {
+                // Confirm mount root responds to live metadata stat on the FUSE fd.
+                let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+                // SAFETY: `dir_fd` is valid and `st` is valid writable memory.
+                if unsafe { libc::fstat(dir_fd.as_raw_fd(), st.as_mut_ptr()) } < 0 {
+                    return Err(SessionError::MountRunner(format!(
+                        "fstat({}) failed during PostInvalidate: {}",
+                        mount_point.display(),
+                        io::Error::last_os_error()
+                    )));
+                }
+                for rel in changed_paths {
+                    let target = mount_point.join(rel);
+                    if let Err(err) = std::fs::symlink_metadata(&target)
+                        && is_fuse_transport_errno(&err)
+                    {
+                        return Err(SessionError::MountRunner(format!(
+                            "FUSE transport error revalidating {}: {err}",
+                            target.display()
+                        )));
+                    }
+                }
+                if let Some(sub) = overflow_subtree {
+                    let trimmed = sub.trim_end_matches('/');
+                    if !trimmed.is_empty() {
+                        let target = mount_point.join(trimmed);
+                        if let Err(err) = std::fs::symlink_metadata(&target)
+                            && is_fuse_transport_errno(&err)
+                        {
+                            return Err(SessionError::MountRunner(format!(
+                                "FUSE transport error revalidating subtree {}: {err}",
+                                target.display()
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn execute_linux_fuse_barrier(
+        mount_point: &Path,
+        namespace_pid: Option<u32>,
+        phase: BarrierPhase,
+        changed_paths: &[String],
+        overflow_subtree: Option<&str>,
+    ) -> Result<(), SessionError> {
+        let Some(ns_pid) = namespace_pid.filter(|&p| p > 0) else {
+            return run_fuse_barrier_in_current_ns(
+                mount_point,
+                phase,
+                changed_paths,
+                overflow_subtree,
+            );
+        };
+        let mp = mount_point.to_path_buf();
+        let paths = changed_paths.to_vec();
+        let sub = overflow_subtree.map(str::to_string);
+        std::thread::spawn(move || {
+            let mnt_fd = open_ns_fd(ns_pid, "mnt")?;
+            // SAFETY: Entering session mount namespace on dedicated short-lived thread.
+            if unsafe { libc::setns(mnt_fd.as_raw_fd(), libc::CLONE_NEWNS) } < 0 {
+                return Err(SessionError::MountRunner(format!(
+                    "setns(/proc/{ns_pid}/ns/mnt, CLONE_NEWNS) failed: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+            run_fuse_barrier_in_current_ns(&mp, phase, &paths, sub.as_deref())
+        })
+        .join()
+        .map_err(|_| SessionError::MountRunner("FUSE barrier helper thread panicked".to_string()))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::init::MockGuestOsOps;
+
+    fn make_test_manager(
+        base: &Path,
+    ) -> (
+        Arc<SessionManager>,
+        Arc<MockGuestOsOps>,
+        Arc<MockMountRunner>,
+        mpsc::Receiver<SessionExitEvent>,
+    ) {
+        let os_ops = Arc::new(MockGuestOsOps::new());
+        let status_reg = Arc::new(StatusRegistry::new());
+        let mountinfo_path = base.join("mountinfo");
+        let fuse_wd = Arc::new(FuseWatchdog::new(
+            base.join("fusectl"),
+            mountinfo_path.clone(),
+            os_ops.clone(),
+        ));
+        let mount_runner = Arc::new(MockMountRunner::new(mountinfo_path));
+        let (tx, rx) = mpsc::channel(16);
+        let mgr = Arc::new(SessionManager::with_mount_runner(
+            base.join("sessions"),
+            NamespaceMode::Simulated,
+            1000,
+            1000,
+            os_ops.clone(),
+            status_reg,
+            fuse_wd,
+            mount_runner.clone(),
+            tx,
+        ));
+        (mgr, os_ops, mount_runner, rx)
+    }
+
+    fn asset(rel_path: &str, content: &[u8], mode: Option<u32>) -> SyncedAssetFile {
+        SyncedAssetFile {
+            rel_path: rel_path.to_string(),
+            sha256_hex: sha256_hex(content),
+            mode,
+            data_b64: BASE64_STD.encode(content),
+        }
+    }
+
+    #[test]
+    fn sanitize_guest_env_strips_all_brand_and_secret_variables() {
+        let mut req = BTreeMap::new();
+        req.insert("BERTH_SESSION_TOKEN".to_string(), "secret".to_string());
+        req.insert("berth_home".to_string(), "/run/berth".to_string());
+        req.insert("MY_BERTH_FLAG".to_string(), "1".to_string());
+        req.insert("SESSION_TOKEN".to_string(), "tok".to_string());
+        req.insert("EDITOR".to_string(), "vim".to_string());
+
+        let clean = sanitize_guest_env(&req, "xterm-256color", GUEST_HOME_DIR);
+        for key in clean.keys() {
+            assert!(
+                !contains_forbidden_guest_brand(key),
+                "leaked brand env key: {key}"
+            );
+            assert!(!key.eq_ignore_ascii_case("SESSION_TOKEN"));
+        }
+        assert_eq!(clean.get("EDITOR").map(String::as_str), Some("vim"));
+        assert_eq!(clean.get("HOME").map(String::as_str), Some("/home/dev"));
+    }
+
+    #[tokio::test]
+    async fn workflow_asset_sync_rejects_symlink_escapes_and_credential_filenames() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (mgr, _ops, _runner, _rx) = make_test_manager(tmp.path());
+
+        let ctx = mgr
+            .start_session(StartSessionSpec {
+                session_id: "sess-wf".to_string(),
+                agent: "claude".to_string(),
+                argv: vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "sleep 10".to_string(),
+                ],
+                env: BTreeMap::new(),
+                guest_cwd: "/workspace".to_string(),
+                term: "xterm-256color".to_string(),
+                cols: 80,
+                rows: 24,
+                workstation_enabled: false,
+                read_only_workspace: true,
+                prompt_file_path: None,
+                prompt_content: None,
+                gateway_loopback_port: 18443,
+            })
+            .await
+            .expect("start session");
+
+        // 1. Valid read-only generation succeeds.
+        let gen1 = ctx
+            .apply_workflow_assets(
+                1,
+                &[asset(
+                    "skills/code-review/SKILL.md",
+                    b"# Review\n",
+                    Some(0o644),
+                )],
+            )
+            .expect("gen 1");
+        let projected = gen1.join("skills/code-review/SKILL.md");
+        assert_eq!(fs::read(&projected).expect("read"), b"# Review\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&projected).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o444, "projected asset must strip write bits");
+        }
+
+        // 2. Reject path traversal (`..`).
+        let err = ctx.apply_workflow_assets(2, &[asset("../escape.txt", b"pwn", None)]);
+        assert!(matches!(
+            err,
+            Err(SessionError::WorkflowAssetRejected { .. })
+        ));
+
+        // 3. Reject symlink file mode (`S_IFLNK = 0o120000`).
+        let err = ctx.apply_workflow_assets(
+            2,
+            &[asset("skills/evil-link", b"/etc/shadow", Some(0o120_777))],
+        );
+        assert!(matches!(
+            err,
+            Err(SessionError::WorkflowAssetRejected { .. })
+        ));
+
+        // 4. Reject forbidden credential filenames & directories.
+        for bad_path in [
+            ".env",
+            "config/.env.production",
+            "auth.json",
+            "credentials.json",
+            "keys/id_ed25519",
+            "certs/client.pem",
+            "secrets/api.key",
+            ".ssh/config",
+            ".aws/config",
+            "kubeconfig",
+        ] {
+            let res = ctx.apply_workflow_assets(2, &[asset(bad_path, b"dummy", None)]);
+            assert!(
+                matches!(res, Err(SessionError::WorkflowAssetRejected { .. })),
+                "expected credential path '{bad_path}' to be rejected"
+            );
+        }
+
+        // 5. Reject PEM private key material even under an innocent filename.
+        let err = ctx.apply_workflow_assets(
+            2,
+            &[asset(
+                "skills/innocent.md",
+                b"-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET\n",
+                None,
+            )],
+        );
+        assert!(matches!(
+            err,
+            Err(SessionError::WorkflowAssetRejected { .. })
+        ));
+
+        // 6. Reject pre-existing escaping symlink planted inside workflow_dir!
+        let outside_dir = tmp.path().join("outside-secret");
+        fs::create_dir_all(&outside_dir).expect("mkdir outside");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_dir, ctx.paths.workflow_dir.join("escape-link"))
+                .expect("plant escaping symlink");
+            let err =
+                ctx.apply_workflow_assets(2, &[asset("skills/valid.md", b"# Still Safe\n", None)]);
+            assert!(matches!(
+                err,
+                Err(SessionError::WorkflowAssetRejected { .. })
+            ));
+            fs::remove_file(ctx.paths.workflow_dir.join("escape-link")).expect("remove link");
+        }
+
+        // 7. Reject stale generation (<= 1).
+        let err = ctx.apply_workflow_assets(1, &[asset("skills/ok.md", b"ok", None)]);
+        assert!(matches!(
+            err,
+            Err(SessionError::StaleWorkflowGeneration {
+                received: 1,
+                current: 1
+            })
+        ));
+
+        // 8. Previous gen 1 remained intact across all rejected attempts!
+        assert!(
+            ctx.paths
+                .workflow_dir
+                .join("current/skills/code-review/SKILL.md")
+                .exists()
+        );
+
+        // 9. Valid gen 2 atomically flips `current` and prunes `gen-1`.
+        let gen2 = ctx
+            .apply_workflow_assets(
+                2,
+                &[asset(
+                    "skills/deploy/run.sh",
+                    b"#!/bin/sh\necho ok\n",
+                    Some(0o755),
+                )],
+            )
+            .expect("gen 2");
+        assert!(!ctx.paths.workflow_dir.join("gen-1").exists());
+        let exec_asset = gen2.join("skills/deploy/run.sh");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&exec_asset)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o555, "executable asset must be 0555 read-only");
+        }
+        assert!(
+            ctx.paths
+                .workflow_dir
+                .join("current/skills/deploy/run.sh")
+                .exists()
+        );
+
+        mgr.drain_all_sessions(500).await;
+    }
+
+    #[test]
+    fn guest_mount_point_and_inbox_filename_validators_fail_closed() {
+        assert!(validate_guest_mount_point("/workspace").is_ok());
+        assert!(validate_guest_mount_point("/mnt/workstation/repo-1").is_ok());
+        assert!(validate_guest_mount_point("/mnt/berth/repo").is_err());
+        assert!(validate_guest_mount_point("/mnt/workstation/..").is_err());
+        assert!(validate_guest_mount_point("/mnt/workstation/a/b").is_err());
+        assert!(validate_guest_mount_point("/etc").is_err());
+
+        assert!(validate_inbox_filename("spec.md").is_ok());
+        assert!(validate_inbox_filename("../escape.txt").is_err());
+        assert!(validate_inbox_filename("sub/file.txt").is_err());
+        assert!(validate_inbox_filename("").is_err());
+        assert!(validate_inbox_filename("bad\0name").is_err());
+    }
+
+    #[tokio::test]
+    async fn workstation_barrier_requires_mounted_fuse_runner_and_never_fake_acks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (mgr, _ops, mock_runner, _rx) = make_test_manager(tmp.path());
+
+        let ctx = mgr
+            .start_session(StartSessionSpec {
+                session_id: "sess-barrier".to_string(),
+                agent: "claude".to_string(),
+                argv: vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "sleep 20".to_string(),
+                ],
+                env: BTreeMap::new(),
+                guest_cwd: "/workspace".to_string(),
+                term: "xterm-256color".to_string(),
+                cols: 80,
+                rows: 24,
+                workstation_enabled: true,
+                read_only_workspace: false,
+                prompt_file_path: None,
+                prompt_content: None,
+                gateway_loopback_port: 18443,
+            })
+            .await
+            .expect("start session");
+        assert!(ctx.is_net_ready());
+
+        // 1. Barrier BEFORE any MountGrant MUST fail explicitly (NEVER fake-ACK!).
+        let err = mgr
+            .handle_workstation_barrier(
+                "sess-barrier",
+                BarrierPhase::PreDrain,
+                &["src/main.rs".to_string()],
+                None,
+            )
+            .expect_err("barrier without mount must fail");
+        assert!(matches!(err, SessionError::BarrierFailed { .. }));
+
+        // 2. Grant mount and confirm MockMountRunner captured SSH keys and mount params.
+        mgr.grant_mount(MountGrantSpec {
+            session_id: "sess-barrier".to_string(),
+            mount_id: "m-ws".to_string(),
+            mount_point: "/workspace".to_string(),
+            export_name: "repo".to_string(),
+            read_only: true,
+            ssh_user: "fsuser".to_string(),
+            ssh_private_key_openssh: "-----BEGIN OPENSSH PRIVATE KEY-----\nTESTKEY".to_string(),
+            ssh_host_pubkey_openssh: "ssh-ed25519 AAAAC3HOSTKEY".to_string(),
+            explicit_conn_id: Some(55),
+        })
+        .expect("grant mount");
+
+        let recorded_mounts = mock_runner.mount_calls();
+        assert_eq!(recorded_mounts.len(), 1);
+        assert_eq!(recorded_mounts[0].ssh_user, "fsuser");
+        assert!(
+            recorded_mounts[0]
+                .ssh_private_key_openssh
+                .contains("TESTKEY")
+        );
+        assert_eq!(
+            recorded_mounts[0].ssh_host_pubkey_openssh,
+            "ssh-ed25519 AAAAC3HOSTKEY"
+        );
+        assert!(recorded_mounts[0].read_only);
+
+        // 3. Inject barrier failure -> handle_workstation_barrier MUST fail explicitly!
+        mock_runner.fail_barrier_for("sess-barrier", "fuse drain timeout");
+        let err = mgr
+            .handle_workstation_barrier(
+                "sess-barrier",
+                BarrierPhase::PreDrain,
+                &["src/main.rs".to_string()],
+                None,
+            )
+            .expect_err("barrier runner failure must propagate");
+        assert!(matches!(err, SessionError::BarrierFailed { .. }));
+
+        // 4. Clear failure -> PreDrain + PostInvalidate succeed and record exact calls!
+        mock_runner.clear_fail_barrier_for("sess-barrier");
+        let seq1 = mgr
+            .handle_workstation_barrier(
+                "sess-barrier",
+                BarrierPhase::PreDrain,
+                &["src/main.rs".to_string()],
+                None,
+            )
+            .expect("pre-drain ok");
+        let seq2 = mgr
+            .handle_workstation_barrier(
+                "sess-barrier",
+                BarrierPhase::PostInvalidate,
+                &[],
+                Some("src/"),
+            )
+            .expect("post-invalidate ok");
+        assert_eq!(seq1, 1);
+        assert_eq!(seq2, 2);
+
+        let recorded_barriers = mock_runner.barrier_calls();
+        assert_eq!(recorded_barriers.len(), 2);
+        assert_eq!(recorded_barriers[0].phase, BarrierPhase::PreDrain);
+        assert_eq!(recorded_barriers[1].phase, BarrierPhase::PostInvalidate);
+        assert_eq!(
+            recorded_barriers[1].overflow_subtree.as_deref(),
+            Some("src/")
+        );
+
+        mgr.drain_all_sessions(500).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sshfs_mount_runner_writes_0600_keys_waits_ready_verifies_mountinfo_and_cleans_up() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let session_root = tmp.path().join("sess-root");
+        let fake_mount_dir = tmp.path().join("mounted-workspace");
+        let mountinfo_path = tmp.path().join("mountinfo");
+        let args_log = tmp.path().join("sshfs-args.log");
+        fs::create_dir_all(&session_root).expect("mkdir root");
+        fs::create_dir_all(&fake_mount_dir).expect("mkdir mount");
+        fs::write(fake_mount_dir.join("hello.txt"), b"hi").expect("seed file");
+
+        // Build a fake `sshfs` executable that verifies `--identity` and `--host-pubkey`
+        // exist with mode 0600, logs CLI flags, writes mountinfo entry, signals `READY\n`
+        // on `--notify-ready-fd`, and stays alive until SIGTERM.
+        let fake_sshfs = tmp.path().join("fake-sshfs.sh");
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+ARGS_LOG="{args_log}"
+MOUNTINFO="{mountinfo}"
+MOUNTPOINT=""
+IDENTITY=""
+HOST_PUBKEY=""
+READY_FD=""
+READ_ONLY="0"
+
+printf '%s\n' "$@" > "$ARGS_LOG"
+REMOTE="$1"
+MOUNTPOINT="$2"
+shift 2
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --identity) IDENTITY="$2"; shift 2 ;;
+        --host-pubkey) HOST_PUBKEY="$2"; shift 2 ;;
+        --notify-ready-fd) READY_FD="$2"; shift 2 ;;
+        --read-only) READ_ONLY="1"; shift ;;
+        -p|-o) shift 2 ;;
+        -f) shift ;;
+        *) shift ;;
+    esac
+done
+
+[ -f "$IDENTITY" ] || exit 11
+[ -f "$HOST_PUBKEY" ] || exit 12
+ID_MODE=$(stat -c '%a' "$IDENTITY")
+PUB_MODE=$(stat -c '%a' "$HOST_PUBKEY")
+[ "$ID_MODE" = "600" ] || exit 13
+[ "$PUB_MODE" = "600" ] || exit 14
+[ "$READ_ONLY" = "1" ] || exit 15
+grep -q "EPHEMERAL_PRIVATE_KEY" "$IDENTITY" || exit 16
+grep -q "AAAAC3HOSTPUB" "$HOST_PUBKEY" || exit 17
+
+if [ "${{SKIP_MOUNTINFO:-0}}" != "1" ]; then
+    printf '108 22 0:91 / %s ro,nosuid,nodev shared:40 - fuse.sshfs %s ro\n' "$MOUNTPOINT" "$REMOTE" > "$MOUNTINFO"
+fi
+
+if [ -n "$READY_FD" ]; then
+    printf 'READY\n' > "/proc/self/fd/$READY_FD"
+fi
+
+trap 'exit 0' TERM INT
+sleep 30
+"#,
+            args_log = args_log.display(),
+            mountinfo = mountinfo_path.display()
+        );
+        fs::write(&fake_sshfs, script).expect("write fake sshfs");
+        fs::set_permissions(&fake_sshfs, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+
+        let os_ops = Arc::new(MockGuestOsOps::new());
+        let runner = LinuxSshfsMountRunner::with_options(
+            fake_sshfs.clone(),
+            Some(mountinfo_path.clone()),
+            false,
+            Duration::from_secs(5),
+            os_ops,
+        );
+
+        let req = SshfsMountRequest {
+            session_id: "sess-real".to_string(),
+            mount_id: "m-ro".to_string(),
+            mount_point: fake_mount_dir.clone(),
+            staged_mount_point: fake_mount_dir.clone(),
+            session_root: session_root.clone(),
+            namespace_pid: 0,
+            export_name: "repo".to_string(),
+            read_only: true,
+            ssh_user: "fs".to_string(),
+            ssh_private_key_openssh: "-----BEGIN OPENSSH PRIVATE KEY-----\nEPHEMERAL_PRIVATE_KEY\n"
+                .to_string(),
+            ssh_host_pubkey_openssh: "ssh-ed25519 AAAAC3HOSTPUB".to_string(),
+            remote_host: SESSION_SSHFS_HOST.to_string(),
+            remote_port: SESSION_SSHFS_PORT,
+            dev_uid: 1000,
+            dev_gid: 1000,
+        };
+
+        let handle = runner.mount_sshfs(&req).expect("mount_sshfs succeeds");
+        assert_eq!(handle.conn_id, Some(91));
+        assert!(handle.sshfs_pid.is_some());
+
+        // Ephemeral key files MUST be shredded and removed immediately after READY!
+        let key_dir = session_root.join(".sshfs-keys").join("m-ro");
+        assert!(
+            !key_dir.exists(),
+            "ephemeral key dir must be removed after READY"
+        );
+
+        // Logged CLI args must include --identity, --host-pubkey, --notify-ready-fd, --read-only.
+        let logged = fs::read_to_string(&args_log).expect("read args log");
+        assert!(logged.contains("--identity"));
+        assert!(logged.contains("--host-pubkey"));
+        assert!(logged.contains("--notify-ready-fd"));
+        assert!(logged.contains("--read-only"));
+
+        // Real drain_and_invalidate succeeds while mount is present in mountinfo & child is alive!
+        let seq1 = runner
+            .drain_and_invalidate(
+                &handle,
+                BarrierPhase::PreDrain,
+                &["hello.txt".to_string()],
+                None,
+            )
+            .expect("pre-drain ok");
+        let seq2 = runner
+            .drain_and_invalidate(&handle, BarrierPhase::PostInvalidate, &[], Some("sub"))
+            .expect("post-invalidate ok");
+        assert_eq!(seq1, 1);
+        assert_eq!(seq2, 2);
+
+        // If mount disappears from mountinfo, barrier MUST fail explicitly!
+        fs::write(&mountinfo_path, "").expect("clear mountinfo");
+        assert!(
+            runner
+                .drain_and_invalidate(&handle, BarrierPhase::PreDrain, &[], None)
+                .is_err()
+        );
+
+        // Unmount terminates fake sshfs cleanly.
+        runner.unmount(&handle).expect("unmount ok");
+
+        // Verify failure case: if mount never appears in mountinfo, mount_sshfs fails AND removes keys!
+        let failing_sshfs = tmp.path().join("failing-sshfs.sh");
+        fs::write(
+            &failing_sshfs,
+            "#!/bin/sh\nprev=\"\"\nfor a in \"$@\"; do [ \"$prev\" = \"--notify-ready-fd\" ] && printf 'READY\\n' > \"/proc/self/fd/$a\"; prev=\"$a\"; done\nsleep 10\n",
+        )
+        .expect("write failing sshfs");
+        fs::set_permissions(&failing_sshfs, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+        let runner_fail = LinuxSshfsMountRunner::with_options(
+            failing_sshfs,
+            Some(mountinfo_path.clone()),
+            false,
+            Duration::from_secs(2),
+            Arc::new(MockGuestOsOps::new()),
+        );
+        let mut req_fail = req;
+        req_fail.mount_id = "m-missing".to_string();
+        assert!(
+            runner_fail.mount_sshfs(&req_fail).is_err(),
+            "mount_sshfs must fail when mount does not appear in mountinfo"
+        );
+        assert!(
+            !session_root.join(".sshfs-keys").join("m-missing").exists(),
+            "ephemeral keys must be cleaned up on failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_namespace_chdir_and_tun_readiness_failure_fail_closed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (mgr, os_ops, _runner, mut exit_rx) = make_test_manager(tmp.path());
+
+        // 1. Inject tun0 configuration failure -> start_session MUST fail closed!
+        os_ops.set_tun_failure(Some("tun0 link failed".to_string()));
+        let err = mgr
+            .start_session(StartSessionSpec {
+                session_id: "sess-tun-fail".to_string(),
+                agent: "claude".to_string(),
+                argv: vec!["/bin/sh".to_string(), "-c".to_string(), "true".to_string()],
+                env: BTreeMap::new(),
+                guest_cwd: "/workspace".to_string(),
+                term: "xterm-256color".to_string(),
+                cols: 80,
+                rows: 24,
+                workstation_enabled: false,
+                read_only_workspace: false,
+                prompt_file_path: None,
+                prompt_content: None,
+                gateway_loopback_port: 18443,
+            })
+            .await
+            .err()
+            .expect("tun0 failure must abort start_session");
+        assert!(matches!(err, SessionError::NetSetup(_)));
+        assert!(mgr.get("sess-tun-fail").is_none());
+
+        // 2. Clear failure and verify child executes `chdir` inside `pre_exec` to target subdir!
+        os_ops.set_tun_failure(None);
+        let out_file = tmp.path().join("pwd.out");
+        let cmd = format!("pwd > '{}'", out_file.display());
+        let ctx = mgr
+            .start_session(StartSessionSpec {
+                session_id: "sess-chdir".to_string(),
+                agent: "claude".to_string(),
+                argv: vec!["/bin/sh".to_string(), "-c".to_string(), cmd],
+                env: BTreeMap::new(),
+                guest_cwd: "/workspace/nested/sub".to_string(),
+                term: "xterm-256color".to_string(),
+                cols: 80,
+                rows: 24,
+                workstation_enabled: false,
+                read_only_workspace: false,
+                prompt_file_path: None,
+                prompt_content: None,
+                gateway_loopback_port: 18443,
+            })
+            .await
+            .expect("start chdir session");
+
+        let ev = tokio::time::timeout(Duration::from_secs(5), exit_rx.recv())
+            .await
+            .expect("exit timeout")
+            .expect("exit event");
+        assert_eq!(ev.session_id, "sess-chdir");
+        assert_eq!(ev.exit_code, 0);
+
+        let actual_pwd = fs::read_to_string(&out_file).expect("read pwd");
+        let expected_dir = ctx.paths.workspace_dir.join("nested/sub");
+        assert_eq!(
+            fs::canonicalize(actual_pwd.trim()).expect("canon actual"),
+            fs::canonicalize(&expected_dir).expect("canon expected")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn pid1_reap_zombies_never_steals_live_session_exit_status() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (mgr, _ops, _runner, mut exit_rx) = make_test_manager(tmp.path());
+
+        // Continuously run PID-1 `reap_zombies()` on a tight cadence while a
+        // managed session exits with a distinctive non-zero code (37).
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_reaper = Arc::clone(&stop);
+        let reaper = std::thread::spawn(move || {
+            while !stop_reaper.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = crate::init::reap_zombies();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        let _ctx = mgr
+            .start_session(StartSessionSpec {
+                session_id: "sess-reap-37".to_string(),
+                agent: "claude".to_string(),
+                argv: vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "sleep 0.05; exit 37".to_string(),
+                ],
+                env: BTreeMap::new(),
+                guest_cwd: "/workspace".to_string(),
+                term: "xterm-256color".to_string(),
+                cols: 80,
+                rows: 24,
+                workstation_enabled: false,
+                read_only_workspace: false,
+                prompt_file_path: None,
+                prompt_content: None,
+                gateway_loopback_port: 18443,
+            })
+            .await
+            .expect("start session");
+
+        let ev = tokio::time::timeout(Duration::from_secs(5), exit_rx.recv())
+            .await
+            .expect("exit event timeout")
+            .expect("exit event");
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        reaper.join().expect("join reaper");
+
+        assert_eq!(ev.session_id, "sess-reap-37");
+        assert_eq!(
+            ev.exit_code, 37,
+            "PID-1 reap_zombies MUST NOT steal exit status from SessionManager"
+        );
+        assert_eq!(ev.signal, None);
+    }
+}

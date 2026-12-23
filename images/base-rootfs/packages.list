@@ -1,0 +1,16 @@
+# Layer 1 base rootfs curated package list — Debian 13 (Trixie) slim (glibc).
+# glibc is mandatory: official Linux claude (2.1.355) and agy (1.6.2) dynamically link GLIBC_2.26.
+bash
+ca-certificates
+coreutils
+curl
+fd-find
+git
+iproute2
+jq
+openssh-client
+procps
+python3-minimal
+ripgrep
+tzdata
+util-linux

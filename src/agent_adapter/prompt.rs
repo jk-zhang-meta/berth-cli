@@ -1,0 +1,56 @@
+//! Static, prefix-cache-friendly workstation prompt and neutrality invariants.
+//!
+//! The workstation prompt is deliberately a fixed 5-line constant with zero
+//! dynamic timestamps, hostnames, or host paths so LLM prompt prefix caching
+//! remains 100% stable across turns and sessions.
+
+/// Default neutral path inside the guest filesystem where quota/status snapshots
+/// are materialized (replacing legacy `BERTH_STATUS_URL` / `BERTH_STATUS_TOKEN`).
+pub const NEUTRAL_STATUS_FILE_PATH: &str = "/run/sys-state/quota.json";
+
+/// Neutral guest path used by file-based system prompt injection adapters.
+pub const NEUTRAL_WORKSTATION_PROMPT_PATH: &str = "/run/sys-state/workstation-prompt.txt";
+
+/// Constant 5-line workstation environment guidance injected into agent sessions.
+///
+/// Invariants:
+/// - Exactly 5 non-empty lines.
+/// - 100% static (no dynamic timestamps, hostnames, or host-specific paths).
+/// - Zero occurrences of internal implementation or isolation terminology.
+pub const NEUTRAL_WORKSTATION_PROMPT: &str = "\
+Your local /workspace directory stays synchronized with the remote host `workstation`.\n\
+Run local file edits, searches, and builds directly inside /workspace.\n\
+For host-specific tools, GPUs, services, or cross-machine commands, run them via `ssh workstation`.\n\
+Run the read-only `workstation-info` command whenever you need the remote OS, architecture, or shell details.\n\
+Keep long-running or interactive tasks scoped to the target machine where their dependencies live.";
+
+/// Case-insensitive terms that MUST NEVER appear in guest-visible neutral prompts.
+pub const BANNED_NEUTRAL_PROMPT_TERMS: &[&str] = &[
+    "berth",
+    "sandbox",
+    "cage",
+    "proxy",
+    "anti-ban",
+    "antiban",
+    "micro-vm",
+    "microvm",
+    "virtual machine",
+    "ags_berth_",
+];
+
+/// Verifies that `text` is non-empty and contains none of the banned isolation,
+/// proxy, or internal branding terms (ASCII case-insensitive).
+pub fn assert_prompt_is_neutral(text: &str) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err("neutral prompt must not be empty".to_string());
+    }
+    let lowered = text.to_ascii_lowercase();
+    for term in BANNED_NEUTRAL_PROMPT_TERMS {
+        if lowered.contains(term) {
+            return Err(format!(
+                "prompt violates neutrality invariant: contains banned term `{term}`"
+            ));
+        }
+    }
+    Ok(())
+}

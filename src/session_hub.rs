@@ -275,6 +275,17 @@ pub fn discover_unified_sessions(
                     &mut rows,
                 );
             }
+            let mirror_root = cage_dir.join("sessions-mirror");
+            if is_real_dir_no_symlink(&mirror_root) {
+                collect_mirrored_cage_sessions(
+                    &mirror_root,
+                    &SessionOrigin::Cage(format!("{acct_key}/vm-mirror")),
+                    provider_filter,
+                    &cloud_ids,
+                    &labels,
+                    &mut rows,
+                );
+            }
             if let Ok(sub_entries) = fs::read_dir(&cage_dir) {
                 for sub in sub_entries.flatten() {
                     let name = sub.file_name();
@@ -478,6 +489,337 @@ fn collect_provider_homes(
         }
         if host_ws_root.is_some() {
             row.workspace = map_guest_workspace_to_host(&row.workspace, host_ws_root);
+        }
+    }
+}
+
+/// Discovers read-only Micro-VM v2 mirrored sessions under
+/// `<state_dir>/cages/<acct>/sessions-mirror/{claude,codex,agy,grok}/`
+/// WITHOUT booting the Micro-VM, refusing symlinks at every level.
+fn collect_mirrored_cage_sessions(
+    mirror_root: &Path,
+    origin: &SessionOrigin,
+    provider_filter: Option<&str>,
+    cloud_ids: &std::collections::HashMap<(String, String), String>,
+    labels: &SessionLabelsStore,
+    out: &mut Vec<UnifiedSessionRow>,
+) {
+    if !is_real_dir_no_symlink(mirror_root) {
+        return;
+    }
+    let start_len = out.len();
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+
+    // 1. Claude Code (`sessions-mirror/claude/` or `sessions-mirror/claude-code/`)
+    if provider_filter.is_none_or(|f| matches_provider_filter("claude-code", f)) {
+        for sub in ["claude", "claude-code"] {
+            let dir = mirror_root.join(sub);
+            if is_real_dir_no_symlink(&dir) {
+                collect_mirrored_claude_dir(&dir, mirror_root, origin, cloud_ids, labels, &mut seen, out);
+            }
+        }
+    }
+
+    // 2. Codex (`sessions-mirror/codex/`)
+    if provider_filter.is_none_or(|f| matches_provider_filter("codex", f)) {
+        let dir = mirror_root.join("codex");
+        if is_real_dir_no_symlink(&dir) {
+            collect_mirrored_codex_dir(&dir, mirror_root, origin, cloud_ids, labels, &mut seen, out);
+        }
+    }
+
+    // 3. Grok (`sessions-mirror/grok/`)
+    if provider_filter.is_none_or(|f| matches_provider_filter("grok", f)) {
+        let dir = mirror_root.join("grok");
+        if is_real_dir_no_symlink(&dir) {
+            let mut grok_rows = Vec::new();
+            let nested_sessions = dir.join("sessions");
+            if is_real_dir_no_symlink(&nested_sessions) {
+                collect_grok_sessions(
+                    &nested_sessions,
+                    origin,
+                    Some(mirror_root),
+                    cloud_ids,
+                    labels,
+                    &mut grok_rows,
+                );
+            }
+            // Direct `<group>/<session-id>/updates.jsonl` mirrored from `.grok/sessions`.
+            collect_grok_sessions(
+                &dir,
+                origin,
+                Some(mirror_root),
+                cloud_ids,
+                labels,
+                &mut grok_rows,
+            );
+            for row in grok_rows {
+                if seen.insert((row.provider.clone(), row.session_id.clone())) {
+                    out.push(row);
+                }
+            }
+        }
+    }
+
+    // 4. Antigravity (`sessions-mirror/agy/` or `sessions-mirror/antigravity/`)
+    if provider_filter.is_none_or(|f| matches_provider_filter("antigravity", f)) {
+        for sub in ["agy", "antigravity"] {
+            let dir = mirror_root.join(sub);
+            if is_real_dir_no_symlink(&dir) {
+                let mut agy_rows = Vec::new();
+                collect_agy_sessions(
+                    &dir,
+                    origin,
+                    Some(mirror_root),
+                    cloud_ids,
+                    labels,
+                    &mut agy_rows,
+                );
+                let nested = dir.join("antigravity-cli");
+                if is_real_dir_no_symlink(&nested) {
+                    collect_agy_sessions(
+                        &nested,
+                        origin,
+                        Some(mirror_root),
+                        cloud_ids,
+                        labels,
+                        &mut agy_rows,
+                    );
+                }
+                for row in agy_rows {
+                    if seen.insert((row.provider.clone(), row.session_id.clone())) {
+                        out.push(row);
+                    }
+                }
+            }
+        }
+    }
+
+    // Pin `cage_home_root` to `mirror_root` so `load_canonical_session` verifies containment safely.
+    for row in &mut out[start_len..] {
+        row.cage_home_root = Some(mirror_root.to_path_buf());
+    }
+}
+
+fn collect_mirrored_claude_dir(
+    claude_mirror_dir: &Path,
+    mirror_anchor: &Path,
+    origin: &SessionOrigin,
+    cloud_ids: &std::collections::HashMap<(String, String), String>,
+    labels: &SessionLabelsStore,
+    seen: &mut std::collections::HashSet<(String, String)>,
+    out: &mut Vec<UnifiedSessionRow>,
+) {
+    // Support both `<claude_dir>/projects/<proj>/<sid>.jsonl` AND `<claude_dir>/<proj>/<sid>.jsonl`
+    // (as written by `SessionMirror` mirroring `.claude/projects`).
+    let mut scan_roots = Vec::new();
+    let nested_projects = claude_mirror_dir.join("projects");
+    if is_real_dir_no_symlink(&nested_projects) {
+        scan_roots.push(nested_projects);
+    }
+    scan_roots.push(claude_mirror_dir.to_path_buf());
+
+    for root in scan_roots {
+        let Ok(read_dir) = fs::read_dir(&root) else {
+            continue;
+        };
+        let mut entries: Vec<fs::DirEntry> = read_dir.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if meta.is_file() {
+                maybe_push_mirrored_claude_file(
+                    &path,
+                    mirror_anchor,
+                    origin,
+                    cloud_ids,
+                    labels,
+                    seen,
+                    out,
+                );
+            } else if meta.is_dir() {
+                // Skip `projects` when scanning `claude_mirror_dir` directly since it was already scanned.
+                if root == claude_mirror_dir && name == "projects" {
+                    continue;
+                }
+                let Ok(sub_read_dir) = fs::read_dir(&path) else {
+                    continue;
+                };
+                let mut sub_entries: Vec<fs::DirEntry> = sub_read_dir.flatten().collect();
+                sub_entries.sort_by_key(|e| e.file_name());
+                for sub in sub_entries {
+                    let sp = sub.path();
+                    if fs::symlink_metadata(&sp)
+                        .map(|m| !m.file_type().is_symlink() && m.is_file())
+                        .unwrap_or(false)
+                    {
+                        maybe_push_mirrored_claude_file(
+                            &sp,
+                            mirror_anchor,
+                            origin,
+                            cloud_ids,
+                            labels,
+                            seen,
+                            out,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn maybe_push_mirrored_claude_file(
+    path: &Path,
+    mirror_anchor: &Path,
+    origin: &SessionOrigin,
+    cloud_ids: &std::collections::HashMap<(String, String), String>,
+    labels: &SessionLabelsStore,
+    seen: &mut std::collections::HashSet<(String, String)>,
+    out: &mut Vec<UnifiedSessionRow>,
+) {
+    if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+        return;
+    }
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let Ok(file) = crate::sandbox::open_regular_file_under_anchor(mirror_anchor, path) else {
+        return;
+    };
+    let mut sid = None;
+    let mut saw_valid_json_obj = false;
+    for line in BufReader::new(file).lines().map_while(Result::ok).take(32) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed)
+            && v.is_object()
+        {
+            saw_valid_json_obj = true;
+            if let Some(s) = v.get("sessionId").and_then(|x| x.as_str())
+                && !s.trim().is_empty()
+            {
+                sid = Some(s.to_string());
+                break;
+            }
+        }
+    }
+    if !saw_valid_json_obj {
+        return;
+    }
+    let session_id = sid.unwrap_or_else(|| stem.to_string());
+    let key = ("claude-code".to_string(), session_id.clone());
+    if session_id.trim().is_empty() || seen.contains(&key) {
+        return;
+    }
+    if let Some(mut row) =
+        quick_inspect_claude_jsonl(&session_id, path, origin.clone(), Some(mirror_anchor))
+    {
+        apply_cloud_and_labels(&mut row, cloud_ids, labels);
+        if seen.insert(key) {
+            out.push(row);
+        }
+    }
+}
+
+fn collect_mirrored_codex_dir(
+    codex_mirror_dir: &Path,
+    mirror_anchor: &Path,
+    origin: &SessionOrigin,
+    cloud_ids: &std::collections::HashMap<(String, String), String>,
+    labels: &SessionLabelsStore,
+    seen: &mut std::collections::HashSet<(String, String)>,
+    out: &mut Vec<UnifiedSessionRow>,
+) {
+    // Support both `<codex_dir>/sessions/YYYY/MM/DD/rollout-*.jsonl` AND
+    // `<codex_dir>/YYYY/MM/DD/rollout-*.jsonl` (mirrored from `.codex/sessions`).
+    for entry in walkdir::WalkDir::new(codex_mirror_dir)
+        .follow_links(false)
+        .sort_by_file_name()
+        .max_depth(5)
+        .into_iter()
+        .flatten()
+    {
+        if entry.path_is_symlink() || !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.starts_with('.') || !fname.ends_with(".jsonl") {
+            continue;
+        }
+        let Ok(file) = crate::sandbox::open_regular_file_under_anchor(mirror_anchor, path) else {
+            continue;
+        };
+        let fallback_sid = fname
+            .strip_suffix(".jsonl")
+            .unwrap_or(fname)
+            .to_string();
+        let mut session_id = String::new();
+        let mut is_subagent = false;
+        let mut saw_valid_json_obj = false;
+        for line in BufReader::new(file).lines().map_while(Result::ok).take(28) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                continue;
+            };
+            if !v.is_object() {
+                continue;
+            }
+            saw_valid_json_obj = true;
+            if v.get("type").and_then(|x| x.as_str()) == Some("session_meta")
+                && let Some(p) = v.get("payload")
+            {
+                if p.pointer("/source/subagent").is_some() {
+                    is_subagent = true;
+                    break;
+                }
+                if let Some(id) = p.get("id").and_then(|x| x.as_str())
+                    && !id.trim().is_empty()
+                {
+                    session_id = id.to_string();
+                    break;
+                }
+            }
+        }
+        if is_subagent || !saw_valid_json_obj {
+            continue;
+        }
+        if session_id.is_empty() {
+            session_id = fallback_sid;
+        }
+        let key = ("codex".to_string(), session_id.clone());
+        if session_id.trim().is_empty() || seen.contains(&key) {
+            continue;
+        }
+        if let Some(mut row) = quick_inspect_codex_rollout(
+            &session_id,
+            path,
+            origin.clone(),
+            None,
+            Some(mirror_anchor),
+        ) {
+            apply_cloud_and_labels(&mut row, cloud_ids, labels);
+            if seen.insert(key) {
+                out.push(row);
+            }
         }
     }
 }
@@ -6694,6 +7036,383 @@ mod tests {
                 skipped_diverged: 1,
                 skipped_errors: 0,
             }
+        );
+    }
+
+    #[test]
+    fn session_hub_discovers_microvm_sessions_mirror_without_booting_vm() {
+        use crate::vm::{MirrorArtifactKind, MirrorChunk, SessionMirror};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let paths = BerthPaths::new(tmp.path().join("config/berth.json"), state_dir.clone());
+        let mut mirror = SessionMirror::new(&state_dir, "acct-vm2").unwrap();
+
+        // 1. Mirrored Claude JSONL transcript
+        let claude_sid = "vm2-claude-sess-0001";
+        let claude_bytes = format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "type": "user",
+                "sessionId": claude_sid,
+                "cwd": "/workspace",
+                "gitBranch": "main",
+                "uuid": "u1",
+                "message": {"role": "user", "content": "Review Micro-VM v2 architecture"}
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": claude_sid,
+                "cwd": "/workspace",
+                "uuid": "a1",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "Looks solid."}]}
+            })
+        );
+        mirror
+            .apply_chunk(&MirrorChunk::from_raw_bytes(
+                "acct-vm2",
+                "claude",
+                MirrorArtifactKind::JsonlRecord,
+                format!("-workspace/{claude_sid}.jsonl"),
+                1,
+                0,
+                None,
+                claude_bytes.as_bytes(),
+                true,
+            ))
+            .unwrap();
+
+        // 2. Mirrored Codex rollout JSONL
+        let codex_sid = "vm2-codex-sess-0002";
+        let codex_bytes = format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": {"id": codex_sid, "cwd": "/workspace", "git": {"branch": "feat/vm-v2"}}
+            }),
+            serde_json::json!({
+                "type": "event_msg",
+                "payload": {"type": "user_message", "message": "Audit HCS backend"}
+            })
+        );
+        mirror
+            .apply_chunk(&MirrorChunk::from_raw_bytes(
+                "acct-vm2",
+                "codex",
+                MirrorArtifactKind::JsonlRecord,
+                format!("2026/12/23/rollout-2026-12-23T12-00-00-{codex_sid}.jsonl"),
+                1,
+                0,
+                None,
+                codex_bytes.as_bytes(),
+                true,
+            ))
+            .unwrap();
+
+        // 3. Mirrored Grok session (`updates.jsonl` + `summary.json`)
+        let grok_sid = "vm2-grok-sess-0003";
+        mirror
+            .apply_chunk(&MirrorChunk::from_raw_bytes(
+                "acct-vm2",
+                "grok",
+                MirrorArtifactKind::JsonlRecord,
+                format!("%2Fworkspace/{grok_sid}/updates.jsonl"),
+                1,
+                0,
+                None,
+                b"{\"type\":\"message\"}\n",
+                true,
+            ))
+            .unwrap();
+        let grok_summary = serde_json::json!({
+            "generated_title": "Mirrored Grok Task",
+            "cwd": "/workspace",
+            "num_chat_messages": 4
+        })
+        .to_string();
+        mirror
+            .apply_chunk(&MirrorChunk::from_raw_bytes(
+                "acct-vm2",
+                "grok",
+                MirrorArtifactKind::Metadata,
+                format!("%2Fworkspace/{grok_sid}/summary.json"),
+                1,
+                0,
+                Some(grok_summary.len() as u64),
+                grok_summary.as_bytes(),
+                true,
+            ))
+            .unwrap();
+
+        // 4. Mirrored Antigravity transcript (`brain/<sid>/.system_generated/logs/transcript.jsonl`)
+        let agy_sid = "vm2-agy-sess-0004";
+        let agy_transcript = format!(
+            "{}\n",
+            serde_json::json!({
+                "source": "USER_EXPLICIT",
+                "cwd": "/workspace",
+                "content": "<USER_REQUEST>Build Wave 3A CLI integration</USER_REQUEST>"
+            })
+        );
+        mirror
+            .apply_chunk(&MirrorChunk::from_raw_bytes(
+                "acct-vm2",
+                "agy",
+                MirrorArtifactKind::JsonlRecord,
+                format!("brain/{agy_sid}/.system_generated/logs/transcript.jsonl"),
+                1,
+                0,
+                None,
+                agy_transcript.as_bytes(),
+                true,
+            ))
+            .unwrap();
+
+        // Plant a symlinked file inside sessions-mirror/claude to confirm symlink refusal!
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside-secret.jsonl");
+            fs::write(
+                &outside,
+                serde_json::json!({
+                    "type": "user",
+                    "sessionId": "symlink-escape-sess",
+                    "cwd": "/workspace",
+                    "message": {"role": "user", "content": "MUST NEVER BE DISCOVERED"}
+                })
+                .to_string()
+                    + "\n",
+            )
+            .unwrap();
+            let link_path = mirror
+                .mirror_root()
+                .join("claude")
+                .join("-workspace")
+                .join("symlink-escape-sess.jsonl");
+            std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+        }
+
+        let res = discover_unified_sessions(&paths, false, None);
+        let mirror_rows: Vec<&UnifiedSessionRow> = res
+            .rows
+            .iter()
+            .filter(|r| r.origin == SessionOrigin::Cage("acct-vm2/vm-mirror".to_string()))
+            .collect();
+        assert_eq!(
+            mirror_rows.len(),
+            4,
+            "all 4 mirrored providers must be discovered (got {mirror_rows:?})"
+        );
+        assert!(
+            !mirror_rows.iter().any(|r| r.session_id == "symlink-escape-sess"),
+            "symlinked files inside sessions-mirror must be refused"
+        );
+
+        let cc = mirror_rows
+            .iter()
+            .find(|r| r.session_id == claude_sid)
+            .expect("mirrored claude session");
+        assert_eq!(cc.provider, "claude-code");
+        assert_eq!(cc.title, "Review Micro-VM v2 architecture");
+        assert_eq!(cc.cage_home_root.as_deref(), Some(mirror.mirror_root().as_path()));
+
+        // Verify load_canonical_session reads mirrored session safely through pinned cage_home_root.
+        let canonical =
+            load_canonical_session(&paths, cc, &BundleDecryption::None).expect("load mirrored claude");
+        assert_eq!(canonical.session_id, claude_sid);
+        assert_eq!(canonical.messages.len(), 2);
+
+        let codex = mirror_rows
+            .iter()
+            .find(|r| r.session_id == codex_sid)
+            .expect("mirrored codex session");
+        assert_eq!(codex.provider, "codex");
+        assert_eq!(codex.title, "Audit HCS backend");
+        assert_eq!(codex.git_branch, "feat/vm-v2");
+
+        let grok = mirror_rows
+            .iter()
+            .find(|r| r.session_id == grok_sid)
+            .expect("mirrored grok session");
+        assert_eq!(grok.provider, "grok");
+        assert_eq!(grok.title, "Mirrored Grok Task");
+        assert_eq!(grok.message_count, 4);
+
+        let agy = mirror_rows
+            .iter()
+            .find(|r| r.session_id == agy_sid)
+            .expect("mirrored agy session");
+        assert_eq!(agy.provider, "antigravity");
+        assert_eq!(agy.title, "Build Wave 3A CLI integration");
+
+        // Verify provider filter works on mirrored sessions.
+        let filtered = discover_unified_sessions(&paths, false, Some("grok"));
+        let filtered_mirror: Vec<&UnifiedSessionRow> = filtered
+            .rows
+            .iter()
+            .filter(|r| r.origin == SessionOrigin::Cage("acct-vm2/vm-mirror".to_string()))
+            .collect();
+        assert_eq!(filtered_mirror.len(), 1);
+        assert_eq!(filtered_mirror[0].session_id, grok_sid);
+    }
+
+    #[test]
+    fn session_hub_mirrored_corrupt_or_unreadable_first_copy_does_not_suppress_valid_duplicate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let paths = BerthPaths::new(tmp.path().join("config/berth.json"), state_dir.clone());
+        let mirror_root = state_dir
+            .join("cages")
+            .join("acct-dup")
+            .join("sessions-mirror");
+
+        // Claude duplicate 1: empty (0-byte) first copy in `claude/projects/` (scanned BEFORE `claude/`).
+        let cc_empty_sid = "dup-claude-empty-001";
+        let cc_projects_dir = mirror_root.join("claude").join("projects").join("-workspace");
+        let cc_top_dir = mirror_root.join("claude").join("-workspace");
+        fs::create_dir_all(&cc_projects_dir).unwrap();
+        fs::create_dir_all(&cc_top_dir).unwrap();
+        fs::write(cc_projects_dir.join(format!("{cc_empty_sid}.jsonl")), b"").unwrap();
+        let valid_cc_empty_path = cc_top_dir.join(format!("{cc_empty_sid}.jsonl"));
+        fs::write(
+            &valid_cc_empty_path,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "user",
+                    "sessionId": cc_empty_sid,
+                    "cwd": "/workspace",
+                    "message": {"role": "user", "content": "Valid Claude after 0-byte copy"}
+                })
+            ),
+        )
+        .unwrap();
+
+        // Claude duplicate 2: corrupt binary/non-JSON first copy in `claude/projects/` followed by valid copy in `claude-code/`.
+        let cc_corrupt_sid = "dup-claude-corrupt-002";
+        let cc_alt_dir = mirror_root.join("claude-code").join("-workspace");
+        fs::create_dir_all(&cc_alt_dir).unwrap();
+        fs::write(
+            cc_projects_dir.join(format!("{cc_corrupt_sid}.jsonl")),
+            b"\xff\xfe<<<corrupt non-json bytes>>>\n",
+        )
+        .unwrap();
+        let valid_cc_corrupt_path = cc_alt_dir.join(format!("{cc_corrupt_sid}.jsonl"));
+        fs::write(
+            &valid_cc_corrupt_path,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "user",
+                    "sessionId": cc_corrupt_sid,
+                    "cwd": "/workspace",
+                    "message": {"role": "user", "content": "Valid Claude after corrupt copy"}
+                })
+            ),
+        )
+        .unwrap();
+
+        // Codex duplicate 1: empty (0-byte) first copy in `codex/2026/01/01/` (sorted BEFORE `codex/sessions/`).
+        let codex_empty_sid = "dup-codex-empty-001";
+        let codex_first_dir = mirror_root.join("codex").join("2026").join("01").join("01");
+        let codex_valid_dir = mirror_root
+            .join("codex")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("23");
+        fs::create_dir_all(&codex_first_dir).unwrap();
+        fs::create_dir_all(&codex_valid_dir).unwrap();
+        fs::write(codex_first_dir.join(format!("{codex_empty_sid}.jsonl")), b"").unwrap();
+        let valid_codex_empty_path = codex_valid_dir.join(format!("{codex_empty_sid}.jsonl"));
+        fs::write(
+            &valid_codex_empty_path,
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({
+                    "type": "session_meta",
+                    "payload": {"id": codex_empty_sid, "cwd": "/workspace", "git": {"branch": "fix/dup"}}
+                }),
+                serde_json::json!({
+                    "type": "event_msg",
+                    "payload": {"type": "user_message", "message": "Valid Codex after 0-byte copy"}
+                })
+            ),
+        )
+        .unwrap();
+
+        // Codex duplicate 2: corrupt invalid UTF-8 / non-JSON first copy followed by valid duplicate.
+        let codex_corrupt_sid = "dup-codex-corrupt-002";
+        fs::write(
+            codex_first_dir.join(format!("{codex_corrupt_sid}.jsonl")),
+            b"\x80\x81not-valid-json\n",
+        )
+        .unwrap();
+        let valid_codex_corrupt_path = codex_valid_dir.join(format!("{codex_corrupt_sid}.jsonl"));
+        fs::write(
+            &valid_codex_corrupt_path,
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({
+                    "type": "session_meta",
+                    "payload": {"id": codex_corrupt_sid, "cwd": "/workspace", "git": {"branch": "main"}}
+                }),
+                serde_json::json!({
+                    "type": "event_msg",
+                    "payload": {"type": "user_message", "message": "Valid Codex after corrupt copy"}
+                })
+            ),
+        )
+        .unwrap();
+
+        let res = discover_unified_sessions(&paths, false, None);
+        let mirror_rows: Vec<&UnifiedSessionRow> = res
+            .rows
+            .iter()
+            .filter(|r| r.origin == SessionOrigin::Cage("acct-dup/vm-mirror".to_string()))
+            .collect();
+        assert_eq!(
+            mirror_rows.len(),
+            4,
+            "all 4 valid duplicates must be discovered despite corrupt/empty earlier copies (got {mirror_rows:?})"
+        );
+
+        let r_cc1 = mirror_rows
+            .iter()
+            .find(|r| r.session_id == cc_empty_sid)
+            .expect("valid Claude session after 0-byte copy");
+        assert_eq!(r_cc1.title, "Valid Claude after 0-byte copy");
+        assert_eq!(r_cc1.source_path.as_deref(), Some(valid_cc_empty_path.as_path()));
+
+        let r_cc2 = mirror_rows
+            .iter()
+            .find(|r| r.session_id == cc_corrupt_sid)
+            .expect("valid Claude session after corrupt copy");
+        assert_eq!(r_cc2.title, "Valid Claude after corrupt copy");
+        assert_eq!(
+            r_cc2.source_path.as_deref(),
+            Some(valid_cc_corrupt_path.as_path())
+        );
+
+        let r_codex1 = mirror_rows
+            .iter()
+            .find(|r| r.session_id == codex_empty_sid)
+            .expect("valid Codex session after 0-byte copy");
+        assert_eq!(r_codex1.title, "Valid Codex after 0-byte copy");
+        assert_eq!(r_codex1.git_branch, "fix/dup");
+        assert_eq!(
+            r_codex1.source_path.as_deref(),
+            Some(valid_codex_empty_path.as_path())
+        );
+
+        let r_codex2 = mirror_rows
+            .iter()
+            .find(|r| r.session_id == codex_corrupt_sid)
+            .expect("valid Codex session after corrupt copy");
+        assert_eq!(r_codex2.title, "Valid Codex after corrupt copy");
+        assert_eq!(
+            r_codex2.source_path.as_deref(),
+            Some(valid_codex_corrupt_path.as_path())
         );
     }
 }

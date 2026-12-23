@@ -1,0 +1,76 @@
+# Layer 2 Shared Agents EROFS catalog (declarative, extensible).
+#
+# To add a 5th or 6th agent binary to the shared read-only Layer 2 image, append
+# one [[agents]] block below with its id, binary_path, symlink_path, companion
+# assets, and optional per-arch SHA-256 pins. No build-script changes required.
+
+schema_version = 1
+mount_root = "/opt/tools"
+symlink_dir = "/usr/local/bin"
+
+[statusline]
+install_dir = "/opt/tools/statusline"
+common_script = "footer_common.py"
+
+[[agents]]
+id = "claude"
+display_name = "Claude Code"
+version = "2.1.355"
+arches = ["x86_64", "aarch64"]
+binary_path = "/opt/tools/bin/claude"
+symlink_path = "/usr/local/bin/claude"
+companion_assets = [
+  "statusline/claude.py",
+  "statusline/claude_cards.py",
+]
+
+[agents.sha256]
+# Optional pinned lowercase SHA-256 digests; non-empty values are enforced fail-closed.
+x86_64 = ""
+aarch64 = ""
+
+[[agents]]
+id = "codex"
+display_name = "OpenAI Codex CLI"
+version = "0.1.0"
+arches = ["x86_64", "aarch64"]
+binary_path = "/opt/tools/bin/codex"
+symlink_path = "/usr/local/bin/codex"
+companion_assets = [
+  "statusline/codex.py",
+  "statusline/codex_cards.py",
+]
+
+[agents.sha256]
+x86_64 = ""
+aarch64 = ""
+
+[[agents]]
+id = "agy"
+display_name = "Antigravity CLI"
+version = "1.6.2"
+arches = ["x86_64", "aarch64"]
+binary_path = "/opt/tools/bin/agy"
+symlink_path = "/usr/local/bin/agy"
+companion_assets = [
+  "statusline/agy.py",
+]
+
+[agents.sha256]
+x86_64 = ""
+aarch64 = ""
+
+[[agents]]
+id = "grok"
+display_name = "Grok Build CLI"
+version = "0.1.0"
+arches = ["x86_64", "aarch64"]
+binary_path = "/opt/tools/bin/grok"
+symlink_path = "/usr/local/bin/grok"
+companion_assets = [
+  "statusline/grok.py",
+]
+
+[agents.sha256]
+x86_64 = ""
+aarch64 = ""

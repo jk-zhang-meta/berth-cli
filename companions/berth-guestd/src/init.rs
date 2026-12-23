@@ -1,0 +1,1845 @@
+//! Linux Micro-VM early bootstrap (`/sbin/init`) and OS syscall abstraction.
+//!
+//! All guest-visible paths are strictly neutral (zero product-identifying
+//! strings anywhere in guest paths or environment variables). Low-level Linux
+//! syscalls are isolated behind [`GuestOsOps`] so both the real PID 1 bootstrap
+//! and unit/integration tests share the exact same mount table and lifecycle
+//! logic without requiring root privileges.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::ops::{BitOr, BitOrAssign};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+use thiserror::Error;
+use tokio::sync::oneshot;
+use tracing::{debug, info, warn};
+
+/// Strictly neutral runtime paths exposed inside the Micro-VM guest.
+pub const GUEST_SYS_STATE_DIR: &str = "/run/sys-state";
+pub const GUEST_QUOTA_PATH: &str = "/run/sys-state/quota.json";
+pub const GUEST_WORKSTATION_PATH: &str = "/run/sys-state/workstation.json";
+pub const GUEST_WORKSTATION_PROMPT_PATH: &str = "/run/sys-state/workstation-prompt.txt";
+pub const GUEST_WORKFLOW_ASSETS_DIR: &str = "/run/sys-state/workflow";
+pub const GUEST_INBOX_DIR: &str = "/tmp/inbox";
+pub const GUEST_TOOLS_DIR: &str = "/opt/tools";
+pub const GUEST_HOME_DIR: &str = "/home/dev";
+pub const GUEST_WORKSPACE_DIR: &str = "/workspace";
+pub const GUEST_WORKSTATION_MNT_DIR: &str = "/mnt/workstation";
+pub const GUEST_SESSIONS_STAGE_DIR: &str = "/run/sessions";
+pub const FUSE_CONNECTIONS_ROOT: &str = "/sys/fs/fuse/connections";
+pub const PROC_MOUNTINFO_PATH: &str = "/proc/self/mountinfo";
+
+/// All guest-visible path constants checked by neutrality tests.
+pub const GUEST_NEUTRAL_PATHS: &[&str] = &[
+    GUEST_SYS_STATE_DIR,
+    GUEST_QUOTA_PATH,
+    GUEST_WORKSTATION_PATH,
+    GUEST_WORKSTATION_PROMPT_PATH,
+    GUEST_WORKFLOW_ASSETS_DIR,
+    GUEST_INBOX_DIR,
+    GUEST_TOOLS_DIR,
+    GUEST_HOME_DIR,
+    GUEST_WORKSPACE_DIR,
+    GUEST_WORKSTATION_MNT_DIR,
+    GUEST_SESSIONS_STAGE_DIR,
+    FUSE_CONNECTIONS_ROOT,
+    PROC_MOUNTINFO_PATH,
+];
+
+/// Returns `true` if a guest-visible path or environment key violates the
+/// guest neutrality invariant by containing a forbidden brand identifier.
+#[must_use]
+pub fn contains_forbidden_guest_brand(value: &str) -> bool {
+    value.to_ascii_lowercase().contains("berth")
+}
+
+/// Errors produced during Linux guest bootstrap and OS operations.
+#[derive(Debug, Error)]
+pub enum InitError {
+    #[error("failed to create directory {path}: {source}")]
+    CreateDir {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("mount failed ({source_dev} -> {target}, fstype={fstype:?}): {reason}")]
+    Mount {
+        source_dev: String,
+        target: PathBuf,
+        fstype: Option<String>,
+        reason: String,
+    },
+
+    #[error("umount failed for {target}: {reason}")]
+    Umount { target: PathBuf, reason: String },
+
+    #[error("chown failed for {path} ({uid}:{gid}): {reason}")]
+    Chown {
+        path: PathBuf,
+        uid: u32,
+        gid: u32,
+        reason: String,
+    },
+
+    #[error("chmod failed for {path} ({mode:#o}): {reason}")]
+    Chmod {
+        path: PathBuf,
+        mode: u32,
+        reason: String,
+    },
+
+    #[error("sysfs write failed for {path}: {source}")]
+    SysfsWrite {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("swap setup failed for {device}: {reason}")]
+    SwapSetup { device: PathBuf, reason: String },
+
+    #[error("namespace isolation failed: {reason}")]
+    Unshare { reason: String },
+
+    #[error("tun interface operation failed ({ifname}): {reason}")]
+    Tun { ifname: String, reason: String },
+
+    #[error("fstrim failed for {mount_point}: {reason}")]
+    Fstrim {
+        mount_point: PathBuf,
+        reason: String,
+    },
+
+    #[error("signal {signal} to pid {pid} failed: {reason}")]
+    Signal {
+        pid: u32,
+        signal: i32,
+        reason: String,
+    },
+
+    #[error("guest neutrality violation: {0}")]
+    NeutralityViolation(String),
+
+    #[error("operation not supported on this platform: {0}")]
+    Unsupported(&'static str),
+}
+
+/// Platform-independent mount flag bitmask mapped to Linux `MS_*` constants.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct MountFlags(u64);
+
+impl MountFlags {
+    pub const NONE: Self = Self(0);
+    pub const RDONLY: Self = Self(1 << 0);
+    pub const NOSUID: Self = Self(1 << 1);
+    pub const NODEV: Self = Self(1 << 2);
+    pub const NOEXEC: Self = Self(1 << 3);
+    pub const BIND: Self = Self(1 << 4);
+    pub const REC: Self = Self(1 << 5);
+    pub const PRIVATE: Self = Self(1 << 6);
+    pub const REMOUNT: Self = Self(1 << 7);
+    pub const RELATIME: Self = Self(1 << 8);
+
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[must_use]
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+}
+
+impl BitOr for MountFlags {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for MountFlags {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl fmt::Debug for MountFlags {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const NAMES: &[(MountFlags, &str)] = &[
+            (MountFlags::RDONLY, "RDONLY"),
+            (MountFlags::NOSUID, "NOSUID"),
+            (MountFlags::NODEV, "NODEV"),
+            (MountFlags::NOEXEC, "NOEXEC"),
+            (MountFlags::BIND, "BIND"),
+            (MountFlags::REC, "REC"),
+            (MountFlags::PRIVATE, "PRIVATE"),
+            (MountFlags::REMOUNT, "REMOUNT"),
+            (MountFlags::RELATIME, "RELATIME"),
+        ];
+        f.write_str("MountFlags(")?;
+        if self.0 == 0 {
+            f.write_str("NONE")?;
+        } else {
+            let mut first = true;
+            for (flag, name) in NAMES {
+                if self.contains(*flag) {
+                    if !first {
+                        f.write_str("|")?;
+                    }
+                    f.write_str(name)?;
+                    first = false;
+                }
+            }
+        }
+        f.write_str(")")
+    }
+}
+
+/// Declarative mount operation passed to [`GuestOsOps::mount`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountSpec {
+    pub source: String,
+    pub target: PathBuf,
+    pub fstype: Option<String>,
+    pub flags: MountFlags,
+    pub options: Option<String>,
+}
+
+/// Configuration for optional `zram` swap setup during early boot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZramConfig {
+    pub enabled: bool,
+    pub device_index: u32,
+    pub disksize_bytes: u64,
+    pub comp_algorithm: String,
+}
+
+impl Default for ZramConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            device_index: 0,
+            disksize_bytes: 512 * 1024 * 1024,
+            comp_algorithm: "zstd".to_string(),
+        }
+    }
+}
+
+/// Early boot configuration for the Linux Micro-VM init sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootConfig {
+    /// Filesystem root prefix (`/` on real Linux VM, temp dir in tests).
+    pub root_prefix: PathBuf,
+    /// Block device or tag for Layer 2 read-only `/opt/tools`.
+    pub tools_device: String,
+    pub tools_fstype: String,
+    /// Block device for Layer 3 read-write `/home/dev`.
+    pub home_device: String,
+    pub home_fstype: String,
+    /// Optional zram compressed swap configuration.
+    pub zram: ZramConfig,
+    /// Unprivileged guest user UID/GID owning `/home/dev`.
+    pub dev_uid: u32,
+    pub dev_gid: u32,
+    /// `tmpfs` size cap for `/run` in MiB.
+    pub run_tmpfs_size_mb: u32,
+    /// `tmpfs` size cap for `/tmp` in MiB.
+    pub tmp_tmpfs_size_mb: u32,
+}
+
+impl Default for BootConfig {
+    fn default() -> Self {
+        Self {
+            root_prefix: PathBuf::from("/"),
+            tools_device: "/dev/vdb".to_string(),
+            tools_fstype: "ext4".to_string(),
+            home_device: "/dev/vdc".to_string(),
+            home_fstype: "ext4".to_string(),
+            zram: ZramConfig::default(),
+            dev_uid: 1000,
+            dev_gid: 1000,
+            run_tmpfs_size_mb: 64,
+            tmp_tmpfs_size_mb: 256,
+        }
+    }
+}
+
+impl BootConfig {
+    fn resolve(&self, abs_guest_path: &str) -> PathBuf {
+        let rel = abs_guest_path.trim_start_matches('/');
+        if self.root_prefix == Path::new("/") {
+            PathBuf::from(abs_guest_path)
+        } else {
+            self.root_prefix.join(rel)
+        }
+    }
+}
+
+/// Summary returned after [`bootstrap_guest`] completes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrapReport {
+    pub mounts_applied: Vec<PathBuf>,
+    pub zram_activated: bool,
+    pub sys_state_dir: PathBuf,
+    pub tools_dir: PathBuf,
+    pub home_dir: PathBuf,
+}
+
+/// Abstracted OS operations implemented by [`LinuxGuestOsOps`] and [`MockGuestOsOps`].
+pub trait GuestOsOps: Send + Sync {
+    fn ensure_dir(&self, path: &Path, mode: u32) -> Result<(), InitError>;
+    fn mount(&self, spec: &MountSpec) -> Result<(), InitError>;
+    fn umount(&self, target: &Path, detach: bool, force: bool) -> Result<(), InitError>;
+    fn umount_in_namespace(
+        &self,
+        target: &Path,
+        detach: bool,
+        force: bool,
+        namespace_pid: Option<u32>,
+        namespace_path: Option<&Path>,
+    ) -> Result<(), InitError> {
+        let _ = (namespace_pid, namespace_path);
+        self.umount(target, detach, force)
+    }
+    fn chown(&self, path: &Path, uid: u32, gid: u32) -> Result<(), InitError>;
+    fn chmod(&self, path: &Path, mode: u32) -> Result<(), InitError>;
+    fn write_sysfs(&self, path: &Path, value: &str) -> Result<(), InitError>;
+    fn mkswap_and_swapon(&self, device: &Path) -> Result<(), InitError>;
+    fn unshare_mnt_net(&self) -> Result<(), InitError>;
+    fn configure_tun_interface(
+        &self,
+        ifname: &str,
+        ipv4_cidr: &str,
+        mtu: u32,
+    ) -> Result<(), InitError>;
+    fn fstrim(&self, mount_point: &Path) -> Result<u64, InitError>;
+    fn send_signal(&self, pid: u32, signal: i32) -> Result<(), InitError>;
+    fn path_exists(&self, path: &Path) -> bool;
+}
+
+/// Executes the Linux Micro-VM early boot sequence via `ops`.
+///
+/// Mounts kernel virtual filesystems (`proc`, `sysfs`, `devtmpfs`, `devpts`,
+/// `fusectl`), tmpfs volumes (`/run`, `/tmp`), makes root propagation private
+/// for per-session `CLONE_NEWNS` isolation, configures optional `zram` swap,
+/// mounts Layer 2 `/opt/tools` read-only and Layer 3 `/home/dev` read-write,
+/// and creates root-owned `0755` `/run/sys-state`.
+pub fn bootstrap_guest(
+    ops: &dyn GuestOsOps,
+    cfg: &BootConfig,
+) -> Result<BootstrapReport, InitError> {
+    for p in GUEST_NEUTRAL_PATHS {
+        if contains_forbidden_guest_brand(p) {
+            return Err(InitError::NeutralityViolation(format!(
+                "guest path contains forbidden identifier: {p}"
+            )));
+        }
+    }
+
+    let mut mounts_applied = Vec::new();
+
+    // 1. Core virtual filesystems.
+    let proc_dir = cfg.resolve("/proc");
+    ops.ensure_dir(&proc_dir, 0o555)?;
+    ops.mount(&MountSpec {
+        source: "proc".to_string(),
+        target: proc_dir.clone(),
+        fstype: Some("proc".to_string()),
+        flags: MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+        options: None,
+    })?;
+    mounts_applied.push(proc_dir);
+
+    let sys_dir = cfg.resolve("/sys");
+    ops.ensure_dir(&sys_dir, 0o555)?;
+    ops.mount(&MountSpec {
+        source: "sysfs".to_string(),
+        target: sys_dir.clone(),
+        fstype: Some("sysfs".to_string()),
+        flags: MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+        options: None,
+    })?;
+    mounts_applied.push(sys_dir);
+
+    let dev_dir = cfg.resolve("/dev");
+    ops.ensure_dir(&dev_dir, 0o755)?;
+    ops.mount(&MountSpec {
+        source: "devtmpfs".to_string(),
+        target: dev_dir.clone(),
+        fstype: Some("devtmpfs".to_string()),
+        flags: MountFlags::NOSUID,
+        options: Some("mode=0755".to_string()),
+    })?;
+    mounts_applied.push(dev_dir);
+
+    let devpts_dir = cfg.resolve("/dev/pts");
+    ops.ensure_dir(&devpts_dir, 0o755)?;
+    ops.mount(&MountSpec {
+        source: "devpts".to_string(),
+        target: devpts_dir.clone(),
+        fstype: Some("devpts".to_string()),
+        flags: MountFlags::NOSUID | MountFlags::NOEXEC,
+        options: Some("gid=5,mode=0620,ptmxmode=0666".to_string()),
+    })?;
+    mounts_applied.push(devpts_dir);
+
+    let shm_dir = cfg.resolve("/dev/shm");
+    ops.ensure_dir(&shm_dir, 0o1777)?;
+    ops.mount(&MountSpec {
+        source: "tmpfs".to_string(),
+        target: shm_dir.clone(),
+        fstype: Some("tmpfs".to_string()),
+        flags: MountFlags::NOSUID | MountFlags::NODEV,
+        options: Some("mode=1777".to_string()),
+    })?;
+    mounts_applied.push(shm_dir);
+
+    // Mount fusectl so FuseWatchdog can abort stuck FUSE connections via
+    // /sys/fs/fuse/connections/<id>/abort.
+    let fusectl_dir = cfg.resolve(FUSE_CONNECTIONS_ROOT);
+    ops.ensure_dir(&fusectl_dir, 0o755)?;
+    if let Err(err) = ops.mount(&MountSpec {
+        source: "fusectl".to_string(),
+        target: fusectl_dir.clone(),
+        fstype: Some("fusectl".to_string()),
+        flags: MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+        options: None,
+    }) {
+        warn!(error = %err, "fusectl mount unavailable; continuing bootstrap");
+    } else {
+        mounts_applied.push(fusectl_dir);
+    }
+
+    // 2. Runtime tmpfs mounts (/run and /tmp).
+    let run_dir = cfg.resolve("/run");
+    ops.ensure_dir(&run_dir, 0o755)?;
+    ops.mount(&MountSpec {
+        source: "tmpfs".to_string(),
+        target: run_dir.clone(),
+        fstype: Some("tmpfs".to_string()),
+        flags: MountFlags::NOSUID | MountFlags::NODEV,
+        options: Some(format!("mode=0755,size={}M", cfg.run_tmpfs_size_mb)),
+    })?;
+    mounts_applied.push(run_dir);
+
+    let tmp_dir = cfg.resolve("/tmp");
+    ops.ensure_dir(&tmp_dir, 0o1777)?;
+    ops.mount(&MountSpec {
+        source: "tmpfs".to_string(),
+        target: tmp_dir.clone(),
+        fstype: Some("tmpfs".to_string()),
+        flags: MountFlags::NOSUID | MountFlags::NODEV,
+        options: Some(format!("mode=1777,size={}M", cfg.tmp_tmpfs_size_mb)),
+    })?;
+    mounts_applied.push(tmp_dir);
+
+    // 3. Privatize mount propagation so per-session CLONE_NEWNS bind mounts
+    // cannot leak into sibling sessions or back to the root mount namespace.
+    let root_dir = cfg.root_prefix.clone();
+    ops.mount(&MountSpec {
+        source: String::new(),
+        target: root_dir,
+        fstype: None,
+        flags: MountFlags::REC | MountFlags::PRIVATE,
+        options: None,
+    })?;
+
+    // 4. Optional zram swap activation.
+    let zram_activated = setup_zram_swap(ops, cfg)?;
+
+    // 5. Layer 2: read-only /opt/tools mount.
+    let tools_dir = cfg.resolve(GUEST_TOOLS_DIR);
+    ops.ensure_dir(&tools_dir, 0o755)?;
+    ops.mount(&MountSpec {
+        source: cfg.tools_device.clone(),
+        target: tools_dir.clone(),
+        fstype: Some(cfg.tools_fstype.clone()),
+        flags: MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV,
+        options: None,
+    })?;
+    mounts_applied.push(tools_dir.clone());
+
+    // 6. Layer 3: read-write /home/dev persistent account volume.
+    let home_dir = cfg.resolve(GUEST_HOME_DIR);
+    ops.ensure_dir(&home_dir, 0o750)?;
+    ops.mount(&MountSpec {
+        source: cfg.home_device.clone(),
+        target: home_dir.clone(),
+        fstype: Some(cfg.home_fstype.clone()),
+        flags: MountFlags::NOSUID | MountFlags::NODEV | MountFlags::RELATIME,
+        options: None,
+    })?;
+    ops.chown(&home_dir, cfg.dev_uid, cfg.dev_gid)?;
+    ops.chmod(&home_dir, 0o750)?;
+    mounts_applied.push(home_dir.clone());
+
+    // 7. Neutral runtime directories and root-owned 0755 /run/sys-state.
+    let sys_state_dir = cfg.resolve(GUEST_SYS_STATE_DIR);
+    ops.ensure_dir(&sys_state_dir, 0o755)?;
+    ops.chown(&sys_state_dir, 0, 0)?;
+    ops.chmod(&sys_state_dir, 0o755)?;
+
+    let sessions_stage_dir = cfg.resolve(GUEST_SESSIONS_STAGE_DIR);
+    ops.ensure_dir(&sessions_stage_dir, 0o700)?;
+    ops.chown(&sessions_stage_dir, 0, 0)?;
+
+    let inbox_dir = cfg.resolve(GUEST_INBOX_DIR);
+    ops.ensure_dir(&inbox_dir, 0o755)?;
+
+    let workspace_dir = cfg.resolve(GUEST_WORKSPACE_DIR);
+    ops.ensure_dir(&workspace_dir, 0o755)?;
+
+    let workstation_dir = cfg.resolve(GUEST_WORKSTATION_MNT_DIR);
+    ops.ensure_dir(&workstation_dir, 0o755)?;
+
+    info!(
+        mounts = mounts_applied.len(),
+        zram_activated,
+        sys_state = %sys_state_dir.display(),
+        "guest early bootstrap complete"
+    );
+
+    Ok(BootstrapReport {
+        mounts_applied,
+        zram_activated,
+        sys_state_dir,
+        tools_dir,
+        home_dir,
+    })
+}
+
+fn setup_zram_swap(ops: &dyn GuestOsOps, cfg: &BootConfig) -> Result<bool, InitError> {
+    if !cfg.zram.enabled || cfg.zram.disksize_bytes == 0 {
+        return Ok(false);
+    }
+
+    let zram_name = format!("zram{}", cfg.zram.device_index);
+    let sys_zram = cfg.resolve(&format!("/sys/block/{zram_name}"));
+    if !ops.path_exists(&sys_zram) {
+        debug!(path = %sys_zram.display(), "zram sysfs node absent; skipping swap setup");
+        return Ok(false);
+    }
+
+    let comp_path = sys_zram.join("comp_algorithm");
+    if let Err(err) = ops.write_sysfs(&comp_path, &cfg.zram.comp_algorithm) {
+        warn!(
+            path = %comp_path.display(),
+            algo = %cfg.zram.comp_algorithm,
+            error = %err,
+            "failed to set zram compression algorithm; using kernel default"
+        );
+    }
+
+    let size_path = sys_zram.join("disksize");
+    ops.write_sysfs(&size_path, &cfg.zram.disksize_bytes.to_string())?;
+
+    let dev_zram = cfg.resolve(&format!("/dev/{zram_name}"));
+    ops.mkswap_and_swapon(&dev_zram)?;
+    Ok(true)
+}
+
+/// Real Linux syscall implementation of [`GuestOsOps`].
+#[derive(Debug, Default)]
+pub struct LinuxGuestOsOps;
+
+#[cfg(target_os = "linux")]
+mod linux_sys {
+    #![allow(unsafe_code)]
+
+    use std::ffi::CString;
+    use std::fs::{self, OpenOptions};
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::process::Command;
+
+    use super::{
+        InitError, LinuxGuestOsOps, ManagedPidRegistry, MountFlags, MountSpec, ReapSummary,
+        ReapedExitStatus, global_pid_registry,
+    };
+
+    fn umount_current_ns(target: &Path, detach: bool, force: bool) -> Result<(), InitError> {
+        let target_c = path_to_cstring(target).map_err(|e| InitError::Umount {
+            target: target.to_path_buf(),
+            reason: e.to_string(),
+        })?;
+        let mut flags: libc::c_int = 0;
+        if detach {
+            flags |= libc::MNT_DETACH;
+        }
+        if force {
+            flags |= libc::MNT_FORCE;
+        }
+        // SAFETY: `target_c` is a valid NUL-terminated path.
+        let rc = unsafe { libc::umount2(target_c.as_ptr(), flags) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        // Already unmounted or absent mountpoint is idempotent.
+        if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOENT)) {
+            return Ok(());
+        }
+        Err(InitError::Umount {
+            target: target.to_path_buf(),
+            reason: err.to_string(),
+        })
+    }
+
+    #[repr(C)]
+    struct FstrimRange {
+        start: u64,
+        len: u64,
+        minlen: u64,
+    }
+
+    // Linux `_IOWR('X', 121, struct fstrim_range)` = 0xC0185879.
+    const FITRIM_IOCTL: libc::Ioctl = 0xC018_5879_u32 as libc::Ioctl;
+
+    fn path_to_cstring(path: &Path) -> io::Result<CString> {
+        CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL"))
+    }
+
+    pub(crate) fn mount_flags_to_linux(flags: MountFlags) -> libc::c_ulong {
+        let mut raw: libc::c_ulong = 0;
+        if flags.contains(MountFlags::RDONLY) {
+            raw |= libc::MS_RDONLY;
+        }
+        if flags.contains(MountFlags::NOSUID) {
+            raw |= libc::MS_NOSUID;
+        }
+        if flags.contains(MountFlags::NODEV) {
+            raw |= libc::MS_NODEV;
+        }
+        if flags.contains(MountFlags::NOEXEC) {
+            raw |= libc::MS_NOEXEC;
+        }
+        if flags.contains(MountFlags::BIND) {
+            raw |= libc::MS_BIND;
+        }
+        if flags.contains(MountFlags::REC) {
+            raw |= libc::MS_REC;
+        }
+        if flags.contains(MountFlags::PRIVATE) {
+            raw |= libc::MS_PRIVATE;
+        }
+        if flags.contains(MountFlags::REMOUNT) {
+            raw |= libc::MS_REMOUNT;
+        }
+        if flags.contains(MountFlags::RELATIME) {
+            raw |= libc::MS_RELATIME;
+        }
+        raw
+    }
+
+    impl super::GuestOsOps for LinuxGuestOsOps {
+        fn ensure_dir(&self, path: &Path, mode: u32) -> Result<(), InitError> {
+            fs::create_dir_all(path).map_err(|source| InitError::CreateDir {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            self.chmod(path, mode)
+        }
+
+        fn mount(&self, spec: &MountSpec) -> Result<(), InitError> {
+            let source_c = if spec.source.is_empty() {
+                None
+            } else {
+                Some(
+                    CString::new(spec.source.as_str()).map_err(|_| InitError::Mount {
+                        source_dev: spec.source.clone(),
+                        target: spec.target.clone(),
+                        fstype: spec.fstype.clone(),
+                        reason: "source contains interior NUL".to_string(),
+                    })?,
+                )
+            };
+            let target_c = path_to_cstring(&spec.target).map_err(|e| InitError::Mount {
+                source_dev: spec.source.clone(),
+                target: spec.target.clone(),
+                fstype: spec.fstype.clone(),
+                reason: e.to_string(),
+            })?;
+            let fstype_c = match &spec.fstype {
+                Some(ft) => Some(CString::new(ft.as_str()).map_err(|_| InitError::Mount {
+                    source_dev: spec.source.clone(),
+                    target: spec.target.clone(),
+                    fstype: spec.fstype.clone(),
+                    reason: "fstype contains interior NUL".to_string(),
+                })?),
+                None => None,
+            };
+            let opts_c = match &spec.options {
+                Some(opts) => Some(CString::new(opts.as_str()).map_err(|_| InitError::Mount {
+                    source_dev: spec.source.clone(),
+                    target: spec.target.clone(),
+                    fstype: spec.fstype.clone(),
+                    reason: "options contain interior NUL".to_string(),
+                })?),
+                None => None,
+            };
+
+            let raw_flags = mount_flags_to_linux(spec.flags);
+            // SAFETY: All CStrings live for the duration of the syscall and
+            // null pointers are permitted by Linux mount(2) for omitted fields.
+            let rc = unsafe {
+                libc::mount(
+                    source_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                    target_c.as_ptr(),
+                    fstype_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                    raw_flags,
+                    opts_c
+                        .as_ref()
+                        .map_or(std::ptr::null(), |s| s.as_ptr().cast()),
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            // PID 1 boot: initramfs may already have mounted /proc, /sys, or /dev.
+            if err.raw_os_error() == Some(libc::EBUSY)
+                && matches!(
+                    spec.fstype.as_deref(),
+                    Some("proc" | "sysfs" | "devtmpfs" | "devpts" | "fusectl")
+                )
+            {
+                return Ok(());
+            }
+            Err(InitError::Mount {
+                source_dev: spec.source.clone(),
+                target: spec.target.clone(),
+                fstype: spec.fstype.clone(),
+                reason: err.to_string(),
+            })
+        }
+
+        fn umount(&self, target: &Path, detach: bool, force: bool) -> Result<(), InitError> {
+            umount_current_ns(target, detach, force)
+        }
+
+        fn umount_in_namespace(
+            &self,
+            target: &Path,
+            detach: bool,
+            force: bool,
+            namespace_pid: Option<u32>,
+            namespace_path: Option<&Path>,
+        ) -> Result<(), InitError> {
+            let resolved_ns = match (namespace_path, namespace_pid) {
+                (Some(p), _) => Some(p.to_path_buf()),
+                (None, Some(pid)) if pid > 0 => {
+                    Some(std::path::PathBuf::from(format!("/proc/{pid}/ns/mnt")))
+                }
+                _ => None,
+            };
+            let Some(ns_path) = resolved_ns else {
+                return umount_current_ns(target, detach, force);
+            };
+            let target_owned = target.to_path_buf();
+            std::thread::spawn(move || {
+                let ns_c = path_to_cstring(&ns_path).map_err(|e| InitError::Umount {
+                    target: target_owned.clone(),
+                    reason: format!("invalid mount namespace path {}: {e}", ns_path.display()),
+                })?;
+                // SAFETY: Opening `/proc/<pid>/ns/mnt` read-only with O_CLOEXEC.
+                let ns_raw = unsafe { libc::open(ns_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+                if ns_raw < 0 {
+                    let err = io::Error::last_os_error();
+                    // If the session process/namespace already vanished, the private
+                    // mount namespace has already been torn down by the kernel.
+                    if matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) {
+                        return Ok(());
+                    }
+                    return Err(InitError::Umount {
+                        target: target_owned.clone(),
+                        reason: format!("open {} failed: {err}", ns_path.display()),
+                    });
+                }
+                // SAFETY: `ns_raw` is a newly opened valid fd.
+                let ns_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(ns_raw) };
+                // SAFETY: Entering the target mount namespace on this short-lived worker thread only.
+                if unsafe { libc::setns(ns_fd.as_raw_fd(), libc::CLONE_NEWNS) } < 0 {
+                    let err = io::Error::last_os_error();
+                    if matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) {
+                        return Ok(());
+                    }
+                    return Err(InitError::Umount {
+                        target: target_owned.clone(),
+                        reason: format!("setns({}, CLONE_NEWNS) failed: {err}", ns_path.display()),
+                    });
+                }
+                umount_current_ns(&target_owned, detach, force)
+            })
+            .join()
+            .map_err(|_| InitError::Umount {
+                target: target.to_path_buf(),
+                reason: "namespace umount helper thread panicked".to_string(),
+            })?
+        }
+
+        fn chown(&self, path: &Path, uid: u32, gid: u32) -> Result<(), InitError> {
+            let path_c = path_to_cstring(path).map_err(|e| InitError::Chown {
+                path: path.to_path_buf(),
+                uid,
+                gid,
+                reason: e.to_string(),
+            })?;
+            // SAFETY: `path_c` is a valid NUL-terminated path.
+            let rc = unsafe { libc::chown(path_c.as_ptr(), uid, gid) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(InitError::Chown {
+                    path: path.to_path_buf(),
+                    uid,
+                    gid,
+                    reason: io::Error::last_os_error().to_string(),
+                })
+            }
+        }
+
+        fn chmod(&self, path: &Path, mode: u32) -> Result<(), InitError> {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|err| {
+                InitError::Chmod {
+                    path: path.to_path_buf(),
+                    mode,
+                    reason: err.to_string(),
+                }
+            })
+        }
+
+        fn write_sysfs(&self, path: &Path, value: &str) -> Result<(), InitError> {
+            fs::write(path, value.as_bytes()).map_err(|source| InitError::SysfsWrite {
+                path: path.to_path_buf(),
+                source,
+            })
+        }
+
+        fn mkswap_and_swapon(&self, device: &Path) -> Result<(), InitError> {
+            let status = Command::new("mkswap").arg(device).status().map_err(|err| {
+                InitError::SwapSetup {
+                    device: device.to_path_buf(),
+                    reason: format!("failed to spawn mkswap: {err}"),
+                }
+            })?;
+            if !status.success() {
+                return Err(InitError::SwapSetup {
+                    device: device.to_path_buf(),
+                    reason: format!("mkswap exited with {status}"),
+                });
+            }
+            let dev_c = path_to_cstring(device).map_err(|e| InitError::SwapSetup {
+                device: device.to_path_buf(),
+                reason: e.to_string(),
+            })?;
+            // SAFETY: `dev_c` is a valid NUL-terminated path to the swap block device.
+            let rc = unsafe { libc::swapon(dev_c.as_ptr(), 0) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(InitError::SwapSetup {
+                    device: device.to_path_buf(),
+                    reason: io::Error::last_os_error().to_string(),
+                })
+            }
+        }
+
+        fn unshare_mnt_net(&self) -> Result<(), InitError> {
+            // SAFETY: unshare(2) takes only bitmask flags.
+            let rc = unsafe { libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWNET) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(InitError::Unshare {
+                    reason: io::Error::last_os_error().to_string(),
+                })
+            }
+        }
+
+        fn configure_tun_interface(
+            &self,
+            ifname: &str,
+            ipv4_cidr: &str,
+            mtu: u32,
+        ) -> Result<(), InitError> {
+            let add = Command::new("ip")
+                .args(["addr", "add", ipv4_cidr, "dev", ifname])
+                .status()
+                .map_err(|e| InitError::Tun {
+                    ifname: ifname.to_string(),
+                    reason: format!("ip addr add failed: {e}"),
+                })?;
+            if !add.success() {
+                return Err(InitError::Tun {
+                    ifname: ifname.to_string(),
+                    reason: format!("ip addr add exited with {add}"),
+                });
+            }
+            let up = Command::new("ip")
+                .args(["link", "set", "dev", ifname, "mtu", &mtu.to_string(), "up"])
+                .status()
+                .map_err(|e| InitError::Tun {
+                    ifname: ifname.to_string(),
+                    reason: format!("ip link set up failed: {e}"),
+                })?;
+            if !up.success() {
+                return Err(InitError::Tun {
+                    ifname: ifname.to_string(),
+                    reason: format!("ip link set up exited with {up}"),
+                });
+            }
+            Ok(())
+        }
+
+        fn fstrim(&self, mount_point: &Path) -> Result<u64, InitError> {
+            let file = OpenOptions::new()
+                .read(true)
+                .open(mount_point)
+                .map_err(|e| InitError::Fstrim {
+                    mount_point: mount_point.to_path_buf(),
+                    reason: e.to_string(),
+                })?;
+            let mut range = FstrimRange {
+                start: 0,
+                len: u64::MAX,
+                minlen: 0,
+            };
+            // SAFETY: `file` is a valid open directory fd and `range` matches
+            // Linux `struct fstrim_range` for `FITRIM`.
+            let rc = unsafe { libc::ioctl(file.as_raw_fd(), FITRIM_IOCTL, &mut range) };
+            if rc == 0 {
+                return Ok(range.len);
+            }
+            let err = io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOTTY)) {
+                return Ok(0);
+            }
+            Err(InitError::Fstrim {
+                mount_point: mount_point.to_path_buf(),
+                reason: err.to_string(),
+            })
+        }
+
+        fn send_signal(&self, pid: u32, signal: i32) -> Result<(), InitError> {
+            let pid_t = libc::pid_t::try_from(pid).map_err(|_| InitError::Signal {
+                pid,
+                signal,
+                reason: "pid out of range".to_string(),
+            })?;
+            // SAFETY: kill(2) sends a signal to the target process.
+            let rc = unsafe { libc::kill(pid_t, signal) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(());
+            }
+            Err(InitError::Signal {
+                pid,
+                signal,
+                reason: err.to_string(),
+            })
+        }
+
+        fn path_exists(&self, path: &Path) -> bool {
+            path.exists()
+        }
+    }
+
+    fn decode_wait_status(pid: u32, status: libc::c_int) -> ReapedExitStatus {
+        if libc::WIFEXITED(status) {
+            ReapedExitStatus {
+                pid,
+                exit_code: libc::WEXITSTATUS(status),
+                signal: None,
+            }
+        } else if libc::WIFSIGNALED(status) {
+            let sig = libc::WTERMSIG(status);
+            ReapedExitStatus {
+                pid,
+                exit_code: 128 + sig,
+                signal: Some(sig),
+            }
+        } else {
+            ReapedExitStatus {
+                pid,
+                exit_code: 1,
+                signal: None,
+            }
+        }
+    }
+
+    /// Reaps exited zombie children in coordination with `registry`.
+    ///
+    /// If `waitpid(-1, WNOHANG)` reaps a PID registered as managed by
+    /// `SessionManager` (or `LinuxSshfsMountRunner`), its exact exit code and
+    /// signal are delivered into `registry` rather than lost/stolen from the
+    /// owner's `wait()`.
+    pub fn reap_zombies_with_registry(registry: &ManagedPidRegistry) -> ReapSummary {
+        let mut summary = ReapSummary::default();
+        loop {
+            let _guard = registry.lock_spawn();
+            let mut status: libc::c_int = 0;
+            // SAFETY: non-blocking waitpid(-1, &status, WNOHANG).
+            let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+            if pid <= 0 {
+                break;
+            }
+            let decoded = decode_wait_status(pid as u32, status);
+            if registry.deliver_exit_locked(decoded) {
+                summary.managed_reaped += 1;
+            } else {
+                registry.record_orphan_reaped();
+                summary.orphaned_reaped += 1;
+            }
+        }
+        summary
+    }
+
+    /// Reaps any exited zombie children when `berth-guestd` runs as PID 1,
+    /// delivering managed child exit statuses safely to `SessionManager` and
+    /// returning the count of orphaned (unmanaged) zombies reaped.
+    pub fn reap_zombies() -> usize {
+        reap_zombies_with_registry(global_pid_registry()).orphaned_reaped
+    }
+}
+
+/// Exit status captured for a managed child process by the coordinated reaper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReapedExitStatus {
+    pub pid: u32,
+    pub exit_code: i32,
+    pub signal: Option<i32>,
+}
+
+/// Counts returned by [`reap_zombies_with_registry`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReapSummary {
+    pub orphaned_reaped: usize,
+    pub managed_reaped: usize,
+}
+
+#[derive(Default)]
+struct ManagedPidState {
+    waiters: BTreeMap<u32, Option<oneshot::Sender<ReapedExitStatus>>>,
+    reaped_statuses: BTreeMap<u32, ReapedExitStatus>,
+}
+
+/// Process-wide registry coordinating PID-1 zombie reaping with live
+/// `SessionManager` (and `sshfs`) child waiters so `waitpid(-1)` NEVER steals
+/// or drops exit statuses from managed children.
+#[derive(Default)]
+pub struct ManagedPidRegistry {
+    spawn_lock: Mutex<()>,
+    state: Mutex<ManagedPidState>,
+    orphaned_reaped_total: AtomicUsize,
+}
+
+impl ManagedPidRegistry {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn record_orphan_reaped(&self) {
+        self.orphaned_reaped_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Total number of unmanaged/orphaned child processes reaped via this registry.
+    #[must_use]
+    pub fn total_orphaned_reaped(&self) -> usize {
+        self.orphaned_reaped_total.load(Ordering::Relaxed)
+    }
+
+    /// Acquires the brief spawn/reap serialization guard so a newly spawned
+    /// managed child is always registered before `waitpid(-1)` can observe it.
+    pub fn lock_spawn(&self) -> MutexGuard<'_, ()> {
+        self.spawn_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Registers a managed child PID (while holding [`Self::lock_spawn`]) and
+    /// returns a `oneshot::Receiver` that fires if the central PID-1 reaper
+    /// collects this child's exit status before `child.wait()`.
+    #[must_use]
+    pub fn register_locked(&self, pid: u32) -> oneshot::Receiver<ReapedExitStatus> {
+        let (tx, rx) = oneshot::channel();
+        if pid > 0 {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.reaped_statuses.remove(&pid);
+            st.waiters.insert(pid, Some(tx));
+        }
+        rx
+    }
+
+    /// Returns `true` if `pid` is currently tracked as a managed child.
+    #[must_use]
+    pub fn is_managed(&self, pid: u32) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .waiters
+            .contains_key(&pid)
+    }
+
+    /// Delivers a centrally reaped exit status for `status.pid` if it is a
+    /// managed child. Returns `true` if `status.pid` was managed.
+    pub fn deliver_exit_locked(&self, status: ReapedExitStatus) -> bool {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tx = {
+            let Some(slot) = st.waiters.get_mut(&status.pid) else {
+                return false;
+            };
+            slot.take()
+        };
+        st.reaped_statuses.insert(status.pid, status);
+        if let Some(tx) = tx {
+            let _ = tx.send(status);
+        }
+        true
+    }
+
+    /// Returns (without removing) a centrally reaped status for `pid`, if any.
+    #[must_use]
+    pub fn peek_reaped_status(&self, pid: u32) -> Option<ReapedExitStatus> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .reaped_statuses
+            .get(&pid)
+            .copied()
+    }
+
+    /// Takes a centrally reaped status for `pid`, if any.
+    #[must_use]
+    pub fn take_reaped_status(&self, pid: u32) -> Option<ReapedExitStatus> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .reaped_statuses
+            .remove(&pid)
+    }
+
+    /// Unregisters `pid` once its owner has observed exit and finalized cleanup.
+    pub fn unregister(&self, pid: u32) {
+        if pid == 0 {
+            return;
+        }
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.waiters.remove(&pid);
+        st.reaped_statuses.remove(&pid);
+    }
+}
+
+/// Returns the shared process-wide [`ManagedPidRegistry`] used by
+/// [`reap_zombies`] and [`crate::session::SessionManager`].
+#[must_use]
+pub fn global_pid_registry() -> &'static Arc<ManagedPidRegistry> {
+    static REGISTRY: OnceLock<Arc<ManagedPidRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Arc::new(ManagedPidRegistry::new()))
+}
+
+#[cfg(target_os = "linux")]
+pub use linux_sys::{reap_zombies, reap_zombies_with_registry};
+
+#[cfg(not(target_os = "linux"))]
+pub fn reap_zombies_with_registry(_registry: &ManagedPidRegistry) -> ReapSummary {
+    ReapSummary::default()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn reap_zombies() -> usize {
+    0
+}
+
+#[cfg(not(target_os = "linux"))]
+impl GuestOsOps for LinuxGuestOsOps {
+    fn ensure_dir(&self, path: &Path, _mode: u32) -> Result<(), InitError> {
+        std::fs::create_dir_all(path).map_err(|source| InitError::CreateDir {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
+    fn mount(&self, _spec: &MountSpec) -> Result<(), InitError> {
+        Err(InitError::Unsupported("mount requires Linux"))
+    }
+
+    fn umount(&self, _target: &Path, _detach: bool, _force: bool) -> Result<(), InitError> {
+        Err(InitError::Unsupported("umount requires Linux"))
+    }
+
+    fn chown(&self, _path: &Path, _uid: u32, _gid: u32) -> Result<(), InitError> {
+        Err(InitError::Unsupported("chown requires Linux"))
+    }
+
+    fn chmod(&self, _path: &Path, _mode: u32) -> Result<(), InitError> {
+        Err(InitError::Unsupported("chmod requires Linux"))
+    }
+
+    fn write_sysfs(&self, path: &Path, value: &str) -> Result<(), InitError> {
+        std::fs::write(path, value.as_bytes()).map_err(|source| InitError::SysfsWrite {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
+    fn mkswap_and_swapon(&self, _device: &Path) -> Result<(), InitError> {
+        Err(InitError::Unsupported("swapon requires Linux"))
+    }
+
+    fn unshare_mnt_net(&self) -> Result<(), InitError> {
+        Err(InitError::Unsupported("unshare requires Linux"))
+    }
+
+    fn configure_tun_interface(
+        &self,
+        _ifname: &str,
+        _ipv4_cidr: &str,
+        _mtu: u32,
+    ) -> Result<(), InitError> {
+        Err(InitError::Unsupported("tun setup requires Linux"))
+    }
+
+    fn fstrim(&self, _mount_point: &Path) -> Result<u64, InitError> {
+        Err(InitError::Unsupported("fstrim requires Linux"))
+    }
+
+    fn send_signal(&self, _pid: u32, _signal: i32) -> Result<(), InitError> {
+        Err(InitError::Unsupported("signal requires Linux"))
+    }
+
+    fn path_exists(&self, path: &Path) -> bool {
+        path.exists()
+    }
+}
+
+/// Tuple recorded by [`MockGuestOsOps::umount_namespace_calls`].
+pub type NamespaceUmountCall = (PathBuf, bool, bool, Option<u32>, Option<PathBuf>);
+
+/// Recorded operation captured by [`MockGuestOsOps`] for deterministic tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OsOpRecord {
+    EnsureDir {
+        path: PathBuf,
+        mode: u32,
+    },
+    Mount(MountSpec),
+    Umount {
+        target: PathBuf,
+        detach: bool,
+        force: bool,
+    },
+    UmountInNamespace {
+        target: PathBuf,
+        detach: bool,
+        force: bool,
+        namespace_pid: Option<u32>,
+        namespace_path: Option<PathBuf>,
+    },
+    Chown {
+        path: PathBuf,
+        uid: u32,
+        gid: u32,
+    },
+    Chmod {
+        path: PathBuf,
+        mode: u32,
+    },
+    WriteSysfs {
+        path: PathBuf,
+        value: String,
+    },
+    MkswapSwapon {
+        device: PathBuf,
+    },
+    UnshareMntNet,
+    ConfigureTun {
+        ifname: String,
+        ipv4_cidr: String,
+        mtu: u32,
+    },
+    Fstrim {
+        mount_point: PathBuf,
+    },
+    SendSignal {
+        pid: u32,
+        signal: i32,
+    },
+}
+
+#[derive(Default)]
+struct MockState {
+    ops: Vec<OsOpRecord>,
+    existing_paths: BTreeSet<PathBuf>,
+    sysfs_values: BTreeMap<PathBuf, String>,
+    create_real_dirs: bool,
+    fstrim_bytes: u64,
+    fail_mount_targets: BTreeSet<PathBuf>,
+    fail_umount_targets: BTreeSet<PathBuf>,
+    fail_tun_reason: Option<String>,
+}
+
+/// In-memory (and optionally temp-dir-backed) [`GuestOsOps`] test double.
+pub struct MockGuestOsOps {
+    state: Mutex<MockState>,
+}
+
+impl Default for MockGuestOsOps {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MockGuestOsOps {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(MockState::default()),
+        }
+    }
+
+    /// Enables real directory creation on disk when `ensure_dir` is called.
+    #[must_use]
+    pub fn with_real_dirs(self) -> Self {
+        self.state.lock().expect("mock lock").create_real_dirs = true;
+        self
+    }
+
+    /// Configures simulated trimmed bytes returned by `fstrim`.
+    #[must_use]
+    pub fn with_fstrim_bytes(self, bytes: u64) -> Self {
+        self.state.lock().expect("mock lock").fstrim_bytes = bytes;
+        self
+    }
+
+    /// Marks a virtual path (e.g. `/sys/block/zram0`) as existing.
+    pub fn add_existing_path(&self, path: impl Into<PathBuf>) {
+        self.state
+            .lock()
+            .expect("mock lock")
+            .existing_paths
+            .insert(path.into());
+    }
+
+    /// Injects a mount failure for a specific target path.
+    pub fn fail_mount_at(&self, target: impl Into<PathBuf>) {
+        self.state
+            .lock()
+            .expect("mock lock")
+            .fail_mount_targets
+            .insert(target.into());
+    }
+
+    /// Injects an unmount failure for a specific target path.
+    pub fn fail_umount_at(&self, target: impl Into<PathBuf>) {
+        self.state
+            .lock()
+            .expect("mock lock")
+            .fail_umount_targets
+            .insert(target.into());
+    }
+
+    /// Clears a previously injected unmount failure for `target`.
+    pub fn clear_fail_umount_at(&self, target: &Path) {
+        self.state
+            .lock()
+            .expect("mock lock")
+            .fail_umount_targets
+            .remove(target);
+    }
+
+    /// Injects a `configure_tun_interface` failure (or clears when `None`).
+    pub fn set_tun_failure(&self, reason: Option<String>) {
+        self.state.lock().expect("mock lock").fail_tun_reason = reason;
+    }
+
+    /// Returns a snapshot of every recorded OS operation in order.
+    #[must_use]
+    pub fn records(&self) -> Vec<OsOpRecord> {
+        self.state.lock().expect("mock lock").ops.clone()
+    }
+
+    /// Returns the last value written to a sysfs path.
+    #[must_use]
+    pub fn sysfs_value(&self, path: &Path) -> Option<String> {
+        self.state
+            .lock()
+            .expect("mock lock")
+            .sysfs_values
+            .get(path)
+            .cloned()
+    }
+
+    /// Returns all `fstrim` mount points invoked so far.
+    #[must_use]
+    pub fn fstrim_calls(&self) -> Vec<PathBuf> {
+        self.state
+            .lock()
+            .expect("mock lock")
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                OsOpRecord::Fstrim { mount_point } => Some(mount_point.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Returns all `umount` operations recorded so far (including namespace-targeted umounts).
+    #[must_use]
+    pub fn umount_calls(&self) -> Vec<(PathBuf, bool, bool)> {
+        self.state
+            .lock()
+            .expect("mock lock")
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                OsOpRecord::Umount {
+                    target,
+                    detach,
+                    force,
+                }
+                | OsOpRecord::UmountInNamespace {
+                    target,
+                    detach,
+                    force,
+                    ..
+                } => Some((target.clone(), *detach, *force)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Returns all namespace-targeted `umount` operations recorded so far.
+    #[must_use]
+    pub fn umount_namespace_calls(&self) -> Vec<NamespaceUmountCall> {
+        self.state
+            .lock()
+            .expect("mock lock")
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                OsOpRecord::UmountInNamespace {
+                    target,
+                    detach,
+                    force,
+                    namespace_pid,
+                    namespace_path,
+                } => Some((
+                    target.clone(),
+                    *detach,
+                    *force,
+                    *namespace_pid,
+                    namespace_path.clone(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+impl GuestOsOps for MockGuestOsOps {
+    fn ensure_dir(&self, path: &Path, mode: u32) -> Result<(), InitError> {
+        let create_real = {
+            let mut st = self.state.lock().expect("mock lock");
+            st.existing_paths.insert(path.to_path_buf());
+            st.ops.push(OsOpRecord::EnsureDir {
+                path: path.to_path_buf(),
+                mode,
+            });
+            st.create_real_dirs
+        };
+        if create_real {
+            std::fs::create_dir_all(path).map_err(|source| InitError::CreateDir {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(
+                    |err| InitError::Chmod {
+                        path: path.to_path_buf(),
+                        mode,
+                        reason: err.to_string(),
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn mount(&self, spec: &MountSpec) -> Result<(), InitError> {
+        let mut st = self.state.lock().expect("mock lock");
+        if st.fail_mount_targets.contains(&spec.target) {
+            return Err(InitError::Mount {
+                source_dev: spec.source.clone(),
+                target: spec.target.clone(),
+                fstype: spec.fstype.clone(),
+                reason: "injected mount failure".to_string(),
+            });
+        }
+        st.ops.push(OsOpRecord::Mount(spec.clone()));
+        Ok(())
+    }
+
+    fn umount(&self, target: &Path, detach: bool, force: bool) -> Result<(), InitError> {
+        let mut st = self.state.lock().expect("mock lock");
+        if st.fail_umount_targets.contains(target) {
+            return Err(InitError::Umount {
+                target: target.to_path_buf(),
+                reason: "injected umount failure".to_string(),
+            });
+        }
+        st.ops.push(OsOpRecord::Umount {
+            target: target.to_path_buf(),
+            detach,
+            force,
+        });
+        Ok(())
+    }
+
+    fn umount_in_namespace(
+        &self,
+        target: &Path,
+        detach: bool,
+        force: bool,
+        namespace_pid: Option<u32>,
+        namespace_path: Option<&Path>,
+    ) -> Result<(), InitError> {
+        let mut st = self.state.lock().expect("mock lock");
+        if st.fail_umount_targets.contains(target) {
+            return Err(InitError::Umount {
+                target: target.to_path_buf(),
+                reason: "injected umount failure".to_string(),
+            });
+        }
+        if namespace_pid.is_none() && namespace_path.is_none() {
+            st.ops.push(OsOpRecord::Umount {
+                target: target.to_path_buf(),
+                detach,
+                force,
+            });
+        } else {
+            st.ops.push(OsOpRecord::UmountInNamespace {
+                target: target.to_path_buf(),
+                detach,
+                force,
+                namespace_pid,
+                namespace_path: namespace_path.map(Path::to_path_buf),
+            });
+        }
+        Ok(())
+    }
+
+    fn chown(&self, path: &Path, uid: u32, gid: u32) -> Result<(), InitError> {
+        let mut st = self.state.lock().expect("mock lock");
+        st.ops.push(OsOpRecord::Chown {
+            path: path.to_path_buf(),
+            uid,
+            gid,
+        });
+        Ok(())
+    }
+
+    fn chmod(&self, path: &Path, mode: u32) -> Result<(), InitError> {
+        let create_real = {
+            let mut st = self.state.lock().expect("mock lock");
+            st.ops.push(OsOpRecord::Chmod {
+                path: path.to_path_buf(),
+                mode,
+            });
+            st.create_real_dirs
+        };
+        #[cfg(unix)]
+        if create_real && path.exists() {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(
+                |err| InitError::Chmod {
+                    path: path.to_path_buf(),
+                    mode,
+                    reason: err.to_string(),
+                },
+            )?;
+        }
+        #[cfg(not(unix))]
+        let _ = create_real;
+        Ok(())
+    }
+
+    fn write_sysfs(&self, path: &Path, value: &str) -> Result<(), InitError> {
+        let mut st = self.state.lock().expect("mock lock");
+        st.sysfs_values
+            .insert(path.to_path_buf(), value.to_string());
+        st.ops.push(OsOpRecord::WriteSysfs {
+            path: path.to_path_buf(),
+            value: value.to_string(),
+        });
+        Ok(())
+    }
+
+    fn mkswap_and_swapon(&self, device: &Path) -> Result<(), InitError> {
+        let mut st = self.state.lock().expect("mock lock");
+        st.ops.push(OsOpRecord::MkswapSwapon {
+            device: device.to_path_buf(),
+        });
+        Ok(())
+    }
+
+    fn unshare_mnt_net(&self) -> Result<(), InitError> {
+        let mut st = self.state.lock().expect("mock lock");
+        st.ops.push(OsOpRecord::UnshareMntNet);
+        Ok(())
+    }
+
+    fn configure_tun_interface(
+        &self,
+        ifname: &str,
+        ipv4_cidr: &str,
+        mtu: u32,
+    ) -> Result<(), InitError> {
+        let mut st = self.state.lock().expect("mock lock");
+        if let Some(reason) = &st.fail_tun_reason {
+            return Err(InitError::Tun {
+                ifname: ifname.to_string(),
+                reason: reason.clone(),
+            });
+        }
+        st.ops.push(OsOpRecord::ConfigureTun {
+            ifname: ifname.to_string(),
+            ipv4_cidr: ipv4_cidr.to_string(),
+            mtu,
+        });
+        Ok(())
+    }
+
+    fn fstrim(&self, mount_point: &Path) -> Result<u64, InitError> {
+        let mut st = self.state.lock().expect("mock lock");
+        st.ops.push(OsOpRecord::Fstrim {
+            mount_point: mount_point.to_path_buf(),
+        });
+        Ok(st.fstrim_bytes)
+    }
+
+    fn send_signal(&self, pid: u32, signal: i32) -> Result<(), InitError> {
+        let mut st = self.state.lock().expect("mock lock");
+        st.ops.push(OsOpRecord::SendSignal { pid, signal });
+        Ok(())
+    }
+
+    fn path_exists(&self, path: &Path) -> bool {
+        let st = self.state.lock().expect("mock lock");
+        st.existing_paths.contains(path) || path.exists()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guest_neutral_paths_contain_zero_forbidden_brand_strings() {
+        for p in GUEST_NEUTRAL_PATHS {
+            assert!(
+                !contains_forbidden_guest_brand(p),
+                "guest path leaked brand identifier: {p}"
+            );
+        }
+        assert!(contains_forbidden_guest_brand("/run/berth/quota.json"));
+        assert!(contains_forbidden_guest_brand("BERTH_SESSION_TOKEN"));
+        assert!(!contains_forbidden_guest_brand("/run/sys-state/quota.json"));
+    }
+
+    #[test]
+    fn bootstrap_mounts_expected_layers_zram_and_root_owned_sys_state() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ops = MockGuestOsOps::new().with_real_dirs();
+        let zram_sys = tmp.path().join("sys/block/zram0");
+        ops.add_existing_path(&zram_sys);
+
+        let cfg = BootConfig {
+            root_prefix: tmp.path().to_path_buf(),
+            ..BootConfig::default()
+        };
+        let report = bootstrap_guest(&ops, &cfg).expect("bootstrap");
+
+        assert!(report.zram_activated);
+        assert_eq!(report.sys_state_dir, tmp.path().join("run/sys-state"));
+        assert_eq!(report.tools_dir, tmp.path().join("opt/tools"));
+        assert_eq!(report.home_dir, tmp.path().join("home/dev"));
+
+        let records = ops.records();
+
+        // Layer 2 /opt/tools MUST be mounted read-only.
+        let tools_mount = records
+            .iter()
+            .find_map(|r| match r {
+                OsOpRecord::Mount(spec) if spec.target == report.tools_dir => Some(spec),
+                _ => None,
+            })
+            .expect("tools mount");
+        assert!(tools_mount.flags.contains(MountFlags::RDONLY));
+
+        // Layer 3 /home/dev MUST be mounted read-write (no RDONLY).
+        let home_mount = records
+            .iter()
+            .find_map(|r| match r {
+                OsOpRecord::Mount(spec) if spec.target == report.home_dir => Some(spec),
+                _ => None,
+            })
+            .expect("home mount");
+        assert!(!home_mount.flags.contains(MountFlags::RDONLY));
+
+        // Root propagation MUST be set to MS_REC | MS_PRIVATE.
+        let private_root = records.iter().any(|r| {
+            matches!(
+                r,
+                OsOpRecord::Mount(spec)
+                    if spec.target == tmp.path()
+                        && spec.flags.contains(MountFlags::REC | MountFlags::PRIVATE)
+            )
+        });
+        assert!(private_root, "root mount propagation must be private");
+
+        // /run/sys-state MUST be owned by root:root (0:0) with mode 0755.
+        assert!(records.contains(&OsOpRecord::Chown {
+            path: report.sys_state_dir.clone(),
+            uid: 0,
+            gid: 0,
+        }));
+        assert!(records.contains(&OsOpRecord::Chmod {
+            path: report.sys_state_dir.clone(),
+            mode: 0o755,
+        }));
+
+        // zram disksize and mkswap/swapon must be invoked.
+        assert_eq!(
+            ops.sysfs_value(&zram_sys.join("disksize")).as_deref(),
+            Some("536870912")
+        );
+        assert!(records.contains(&OsOpRecord::MkswapSwapon {
+            device: tmp.path().join("dev/zram0"),
+        }));
+
+        // Verify real directory permissions on disk.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&report.sys_state_dir)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+    }
+
+    #[test]
+    fn bootstrap_skips_zram_cleanly_when_sysfs_absent() {
+        let ops = MockGuestOsOps::new();
+        let cfg = BootConfig {
+            root_prefix: PathBuf::from("/mock-root"),
+            ..BootConfig::default()
+        };
+        let report = bootstrap_guest(&ops, &cfg).expect("bootstrap without zram");
+        assert!(!report.zram_activated);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn coordinated_reap_zombies_delivers_managed_exit_status_and_reaps_orphans() {
+        let registry = global_pid_registry();
+        let orphans_before = registry.total_orphaned_reaped();
+
+        // Spawn a managed child exiting with code 42 and register it before reap.
+        let (managed_pid, mut managed_rx) = {
+            let _guard = registry.lock_spawn();
+            let child = std::process::Command::new("/bin/sh")
+                .args(["-c", "exit 42"])
+                .spawn()
+                .expect("spawn managed");
+            let pid = child.id();
+            let rx = registry.register_locked(pid);
+            // Deliberately drop the Child handle without waiting (std::process::Child::drop
+            // does NOT wait or kill) so the child becomes a zombie for reap_zombies.
+            drop(child);
+            (pid, rx)
+        };
+
+        // Spawn an unmanaged orphan child exiting with code 7.
+        let orphan_pid = {
+            let child = std::process::Command::new("/bin/sh")
+                .args(["-c", "exit 7"])
+                .spawn()
+                .expect("spawn orphan");
+            let pid = child.id();
+            drop(child);
+            pid
+        };
+
+        // Wait until both children have exited and been reaped via `reap_zombies_with_registry`.
+        let mut observed_managed = None;
+        for _ in 0..100 {
+            let _ = reap_zombies_with_registry(registry);
+            if observed_managed.is_none()
+                && let Ok(status) = managed_rx.try_recv()
+            {
+                observed_managed = Some(status);
+            }
+            let orphan_gone = !Path::new(&format!("/proc/{orphan_pid}")).exists();
+            if observed_managed.is_some() && orphan_gone {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        assert_eq!(
+            observed_managed,
+            Some(ReapedExitStatus {
+                pid: managed_pid,
+                exit_code: 42,
+                signal: None,
+            })
+        );
+        assert!(
+            !Path::new(&format!("/proc/{orphan_pid}")).exists(),
+            "orphan zombie process should be reaped"
+        );
+        assert!(
+            registry.total_orphaned_reaped() > orphans_before,
+            "expected orphan zombie count to increment"
+        );
+        assert_eq!(
+            registry.take_reaped_status(managed_pid),
+            Some(ReapedExitStatus {
+                pid: managed_pid,
+                exit_code: 42,
+                signal: None,
+            })
+        );
+        registry.unregister(managed_pid);
+        assert!(!registry.is_managed(managed_pid));
+    }
+}

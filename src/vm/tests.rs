@@ -1,0 +1,4052 @@
+//! Comprehensive unit & integration test suite for `crate::vm`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Cursor;
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use bytes::Bytes;
+use smoltcp::iface::{
+    Config as SmolConfig, Interface as SmolInterface, SocketSet as SmolSocketSet,
+};
+use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::socket::tcp::{Socket as SmolTcpSocket, SocketBuffer as SmolTcpSocketBuffer};
+use smoltcp::time::Instant as SmolInstant;
+use smoltcp::wire::{
+    HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpProtocol, Ipv4Packet, Ipv4Repr, TcpPacket,
+    TcpRepr,
+};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Barrier;
+
+use berth_protocol::{ChannelKind, ControlEnvelope, ControlMessage, SyncArtifactKind};
+
+use crate::agent_adapter::{
+    AgentAdapter, AgentRegistry, AgentSpec, DEFAULT_FORBIDDEN_SECRET_NAMES, ExecMode, ExecPlan,
+    ExecRequest, ExecResult, GatewayBinding, GatewayContext, GuestConfigFile, PromptInjection,
+    SessionStoreKind, SessionStoreSpec, WorkflowAssetSpec, base_gateway_env, compute_unset_env,
+};
+use crate::vm::apple_vz::{
+    AppleVzBackend, AppleVzConfig, AppleVzMemoryControlRequest, build_apple_vz_spec,
+};
+use crate::vm::assets::{AssetDiagnosticKind, AssetProjectionPolicy, WorkflowAssetProjector};
+use crate::vm::backend::{
+    AccountVmSpec, DEFAULT_GUESTD_VSOCK_PORT, LayerDiskSpec, MemoryPolicy, VmBackend, VmError,
+    VmHandle, build_verity_kernel_cmdline, detect_wsl2_from_signals, sha256_bytes_hex,
+};
+use crate::vm::exec::{
+    CompiledExecInvocation, DriverFuture, ExecOrchestrator, ExecSessionDriver,
+    GuestTransportExecDriver, HOST_CALL_DEPTH_ENV, OrchestratedExecParams, RawExecOutput,
+    validate_host_call_depth,
+};
+use crate::vm::fake_backend::{FakeFaultConfig, FakeVmBackend};
+use crate::vm::firecracker::{
+    FirecrackerBackend, FirecrackerConfig, build_firecracker_plan, parse_firecracker_http_response,
+    read_firecracker_http_response,
+};
+use crate::vm::hcs_backend::{
+    DEFAULT_HCS_HVSOCKET_SDDL, HcsBackend, HcsConfig, HcsControlRequest, HcsControlResponse,
+    HcsExecutionMode, HcsProbeReport, HcsSchemaVersion, MAX_HCS_CONTROL_FRAME_BYTES,
+    build_hcs_vm_spec, hcs_client_handshake, hcs_client_handshake_async, hcs_server_handshake,
+    hcs_server_handshake_async, read_hcs_control_frame, read_hcs_control_frame_async,
+    to_windows_path, validate_local_pipe_path, write_hcs_control_frame,
+    write_hcs_control_frame_async,
+};
+use crate::vm::image_store::{
+    AgentManifestEntry, AgentsLayerArtifact, BaseLayerArtifact, Ed25519PublicKey,
+    GENERATION_SCHEMA_VERSION, GenerationManifest, ImageStore, KernelArtifact, VerityLayout,
+};
+use crate::vm::manager::{VmManager, VmManagerConfig, VmSessionLease};
+use crate::vm::net_router::{
+    AsyncByteStream, BoxFuture, DEFAULT_MTU, DisabledWorkstationConnector, DropReason,
+    EgressDecision, EgressPolicy, GUEST_IPV4, ROUTER_IPV4, TransportProto, UpstreamEgressConnector,
+    UserspaceNetRouter, WORKSTATION_SSH_IP, WORKSTATION_SSH_PORT, WorkstationConnector,
+    build_ipv4_udp_packet,
+};
+use crate::vm::session_sync::{
+    MirrorArtifactKind, MirrorChunk, SessionMirror, import_host_session_safe,
+    import_host_session_safe_inner,
+};
+use crate::vm::transport::{GuestTransport, InboxDeliver, StatusSnapshot};
+
+fn sample_spec(dir: &Path, account: &str, vm_id: &str, idle_timeout: Duration) -> AccountVmSpec {
+    let runtime_dir = dir.join("run").join(account);
+    let home_disk = dir.join("homes").join(format!("{account}-home.img"));
+    AccountVmSpec {
+        account_key: account.to_string(),
+        vm_id: vm_id.to_string(),
+        generation_id: "gen-2026-12-23".to_string(),
+        layers: LayerDiskSpec {
+            kernel_path: dir.join("vmlinux"),
+            initrd_path: Some(dir.join("initrd.img")),
+            base_layer_path: dir.join("base.erofs"),
+            base_verity_path: Some(dir.join("base.verity")),
+            base_verity_root_hash: Some("a".repeat(64)),
+            agents_layer_path: dir.join("agents.erofs"),
+            agents_verity_path: Some(dir.join("agents.verity")),
+            agents_verity_root_hash: Some("b".repeat(64)),
+            home_disk_path: home_disk,
+            kernel_cmdline: "console=ttyS0 reboot=k panic=1 pci=off".to_string(),
+        },
+        memory: MemoryPolicy::default(),
+        vsock_cid: Some(3),
+        vsock_port: DEFAULT_GUESTD_VSOCK_PORT,
+        extra_vsock_ports: vec![5001],
+        runtime_dir,
+        idle_timeout,
+    }
+}
+
+fn sample_gateway_ctx() -> GatewayContext {
+    GatewayContext::new(
+        "http://127.0.0.1:18080",
+        "tok-session-secret-0123",
+        "UTC",
+        "en_US.UTF-8",
+        "US",
+    )
+}
+
+// =========================================================================
+// 1. VmBackend Seam: Firecracker, HCS, AppleVZ, FakeVmBackend + Transport
+// =========================================================================
+
+#[test]
+fn firecracker_probe_missing_kvm_and_plan_has_zero_virtio_net() {
+    let tmp = TempDir::new().unwrap();
+    let missing_kvm = tmp.path().join("no-such-kvm");
+    let backend = FirecrackerBackend::new(FirecrackerConfig {
+        kvm_device_path: missing_kvm,
+        firecracker_bin: Some(tmp.path().join("no-firecracker")),
+        jailer_bin: None,
+        require_jailer: false,
+        api_ready_timeout: Duration::from_secs(1),
+    });
+
+    let caps = backend.probe_host();
+    assert!(!caps.available);
+    assert!(!caps.kvm_available);
+    assert!(caps.remediation.as_deref().is_some_and(|r| !r.is_empty()));
+
+    let spec = sample_spec(tmp.path(), "acct-fc", "vm-fc-1", Duration::from_secs(60));
+    let plan = build_firecracker_plan(&spec).unwrap();
+    assert_eq!(plan.drives.len(), 5);
+    assert!(plan.drives[0].is_root_device && plan.drives[0].is_read_only);
+    assert!(!plan.drives[4].is_read_only); // layer3_home is RW
+    assert!(plan.balloon.as_ref().unwrap().free_page_reporting);
+
+    let calls = plan.api_calls().unwrap();
+    // Strictly ZERO virtio-net (`network-interfaces`) calls!
+    assert!(calls.iter().all(|(_, path, body)| !path.contains("network")
+        && !body.to_string().contains("network-interfaces")));
+    assert!(calls.iter().any(|(_, path, _)| path == "/vsock"));
+    assert!(calls.iter().any(|(_, path, _)| path == "/balloon"));
+    assert!(calls.last().unwrap().1 == "/actions");
+}
+
+#[cfg(unix)]
+#[test]
+fn firecracker_unix_socket_api_roundtrip() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    let tmp = TempDir::new().unwrap();
+    let sock_path = tmp.path().join("fc-api.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+        assert!(req.starts_with("PATCH /balloon HTTP/1.1\r\n"));
+        assert!(req.contains("\"amount_mib\":128"));
+        stream
+            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+    });
+
+    let (status, _) = FirecrackerBackend::send_api_request(
+        &sock_path,
+        "PATCH",
+        "/balloon",
+        &serde_json::json!({ "amount_mib": 128 }),
+    )
+    .unwrap();
+    assert_eq!(status, 204);
+    server.join().unwrap();
+
+    let (code, body) =
+        parse_firecracker_http_response(b"HTTP/1.1 200 OK\r\n\r\n{\"ok\":true}").unwrap();
+    assert_eq!(code, 200);
+    assert_eq!(body, "{\"ok\":true}");
+}
+
+#[test]
+fn hcs_backend_wave1_auth_codec_pipe_validation_and_spec() {
+    // WSL2 vs native detection
+    assert!(detect_wsl2_from_signals(true, Some("Ubuntu-24.04"), None));
+    assert!(detect_wsl2_from_signals(
+        true,
+        None,
+        Some("Linux version 6.6.87.2-microsoft-standard-WSL2")
+    ));
+    assert!(!detect_wsl2_from_signals(
+        true,
+        None,
+        Some("Linux version 6.12.0-generic")
+    ));
+    assert!(!detect_wsl2_from_signals(false, Some("Ubuntu"), None));
+
+    // Pipe path validation blocks remote SMB paths
+    assert!(validate_local_pipe_path(r"\\.\pipe\Berth\S-1-5-21-1001").is_ok());
+    assert!(validate_local_pipe_path(r"\\attacker\pipe\Berth\S-1-5-21-1001").is_err());
+    assert!(validate_local_pipe_path(r"\\.\pipe\..\bad").is_err());
+
+    // WSL -> Windows path conversion
+    assert_eq!(
+        to_windows_path(Path::new("/mnt/c/Berth/images/vmlinux")).unwrap(),
+        r"C:\Berth\images\vmlinux"
+    );
+    assert_eq!(
+        to_windows_path(Path::new(r"D:\VMs\home.vhdx")).unwrap(),
+        r"D:\VMs\home.vhdx"
+    );
+    assert!(to_windows_path(Path::new("/tmp/linux-only")).is_err());
+
+    // Mutual HMAC-SHA256 handshake over in-memory streams
+    let key = [0x42u8; 32];
+    let wrong_key = [0x99u8; 32];
+
+    let (mut c_rd, mut s_wr) = os_pipe_pair();
+    let (mut s_rd, mut c_wr) = os_pipe_pair();
+    let srv = std::thread::spawn(move || hcs_server_handshake(&mut s_rd, &mut s_wr, &key));
+    hcs_client_handshake(&mut c_rd, &mut c_wr, &key).unwrap();
+    srv.join().unwrap().unwrap();
+
+    // Tampered key fails closed
+    let (mut c_rd2, mut s_wr2) = os_pipe_pair();
+    let (mut s_rd2, mut c_wr2) = os_pipe_pair();
+    let srv2 = std::thread::spawn(move || hcs_server_handshake(&mut s_rd2, &mut s_wr2, &wrong_key));
+    assert!(matches!(
+        hcs_client_handshake(&mut c_rd2, &mut c_wr2, &key),
+        Err(VmError::AuthFailed(_))
+    ));
+    drop(c_wr2);
+    drop(c_rd2);
+    let _ = srv2.join();
+
+    // Wave-1 4-byte BE length-prefixed JSON codec roundtrip for all 6 ops
+    let mut spec = sample_spec(
+        Path::new("/mnt/c/Berth"),
+        "acct-hcs",
+        "vm-hcs-1",
+        Duration::from_secs(60),
+    );
+    spec.layers.base_layer_path = PathBuf::from("/mnt/c/Berth/base.vhdx");
+    spec.layers.agents_layer_path = PathBuf::from("/mnt/c/Berth/agents.vhdx");
+    spec.layers.home_disk_path = PathBuf::from("/mnt/c/Berth/home.vhdx");
+    spec.layers.base_verity_path = None;
+    spec.layers.agents_verity_path = None;
+
+    let hcs_spec = build_hcs_vm_spec(&spec, "berth-vmhost", DEFAULT_HCS_HVSOCKET_SDDL).unwrap();
+    assert_eq!(
+        hcs_spec.schema_version,
+        HcsSchemaVersion { major: 2, minor: 2 }
+    );
+    assert_eq!(hcs_spec.scsi_attachments.len(), 3);
+    assert!(hcs_spec.scsi_attachments[0].read_only);
+    assert!(hcs_spec.scsi_attachments[1].read_only);
+    assert!(!hcs_spec.scsi_attachments[2].read_only);
+    assert_eq!(hcs_spec.vsock_ports, vec![5000, 5001]);
+
+    let requests = vec![
+        HcsControlRequest::Ping {
+            nonce: HcsBackend::random_ping_nonce(),
+        },
+        HcsControlRequest::Probe,
+        HcsControlRequest::EnsureVm {
+            vm_id: "vm-hcs-1".into(),
+            spec: Box::new(hcs_spec),
+        },
+        HcsControlRequest::OpenHvSocket {
+            vm_id: "vm-hcs-1".into(),
+            port: 5000,
+        },
+        HcsControlRequest::ShutdownVm {
+            vm_id: "vm-hcs-1".into(),
+            force: false,
+        },
+        HcsControlRequest::ListVms,
+    ];
+
+    let mut wire = Vec::new();
+    for req in &requests {
+        write_hcs_control_frame(&mut wire, req).unwrap();
+    }
+    let mut cursor = Cursor::new(wire);
+    for expected in &requests {
+        let decoded: HcsControlRequest = read_hcs_control_frame(&mut cursor).unwrap().unwrap();
+        assert_eq!(&decoded, expected);
+    }
+    assert_eq!(
+        read_hcs_control_frame::<_, HcsControlRequest>(&mut cursor).unwrap(),
+        None
+    );
+
+    // Oversized frame rejected
+    let huge = ((MAX_HCS_CONTROL_FRAME_BYTES as u32) + 1).to_be_bytes();
+    assert!(read_hcs_control_frame::<_, HcsControlResponse>(&mut Cursor::new(huge)).is_err());
+
+    // Probe response roundtrip
+    let probe_resp = HcsControlResponse::Probe {
+        report: HcsProbeReport {
+            platform: "windows".into(),
+            vmcompute_service_state: "Running".into(),
+            computecore_dll_loaded: true,
+            verified_exports: vec!["HcsCreateComputeSystem".into()],
+            supported_schema_versions: vec![HcsSchemaVersion { major: 2, minor: 5 }],
+            max_schema_version: Some(HcsSchemaVersion { major: 2, minor: 5 }),
+            meets_min_schema_2_2: true,
+            linux_kernel_direct_capable: true,
+            active_compute_systems_count: Some(0),
+            enumerate_error: None,
+            raw_service_properties: None,
+            error: None,
+        },
+    };
+    let mut resp_wire = Vec::new();
+    write_hcs_control_frame(&mut resp_wire, &probe_resp).unwrap();
+    let decoded_resp: HcsControlResponse = read_hcs_control_frame(&mut Cursor::new(resp_wire))
+        .unwrap()
+        .unwrap();
+    assert_eq!(decoded_resp, probe_resp);
+
+    // Mode override test
+    let backend = HcsBackend::new(HcsConfig {
+        mode_override: Some(HcsExecutionMode::Unsupported),
+        ..HcsConfig::default()
+    });
+    assert!(!backend.probe_host().available);
+}
+
+#[test]
+fn apple_vz_spec_enforces_three_layer_erofs_and_zero_virtiofs_zero_nic() {
+    let tmp = TempDir::new().unwrap();
+    let spec = sample_spec(tmp.path(), "acct-mac", "vm-mac-1", Duration::from_secs(60));
+    let vz = build_apple_vz_spec(&spec).unwrap();
+    assert!(!vz.virtiofs_enabled, "VirtioFS MUST be strictly disabled");
+    assert!(
+        !vz.virtio_net_enabled,
+        "virtio-net MUST be strictly disabled"
+    );
+    assert_eq!(vz.block_devices.len(), 5);
+    assert_eq!(vz.block_devices[0].tag, "layer1_base");
+    assert!(vz.block_devices[0].read_only);
+    assert_eq!(vz.block_devices[1].tag, "layer2_agents");
+    assert!(vz.block_devices[1].read_only);
+    assert_eq!(vz.block_devices[2].tag, "layer3_home");
+    assert!(!vz.block_devices[2].read_only);
+    assert_eq!(vz.vsock_port, DEFAULT_GUESTD_VSOCK_PORT);
+    assert_eq!(vz.control_uds_path, spec.runtime_dir.join("vz-ctl.sock"));
+
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        let backend = AppleVzBackend::new(AppleVzConfig::default());
+        let caps = backend.probe_host();
+        assert!(!caps.available);
+        assert!(caps.remediation.is_some());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn apple_vz_configure_memory_control_socket_roundtrip_and_errors() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let tmp = TempDir::new().unwrap();
+    let spec = sample_spec(
+        tmp.path(),
+        "acct-mac",
+        "vm-mac-ctl",
+        Duration::from_secs(60),
+    );
+    let vz = build_apple_vz_spec(&spec).unwrap();
+    fs::create_dir_all(&spec.runtime_dir).unwrap();
+
+    let handle = VmHandle {
+        vm_id: spec.vm_id.clone(),
+        account_key: spec.account_key.clone(),
+        backend_name: "apple-vz".to_string(),
+        generation_id: spec.generation_id.clone(),
+        runtime_id: "vz-pid-test".to_string(),
+        control_endpoint: vz.vsock_uds_path.to_string_lossy().into_owned(),
+        vsock_cid: None,
+        vsock_port: spec.vsock_port,
+        pid: None,
+        created_at_unix: 1_760_000_000,
+    };
+
+    let backend = AppleVzBackend::new(AppleVzConfig::default());
+
+    // 1. Unknown VM returns VmNotFound.
+    assert!(matches!(
+        backend.configure_memory(&handle, &MemoryPolicy::default()),
+        Err(VmError::VmNotFound { .. })
+    ));
+
+    // Register VM pointing at vz.control_uds_path (not yet listening).
+    backend.insert_test_vm(
+        handle.clone(),
+        spec.runtime_dir.join("vm-mac-ctl-vz-spec.json"),
+        vz.vsock_uds_path.clone(),
+        vz.control_uds_path.clone(),
+    );
+
+    // 2. Socket not ready returns clear VmError::Backend.
+    let err = backend
+        .configure_memory(&handle, &MemoryPolicy::default())
+        .unwrap_err();
+    assert!(
+        matches!(err, VmError::Backend { backend: "apple-vz", ref message } if message.contains("control socket")),
+        "unexpected error for missing control socket: {err:?}"
+    );
+
+    // 3. Invalid MemoryPolicy fails validation before touching control socket.
+    let bad_policy = MemoryPolicy {
+        min_mib: 64,
+        ..MemoryPolicy::default()
+    };
+    assert!(matches!(
+        backend.configure_memory(&handle, &bad_policy),
+        Err(VmError::InvalidConfig(_))
+    ));
+
+    // Bind a mock MemoryControlServer Unix socket to verify exact wire JSON & ack handling.
+    let listener = UnixListener::bind(&vz.control_uds_path).unwrap();
+    let server = std::thread::spawn(move || {
+        // Call A: reclaim_target_mib = Some(256) -> full ok:true ack
+        {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let req: AppleVzMemoryControlRequest = serde_json::from_str(&line).unwrap();
+            assert_eq!(req.op, "configure_memory");
+            assert_eq!(req.reclaim_target_mib, Some(256));
+            assert_eq!(req.target_memory_mib, None);
+            stream
+                .write_all(
+                    br#"{"balloon_enabled":true,"configured_memory_bytes":1073741824,"ok":true,"target_memory_bytes":805306368}"#,
+                )
+                .unwrap();
+            stream.write_all(b"\n").unwrap();
+        }
+        // Call B: reclaim_target_mib = None -> sends target_memory_mib, accepts minimal {"ok":true}
+        {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let req: AppleVzMemoryControlRequest = serde_json::from_str(&line).unwrap();
+            assert_eq!(req.op, "configure_memory");
+            assert_eq!(req.target_memory_mib, Some(768));
+            assert_eq!(req.reclaim_target_mib, None);
+            stream.write_all(b"{\"ok\":true}\n").unwrap();
+        }
+        // Call C: server rejects with {"ok":false,"error":"..."}
+        {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            stream
+                .write_all(
+                    b"{\"ok\":false,\"balloon_enabled\":false,\"error\":\"memory balloon device is disabled for this VM\"}\n",
+                )
+                .unwrap();
+        }
+        // Call D: server closes without replying (EOF)
+        {
+            let (stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            drop(stream);
+        }
+        // Call E: server sends malformed JSON
+        {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            stream.write_all(b"not-json\n").unwrap();
+        }
+    });
+
+    // Call A succeeds
+    let reclaim_policy = MemoryPolicy {
+        reclaim_target_mib: Some(256),
+        ..MemoryPolicy::default()
+    };
+    backend
+        .configure_memory(&handle, &reclaim_policy)
+        .expect("reclaim configure_memory should succeed on ok:true");
+
+    // Call B succeeds
+    let target_policy = MemoryPolicy {
+        initial_mib: 768,
+        reclaim_target_mib: None,
+        ..MemoryPolicy::default()
+    };
+    backend
+        .configure_memory(&handle, &target_policy)
+        .expect("target configure_memory should succeed on minimal ok:true");
+
+    // Call C fails with server error detail
+    let rej_err = backend
+        .configure_memory(&handle, &reclaim_policy)
+        .unwrap_err();
+    assert!(
+        matches!(rej_err, VmError::Backend { backend: "apple-vz", ref message } if message.contains("memory balloon device is disabled")),
+        "expected balloon-disabled rejection error, got {rej_err:?}"
+    );
+
+    // Call D fails cleanly on EOF without ack
+    let eof_err = backend
+        .configure_memory(&handle, &reclaim_policy)
+        .unwrap_err();
+    assert!(
+        matches!(eof_err, VmError::Backend { backend: "apple-vz", ref message } if message.contains("without JSON acknowledgment")),
+        "expected missing ack error, got {eof_err:?}"
+    );
+
+    // Call E fails cleanly on malformed JSON
+    let json_err = backend
+        .configure_memory(&handle, &reclaim_policy)
+        .unwrap_err();
+    assert!(
+        matches!(json_err, VmError::Backend { backend: "apple-vz", ref message } if message.contains("invalid JSON acknowledgment")),
+        "expected invalid JSON error, got {json_err:?}"
+    );
+
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn guest_transport_control_status_inbox_and_fake_backend_faults() {
+    let tmp = TempDir::new().unwrap();
+    let backend = FakeVmBackend::new();
+    let spec = sample_spec(tmp.path(), "acct-tr", "vm-tr-1", Duration::from_secs(60));
+    let handle = backend.ensure_vm(&spec).unwrap();
+
+    let host_tr = backend.open_transport(&handle).unwrap();
+    let guest_tr = backend.take_guest_transport(&handle.vm_id).unwrap();
+
+    // Guest accepts control, status, and inbox streams concurrently while host sends.
+    let guest_task = tokio::spawn(async move {
+        let mut seen = BTreeSet::new();
+        while seen.len() < 3 {
+            let stream = guest_tr.accept_channel().await.expect("accept stream");
+            match stream.channel() {
+                ChannelKind::Control => {
+                    guest_tr.attach_control_stream(stream).await.unwrap();
+                    let env = guest_tr.recv_control().await.unwrap().unwrap();
+                    assert!(matches!(env.payload, ControlMessage::Hello { .. }));
+                    guest_tr
+                        .send_control(ControlMessage::HelloAck {
+                            vm_epoch: 1,
+                            guest_version: "8.0.0".into(),
+                            capabilities: vec!["pty".into(), "net".into()],
+                        })
+                        .await
+                        .unwrap();
+                    seen.insert("control");
+                }
+                ChannelKind::StatusPush => {
+                    let env = stream.recv_control().await.unwrap().unwrap();
+                    assert!(matches!(env.payload, ControlMessage::StatusSnapshot { .. }));
+                    seen.insert("status");
+                }
+                ChannelKind::InboxPush => {
+                    let env = stream.recv_control().await.unwrap().unwrap();
+                    assert!(matches!(env.payload, ControlMessage::InboxDeliver { .. }));
+                    seen.insert("inbox");
+                }
+                other => panic!("unexpected channel {other:?}"),
+            }
+        }
+        guest_tr
+    });
+
+    host_tr
+        .send_control(ControlMessage::Hello {
+            protocol_version: 1,
+            vm_epoch: 1,
+            account_key: "acct-tr".into(),
+            client_nonce: "n1".into(),
+        })
+        .await
+        .unwrap();
+    let ack = host_tr.recv_control().await.unwrap().unwrap();
+    assert!(matches!(ack.payload, ControlMessage::HelloAck { .. }));
+
+    host_tr
+        .push_status(StatusSnapshot {
+            schema_version: 2,
+            session_id: "s1".into(),
+            lease_generation: 1,
+            sequence: 1,
+            updated_at_unix: 1_760_000_000,
+            expires_at_unix: None,
+            stale: false,
+            account_label: "work".into(),
+            workspace_label: "berth".into(),
+            platform: "linux".into(),
+            account_type: "oauth".into(),
+            auth_mode: "gateway".into(),
+            payload_json: serde_json::json!({"ok": true}),
+        })
+        .await
+        .unwrap();
+
+    host_tr
+        .deliver_inbox(InboxDeliver::from_bytes(
+            "s1",
+            "f1",
+            "notes.md",
+            "text/markdown",
+            b"# hello",
+        ))
+        .await
+        .unwrap();
+
+    let echo = host_tr
+        .heartbeat(Bytes::from_static(b"ping"))
+        .await
+        .unwrap();
+    assert_eq!(echo, Bytes::from_static(b"ping"));
+
+    let guest_tr = guest_task.await.unwrap();
+    let m = host_tr.metrics();
+    assert_eq!(m.control_sent, 1);
+    assert_eq!(m.control_received, 1);
+    assert_eq!(m.status_pushed, 1);
+    assert_eq!(m.inbox_delivered, 1);
+    host_tr.close().await;
+    guest_tr.close().await;
+
+    // Fault injection check
+    backend.set_faults(FakeFaultConfig {
+        fail_configure_memory: Some("injected balloon failure".into()),
+        ..FakeFaultConfig::default()
+    });
+    assert!(
+        backend
+            .configure_memory(&handle, &MemoryPolicy::default())
+            .is_err()
+    );
+}
+
+// =========================================================================
+// 2. VmManager: Shared VM Reuse, Cross-Account Parallelism, Lock, Idle Fstrim
+// =========================================================================
+
+#[tokio::test]
+async fn vm_manager_reuses_vm_across_concurrent_sessions_and_auto_shuts_down_with_fstrim() {
+    let tmp = TempDir::new().unwrap();
+    let fake = Arc::new(FakeVmBackend::new());
+
+    // Track guest control messages to prove Shutdown { fstrim: true } arrives on idle reap.
+    let shutdown_seen = Arc::new(AtomicUsize::new(0));
+    let shutdown_seen_cb = Arc::clone(&shutdown_seen);
+    fake.set_guest_hook(Arc::new(move |_handle, guest_tr| {
+        let counter = Arc::clone(&shutdown_seen_cb);
+        tokio::spawn(async move {
+            while let Some(stream) = guest_tr.accept_channel().await {
+                if stream.channel() == ChannelKind::Control {
+                    while let Ok(Some(env)) = stream.recv_control().await {
+                        if matches!(env.payload, ControlMessage::Shutdown { fstrim: true, .. }) {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+            }
+        });
+    }));
+
+    let manager = VmManager::new(
+        Arc::clone(&fake) as Arc<dyn VmBackend>,
+        VmManagerConfig {
+            default_idle_timeout: Duration::from_millis(50),
+            shutdown_grace: Duration::from_millis(100),
+            fstrim_on_idle_shutdown: true,
+        },
+    );
+
+    let spec = sample_spec(
+        tmp.path(),
+        "acct-shared",
+        "vm-shared",
+        Duration::from_millis(50),
+    );
+
+    // Acquire 2 concurrent sessions for the SAME account_key
+    let lease1 = manager.acquire_session(&spec, "tty-1").await.unwrap();
+    let lease2 = manager.acquire_session(&spec, "exec-1").await.unwrap();
+
+    assert_ne!(lease1.session_id, lease2.session_id);
+    assert_eq!(lease1.handle.runtime_id, lease2.handle.runtime_id);
+    assert_eq!(fake.ensure_count("vm-shared"), 1, "VM must be booted once");
+    assert_eq!(fake.transport_count("vm-shared"), 1, "transport shared");
+
+    // Second manager attempting to acquire the SAME home.img must fail with LockConflict!
+    let other_mgr = VmManager::new(Arc::new(FakeVmBackend::new()), VmManagerConfig::default());
+    let mut conflicting_spec = spec.clone();
+    conflicting_spec.account_key = "acct-other-proc".into();
+    conflicting_spec.vm_id = "vm-conflict".into();
+    let lock_err = other_mgr
+        .acquire_session(&conflicting_spec, "conflict")
+        .await
+        .unwrap_err();
+    assert!(matches!(lock_err, VmError::LockConflict(_)));
+
+    // Release session 1: VM stays active because session 2 is still alive
+    assert!(
+        manager
+            .release_session("acct-shared", &lease1.session_id)
+            .await
+    );
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    assert!(manager.reap_idle_vms().await.unwrap().is_empty());
+    assert!(fake.is_running("vm-shared"));
+
+    // Release session 2: after idle_timeout elapses, reap_idle_vms shuts down with fstrim=true
+    assert!(
+        manager
+            .release_session("acct-shared", &lease2.session_id)
+            .await
+    );
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    let reaped = manager.reap_idle_vms().await.unwrap();
+    assert_eq!(reaped, vec!["acct-shared".to_string()]);
+    assert!(!fake.is_running("vm-shared"));
+    assert!(manager.list_active_vms().is_empty());
+
+    let records = fake.shutdown_records();
+    assert_eq!(records.len(), 1);
+    assert!(
+        records[0].fstrim,
+        "idle auto-shutdown MUST pass fstrim=true"
+    );
+    assert!(!records[0].forced);
+    for _ in 0..20 {
+        if shutdown_seen.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(shutdown_seen.load(Ordering::SeqCst) >= 1);
+
+    // Home lock was released on shutdown, so another manager can now acquire it cleanly
+    let reacquired = other_mgr
+        .acquire_session(&conflicting_spec, "after-reap")
+        .await
+        .unwrap();
+    other_mgr
+        .release_session(&reacquired.account_key, &reacquired.session_id)
+        .await;
+    other_mgr.shutdown_all(false).await.unwrap();
+}
+
+#[tokio::test]
+async fn vm_manager_boots_distinct_accounts_in_parallel() {
+    let tmp = TempDir::new().unwrap();
+    let fake = Arc::new(FakeVmBackend::new());
+    fake.set_faults(FakeFaultConfig {
+        ensure_delay: Some(Duration::from_millis(80)),
+        ..FakeFaultConfig::default()
+    });
+    let manager = Arc::new(VmManager::new(
+        Arc::clone(&fake) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    ));
+
+    let spec_a = sample_spec(
+        tmp.path(),
+        "acct-par-a",
+        "vm-par-a",
+        Duration::from_secs(60),
+    );
+    let spec_b = sample_spec(
+        tmp.path(),
+        "acct-par-b",
+        "vm-par-b",
+        Duration::from_secs(60),
+    );
+
+    let start = Instant::now();
+    let (res_a, res_b) = tokio::join!(
+        manager.acquire_session(&spec_a, "s-a"),
+        manager.acquire_session(&spec_b, "s-b"),
+    );
+    let elapsed = start.elapsed();
+    let lease_a = res_a.unwrap();
+    let lease_b = res_b.unwrap();
+    assert_ne!(lease_a.handle.vm_id, lease_b.handle.vm_id);
+    assert!(
+        elapsed < Duration::from_millis(145),
+        "cross-account boots should overlap in parallel (elapsed={elapsed:?})"
+    );
+    manager.shutdown_all(false).await.unwrap();
+}
+
+// =========================================================================
+// 3. EgressPolicy + smoltcp UserspaceNetRouter
+// =========================================================================
+
+struct MockWorkstationEcho {
+    connections: Arc<AtomicUsize>,
+}
+
+impl WorkstationConnector for MockWorkstationEcho {
+    fn connect_ssh(
+        &self,
+        _session_id: &str,
+    ) -> BoxFuture<'static, Result<Box<dyn AsyncByteStream>, VmError>> {
+        self.connections.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let (client, mut server) = tokio::io::duplex(16 * 1024);
+            tokio::spawn(async move {
+                let _ = server.write_all(b"SSH-2.0-BerthWorkstation\r\n").await;
+                let mut buf = [0u8; 1024];
+                if let Ok(n) = server.read(&mut buf).await
+                    && n > 0
+                {
+                    let mut reply = b"ECHO:".to_vec();
+                    reply.extend_from_slice(&buf[..n]);
+                    let _ = server.write_all(&reply).await;
+                }
+                let _ = server.shutdown().await;
+            });
+            Ok(Box::new(client) as Box<dyn AsyncByteStream>)
+        })
+    }
+}
+
+struct MockPublicUpstream {
+    tcp_calls: Arc<AtomicUsize>,
+    udp_calls: Arc<AtomicUsize>,
+}
+
+impl UpstreamEgressConnector for MockPublicUpstream {
+    fn connect_tcp(
+        &self,
+        dst: SocketAddrV4,
+    ) -> BoxFuture<'static, Result<Box<dyn AsyncByteStream>, VmError>> {
+        self.tcp_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let (client, mut server) = tokio::io::duplex(16 * 1024);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                if let Ok(n) = server.read(&mut buf).await
+                    && n > 0
+                {
+                    let msg = format!("PUBLIC({dst}):{}", String::from_utf8_lossy(&buf[..n]));
+                    let _ = server.write_all(msg.as_bytes()).await;
+                }
+                let _ = server.shutdown().await;
+            });
+            Ok(Box::new(client) as Box<dyn AsyncByteStream>)
+        })
+    }
+
+    fn exchange_udp(
+        &self,
+        dst: SocketAddrV4,
+        payload: Bytes,
+    ) -> BoxFuture<'static, Result<Option<Bytes>, VmError>> {
+        self.udp_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let mut reply = format!("UDP({dst}):").into_bytes();
+            reply.extend_from_slice(&payload);
+            Ok(Some(Bytes::from(reply)))
+        })
+    }
+}
+
+/// Pure-Rust synthetic guest-side `smoltcp` IPv4 device representing `tun0` (`10.200.0.2/24`).
+struct TestGuestIpDevice {
+    rx: std::collections::VecDeque<Vec<u8>>,
+    tx: std::collections::VecDeque<Vec<u8>>,
+}
+
+struct TestRx(Vec<u8>);
+impl RxToken for TestRx {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        f(&self.0)
+    }
+}
+
+struct TestTx<'a>(&'a mut std::collections::VecDeque<Vec<u8>>);
+impl<'a> TxToken for TestTx<'a> {
+    fn consume<R, F>(self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        let mut buf = vec![0u8; len];
+        let res = f(&mut buf);
+        self.0.push_back(buf);
+        res
+    }
+}
+
+impl Device for TestGuestIpDevice {
+    type RxToken<'a>
+        = TestRx
+    where
+        Self: 'a;
+    type TxToken<'a>
+        = TestTx<'a>
+    where
+        Self: 'a;
+
+    fn receive(&mut self, _: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        let p = self.rx.pop_front()?;
+        Some((TestRx(p), TestTx(&mut self.tx)))
+    }
+
+    fn transmit(&mut self, _: SmolInstant) -> Option<Self::TxToken<'_>> {
+        Some(TestTx(&mut self.tx))
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut c = DeviceCapabilities::default();
+        c.medium = Medium::Ip;
+        c.max_transmission_unit = DEFAULT_MTU;
+        c
+    }
+}
+
+fn build_synthetic_tcp_syn(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+) -> Vec<u8> {
+    let tcp_repr = TcpRepr {
+        src_port,
+        dst_port,
+        control: smoltcp::wire::TcpControl::Syn,
+        seq_number: smoltcp::wire::TcpSeqNumber(1000),
+        ack_number: None,
+        window_len: 65535,
+        window_scale: None,
+        max_seg_size: Some(1460),
+        sack_permitted: false,
+        sack_ranges: [None, None, None],
+        timestamp: None,
+        payload: &[],
+    };
+    let tcp_len = tcp_repr.buffer_len();
+    let mut buf = vec![0u8; 20 + tcp_len];
+    let caps = ChecksumCapabilities::default();
+    let ip_repr = Ipv4Repr {
+        src_addr: src_ip,
+        dst_addr: dst_ip,
+        next_header: IpProtocol::Tcp,
+        payload_len: tcp_len,
+        hop_limit: 64,
+    };
+    let mut ip_pkt = Ipv4Packet::new_unchecked(&mut buf[..]);
+    ip_repr.emit(&mut ip_pkt, &caps);
+    let mut tcp_pkt = TcpPacket::new_unchecked(ip_pkt.payload_mut());
+    tcp_repr.emit(
+        &mut tcp_pkt,
+        &IpAddress::Ipv4(src_ip),
+        &IpAddress::Ipv4(dst_ip),
+        &caps,
+    );
+    buf
+}
+
+#[tokio::test]
+async fn net_router_firewall_drops_all_lan_metadata_loopback_and_non_ssh_workstation() {
+    let policy = EgressPolicy::default();
+    assert_eq!(
+        policy.evaluate(
+            TransportProto::Tcp,
+            WORKSTATION_SSH_IP,
+            WORKSTATION_SSH_PORT
+        ),
+        EgressDecision::WorkstationSsh
+    );
+    assert_eq!(
+        policy.evaluate(TransportProto::Tcp, WORKSTATION_SSH_IP, 80),
+        EgressDecision::Drop(DropReason::WorkstationNonSshPort)
+    );
+    assert_eq!(
+        policy.evaluate(TransportProto::Udp, WORKSTATION_SSH_IP, 22),
+        EgressDecision::Drop(DropReason::WorkstationNonSshPort)
+    );
+    assert_eq!(
+        policy.evaluate(TransportProto::Tcp, Ipv4Addr::new(93, 184, 216, 34), 443),
+        EgressDecision::AllowPublic
+    );
+
+    let ws_hits = Arc::new(AtomicUsize::new(0));
+    let tcp_hits = Arc::new(AtomicUsize::new(0));
+    let udp_hits = Arc::new(AtomicUsize::new(0));
+    let mut router = UserspaceNetRouter::new(
+        "sess-fw",
+        policy,
+        Arc::new(MockWorkstationEcho {
+            connections: Arc::clone(&ws_hits),
+        }),
+        Arc::new(MockPublicUpstream {
+            tcp_calls: Arc::clone(&tcp_hits),
+            udp_calls: Arc::clone(&udp_hits),
+        }),
+    );
+
+    let forbidden_targets = [
+        (WORKSTATION_SSH_IP, 80u16, DropReason::WorkstationNonSshPort),
+        (
+            Ipv4Addr::new(192, 168, 1, 1),
+            80,
+            DropReason::PrivateRfc1918,
+        ),
+        (
+            Ipv4Addr::new(169, 254, 169, 254),
+            80,
+            DropReason::LinkLocalOrMetadata,
+        ),
+        (Ipv4Addr::new(127, 0, 0, 1), 22, DropReason::Loopback),
+        (Ipv4Addr::new(10, 0, 0, 1), 443, DropReason::PrivateRfc1918),
+        (Ipv4Addr::new(172, 16, 0, 1), 80, DropReason::PrivateRfc1918),
+        (Ipv4Addr::new(100, 64, 0, 1), 80, DropReason::Cgnat),
+        (Ipv4Addr::new(224, 0, 0, 1), 5353, DropReason::Multicast),
+        (
+            Ipv4Addr::new(0, 0, 0, 1),
+            80,
+            DropReason::UnspecifiedOrZeroNet,
+        ),
+        (Ipv4Addr::new(255, 255, 255, 255), 67, DropReason::Broadcast),
+    ];
+
+    for (idx, (ip, port, expected_reason)) in forbidden_targets.iter().enumerate() {
+        let tcp_syn = build_synthetic_tcp_syn(GUEST_IPV4, 40000 + idx as u16, *ip, *port);
+        let tcp_out = router.inject_guest_packet(&tcp_syn).unwrap();
+        assert!(
+            tcp_out.is_empty(),
+            "TCP to {ip}:{port} MUST be silently dropped"
+        );
+
+        let udp_pkt =
+            build_ipv4_udp_packet(GUEST_IPV4, 41000 + idx as u16, *ip, *port, b"probe").unwrap();
+        let udp_out = router.inject_guest_packet(&udp_pkt).unwrap();
+        assert!(
+            udp_out.is_empty(),
+            "UDP to {ip}:{port} MUST be silently dropped"
+        );
+
+        assert!(
+            router
+                .metrics()
+                .drop_reasons
+                .get(expected_reason)
+                .copied()
+                .unwrap_or(0)
+                >= 2,
+            "expected drop reason {expected_reason:?} for {ip}:{port}"
+        );
+    }
+
+    assert_eq!(
+        router.metrics().dropped_packets,
+        (forbidden_targets.len() * 2) as u64
+    );
+    assert_eq!(ws_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(tcp_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(udp_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn net_router_smoltcp_tcp_workstation_ssh_and_public_tcp_udp_bridge() {
+    let ws_hits = Arc::new(AtomicUsize::new(0));
+    let tcp_hits = Arc::new(AtomicUsize::new(0));
+    let udp_hits = Arc::new(AtomicUsize::new(0));
+    let mut router = UserspaceNetRouter::new(
+        "sess-net",
+        EgressPolicy::default(),
+        Arc::new(MockWorkstationEcho {
+            connections: Arc::clone(&ws_hits),
+        }),
+        Arc::new(MockPublicUpstream {
+            tcp_calls: Arc::clone(&tcp_hits),
+            udp_calls: Arc::clone(&udp_hits),
+        }),
+    );
+
+    // Helper: run a real guest-side smoltcp TCP client through `router` to `(dst_ip, dst_port)`.
+    async fn run_guest_tcp_exchange(
+        router: &mut UserspaceNetRouter,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        local_port: u16,
+        payload: &[u8],
+        expect_substr: &str,
+    ) -> String {
+        let mut guest_dev = TestGuestIpDevice {
+            rx: std::collections::VecDeque::new(),
+            tx: std::collections::VecDeque::new(),
+        };
+        let mut cfg = SmolConfig::new(HardwareAddress::Ip);
+        cfg.random_seed = 777;
+        let mut guest_iface = SmolInterface::new(cfg, &mut guest_dev, SmolInstant::from_millis(0));
+        guest_iface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::Ipv4(GUEST_IPV4), 24));
+        });
+        let _ = guest_iface.routes_mut().add_default_ipv4_route(ROUTER_IPV4);
+
+        let mut guest_sockets = SmolSocketSet::new(vec![]);
+        let sock = SmolTcpSocket::new(
+            SmolTcpSocketBuffer::new(vec![0u8; 16 * 1024]),
+            SmolTcpSocketBuffer::new(vec![0u8; 16 * 1024]),
+        );
+        let handle = guest_sockets.add(sock);
+        guest_sockets
+            .get_mut::<SmolTcpSocket>(handle)
+            .connect(
+                guest_iface.context(),
+                IpEndpoint::new(IpAddress::Ipv4(dst_ip), dst_port),
+                local_port,
+            )
+            .unwrap();
+
+        let mut sent_payload = false;
+        let mut received = Vec::new();
+        let start = Instant::now();
+
+        for step in 0..100 {
+            let now = SmolInstant::from_millis(step * 10);
+            let _ = guest_iface.poll(now, &mut guest_dev, &mut guest_sockets);
+
+            while let Some(pkt) = guest_dev.tx.pop_front() {
+                let replies = router.inject_guest_packet(&pkt).unwrap();
+                for r in replies {
+                    guest_dev.rx.push_back(r);
+                }
+            }
+
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            for r in router.poll_once() {
+                guest_dev.rx.push_back(r);
+            }
+
+            let _ = guest_iface.poll(
+                SmolInstant::from_millis(start.elapsed().as_millis() as i64),
+                &mut guest_dev,
+                &mut guest_sockets,
+            );
+
+            let sock = guest_sockets.get_mut::<SmolTcpSocket>(handle);
+            if !sent_payload && sock.can_send() {
+                sock.send_slice(payload).unwrap();
+                sent_payload = true;
+            }
+            if sock.can_recv() {
+                let mut tmp = [0u8; 4096];
+                let n = sock.recv_slice(&mut tmp).unwrap();
+                received.extend_from_slice(&tmp[..n]);
+            }
+            let text = String::from_utf8_lossy(&received);
+            if text.contains(expect_substr) {
+                return text.into_owned();
+            }
+        }
+        panic!(
+            "TCP exchange to {dst_ip}:{dst_port} did not receive '{expect_substr}'; got '{}'",
+            String::from_utf8_lossy(&received)
+        );
+    }
+
+    // 1. Virtual workstation SSH (10.200.0.10:22)
+    let ws_resp = run_guest_tcp_exchange(
+        &mut router,
+        WORKSTATION_SSH_IP,
+        WORKSTATION_SSH_PORT,
+        45001,
+        b"hello-workstation",
+        "ECHO:hello-workstation",
+    )
+    .await;
+    assert!(ws_resp.contains("SSH-2.0-BerthWorkstation"));
+    assert_eq!(ws_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Public TCP (93.184.216.34:443)
+    let pub_ip = Ipv4Addr::new(93, 184, 216, 34);
+    let pub_resp = run_guest_tcp_exchange(
+        &mut router,
+        pub_ip,
+        443,
+        45002,
+        b"client-hello",
+        "PUBLIC(93.184.216.34:443):client-hello",
+    )
+    .await;
+    assert!(pub_resp.contains("PUBLIC(93.184.216.34:443):client-hello"));
+    assert_eq!(tcp_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Public UDP (1.1.1.1:53)
+    let dns_ip = Ipv4Addr::new(1, 1, 1, 1);
+    let udp_req = build_ipv4_udp_packet(GUEST_IPV4, 53000, dns_ip, 53, b"dns-q").unwrap();
+    let _ = router.inject_guest_packet(&udp_req).unwrap();
+    let mut udp_reply_pkt = None;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let pkts = router.poll_once();
+        if let Some(p) = pkts.into_iter().find(|p| {
+            Ipv4Packet::new_checked(p)
+                .map(|ip| ip.next_header() == IpProtocol::Udp)
+                .unwrap_or(false)
+        }) {
+            udp_reply_pkt = Some(p);
+            break;
+        }
+    }
+    let raw_reply = udp_reply_pkt.expect("expected UDP reply packet");
+    let ip_reply = Ipv4Packet::new_checked(&raw_reply).unwrap();
+    assert_eq!(ip_reply.src_addr(), dns_ip);
+    assert_eq!(ip_reply.dst_addr(), GUEST_IPV4);
+    let udp_reply = smoltcp::wire::UdpPacket::new_checked(ip_reply.payload()).unwrap();
+    assert_eq!(udp_reply.payload(), b"UDP(1.1.1.1:53):dns-q");
+    assert_eq!(udp_hits.load(Ordering::SeqCst), 1);
+}
+
+// =========================================================================
+// 4. ImageStore: Manifest v1, Separate Verity & VHDX, Ed25519, Refs, Rollback, GC
+// =========================================================================
+
+fn create_test_generation(
+    stage_dir: &Path,
+    gen_id: &str,
+    with_separate_verity_and_vhdx: bool,
+) -> GenerationManifest {
+    fs::create_dir_all(stage_dir).unwrap();
+
+    let write_art = |name: &str, data: &[u8]| -> (String, u64, String) {
+        fs::write(stage_dir.join(name), data).unwrap();
+        (name.to_string(), data.len() as u64, sha256_bytes_hex(data))
+    };
+
+    let (k_name, k_sz, k_sha) = write_art("vmlinux", format!("kernel-{gen_id}").as_bytes());
+    let (b_name, b_sz, b_sha) = write_art("base.erofs", format!("base-{gen_id}").as_bytes());
+    let (a_name, a_sz, a_sha) = write_art("agents.erofs", format!("agents-{gen_id}").as_bytes());
+
+    let (
+        bv_name,
+        bv_sz,
+        bv_sha,
+        bx_name,
+        bx_sz,
+        bx_sha,
+        av_name,
+        av_sz,
+        av_sha,
+        ax_name,
+        ax_sz,
+        ax_sha,
+    ) = if with_separate_verity_and_vhdx {
+        let bv = write_art("base.verity", format!("bv-{gen_id}").as_bytes());
+        let bx = write_art("base.vhdx", format!("bx-{gen_id}").as_bytes());
+        let av = write_art("agents.verity", format!("av-{gen_id}").as_bytes());
+        let ax = write_art("agents.vhdx", format!("ax-{gen_id}").as_bytes());
+        (
+            Some(bv.0),
+            Some(bv.1),
+            Some(bv.2),
+            Some(bx.0),
+            Some(bx.1),
+            Some(bx.2),
+            Some(av.0),
+            Some(av.1),
+            Some(av.2),
+            Some(ax.0),
+            Some(ax.1),
+            Some(ax.2),
+        )
+    } else {
+        (
+            None, None, None, None, None, None, None, None, None, None, None, None,
+        )
+    };
+
+    GenerationManifest {
+        schema_version: GENERATION_SCHEMA_VERSION,
+        generation_id: gen_id.to_string(),
+        arch: "x86_64".to_string(),
+        created_at: "2026-12-23T15:00:00Z".to_string(),
+        kernel: KernelArtifact {
+            filename: k_name,
+            sha256: k_sha,
+            size_bytes: k_sz,
+        },
+        base_layer: BaseLayerArtifact {
+            filename: b_name,
+            sha256: b_sha,
+            verity_root_hash: "1".repeat(64),
+            verity_salt: "deadbeef".to_string(),
+            data_blocks: 1024,
+            size_bytes: b_sz,
+            verity_layout: Some(if with_separate_verity_and_vhdx {
+                VerityLayout::Separate
+            } else {
+                VerityLayout::Appended
+            }),
+            verity_filename: bv_name,
+            verity_sha256: bv_sha,
+            verity_size_bytes: bv_sz,
+            vhdx_filename: bx_name,
+            vhdx_sha256: bx_sha,
+            vhdx_size_bytes: bx_sz,
+        },
+        agents_layer: AgentsLayerArtifact {
+            filename: a_name,
+            sha256: a_sha,
+            verity_root_hash: "2".repeat(64),
+            verity_salt: "cafebabe".to_string(),
+            data_blocks: 512,
+            size_bytes: a_sz,
+            agents: vec![AgentManifestEntry {
+                id: "claude".into(),
+                version: "2.1.0".into(),
+                sha256: "3".repeat(64),
+            }],
+            verity_layout: Some(if with_separate_verity_and_vhdx {
+                VerityLayout::Separate
+            } else {
+                VerityLayout::Appended
+            }),
+            verity_filename: av_name,
+            verity_sha256: av_sha,
+            verity_size_bytes: av_sz,
+            vhdx_filename: ax_name,
+            vhdx_sha256: ax_sha,
+            vhdx_size_bytes: ax_sz,
+        },
+        signature_ed25519_b64: String::new(),
+    }
+}
+
+#[test]
+fn image_store_ed25519_rfc8032_and_separate_verity_vhdx_refs_rollback_gc() {
+    // 1. Pure-Rust Ed25519 verification against RFC 8032 Section 7.1 Test Vector 1
+    let pubkey = Ed25519PublicKey::from_hex(
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    )
+    .unwrap();
+    let pem = pubkey.to_spki_pem();
+    assert_eq!(Ed25519PublicKey::from_spki_pem(&pem).unwrap(), pubkey);
+    let rfc_sig = hex_decode_64(
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155\
+         5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+    );
+    pubkey.verify(b"", &rfc_sig).unwrap();
+    assert!(pubkey.verify(b"tampered", &rfc_sig).is_err());
+
+    // 2. Live OpenSSL Ed25519 signature interop (identical to images/manifest/generation.py)
+    let tmp = TempDir::new().unwrap();
+    let priv_pem = tmp.path().join("priv.pem");
+    let pub_pem = tmp.path().join("pub.pem");
+    let gen_ok = std::process::Command::new("openssl")
+        .args(["genpkey", "-algorithm", "ED25519", "-out"])
+        .arg(&priv_pem)
+        .status()
+        .is_ok_and(|s| s.success());
+
+    let store = ImageStore::open(tmp.path().join("store"));
+    let stage0 = tmp.path().join("stage-gen0");
+    let stage1 = tmp.path().join("stage-gen1");
+    let stage2 = tmp.path().join("stage-gen2");
+    let stage3 = tmp.path().join("stage-gen3");
+
+    let mut m0 = create_test_generation(&stage0, "gen-000", false);
+    let mut m1 = create_test_generation(&stage1, "gen-001", true);
+    let mut m2 = create_test_generation(&stage2, "gen-002", true);
+    let mut m3 = create_test_generation(&stage3, "gen-003", false);
+
+    let loaded_pk = if gen_ok {
+        assert!(
+            std::process::Command::new("openssl")
+                .args(["pkey", "-in"])
+                .arg(&priv_pem)
+                .args(["-pubout", "-out"])
+                .arg(&pub_pem)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let sign_manifest = |m: &mut GenerationManifest| {
+            let msg_file = tmp.path().join("msg.bin");
+            let sig_file = tmp.path().join("sig.bin");
+            fs::write(&msg_file, m.canonical_payload_bytes().unwrap()).unwrap();
+            assert!(
+                std::process::Command::new("openssl")
+                    .args(["pkeyutl", "-sign", "-inkey"])
+                    .arg(&priv_pem)
+                    .args(["-rawin", "-in"])
+                    .arg(&msg_file)
+                    .args(["-out"])
+                    .arg(&sig_file)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            m.signature_ed25519_b64 = BASE64.encode(fs::read(&sig_file).unwrap());
+        };
+        sign_manifest(&mut m0);
+        sign_manifest(&mut m1);
+        sign_manifest(&mut m2);
+        sign_manifest(&mut m3);
+        Some(Ed25519PublicKey::load_file(&pub_pem).unwrap())
+    } else {
+        None
+    };
+
+    // Publish gen-000 -> gen-001 -> gen-002 -> gen-003
+    store
+        .publish(&m0, Some(&stage0), loaded_pk.as_ref())
+        .unwrap();
+    store
+        .publish(&m1, Some(&stage1), loaded_pk.as_ref())
+        .unwrap();
+    store
+        .publish(&m2, Some(&stage2), loaded_pk.as_ref())
+        .unwrap();
+    let active3 = store
+        .publish(&m3, Some(&stage3), loaded_pk.as_ref())
+        .unwrap();
+    assert_eq!(active3.active, "gen-003");
+    assert_eq!(active3.previous.as_deref(), Some("gen-002"));
+
+    // Verify separate verity + VHDX on gen-001 passes, and tampering fails closed
+    store
+        .verify_generation("gen-001", loaded_pk.as_ref())
+        .unwrap();
+    let vhdx_path = store.generation_dir("gen-001").unwrap().join("base.vhdx");
+    let orig_vhdx = fs::read(&vhdx_path).unwrap();
+    fs::write(&vhdx_path, b"corrupted-vhdx").unwrap();
+    assert!(matches!(
+        store.verify_generation("gen-001", loaded_pk.as_ref()),
+        Err(VmError::VerificationFailed(_))
+    ));
+    fs::write(&vhdx_path, orig_vhdx).unwrap();
+    store
+        .verify_generation("gen-001", loaded_pk.as_ref())
+        .unwrap();
+
+    // Idempotent acquire_ref vs conflicting acquire_ref (fail-closed!)
+    assert_eq!(
+        store.acquire_ref("vm-live", Some("gen-001")).unwrap(),
+        "gen-001"
+    );
+    assert_eq!(
+        store.acquire_ref("vm-live", Some("gen-001")).unwrap(),
+        "gen-001",
+        "re-acquiring same generation must be idempotent"
+    );
+    assert!(matches!(
+        store.acquire_ref("vm-live", Some("gen-003")),
+        Err(VmError::LockConflict(_))
+    ));
+
+    // GC must keep gen-003 (active), gen-002 (previous), gen-001 (ref:vm-live), and delete gen-000!
+    let report = store.gc(false).unwrap();
+    assert_eq!(report.deleted, vec!["gen-000".to_string()]);
+    assert_eq!(
+        report.kept,
+        vec![
+            "gen-001".to_string(),
+            "gen-002".to_string(),
+            "gen-003".to_string(),
+        ]
+    );
+
+    // Rollback swaps active <-> previous (gen-002 becomes active, gen-003 previous)
+    let rolled = store.rollback(loaded_pk.as_ref()).unwrap();
+    assert_eq!(rolled.active, "gen-002");
+    assert_eq!(rolled.previous.as_deref(), Some("gen-003"));
+
+    // Releasing live ref allows GC to clean up gen-001 while active + previous stay protected
+    assert!(store.release_ref("vm-live").unwrap());
+    let report2 = store.gc(false).unwrap();
+    assert_eq!(report2.deleted, vec!["gen-001".to_string()]);
+    assert_eq!(
+        report2.kept,
+        vec!["gen-002".to_string(), "gen-003".to_string()]
+    );
+}
+
+// =========================================================================
+// 5. WorkflowAssetProjector: Symlinks, Forbidden Secrets, Embedded Secrets, Hooks
+// =========================================================================
+
+#[test]
+fn workflow_asset_projector_blocks_symlinks_credentials_secrets_and_unapproved_hooks() {
+    let tmp = TempDir::new().unwrap();
+    let host_home = tmp.path().join("home");
+    let ai_dir = host_home.join(".claude");
+    fs::create_dir_all(ai_dir.join("skills/good")).unwrap();
+    fs::create_dir_all(ai_dir.join("hooks")).unwrap();
+
+    // Valid allowlisted workflow assets
+    fs::write(ai_dir.join("CLAUDE.md"), "# Team Rules\nBe concise.\n").unwrap();
+    fs::write(ai_dir.join("skills/good/SKILL.md"), "# Skill\nSafe text.\n").unwrap();
+
+    // Forbidden secret filename placed inside allowlisted dir
+    fs::write(ai_dir.join("skills/.credentials.json"), "{\"token\":\"x\"}").unwrap();
+
+    // Embedded secret in allowlisted file
+    fs::write(
+        ai_dir.join("skills/leaked.md"),
+        "do not commit sk-ant-api03-SECRETVALUE1234567890 here\n",
+    )
+    .unwrap();
+
+    // Unapproved hook script
+    fs::write(ai_dir.join("hooks/pre-tool.sh"), "#!/bin/sh\necho hi\n").unwrap();
+
+    // Escaping symlink pointing outside host_home
+    #[cfg(unix)]
+    {
+        let secret_outside = tmp.path().join("outside-secret.txt");
+        fs::write(&secret_outside, "top-secret-host-file").unwrap();
+        std::os::unix::fs::symlink(&secret_outside, ai_dir.join("skills/escape.md")).unwrap();
+    }
+
+    let spec = WorkflowAssetSpec {
+        ai_dir: ".claude",
+        allowed_readonly_relpaths: &["CLAUDE.md", "skills", "hooks"],
+        forbidden_secret_names: DEFAULT_FORBIDDEN_SECRET_NAMES,
+        hooks_require_explicit_approval: true,
+    };
+
+    let projector = WorkflowAssetProjector::new(AssetProjectionPolicy::default());
+    let report = projector.project(&host_home, &spec, "sess-a1", 7).unwrap();
+
+    let projected_paths: Vec<&str> = report
+        .projected_files
+        .iter()
+        .map(|f| f.rel_path.as_str())
+        .collect();
+    assert_eq!(projected_paths, vec!["CLAUDE.md", "skills/good/SKILL.md"]);
+
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == AssetDiagnosticKind::ForbiddenSecretFile
+                && d.rel_path.ends_with(".credentials.json"))
+    );
+    let embedded = report
+        .diagnostics
+        .iter()
+        .find(|d| d.kind == AssetDiagnosticKind::EmbeddedSecret)
+        .expect("expected EmbeddedSecret diagnostic");
+    assert!(
+        !embedded.message.contains("SECRETVALUE"),
+        "diagnostic must NEVER leak raw secret text"
+    );
+    assert!(report.diagnostics.iter().any(
+        |d| d.kind == AssetDiagnosticKind::UnapprovedHook && d.rel_path == "hooks/pre-tool.sh"
+    ));
+    #[cfg(unix)]
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == AssetDiagnosticKind::SymlinkEscape
+                && d.rel_path == "skills/escape.md")
+    );
+
+    // Strict mode fails closed on security rejections
+    assert!(matches!(
+        projector.project_strict(&host_home, &spec, "sess-a1", 7),
+        Err(VmError::AssetRejected(_))
+    ));
+
+    // Approving the hook allows it to project while security violations remain blocked
+    let mut approved = BTreeSet::new();
+    approved.insert("hooks/pre-tool.sh".to_string());
+    let projector_with_hook = WorkflowAssetProjector::new(AssetProjectionPolicy {
+        approved_hook_paths: approved,
+        ..AssetProjectionPolicy::default()
+    });
+    let report2 = projector_with_hook
+        .project(&host_home, &spec, "sess-a1", 8)
+        .unwrap();
+    let paths2: Vec<&str> = report2
+        .projected_files
+        .iter()
+        .map(|f| f.rel_path.as_str())
+        .collect();
+    assert!(paths2.contains(&"hooks/pre-tool.sh"));
+    assert!(!report2.has_unapproved_hooks());
+}
+
+// =========================================================================
+// 6. SessionMirror: JSONL Chunking, Checksum Rejection, SQLite Atomic Backup, Safe Import
+// =========================================================================
+
+#[test]
+fn session_mirror_jsonl_checksum_sqlite_atomic_and_safe_import() {
+    let tmp = TempDir::new().unwrap();
+    let mut mirror = SessionMirror::new(tmp.path().join("state"), "acct-sync").unwrap();
+
+    // 1. JSONL monotonic chunks via ControlMessage::SessionSyncChunk
+    let line1 = b"{\"turn\":1,\"text\":\"hello\"}\n";
+    let line2 = b"{\"turn\":2,\"text\":\"world\"}\n";
+
+    let msg1 = ControlMessage::SessionSyncChunk {
+        account_key: "acct-sync".into(),
+        provider: "claude".into(),
+        kind: SyncArtifactKind::Transcript,
+        rel_path: "proj/s1.jsonl".into(),
+        generation: 1,
+        offset: 0,
+        total_bytes: None,
+        sha256_hex: sha256_bytes_hex(line1),
+        data_b64: BASE64.encode(line1),
+        eof: false,
+    };
+    let ack1 = mirror.apply_control_chunk(&msg1).unwrap();
+    assert_eq!(ack1.offset, line1.len() as u64);
+    assert!(ack1.durable);
+
+    // Checksum mismatch rejected without mutating target file
+    let bad_chunk = MirrorChunk {
+        account_key: "acct-sync".into(),
+        provider: "claude".into(),
+        kind: MirrorArtifactKind::JsonlRecord,
+        rel_path: "proj/s1.jsonl".into(),
+        generation: 1,
+        offset: line1.len() as u64,
+        total_bytes: None,
+        sha256_hex: "0".repeat(64),
+        data_b64: BASE64.encode(line2),
+        eof: false,
+    };
+    assert!(matches!(
+        mirror.apply_chunk(&bad_chunk),
+        Err(VmError::VerificationFailed(_))
+    ));
+    assert_eq!(fs::read(&ack1.target_path).unwrap(), line1);
+
+    // Valid second chunk appends cleanly
+    let chunk2 = MirrorChunk::from_raw_bytes(
+        "acct-sync",
+        "claude",
+        MirrorArtifactKind::JsonlRecord,
+        "proj/s1.jsonl",
+        1,
+        line1.len() as u64,
+        None,
+        line2,
+        true,
+    );
+    let ack2 = mirror.apply_chunk(&chunk2).unwrap();
+    assert_eq!(ack2.offset, (line1.len() + line2.len()) as u64);
+    let mut expected = line1.to_vec();
+    expected.extend_from_slice(line2);
+    assert_eq!(fs::read(&ack2.target_path).unwrap(), expected);
+
+    // Truncation reset with newer generation atomically replaces file
+    let reset_line = b"{\"turn\":1,\"compacted\":true}\n";
+    let reset_chunk = MirrorChunk::from_raw_bytes(
+        "acct-sync",
+        "claude",
+        MirrorArtifactKind::JsonlRecord,
+        "proj/s1.jsonl",
+        2,
+        0,
+        None,
+        reset_line,
+        true,
+    );
+    let ack_reset = mirror.apply_chunk(&reset_chunk).unwrap();
+    assert_eq!(ack_reset.offset, reset_line.len() as u64);
+    assert_eq!(fs::read(&ack_reset.target_path).unwrap(), reset_line);
+
+    // 2. SQLite online backup: live -wal rejected; multi-chunk staged atomic commit
+    let wal_chunk = MirrorChunk::from_raw_bytes(
+        "acct-sync",
+        "agy",
+        MirrorArtifactKind::SqliteBackupChunk,
+        "state.db-wal",
+        1,
+        0,
+        Some(4),
+        b"wald",
+        true,
+    );
+    assert!(matches!(
+        mirror.apply_chunk(&wal_chunk),
+        Err(VmError::SessionSync(_))
+    ));
+
+    let db_part1 = b"SQLite format 3\0part-one-";
+    let db_part2 = b"part-two-payload";
+    let total_db = (db_part1.len() + db_part2.len()) as u64;
+    let db_c1 = MirrorChunk::from_raw_bytes(
+        "acct-sync",
+        "agy",
+        MirrorArtifactKind::SqliteBackupChunk,
+        "state.db",
+        1,
+        0,
+        Some(total_db),
+        db_part1,
+        false,
+    );
+    let db_ack1 = mirror.apply_chunk(&db_c1).unwrap();
+    assert!(!db_ack1.durable);
+    assert!(
+        !db_ack1.target_path.exists(),
+        "target SQLite file must not appear before atomic commit at EOF"
+    );
+
+    let db_c2 = MirrorChunk::from_raw_bytes(
+        "acct-sync",
+        "agy",
+        MirrorArtifactKind::SqliteBackupChunk,
+        "state.db",
+        1,
+        db_part1.len() as u64,
+        Some(total_db),
+        db_part2,
+        true,
+    );
+    let db_ack2 = mirror.apply_chunk(&db_c2).unwrap();
+    assert!(db_ack2.durable);
+    let mut expected_db = db_part1.to_vec();
+    expected_db.extend_from_slice(db_part2);
+    assert_eq!(fs::read(&db_ack2.target_path).unwrap(), expected_db);
+
+    // 3. Safe host session import with structured JSON path rewriting preserving original
+    let host_ws = tmp.path().join("Users/alice/projects/berth");
+    let src_session = tmp.path().join("host-orig.jsonl");
+    let dst_session = tmp.path().join("guest-imported.jsonl");
+    let original_jsonl = format!(
+        "{{\"cwd\":\"{}\",\"projectPath\":\"{}/sub\",\"prompt\":\"keep literal {} untouched\"}}\n",
+        host_ws.display(),
+        host_ws.display(),
+        host_ws.display()
+    );
+    fs::write(&src_session, &original_jsonl).unwrap();
+
+    let store_spec = SessionStoreSpec {
+        kind: SessionStoreKind::Jsonl,
+        guest_root_relpath: ".claude/projects",
+        path_rewrite_json_keys: &["cwd", "projectPath", "workspace"],
+    };
+
+    // In-place overwrite refused
+    assert!(
+        import_host_session_safe(
+            &src_session,
+            &src_session,
+            &host_ws,
+            "/workspace",
+            &store_spec
+        )
+        .is_err()
+    );
+
+    let import_report = import_host_session_safe(
+        &src_session,
+        &dst_session,
+        &host_ws,
+        "/workspace",
+        &store_spec,
+    )
+    .unwrap();
+    assert_eq!(import_report.records_processed, 1);
+    assert_eq!(import_report.fields_rewritten, 2);
+
+    // Original file is 100% untouched
+    assert_eq!(fs::read_to_string(&src_session).unwrap(), original_jsonl);
+
+    // Rewritten file updated ONLY structured keys, NOT prompt text
+    let rewritten: serde_json::Value =
+        serde_json::from_str(fs::read_to_string(&dst_session).unwrap().trim()).unwrap();
+    assert_eq!(rewritten["cwd"], "/workspace");
+    assert_eq!(rewritten["projectPath"], "/workspace/sub");
+    assert!(
+        rewritten["prompt"]
+            .as_str()
+            .unwrap()
+            .contains(&host_ws.display().to_string()),
+        "non-path JSON keys must not be blindly string-replaced"
+    );
+}
+
+// =========================================================================
+// 7. ExecOrchestrator: Recursion Depth, Same-Account Queue + Timeout,
+//    Cross-Account Parallelism, and Zero `match agent` via Mock 5th Agent
+// =========================================================================
+
+const MOCK_FIFTH_SPEC: AgentSpec = AgentSpec {
+    id: "opencode",
+    aliases: &["oc"],
+    display_name: "OpenCode Mock",
+    binary_name: "opencode",
+    platform: "custom",
+    layer2_binary_relpath: "bin/opencode",
+    supports_stream_json: true,
+};
+
+const MOCK_FIFTH_ASSETS: WorkflowAssetSpec = WorkflowAssetSpec {
+    ai_dir: ".opencode",
+    allowed_readonly_relpaths: &["OPENCODE.md"],
+    forbidden_secret_names: DEFAULT_FORBIDDEN_SECRET_NAMES,
+    hooks_require_explicit_approval: false,
+};
+
+const MOCK_FIFTH_STORE: SessionStoreSpec = SessionStoreSpec {
+    kind: SessionStoreKind::Jsonl,
+    guest_root_relpath: ".opencode/sessions",
+    path_rewrite_json_keys: &["cwd"],
+};
+
+struct MockFifthAdapter;
+
+impl AgentAdapter for MockFifthAdapter {
+    fn spec(&self) -> &'static AgentSpec {
+        &MOCK_FIFTH_SPEC
+    }
+
+    fn gateway_binding(&self, ctx: &GatewayContext) -> GatewayBinding {
+        let mut set_env = base_gateway_env(ctx);
+        set_env.insert("OPENCODE_BASE_URL".into(), ctx.normalized_base_url().into());
+        set_env.insert("OPENCODE_TOKEN".into(), ctx.session_token.clone());
+        let unset_env = compute_unset_env(&set_env);
+        GatewayBinding {
+            set_env,
+            unset_env,
+            config_patches: Vec::new(),
+            subprocess_scrub_keys: vec!["OPENCODE_TOKEN".into()],
+        }
+    }
+
+    fn prompt_injection(&self) -> PromptInjection {
+        PromptInjection {
+            cli_args: vec!["--system-file".into(), "/run/sys-state/prompt.txt".into()],
+            guest_files: vec![GuestConfigFile::replace(
+                "/run/sys-state/prompt.txt",
+                "neutral prompt",
+                0o644,
+            )],
+        }
+    }
+
+    fn build_exec_plan(&self, req: &ExecRequest) -> ExecPlan {
+        ExecPlan {
+            argv: vec!["opencode".into(), "run".into()],
+            stdin_payload: Some(req.prompt.clone()),
+            extra_env: BTreeMap::new(),
+            read_only_workspace: req.mode.read_only_workspace(),
+            workstation_enabled: req.mode.workstation_enabled(),
+        }
+    }
+
+    fn parse_exec_output(&self, stdout: &str, _stderr: &str, exit_code: i32) -> ExecResult {
+        ExecResult {
+            agent: "opencode".into(),
+            session_id: Some("oc-sess-42".into()),
+            answer: format!("parsed:{}", stdout.trim()),
+            exit_code,
+            usage: None,
+            raw_events: Vec::new(),
+        }
+    }
+
+    fn workflow_assets(&self) -> WorkflowAssetSpec {
+        MOCK_FIFTH_ASSETS
+    }
+
+    fn session_store(&self) -> SessionStoreSpec {
+        MOCK_FIFTH_STORE
+    }
+}
+
+struct RecordingExecDriver {
+    delay: Duration,
+    active_count: Arc<AtomicUsize>,
+    max_concurrent: Arc<AtomicUsize>,
+    barrier: Option<Arc<Barrier>>,
+}
+
+impl ExecSessionDriver for RecordingExecDriver {
+    fn run_exec<'a>(
+        &'a self,
+        _lease: &'a VmSessionLease,
+        invocation: &'a CompiledExecInvocation,
+        _timeout: Duration,
+    ) -> DriverFuture<'a, Result<RawExecOutput, VmError>> {
+        Box::pin(async move {
+            // Assert host recursion var NEVER enters guest VM environment!
+            assert!(!invocation.guest_env.contains_key(HOST_CALL_DEPTH_ENV));
+            for key in invocation.guest_env.keys() {
+                let upper = key.to_ascii_uppercase();
+                assert!(!upper.starts_with("BERTH_") && !upper.starts_with("AGS_BERTH_"));
+            }
+
+            let cur = self.active_count.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_concurrent.fetch_max(cur, Ordering::SeqCst);
+
+            if let Some(ref b) = self.barrier {
+                b.wait().await;
+            }
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+
+            self.active_count.fetch_sub(1, Ordering::SeqCst);
+            Ok(RawExecOutput {
+                stdout: format!(
+                    "{}:{}",
+                    invocation.agent_id,
+                    invocation.plan.stdin_payload.as_deref().unwrap_or("")
+                ),
+                stderr: String::new(),
+                exit_code: 0,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn exec_orchestrator_depth_guard_serialization_timeout_parallelism_and_fifth_agent() {
+    // 1. Recursion depth boundary: 0 -> 1 -> 2 allowed, 3 rejected fail-closed!
+    assert_eq!(validate_host_call_depth(0).unwrap(), 1);
+    assert_eq!(validate_host_call_depth(1).unwrap(), 2);
+    assert_eq!(validate_host_call_depth(2).unwrap(), 3);
+    assert!(matches!(
+        validate_host_call_depth(3),
+        Err(VmError::RecursionLimitExceeded { depth: 3, max: 2 })
+    ));
+
+    let tmp = TempDir::new().unwrap();
+    let mut reg = AgentRegistry::builtin();
+    reg.register(Arc::new(MockFifthAdapter)).unwrap();
+    let registry = Arc::new(reg);
+
+    // 2. Live end-to-end execution of mock 5th agent ("oc" alias -> "opencode") over
+    //    real GuestTransportExecDriver + FakeVmBackend (proving ZERO `match agent`!).
+    let fake_live = Arc::new(FakeVmBackend::new());
+    fake_live.set_guest_hook(Arc::new(|_handle, guest_tr| {
+        tokio::spawn(async move {
+            let mut ctrl_stream = None;
+            let mut exec_stream = None;
+            while ctrl_stream.is_none() || exec_stream.is_none() {
+                let Some(s) = guest_tr.accept_channel().await else {
+                    return;
+                };
+                match s.channel() {
+                    ChannelKind::Control => ctrl_stream = Some(s),
+                    ChannelKind::Exec => exec_stream = Some(s),
+                    _ => {}
+                }
+            }
+            let ctrl = ctrl_stream.unwrap();
+            let exec = exec_stream.unwrap();
+            let start = ctrl.recv_control().await.unwrap().unwrap();
+            let (session_id, agent, env) = match start.payload {
+                ControlMessage::StartSession {
+                    session_id,
+                    agent,
+                    env,
+                    ..
+                } => (session_id, agent, env),
+                other => panic!("expected StartSession, got {other:?}"),
+            };
+            assert_eq!(agent, "opencode");
+            assert!(!env.contains_key(HOST_CALL_DEPTH_ENV));
+            let stdin_bytes = exec.recv().await.unwrap().unwrap_or_default();
+            let reply = format!(
+                "guest-ran:{}:{}",
+                agent,
+                String::from_utf8_lossy(&stdin_bytes)
+            );
+            exec.send(Bytes::from(reply)).await.unwrap();
+            exec.finish().await.unwrap();
+            ctrl.send_control(&ControlEnvelope::new(
+                99,
+                ControlMessage::SessionExited {
+                    session_id,
+                    exit_code: 0,
+                    signal: None,
+                },
+            ))
+            .await
+            .unwrap();
+            // Keep guest transport alive until host closes/reaps the VM so
+            // SessionExited flushes cleanly before teardown.
+            let _ = ctrl.recv_control().await;
+            guest_tr.close().await;
+        });
+    }));
+
+    let mgr_live = Arc::new(VmManager::new(
+        fake_live as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    ));
+    let orch_live = ExecOrchestrator::new(Arc::clone(&registry), Arc::clone(&mgr_live));
+    let spec_fifth = sample_spec(
+        tmp.path(),
+        "acct-fifth",
+        "vm-fifth",
+        Duration::from_secs(60),
+    );
+
+    // Depth 2 allowed through full stack
+    let res_fifth = orch_live
+        .execute(OrchestratedExecParams {
+            agent: "oc".into(), // alias for mock 5th agent
+            vm_spec: spec_fifth.clone(),
+            gateway_ctx: sample_gateway_ctx(),
+            gateway_loopback_port: 18080,
+            guest_cwd: "/workspace".into(),
+            request: ExecRequest {
+                prompt: "hello-5th".into(),
+                mode: ExecMode::ReadOnly,
+                ..ExecRequest::default()
+            },
+            timeout_override: Some(Duration::from_secs(5)),
+            host_call_depth_override: Some(2),
+        })
+        .await
+        .unwrap();
+    assert_eq!(res_fifth.agent, "opencode");
+    assert_eq!(res_fifth.session_id.as_deref(), Some("oc-sess-42"));
+    assert_eq!(res_fifth.answer, "parsed:guest-ran:opencode:hello-5th");
+
+    // Depth 3 rejected fail-closed BEFORE touching VM
+    let depth_err = orch_live
+        .execute(OrchestratedExecParams {
+            agent: "oc".into(),
+            vm_spec: spec_fifth,
+            gateway_ctx: sample_gateway_ctx(),
+            gateway_loopback_port: 18080,
+            guest_cwd: "/workspace".into(),
+            request: ExecRequest::new("blocked"),
+            timeout_override: Some(Duration::from_secs(5)),
+            host_call_depth_override: Some(3),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        depth_err,
+        VmError::RecursionLimitExceeded { depth: 3, max: 2 }
+    ));
+    mgr_live.shutdown_all(false).await.unwrap();
+
+    // 3. Same-account serialization + queue timeout
+    let active_same = Arc::new(AtomicUsize::new(0));
+    let max_same = Arc::new(AtomicUsize::new(0));
+    let mgr_same = Arc::new(VmManager::new(
+        Arc::new(FakeVmBackend::new()),
+        VmManagerConfig::default(),
+    ));
+    let orch_same = Arc::new(ExecOrchestrator::with_driver(
+        Arc::clone(&registry),
+        Arc::clone(&mgr_same),
+        Arc::new(RecordingExecDriver {
+            delay: Duration::from_millis(120),
+            active_count: Arc::clone(&active_same),
+            max_concurrent: Arc::clone(&max_same),
+            barrier: None,
+        }),
+    ));
+    let spec_same = sample_spec(tmp.path(), "acct-ser", "vm-ser", Duration::from_secs(60));
+
+    let o1 = Arc::clone(&orch_same);
+    let s1 = spec_same.clone();
+    let t1 = tokio::spawn(async move {
+        o1.execute(OrchestratedExecParams {
+            agent: "opencode".into(),
+            vm_spec: s1,
+            gateway_ctx: sample_gateway_ctx(),
+            gateway_loopback_port: 18080,
+            guest_cwd: "/workspace".into(),
+            request: ExecRequest::new("first"),
+            timeout_override: Some(Duration::from_secs(2)),
+            host_call_depth_override: Some(0),
+        })
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let o2 = Arc::clone(&orch_same);
+    let s2 = spec_same.clone();
+    let t2 = tokio::spawn(async move {
+        o2.execute(OrchestratedExecParams {
+            agent: "opencode".into(),
+            vm_spec: s2,
+            gateway_ctx: sample_gateway_ctx(),
+            gateway_loopback_port: 18080,
+            guest_cwd: "/workspace".into(),
+            request: ExecRequest::new("second-queued"),
+            timeout_override: Some(Duration::from_secs(2)),
+            host_call_depth_override: Some(1),
+        })
+        .await
+    });
+
+    // Third call with tiny timeout MUST time out waiting on same-account queue
+    let timeout_res = orch_same
+        .execute(OrchestratedExecParams {
+            agent: "opencode".into(),
+            vm_spec: spec_same,
+            gateway_ctx: sample_gateway_ctx(),
+            gateway_loopback_port: 18080,
+            guest_cwd: "/workspace".into(),
+            request: ExecRequest::new("third-timeout"),
+            timeout_override: Some(Duration::from_millis(30)),
+            host_call_depth_override: Some(0),
+        })
+        .await;
+    assert!(matches!(timeout_res, Err(VmError::Timeout(_))));
+
+    assert_eq!(t1.await.unwrap().unwrap().answer, "parsed:opencode:first");
+    assert_eq!(
+        t2.await.unwrap().unwrap().answer,
+        "parsed:opencode:second-queued"
+    );
+    assert_eq!(
+        max_same.load(Ordering::SeqCst),
+        1,
+        "same-account concurrent execs MUST strictly serialize"
+    );
+    mgr_same.shutdown_all(false).await.unwrap();
+
+    // 4. Cross-account full parallelism (proven deterministically with a 2-party Barrier!)
+    let active_par = Arc::new(AtomicUsize::new(0));
+    let max_par = Arc::new(AtomicUsize::new(0));
+    let barrier = Arc::new(Barrier::new(2));
+    let mgr_par = Arc::new(VmManager::new(
+        Arc::new(FakeVmBackend::new()),
+        VmManagerConfig::default(),
+    ));
+    let orch_par = Arc::new(ExecOrchestrator::with_driver(
+        Arc::clone(&registry),
+        Arc::clone(&mgr_par),
+        Arc::new(RecordingExecDriver {
+            delay: Duration::from_millis(10),
+            active_count: Arc::clone(&active_par),
+            max_concurrent: Arc::clone(&max_par),
+            barrier: Some(barrier),
+        }),
+    ));
+    let spec_p1 = sample_spec(tmp.path(), "acct-x1", "vm-x1", Duration::from_secs(60));
+    let spec_p2 = sample_spec(tmp.path(), "acct-x2", "vm-x2", Duration::from_secs(60));
+
+    let (r1, r2) = tokio::join!(
+        orch_par.execute(OrchestratedExecParams {
+            agent: "opencode".into(),
+            vm_spec: spec_p1,
+            gateway_ctx: sample_gateway_ctx(),
+            gateway_loopback_port: 18080,
+            guest_cwd: "/workspace".into(),
+            request: ExecRequest::new("p1"),
+            timeout_override: Some(Duration::from_secs(3)),
+            host_call_depth_override: Some(0),
+        }),
+        orch_par.execute(OrchestratedExecParams {
+            agent: "opencode".into(),
+            vm_spec: spec_p2,
+            gateway_ctx: sample_gateway_ctx(),
+            gateway_loopback_port: 18080,
+            guest_cwd: "/workspace".into(),
+            request: ExecRequest::new("p2"),
+            timeout_override: Some(Duration::from_secs(3)),
+            host_call_depth_override: Some(0),
+        }),
+    );
+    assert_eq!(r1.unwrap().answer, "parsed:opencode:p1");
+    assert_eq!(r2.unwrap().answer, "parsed:opencode:p2");
+    assert_eq!(
+        max_par.load(Ordering::SeqCst),
+        2,
+        "cross-account execs MUST run concurrently"
+    );
+    mgr_par.shutdown_all(false).await.unwrap();
+}
+
+#[tokio::test]
+async fn net_router_runs_live_over_netframe_mux_stream() {
+    let ws_hits = Arc::new(AtomicUsize::new(0));
+    let tcp_hits = Arc::new(AtomicUsize::new(0));
+    let udp_hits = Arc::new(AtomicUsize::new(0));
+    let router = UserspaceNetRouter::new(
+        "sess-mux-net",
+        EgressPolicy::default(),
+        Arc::new(MockWorkstationEcho {
+            connections: Arc::clone(&ws_hits),
+        }),
+        Arc::new(MockPublicUpstream {
+            tcp_calls: Arc::clone(&tcp_hits),
+            udp_calls: Arc::clone(&udp_hits),
+        }),
+    );
+
+    let (guest_tr, host_tr) = crate::vm::transport::GuestTransport::duplex_pair(64 * 1024).unwrap();
+    let router_task = tokio::spawn(async move {
+        let stream = host_tr.accept_channel().await.expect("accept NetFrame");
+        assert_eq!(stream.channel(), ChannelKind::NetFrame);
+        router.run_on_mux_stream(stream).await.unwrap()
+    });
+
+    let guest_net = guest_tr.open_channel(ChannelKind::NetFrame).await.unwrap();
+    // Send a forbidden IMDS probe + an allowed public UDP packet over NetFrame
+    let imds_pkt = build_ipv4_udp_packet(
+        GUEST_IPV4,
+        44444,
+        Ipv4Addr::new(169, 254, 169, 254),
+        80,
+        b"imds",
+    )
+    .unwrap();
+    guest_net.send_message(Bytes::from(imds_pkt)).await.unwrap();
+
+    let dns_pkt =
+        build_ipv4_udp_packet(GUEST_IPV4, 53111, Ipv4Addr::new(1, 1, 1, 1), 53, b"q-mux").unwrap();
+    guest_net.send_message(Bytes::from(dns_pkt)).await.unwrap();
+
+    let reply_raw = tokio::time::timeout(Duration::from_secs(2), guest_net.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("UDP reply over NetFrame");
+    let ip_reply = Ipv4Packet::new_checked(&reply_raw).unwrap();
+    assert_eq!(ip_reply.src_addr(), Ipv4Addr::new(1, 1, 1, 1));
+    let udp_reply = smoltcp::wire::UdpPacket::new_checked(ip_reply.payload()).unwrap();
+    assert_eq!(udp_reply.payload(), b"UDP(1.1.1.1:53):q-mux");
+
+    guest_net.finish().await.unwrap();
+    let metrics = router_task.await.unwrap();
+    assert_eq!(metrics.dropped_packets, 1);
+    assert_eq!(metrics.public_udp_datagrams, 1);
+    assert_eq!(udp_hits.load(Ordering::SeqCst), 1);
+    guest_tr.close().await;
+}
+
+#[tokio::test]
+async fn vm_manager_pins_and_releases_image_store_refs_across_idle_lifecycle() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(ImageStore::open(tmp.path().join("img-store")));
+
+    let s1 = tmp.path().join("stage-1");
+    let s2 = tmp.path().join("stage-2");
+    let s3 = tmp.path().join("stage-3");
+    let m1 = create_test_generation(&s1, "gen-pin-1", false);
+    let m2 = create_test_generation(&s2, "gen-pin-2", false);
+    let m3 = create_test_generation(&s3, "gen-pin-3", false);
+    store.publish(&m1, Some(&s1), None).unwrap();
+    store.publish(&m2, Some(&s2), None).unwrap();
+    store.publish(&m3, Some(&s3), None).unwrap();
+
+    let fake = Arc::new(FakeVmBackend::new());
+    let manager = VmManager::new(
+        Arc::clone(&fake) as Arc<dyn VmBackend>,
+        VmManagerConfig {
+            default_idle_timeout: Duration::from_millis(30),
+            shutdown_grace: Duration::from_millis(100),
+            fstrim_on_idle_shutdown: true,
+        },
+    )
+    .with_image_store(Arc::clone(&store));
+
+    let mut spec = sample_spec(
+        tmp.path(),
+        "acct-pin",
+        "vm-pin-1",
+        Duration::from_millis(30),
+    );
+    spec.generation_id = "gen-pin-1".into();
+
+    let lease = manager.acquire_session(&spec, "pin-test").await.unwrap();
+    // GC MUST protect gen-pin-1 while the VM is live even though active=gen-pin-3 & previous=gen-pin-2!
+    let gc_live = store.gc(false).unwrap();
+    assert!(gc_live.deleted.is_empty());
+    assert!(gc_live.kept.contains(&"gen-pin-1".to_string()));
+
+    manager
+        .release_session(&lease.account_key, &lease.session_id)
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let reaped = manager.reap_idle_vms().await.unwrap();
+    assert_eq!(reaped, vec!["acct-pin".to_string()]);
+
+    // Ref is released -> GC can now reclaim gen-pin-1
+    let gc_after = store.gc(false).unwrap();
+    assert_eq!(gc_after.deleted, vec!["gen-pin-1".to_string()]);
+}
+
+#[test]
+fn image_store_verity_layout_inference_and_canonical_json_order() {
+    let tmp = TempDir::new().unwrap();
+    let stage = tmp.path().join("stage-infer");
+    let manifest = create_test_generation(&stage, "gen-infer", true);
+
+    // Strip explicit verity_layout to mirror generation.py's implicit "separate" inference
+    let mut val = serde_json::to_value(&manifest).unwrap();
+    val["base_layer"]
+        .as_object_mut()
+        .unwrap()
+        .remove("verity_layout");
+    let parsed = GenerationManifest::from_json_str(&val.to_string()).unwrap();
+    assert_eq!(
+        parsed.base_layer.effective_verity_layout(),
+        VerityLayout::Separate
+    );
+    assert_eq!(
+        parsed.canonical_payload_bytes().unwrap(),
+        manifest.canonical_payload_bytes().unwrap()
+    );
+
+    let canonical = String::from_utf8(manifest.canonical_payload_bytes().unwrap()).unwrap();
+    assert!(!canonical.contains('\n'));
+    assert!(!canonical.contains("signature_ed25519_b64"));
+    // Keys must be lexicographically sorted at top level: agents_layer < arch < base_layer < created_at < generation_id < kernel < schema_version
+    let pos = |k: &str| canonical.find(&format!("\"{k}\":")).unwrap();
+    assert!(pos("agents_layer") < pos("arch"));
+    assert!(pos("arch") < pos("base_layer"));
+    assert!(pos("base_layer") < pos("created_at"));
+    assert!(pos("created_at") < pos("generation_id"));
+    assert!(pos("generation_id") < pos("kernel"));
+    assert!(pos("kernel") < pos("schema_version"));
+}
+
+#[test]
+fn workflow_assets_reject_all_secret_patterns_and_dir_symlink_escape() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let ai = home.join(".codex");
+    fs::create_dir_all(ai.join("rules")).unwrap();
+
+    let samples = [
+        ("openai.md", "token = sk-proj-AbCdEfGhIjKlMnOpQrStUv"),
+        ("github.md", "pat = ghp_1234567890abcdef1234567890"),
+        (
+            "pem.md",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n",
+        ),
+        ("aws.md", "aws_access_key_id = AKIAIOSFODNN7EXAMPLE"),
+    ];
+    for (name, body) in samples {
+        fs::write(ai.join("rules").join(name), body).unwrap();
+    }
+
+    #[cfg(unix)]
+    {
+        let outside = tmp.path().join("outside-dir");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.md"), "host-only").unwrap();
+        std::os::unix::fs::symlink(&outside, ai.join("skills")).unwrap();
+    }
+
+    let spec = WorkflowAssetSpec {
+        ai_dir: ".codex",
+        allowed_readonly_relpaths: &["rules", "skills"],
+        forbidden_secret_names: DEFAULT_FORBIDDEN_SECRET_NAMES,
+        hooks_require_explicit_approval: false,
+    };
+    let report = WorkflowAssetProjector::default()
+        .project(&home, &spec, "sess-sec", 1)
+        .unwrap();
+    assert!(report.projected_files.is_empty());
+    let secret_diags = report
+        .diagnostics
+        .iter()
+        .filter(|d| d.kind == AssetDiagnosticKind::EmbeddedSecret)
+        .count();
+    assert_eq!(secret_diags, samples.len());
+    #[cfg(unix)]
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == AssetDiagnosticKind::SymlinkEscape && d.rel_path == "skills")
+    );
+}
+
+#[test]
+fn session_mirror_rejects_traversal_out_of_order_and_handles_tombstone() {
+    let tmp = TempDir::new().unwrap();
+    let mut mirror = SessionMirror::new(tmp.path().join("state"), "acct-edge").unwrap();
+
+    // Traversal rejected
+    let trav = MirrorChunk::from_raw_bytes(
+        "acct-edge",
+        "codex",
+        MirrorArtifactKind::JsonlRecord,
+        "../escape.jsonl",
+        1,
+        0,
+        None,
+        b"{}\n",
+        true,
+    );
+    assert!(matches!(
+        mirror.apply_chunk(&trav),
+        Err(VmError::SessionSync(_))
+    ));
+
+    // Out-of-order offset rejected
+    let c1 = MirrorChunk::from_raw_bytes(
+        "acct-edge",
+        "codex",
+        MirrorArtifactKind::JsonlRecord,
+        "s.jsonl",
+        1,
+        0,
+        None,
+        b"abc\n",
+        false,
+    );
+    let ack = mirror.apply_chunk(&c1).unwrap();
+    let gap = MirrorChunk::from_raw_bytes(
+        "acct-edge",
+        "codex",
+        MirrorArtifactKind::JsonlRecord,
+        "s.jsonl",
+        1,
+        99,
+        None,
+        b"def\n",
+        true,
+    );
+    assert!(matches!(
+        mirror.apply_chunk(&gap),
+        Err(VmError::SessionSync(_))
+    ));
+
+    // SQLite total_bytes mismatch fails closed without committing target
+    let bad_total = MirrorChunk::from_raw_bytes(
+        "acct-edge",
+        "agy",
+        MirrorArtifactKind::SqliteBackupChunk,
+        "broken.db",
+        1,
+        0,
+        Some(999),
+        b"short",
+        true,
+    );
+    assert!(matches!(
+        mirror.apply_chunk(&bad_total),
+        Err(VmError::VerificationFailed(_))
+    ));
+    assert!(!mirror.mirror_root().join("agy/broken.db").exists());
+
+    // Tombstone removes mirrored file cleanly
+    let tomb = MirrorChunk {
+        account_key: "acct-edge".into(),
+        provider: "codex".into(),
+        kind: MirrorArtifactKind::Tombstone,
+        rel_path: "s.jsonl".into(),
+        generation: 2,
+        offset: 0,
+        total_bytes: None,
+        sha256_hex: String::new(),
+        data_b64: String::new(),
+        eof: true,
+    };
+    mirror.apply_chunk(&tomb).unwrap();
+    assert!(!ack.target_path.exists());
+}
+
+// =========================================================================
+// 8. Wave-2B Hardening Regression Tests (ALL 5 P0 Blockers + ALL 11 P1s)
+// =========================================================================
+
+#[cfg(unix)]
+#[test]
+fn firecracker_keepalive_http_204_and_framing_completes_under_50ms() {
+    use std::io::{BufReader, Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    let tmp = TempDir::new().unwrap();
+    let sock_path = tmp.path().join("fc-keepalive.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    // Keep the server socket open until the test explicitly signals completion!
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap();
+        assert!(n > 0);
+        // Reply with HTTP/1.1 204 No Content and keep the socket OPEN!
+        stream
+            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n")
+            .unwrap();
+        stream.flush().unwrap();
+        let _ = done_rx.recv_timeout(Duration::from_secs(2));
+    });
+
+    let started = Instant::now();
+    let (status, body) = FirecrackerBackend::send_api_request(
+        &sock_path,
+        "PUT",
+        "/actions",
+        &serde_json::json!({ "action_type": "InstanceStart" }),
+    )
+    .unwrap();
+    let elapsed = started.elapsed();
+    let _ = done_tx.send(());
+    server.join().unwrap();
+
+    assert_eq!(status, 204);
+    assert!(body.is_empty());
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "keep-alive HTTP 204 MUST complete in <50ms without waiting for EOF (took {elapsed:?})"
+    );
+
+    // Additional HTTP/1.1 framing checks: 304, 1xx, Content-Length, chunked, Connection: close,
+    // and fail-closed rejection when no framing is present.
+    let mut r_304 = BufReader::new(Cursor::new(
+        b"HTTP/1.1 304 Not Modified\r\n\r\nEXTRA".as_slice(),
+    ));
+    assert_eq!(
+        read_firecracker_http_response(&mut r_304, "GET").unwrap(),
+        (304, String::new())
+    );
+
+    let mut r_100 = BufReader::new(Cursor::new(b"HTTP/1.1 100 Continue\r\n\r\n".as_slice()));
+    assert_eq!(
+        read_firecracker_http_response(&mut r_100, "PUT").unwrap(),
+        (100, String::new())
+    );
+
+    let mut r_cl = BufReader::new(Cursor::new(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}TRAILING".as_slice(),
+    ));
+    assert_eq!(
+        read_firecracker_http_response(&mut r_cl, "GET").unwrap(),
+        (200, "{\"ok\":true}".to_string())
+    );
+
+    let mut r_chunked = BufReader::new(Cursor::new(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\nTRAILING"
+            .as_slice(),
+    ));
+    assert_eq!(
+        read_firecracker_http_response(&mut r_chunked, "GET").unwrap(),
+        (200, "hello world".to_string())
+    );
+
+    let mut r_close = BufReader::new(Cursor::new(
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nclosed-body".as_slice(),
+    ));
+    assert_eq!(
+        read_firecracker_http_response(&mut r_close, "GET").unwrap(),
+        (200, "closed-body".to_string())
+    );
+
+    let mut r_unframed = BufReader::new(Cursor::new(
+        b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n\r\nambiguous".as_slice(),
+    ));
+    assert!(read_firecracker_http_response(&mut r_unframed, "GET").is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn firecracker_open_transport_preserves_prefetched_bytes_after_vsock_ok() {
+    use berth_protocol::{Frame, FrameFlags};
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    let tmp = TempDir::new().unwrap();
+    let uds_path = tmp.path().join("fc-vsock.sock");
+    let listener = UnixListener::bind(&uds_path).unwrap();
+
+    // Pre-build a valid berth-protocol server-initiated Control frame (OPEN + DATA)
+    // and coalesce it directly behind "OK 1073741824\n" in ONE write so BufReader
+    // unconditionally prefetches the frame bytes during greeting read!
+    let greeting_env = ControlEnvelope::new(
+        77,
+        ControlMessage::HelloAck {
+            vm_epoch: 9,
+            guest_version: "8.0.0-coalesced".into(),
+            capabilities: vec!["pty".into()],
+        },
+    );
+    let open_frame = Frame::empty(ChannelKind::Control, FrameFlags::OPEN, 2, 0);
+    let data_frame = Frame::new(
+        ChannelKind::Control,
+        FrameFlags::DATA,
+        2, // server-even stream ID
+        1,
+        greeting_env.encode_json_bytes().unwrap(),
+    )
+    .unwrap();
+    let mut raw_frame = Vec::new();
+    berth_protocol::write_frame(&mut raw_frame, &open_frame)
+        .await
+        .unwrap();
+    berth_protocol::write_frame(&mut raw_frame, &data_frame)
+        .await
+        .unwrap();
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let server_thread = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut req_buf = [0u8; 64];
+        let n = stream.read(&mut req_buf).unwrap();
+        assert_eq!(&req_buf[..n], b"CONNECT 5000\n");
+
+        // Coalesce greeting line + full first mux frame in a single write_all!
+        let mut combined = b"OK 1073741824\n".to_vec();
+        combined.extend_from_slice(&raw_frame);
+        stream.write_all(&combined).unwrap();
+        stream.flush().unwrap();
+
+        // Keep peer socket open until client has verified the coalesced frame.
+        let _ = done_rx.recv_timeout(Duration::from_secs(2));
+    });
+
+    let backend = FirecrackerBackend::new(FirecrackerConfig::default());
+    let handle = VmHandle {
+        vm_id: "vm-fc-prefetch".into(),
+        account_key: "acct-fc".into(),
+        backend_name: "firecracker".into(),
+        generation_id: "gen-1".into(),
+        runtime_id: "fc-pid-1".into(),
+        control_endpoint: uds_path.to_string_lossy().into_owned(),
+        vsock_cid: Some(3),
+        vsock_port: 5000,
+        pid: Some(1),
+        created_at_unix: 0,
+    };
+
+    let transport = backend.open_transport(&handle).unwrap();
+    let accepted = tokio::time::timeout(Duration::from_secs(2), transport.accept_channel())
+        .await
+        .unwrap()
+        .expect("expected server-opened control stream from prefetched bytes");
+    assert_eq!(accepted.channel(), ChannelKind::Control);
+    let env = accepted.recv_control().await.unwrap().unwrap();
+    assert_eq!(env, greeting_env);
+
+    transport.close().await;
+    let _ = done_tx.send(());
+    server_thread.join().unwrap();
+}
+
+#[tokio::test]
+async fn vm_manager_cancelled_acquire_retains_lock_and_pin_until_termination_and_retires_stale() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(ImageStore::open(tmp.path().join("img-store")));
+    let stage = tmp.path().join("stage-cancel");
+    let manifest = create_test_generation(&stage, "gen-cancel-1", false);
+    store.publish(&manifest, Some(&stage), None).unwrap();
+
+    // 1. Cancelled acquire_session mid-boot MUST keep HomeDiskLock + ImagePin until
+    //    ensure_vm finishes AND force_kill confirms termination!
+    let fake = Arc::new(FakeVmBackend::new());
+    fake.set_faults(FakeFaultConfig {
+        ensure_delay: Some(Duration::from_millis(140)),
+        ..FakeFaultConfig::default()
+    });
+    let manager = Arc::new(
+        VmManager::new(
+            Arc::clone(&fake) as Arc<dyn VmBackend>,
+            VmManagerConfig {
+                default_idle_timeout: Duration::from_secs(60),
+                shutdown_grace: Duration::from_millis(50),
+                fstrim_on_idle_shutdown: true,
+            },
+        )
+        .with_image_store(Arc::clone(&store)),
+    );
+
+    let mut spec = sample_spec(
+        tmp.path(),
+        "acct-cancel",
+        "vm-cancel-1",
+        Duration::from_secs(60),
+    );
+    spec.generation_id = "gen-cancel-1".into();
+
+    // Cancel acquire_session while ensure_vm is still mid-flight.
+    let timed = tokio::time::timeout(
+        Duration::from_millis(35),
+        manager.acquire_session(&spec, "cancelled-boot"),
+    )
+    .await;
+    assert!(timed.is_err(), "acquire_session should time out mid-boot");
+
+    // Immediately after cancellation (while ensure_vm is still running!):
+    // HomeDiskLock MUST still be held AND ImagePin MUST still be held!
+    let contender = VmManager::new(Arc::new(FakeVmBackend::new()), VmManagerConfig::default());
+    let mut contender_spec = spec.clone();
+    contender_spec.account_key = "acct-contender".into();
+    contender_spec.vm_id = "vm-contender".into();
+    let lock_err = contender
+        .acquire_session(&contender_spec, "race-during-cancel")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(lock_err, VmError::LockConflict(_)),
+        "HomeDiskLock MUST stay held until aborted VM boot is terminated"
+    );
+    assert_eq!(
+        store
+            .list_refs()
+            .unwrap()
+            .get("vm-cancel-1")
+            .map(String::as_str),
+        Some("gen-cancel-1"),
+        "ImagePin MUST stay held until aborted VM boot is terminated"
+    );
+
+    // Wait for boot supervisor to finish ensure_vm + force_kill and confirm termination.
+    for _ in 0..40 {
+        if !fake.is_running("vm-cancel-1") && store.list_refs().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(!fake.is_running("vm-cancel-1"));
+    assert!(store.list_refs().unwrap().is_empty());
+    assert!(
+        fake.shutdown_records()
+            .iter()
+            .any(|r| r.vm_id == "vm-cancel-1" && r.forced),
+        "cancelled boot supervisor MUST force_kill aborted VM"
+    );
+
+    // 2. Graceful shutdown failure escalates to force_kill; if BOTH fail, HomeDiskLock
+    //    and ImagePin remain held until termination is confirmed!
+    fake.set_faults(FakeFaultConfig::default());
+    let lease = manager.acquire_session(&spec, "esc-test").await.unwrap();
+    manager
+        .release_session(&lease.account_key, &lease.session_id)
+        .await;
+
+    fake.set_faults(FakeFaultConfig {
+        fail_shutdown_graceful: Some("graceful hung".into()),
+        fail_force_kill: Some("kill blocked".into()),
+        ..FakeFaultConfig::default()
+    });
+    assert!(manager.shutdown_account("acct-cancel", true).await.is_err());
+    assert_eq!(manager.retained_unconfirmed_count(), 1);
+    assert!(matches!(
+        contender
+            .acquire_session(&contender_spec, "still-locked")
+            .await,
+        Err(VmError::LockConflict(_))
+    ));
+    assert_eq!(
+        store
+            .list_refs()
+            .unwrap()
+            .get("vm-cancel-1")
+            .map(String::as_str),
+        Some("gen-cancel-1")
+    );
+
+    // Once force_kill succeeds (graceful still failing), termination is confirmed and locks release.
+    fake.set_faults(FakeFaultConfig {
+        fail_shutdown_graceful: Some("graceful hung".into()),
+        fail_force_kill: None,
+        ..FakeFaultConfig::default()
+    });
+    assert!(manager.shutdown_account("acct-cancel", true).await.unwrap());
+    assert_eq!(manager.retained_unconfirmed_count(), 0);
+    assert!(!fake.is_running("vm-cancel-1"));
+    assert!(store.list_refs().unwrap().is_empty());
+
+    // 3. Stale closed transport is explicitly retired BEFORE cold-booting replacement
+    //    so HomeDiskLock never collides!
+    fake.set_faults(FakeFaultConfig::default());
+    let lease_old = manager
+        .acquire_session(&spec, "before-close")
+        .await
+        .unwrap();
+    let old_runtime_id = lease_old.handle.runtime_id.clone();
+    lease_old.transport.close().await;
+    assert!(lease_old.transport.is_closed());
+
+    let lease_new = manager
+        .acquire_session(&spec, "after-stale-close")
+        .await
+        .unwrap();
+    assert_ne!(
+        lease_new.handle.runtime_id, old_runtime_id,
+        "closed cached VM must be retired and replaced with a fresh VM"
+    );
+    assert!(!lease_new.transport.is_closed());
+    manager.shutdown_all(false).await.unwrap();
+}
+
+#[tokio::test]
+async fn hcs_backend_async_codec_verity_cmdline_and_bridge_timeout_guard() {
+    // 1. Unified verity kernel cmdline helper propagates both hashes across ALL 3 backends!
+    let tmp = TempDir::new().unwrap();
+    let mut spec = sample_spec(
+        Path::new("/mnt/c/Berth"),
+        "acct-verity",
+        "vm-verity",
+        Duration::from_secs(60),
+    );
+    spec.layers.kernel_cmdline = String::new();
+    spec.layers.base_layer_path = PathBuf::from("/mnt/c/Berth/base.vhdx");
+    spec.layers.agents_layer_path = PathBuf::from("/mnt/c/Berth/agents.vhdx");
+    spec.layers.home_disk_path = PathBuf::from("/mnt/c/Berth/home.vhdx");
+    spec.layers.base_verity_path = None;
+    spec.layers.agents_verity_path = None;
+
+    let expected_base_arg = format!("sys.base_verity={}", "a".repeat(64));
+    let expected_agents_arg = format!("sys.agents_verity={}", "b".repeat(64));
+
+    let direct = build_verity_kernel_cmdline(&spec.layers, "console=ttyS0");
+    assert!(direct.contains(&expected_base_arg));
+    assert!(direct.contains(&expected_agents_arg));
+
+    let fc_plan = build_firecracker_plan(&spec).unwrap();
+    assert!(fc_plan.boot_source.boot_args.contains(&expected_base_arg));
+    assert!(fc_plan.boot_source.boot_args.contains(&expected_agents_arg));
+
+    let hcs_spec = build_hcs_vm_spec(&spec, "berth-vmhost", DEFAULT_HCS_HVSOCKET_SDDL).unwrap();
+    assert!(hcs_spec.kernel_cmd_line.contains(&expected_base_arg));
+    assert!(hcs_spec.kernel_cmd_line.contains(&expected_agents_arg));
+
+    let vz_spec = build_apple_vz_spec(&spec).unwrap();
+    assert!(vz_spec.kernel_cmdline.contains(&expected_base_arg));
+    assert!(vz_spec.kernel_cmdline.contains(&expected_agents_arg));
+
+    // 2. Async mutual HMAC handshake + async control frame codecs over tokio::io::split
+    //    (exact full-duplex async path used by Windows NamedPipeClient!).
+    let key = [0x5Au8; 32];
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (mut c_rd, mut c_wr) = tokio::io::split(client_io);
+    let (mut s_rd, mut s_wr) = tokio::io::split(server_io);
+
+    let srv = tokio::spawn(async move {
+        hcs_server_handshake_async(&mut s_rd, &mut s_wr, &key)
+            .await
+            .unwrap();
+        let req: HcsControlRequest = read_hcs_control_frame_async(&mut s_rd)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(req, HcsControlRequest::ListVms);
+        write_hcs_control_frame_async(
+            &mut s_wr,
+            &HcsControlResponse::VmList {
+                managed: Vec::new(),
+                hcs_systems: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    });
+
+    hcs_client_handshake_async(&mut c_rd, &mut c_wr, &key)
+        .await
+        .unwrap();
+    write_hcs_control_frame_async(&mut c_wr, &HcsControlRequest::ListVms)
+        .await
+        .unwrap();
+    let resp: HcsControlResponse = read_hcs_control_frame_async(&mut c_rd)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(resp, HcsControlResponse::VmList { .. }));
+    srv.await.unwrap();
+
+    // 3. RAII BridgeChildGuard + bounded RPC deadline kills & reaps hanging bridge process!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let hang_script = tmp.path().join("mock-berth-bridge.sh");
+        fs::write(&hang_script, "#!/bin/sh\nsleep 30\n").unwrap();
+        let mut perms = fs::metadata(&hang_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&hang_script, perms).unwrap();
+
+        let backend = HcsBackend::new(HcsConfig {
+            bridge_exe_path: Some(hang_script),
+            mode_override: Some(HcsExecutionMode::Wsl2Bridge),
+            connect_timeout_ms: 80,
+            ..HcsConfig::default()
+        });
+
+        let started = Instant::now();
+        let err = backend
+            .send_control_rpc(&HcsControlRequest::ListVms)
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err, VmError::Timeout(_)),
+            "expected Timeout, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "hanging bridge RPC must time out promptly and reap child (elapsed={elapsed:?})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn net_router_tcp_backpressure_drain_before_fin_half_close_and_udp_limits() {
+    use tokio::sync::Notify;
+
+    // 1. TCP backpressure with capacity=1 upstream queue + drain all bytes before FIN!
+    struct GatedSlowUpstream {
+        release_read: Arc<Notify>,
+        received: Arc<std::sync::Mutex<Vec<u8>>>,
+        eof_seen: Arc<Notify>,
+        udp_gate: Arc<Notify>,
+    }
+
+    impl UpstreamEgressConnector for GatedSlowUpstream {
+        fn connect_tcp(
+            &self,
+            _dst: SocketAddrV4,
+        ) -> BoxFuture<'static, Result<Box<dyn AsyncByteStream>, VmError>> {
+            let release = Arc::clone(&self.release_read);
+            let received = Arc::clone(&self.received);
+            let eof_seen = Arc::clone(&self.eof_seen);
+            Box::pin(async move {
+                // Use a tiny duplex buffer (1 KiB) so writer blocks quickly until server reads!
+                let (client, mut server) = tokio::io::duplex(1024);
+                tokio::spawn(async move {
+                    release.notified().await;
+                    let mut all = Vec::new();
+                    let _ = server.read_to_end(&mut all).await;
+                    *received.lock().unwrap() = all;
+                    let _ = server.write_all(b"ALL_OK").await;
+                    let _ = server.shutdown().await;
+                    eof_seen.notify_one();
+                });
+                Ok(Box::new(client) as Box<dyn AsyncByteStream>)
+            })
+        }
+
+        fn exchange_udp(
+            &self,
+            _dst: SocketAddrV4,
+            _payload: Bytes,
+        ) -> BoxFuture<'static, Result<Option<Bytes>, VmError>> {
+            let gate = Arc::clone(&self.udp_gate);
+            Box::pin(async move {
+                gate.notified().await;
+                Ok(None)
+            })
+        }
+    }
+
+    let release_read = Arc::new(Notify::new());
+    let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let eof_seen = Arc::new(Notify::new());
+    let udp_gate = Arc::new(Notify::new());
+
+    let mut router = UserspaceNetRouter::new(
+        "sess-bp",
+        EgressPolicy::default(),
+        Arc::new(DisabledWorkstationConnector),
+        Arc::new(GatedSlowUpstream {
+            release_read: Arc::clone(&release_read),
+            received: Arc::clone(&received),
+            eof_seen: Arc::clone(&eof_seen),
+            udp_gate: Arc::clone(&udp_gate),
+        }),
+    )
+    .with_flow_channel_capacity(1)
+    .with_udp_limits(2, Duration::from_millis(60));
+
+    let payload: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+    let dst_ip = Ipv4Addr::new(93, 184, 216, 34);
+
+    let mut guest_dev = TestGuestIpDevice {
+        rx: std::collections::VecDeque::new(),
+        tx: std::collections::VecDeque::new(),
+    };
+    let mut cfg = SmolConfig::new(HardwareAddress::Ip);
+    cfg.random_seed = 4242;
+    let mut guest_iface = SmolInterface::new(cfg, &mut guest_dev, SmolInstant::from_millis(0));
+    guest_iface.update_ip_addrs(|a| {
+        let _ = a.push(IpCidr::new(IpAddress::Ipv4(GUEST_IPV4), 24));
+    });
+    let _ = guest_iface.routes_mut().add_default_ipv4_route(ROUTER_IPV4);
+
+    let mut guest_sockets = SmolSocketSet::new(vec![]);
+    let sock = SmolTcpSocket::new(
+        SmolTcpSocketBuffer::new(vec![0u8; 64 * 1024]),
+        SmolTcpSocketBuffer::new(vec![0u8; 64 * 1024]),
+    );
+    let handle = guest_sockets.add(sock);
+    guest_sockets
+        .get_mut::<SmolTcpSocket>(handle)
+        .connect(
+            guest_iface.context(),
+            IpEndpoint::new(IpAddress::Ipv4(dst_ip), 443),
+            46001,
+        )
+        .unwrap();
+
+    let mut sent_offset = 0usize;
+    let mut guest_closed = false;
+    let mut released = false;
+    let mut reply_buf = Vec::new();
+    let start = Instant::now();
+
+    for step in 0..400 {
+        let now = SmolInstant::from_millis(start.elapsed().as_millis() as i64 + step);
+        let _ = guest_iface.poll(now, &mut guest_dev, &mut guest_sockets);
+        while let Some(pkt) = guest_dev.tx.pop_front() {
+            for r in router.inject_guest_packet(&pkt).unwrap() {
+                guest_dev.rx.push_back(r);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        for r in router.poll_once() {
+            guest_dev.rx.push_back(r);
+        }
+        let _ = guest_iface.poll(
+            SmolInstant::from_millis(start.elapsed().as_millis() as i64 + step + 1),
+            &mut guest_dev,
+            &mut guest_sockets,
+        );
+
+        let gs = guest_sockets.get_mut::<SmolTcpSocket>(handle);
+        if sent_offset < payload.len() && gs.can_send() {
+            let n = gs.send_slice(&payload[sent_offset..]).unwrap();
+            sent_offset += n;
+        }
+        if sent_offset == payload.len() && !guest_closed && gs.may_send() {
+            gs.close();
+            guest_closed = true;
+        }
+        // Keep upstream blocked for 25 poll iterations while channel(1) is saturated,
+        // then release and prove zero bytes were dropped!
+        if step == 25 && !released {
+            release_read.notify_one();
+            released = true;
+        }
+        if gs.can_recv() {
+            let mut tmp = [0u8; 1024];
+            let n = gs.recv_slice(&mut tmp).unwrap();
+            reply_buf.extend_from_slice(&tmp[..n]);
+        }
+        if reply_buf == b"ALL_OK" {
+            break;
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(2), eof_seen.notified())
+        .await
+        .expect("upstream should observe clean EOF after draining full payload");
+    assert_eq!(sent_offset, payload.len());
+    assert_eq!(
+        *received.lock().unwrap(),
+        payload,
+        "TCP backpressure MUST preserve 100% of bytes with zero drops across full upstream queue and FIN"
+    );
+    assert_eq!(reply_buf, b"ALL_OK");
+
+    // 2. TCP half-close independence: upstream sends FIN first, guest keeps writing!
+    struct UpstreamHalfCloseFirst {
+        got_after_fin: Arc<std::sync::Mutex<Vec<u8>>>,
+        done: Arc<Notify>,
+    }
+
+    impl UpstreamEgressConnector for UpstreamHalfCloseFirst {
+        fn connect_tcp(
+            &self,
+            _dst: SocketAddrV4,
+        ) -> BoxFuture<'static, Result<Box<dyn AsyncByteStream>, VmError>> {
+            let got = Arc::clone(&self.got_after_fin);
+            let done = Arc::clone(&self.done);
+            Box::pin(async move {
+                let (client, server) = tokio::io::duplex(16 * 1024);
+                let (mut s_rd, mut s_wr) = tokio::io::split(server);
+                tokio::spawn(async move {
+                    let _ = s_wr.write_all(b"UPSTREAM_BANNER").await;
+                    // Close upstream->guest write half immediately while continuing to read!
+                    let _ = s_wr.shutdown().await;
+                    let mut buf = Vec::new();
+                    let _ = s_rd.read_to_end(&mut buf).await;
+                    *got.lock().unwrap() = buf;
+                    done.notify_one();
+                });
+                Ok(Box::new(client) as Box<dyn AsyncByteStream>)
+            })
+        }
+
+        fn exchange_udp(
+            &self,
+            _dst: SocketAddrV4,
+            _payload: Bytes,
+        ) -> BoxFuture<'static, Result<Option<Bytes>, VmError>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    let got_after_fin = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let half_close_done = Arc::new(Notify::new());
+    let mut hc_router = UserspaceNetRouter::new(
+        "sess-hc",
+        EgressPolicy::default(),
+        Arc::new(DisabledWorkstationConnector),
+        Arc::new(UpstreamHalfCloseFirst {
+            got_after_fin: Arc::clone(&got_after_fin),
+            done: Arc::clone(&half_close_done),
+        }),
+    );
+
+    let mut hc_dev = TestGuestIpDevice {
+        rx: std::collections::VecDeque::new(),
+        tx: std::collections::VecDeque::new(),
+    };
+    let mut hc_cfg = SmolConfig::new(HardwareAddress::Ip);
+    hc_cfg.random_seed = 9090;
+    let mut hc_iface = SmolInterface::new(hc_cfg, &mut hc_dev, SmolInstant::from_millis(0));
+    hc_iface.update_ip_addrs(|a| {
+        let _ = a.push(IpCidr::new(IpAddress::Ipv4(GUEST_IPV4), 24));
+    });
+    let _ = hc_iface.routes_mut().add_default_ipv4_route(ROUTER_IPV4);
+    let mut hc_sockets = SmolSocketSet::new(vec![]);
+    let hc_handle = hc_sockets.add(SmolTcpSocket::new(
+        SmolTcpSocketBuffer::new(vec![0u8; 16 * 1024]),
+        SmolTcpSocketBuffer::new(vec![0u8; 16 * 1024]),
+    ));
+    hc_sockets
+        .get_mut::<SmolTcpSocket>(hc_handle)
+        .connect(
+            hc_iface.context(),
+            IpEndpoint::new(IpAddress::Ipv4(dst_ip), 8443),
+            46002,
+        )
+        .unwrap();
+
+    let mut banner = Vec::new();
+    let mut sent_post_fin = false;
+    for step in 0..150 {
+        let now = SmolInstant::from_millis(step * 10);
+        let _ = hc_iface.poll(now, &mut hc_dev, &mut hc_sockets);
+        while let Some(pkt) = hc_dev.tx.pop_front() {
+            for r in hc_router.inject_guest_packet(&pkt).unwrap() {
+                hc_dev.rx.push_back(r);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        for r in hc_router.poll_once() {
+            hc_dev.rx.push_back(r);
+        }
+        let _ = hc_iface.poll(
+            SmolInstant::from_millis(step * 10 + 5),
+            &mut hc_dev,
+            &mut hc_sockets,
+        );
+        let gs = hc_sockets.get_mut::<SmolTcpSocket>(hc_handle);
+        if gs.can_recv() {
+            let mut tmp = [0u8; 256];
+            let n = gs.recv_slice(&mut tmp).unwrap();
+            banner.extend_from_slice(&tmp[..n]);
+        }
+        // Only write guest payload AFTER receiving upstream's FIN (CloseWait state)!
+        if !sent_post_fin
+            && banner == b"UPSTREAM_BANNER"
+            && gs.state() == smoltcp::socket::tcp::State::CloseWait
+            && gs.can_send()
+        {
+            gs.send_slice(b"GUEST_WRITES_AFTER_UPSTREAM_FIN").unwrap();
+            gs.close();
+            sent_post_fin = true;
+        }
+        if sent_post_fin && gs.state() == smoltcp::socket::tcp::State::Closed {
+            break;
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(2), half_close_done.notified())
+        .await
+        .expect("upstream reader must receive guest payload written after upstream FIN");
+    assert_eq!(banner, b"UPSTREAM_BANNER");
+    assert_eq!(
+        *got_after_fin.lock().unwrap(),
+        b"GUEST_WRITES_AFTER_UPSTREAM_FIN"
+    );
+
+    // 3. Bounded UDP concurrency Semaphore (limit=2) + per-exchange timeout (60ms)
+    let dns_ip = Ipv4Addr::new(1, 1, 1, 1);
+    for port in [54001u16, 54002, 54003] {
+        let pkt = build_ipv4_udp_packet(GUEST_IPV4, port, dns_ip, 53, b"q").unwrap();
+        let _ = router.inject_guest_packet(&pkt).unwrap();
+    }
+    assert_eq!(router.metrics().public_udp_datagrams, 2);
+    assert_eq!(
+        router
+            .metrics()
+            .drop_reasons
+            .get(&DropReason::FlowLimitReached)
+            .copied(),
+        Some(1)
+    );
+
+    // After per-exchange timeout expires, permits are released and new UDP queries succeed!
+    tokio::time::sleep(Duration::from_millis(95)).await;
+    let pkt4 = build_ipv4_udp_packet(GUEST_IPV4, 54004, dns_ip, 53, b"q4").unwrap();
+    let _ = router.inject_guest_packet(&pkt4).unwrap();
+    assert_eq!(router.metrics().public_udp_datagrams, 3);
+}
+
+#[test]
+fn image_store_rejects_manifest_only_publish_corrupt_rollback_and_unreadable_refs() {
+    let tmp = TempDir::new().unwrap();
+    let store = ImageStore::open(tmp.path().join("store"));
+
+    let s1 = tmp.path().join("stage-1");
+    let s2 = tmp.path().join("stage-2");
+    let m1 = create_test_generation(&s1, "gen-strict-1", false);
+    let m2 = create_test_generation(&s2, "gen-strict-2", false);
+
+    // 1. P0: Manifest-only publish for a new generation MUST be rejected fail-closed!
+    assert!(matches!(
+        store.publish(&m1, None, None),
+        Err(VmError::VerificationFailed(_))
+    ));
+    assert!(store.read_active().unwrap().is_none());
+    assert!(!store.generation_dir("gen-strict-1").unwrap().exists());
+
+    // Valid publishes with artifacts_dir succeed
+    store.publish(&m1, Some(&s1), None).unwrap();
+    store.publish(&m2, Some(&s2), None).unwrap();
+    assert_eq!(store.read_active().unwrap().unwrap().active, "gen-strict-2");
+
+    // 2. P1: Rollback MUST verify all on-disk artifacts before switching active.json!
+    let prev_base = store
+        .generation_dir("gen-strict-1")
+        .unwrap()
+        .join("base.erofs");
+    let orig_base = fs::read(&prev_base).unwrap();
+    fs::write(&prev_base, b"tampered-rollback-target").unwrap();
+    assert!(matches!(
+        store.rollback(None),
+        Err(VmError::VerificationFailed(_))
+    ));
+    assert_eq!(
+        store.read_active().unwrap().unwrap().active,
+        "gen-strict-2",
+        "failed rollback must leave active.json unchanged"
+    );
+    fs::write(&prev_base, orig_base).unwrap();
+    assert_eq!(store.rollback(None).unwrap().active, "gen-strict-1");
+
+    // 3. P1: Propagate read_dir I/O errors in read_refs_unlocked / gc (fail-closed!).
+    //    Replacing refs/ directory with a regular file forces ENOTDIR even as root!
+    fs::remove_dir_all(store.refs_dir()).unwrap();
+    fs::write(store.refs_dir(), b"not-a-directory").unwrap();
+    assert!(
+        store.list_refs().is_err(),
+        "list_refs must propagate read_dir I/O errors fail-closed"
+    );
+    assert!(
+        store.gc(false).is_err(),
+        "gc must fail closed when refs directory cannot be read"
+    );
+}
+
+#[test]
+fn session_mirror_nonzero_initial_offset_persisted_gen_sqlite_total_and_import_stability() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+
+    // 1. Reject nonzero initial offset when target JSONL file does not exist!
+    {
+        let mut mirror = SessionMirror::new(&state_dir, "acct-p1").unwrap();
+        let nonzero_start = MirrorChunk::from_raw_bytes(
+            "acct-p1",
+            "claude",
+            MirrorArtifactKind::JsonlRecord,
+            "new.jsonl",
+            1,
+            12,
+            None,
+            b"{\"turn\":1}\n",
+            false,
+        );
+        assert!(matches!(
+            mirror.apply_chunk(&nonzero_start),
+            Err(VmError::SessionSync(_))
+        ));
+        assert!(!mirror.mirror_root().join("claude/new.jsonl").exists());
+
+        // Write valid generation=3 chunk at offset=0
+        let first = MirrorChunk::from_raw_bytes(
+            "acct-p1",
+            "claude",
+            MirrorArtifactKind::JsonlRecord,
+            "persisted.jsonl",
+            3,
+            0,
+            None,
+            b"{\"line\":1}\n",
+            false,
+        );
+        mirror.apply_chunk(&first).unwrap();
+    }
+
+    // 2. Restart SessionMirror: persisted generation=3 metadata MUST be enforced!
+    {
+        let mut restarted = SessionMirror::new(&state_dir, "acct-p1").unwrap();
+        let stale_gen = MirrorChunk::from_raw_bytes(
+            "acct-p1",
+            "claude",
+            MirrorArtifactKind::JsonlRecord,
+            "persisted.jsonl",
+            2,
+            0,
+            None,
+            b"{\"stale\":true}\n",
+            true,
+        );
+        assert!(matches!(
+            restarted.apply_chunk(&stale_gen),
+            Err(VmError::SessionSync(_))
+        ));
+
+        let same_gen_reset = MirrorChunk::from_raw_bytes(
+            "acct-p1",
+            "claude",
+            MirrorArtifactKind::JsonlRecord,
+            "persisted.jsonl",
+            3,
+            0,
+            None,
+            b"{\"reset\":false}\n",
+            true,
+        );
+        assert!(matches!(
+            restarted.apply_chunk(&same_gen_reset),
+            Err(VmError::SessionSync(_))
+        ));
+
+        // Monotonic continuation at gen=3, offset=11 succeeds
+        let cont = MirrorChunk::from_raw_bytes(
+            "acct-p1",
+            "claude",
+            MirrorArtifactKind::JsonlRecord,
+            "persisted.jsonl",
+            3,
+            11,
+            None,
+            b"{\"line\":2}\n",
+            true,
+        );
+        let ack = restarted.apply_chunk(&cont).unwrap();
+        assert_eq!(ack.offset, 22);
+
+        // 3. SQLite staging retains declared total_bytes across chunks even when EOF omits it!
+        let db1 = MirrorChunk::from_raw_bytes(
+            "acct-p1",
+            "agy",
+            MirrorArtifactKind::SqliteBackupChunk,
+            "trunc.db",
+            1,
+            0,
+            Some(100),
+            b"01234567890123456789",
+            false,
+        );
+        restarted.apply_chunk(&db1).unwrap();
+
+        let db2_eof_missing_total = MirrorChunk::from_raw_bytes(
+            "acct-p1",
+            "agy",
+            MirrorArtifactKind::SqliteBackupChunk,
+            "trunc.db",
+            1,
+            20,
+            None, // EOF omits total_bytes, but total written is 30 != retained 100!
+            b"0123456789",
+            true,
+        );
+        assert!(matches!(
+            restarted.apply_chunk(&db2_eof_missing_total),
+            Err(VmError::VerificationFailed(_))
+        ));
+        assert!(!restarted.mirror_root().join("agy/trunc.db").exists());
+    }
+
+    // 4. import_host_session_safe validates source file stability BEFORE atomic rename!
+    let host_ws = tmp.path().join("ws");
+    let src = tmp.path().join("src-unstable.jsonl");
+    let dst = tmp.path().join("dst-never-committed.jsonl");
+    fs::write(&src, format!("{{\"cwd\":\"{}\"}}\n", host_ws.display())).unwrap();
+    let store_spec = SessionStoreSpec {
+        kind: SessionStoreKind::Jsonl,
+        guest_root_relpath: ".claude/projects",
+        path_rewrite_json_keys: &["cwd"],
+    };
+
+    let src_clone = src.clone();
+    let err = import_host_session_safe_inner(
+        &src,
+        &dst,
+        &host_ws,
+        "/workspace",
+        &store_spec,
+        move || {
+            // Mutate source right before commit check!
+            fs::write(&src_clone, "{\"cwd\":\"/changed-mid-import\"}\n")?;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, VmError::SessionSync(_)));
+    assert!(
+        !dst.exists(),
+        "destination file MUST NOT be atomically committed when source file changed"
+    );
+}
+
+#[tokio::test]
+async fn exec_demux_concurrent_sessions_eof_error_cancel_guard_timeout_depth_and_full_binding() {
+    // 1. Concurrent session control demultiplexer: two sessions sharing ONE GuestTransport
+    //    NEVER consume or drop each other's control events!
+    let (host_tr, guest_tr) = GuestTransport::duplex_pair(128 * 1024).unwrap();
+    let guest_demux = tokio::spawn(async move {
+        let mut ctrl_stream = None;
+        let mut exec_streams = Vec::new();
+        while ctrl_stream.is_none() || exec_streams.len() < 2 {
+            let Some(s) = guest_tr.accept_channel().await else {
+                break;
+            };
+            match s.channel() {
+                ChannelKind::Control => ctrl_stream = Some(s),
+                ChannelKind::Exec => exec_streams.push(s),
+                _ => {}
+            }
+        }
+        let ctrl = ctrl_stream.unwrap();
+        let mut started = Vec::new();
+        while started.len() < 2 {
+            let env = ctrl.recv_control().await.unwrap().unwrap();
+            if let ControlMessage::StartSession { session_id, .. } = env.payload {
+                started.push((env.id, session_id));
+            }
+        }
+
+        // Complete both exec streams
+        for s in exec_streams {
+            let input = s.recv().await.unwrap().unwrap_or_default();
+            s.send(Bytes::from(format!(
+                "echo:{}",
+                String::from_utf8_lossy(&input)
+            )))
+            .await
+            .unwrap();
+            s.finish().await.unwrap();
+        }
+
+        // Send interleaved reverse-order control events matched by exact session_id:
+        // SessionStarted(B), SessionStarted(A), SessionExited(B, code=7), SessionExited(A, code=0).
+        let (id_a, sid_a) = started
+            .iter()
+            .find(|(_, sid)| sid == "sess-A")
+            .expect("sess-A start");
+        let (id_b, sid_b) = started
+            .iter()
+            .find(|(_, sid)| sid == "sess-B")
+            .expect("sess-B start");
+        ctrl.send_control(&ControlEnvelope::new(
+            *id_b,
+            ControlMessage::SessionStarted {
+                session_id: sid_b.clone(),
+                pid: 200,
+            },
+        ))
+        .await
+        .unwrap();
+        ctrl.send_control(&ControlEnvelope::new(
+            *id_a,
+            ControlMessage::SessionStarted {
+                session_id: sid_a.clone(),
+                pid: 100,
+            },
+        ))
+        .await
+        .unwrap();
+        ctrl.send_control(&ControlEnvelope::new(
+            *id_b,
+            ControlMessage::SessionExited {
+                session_id: sid_b.clone(),
+                exit_code: 7,
+                signal: None,
+            },
+        ))
+        .await
+        .unwrap();
+        ctrl.send_control(&ControlEnvelope::new(
+            *id_a,
+            ControlMessage::SessionExited {
+                session_id: sid_a.clone(),
+                exit_code: 0,
+                signal: None,
+            },
+        ))
+        .await
+        .unwrap();
+        let _ = ctrl.recv_control().await;
+        guest_tr.close().await;
+    });
+
+    let make_lease = |sid: &str| VmSessionLease {
+        account_key: "acct-demux".into(),
+        session_id: sid.into(),
+        handle: VmHandle {
+            vm_id: "vm-demux".into(),
+            account_key: "acct-demux".into(),
+            backend_name: "fake".into(),
+            generation_id: "gen-1".into(),
+            runtime_id: "rt-1".into(),
+            control_endpoint: "memory://vm-demux".into(),
+            vsock_cid: Some(3),
+            vsock_port: 5000,
+            pid: Some(1),
+            created_at_unix: 0,
+        },
+        transport: host_tr.clone(),
+    };
+    let make_inv = |sid: &str, prompt: &str| CompiledExecInvocation {
+        session_id: sid.into(),
+        agent_id: "opencode".into(),
+        guest_cwd: "/workspace".into(),
+        plan: ExecPlan {
+            argv: vec!["opencode".into()],
+            stdin_payload: Some(prompt.into()),
+            extra_env: BTreeMap::new(),
+            read_only_workspace: true,
+            workstation_enabled: false,
+        },
+        gateway_binding: GatewayBinding::default(),
+        prompt_injection: PromptInjection::default(),
+        guest_env: BTreeMap::new(),
+        unset_env: Vec::new(),
+        config_patches: Vec::new(),
+        subprocess_scrub_keys: Vec::new(),
+        next_host_call_depth: 1,
+        host_child_env: BTreeMap::from([(HOST_CALL_DEPTH_ENV.to_string(), "1".to_string())]),
+        gateway_loopback_port: 18080,
+        session_token: "tok".into(),
+    };
+
+    let driver = GuestTransportExecDriver;
+    let lease_a = make_lease("sess-A");
+    let lease_b = make_lease("sess-B");
+    let inv_a = make_inv("sess-A", "job-A");
+    let inv_b = make_inv("sess-B", "job-B");
+
+    let (res_a, res_b) = tokio::join!(
+        driver.run_exec(&lease_a, &inv_a, Duration::from_secs(3)),
+        driver.run_exec(&lease_b, &inv_b, Duration::from_secs(3)),
+    );
+    let out_a = res_a.unwrap();
+    let out_b = res_b.unwrap();
+    assert_eq!(out_a.exit_code, 0);
+    assert_eq!(out_b.exit_code, 7);
+    host_tr.close().await;
+    guest_demux.await.unwrap();
+
+    // 2. Control EOF without explicit SessionExited MUST fail as transport error (NEVER exit 0)!
+    let (host_eof, guest_eof) = GuestTransport::duplex_pair(64 * 1024).unwrap();
+    let guest_eof_task = tokio::spawn(async move {
+        let mut ctrl = None;
+        let mut exec = None;
+        while ctrl.is_none() || exec.is_none() {
+            let Some(s) = guest_eof.accept_channel().await else {
+                break;
+            };
+            match s.channel() {
+                ChannelKind::Control => ctrl = Some(s),
+                ChannelKind::Exec => exec = Some(s),
+                _ => {}
+            }
+        }
+        let ctrl = ctrl.unwrap();
+        let exec = exec.unwrap();
+        let _start = ctrl.recv_control().await.unwrap().unwrap();
+        let _ = exec.recv().await;
+        exec.send(Bytes::from_static(b"partial-output"))
+            .await
+            .unwrap();
+        exec.finish().await.unwrap();
+        // Close control stream WITHOUT sending SessionExited!
+        ctrl.finish().await.unwrap();
+        guest_eof.close().await;
+    });
+
+    let lease_eof = VmSessionLease {
+        transport: host_eof.clone(),
+        ..make_lease("sess-eof")
+    };
+    let inv_eof = make_inv("sess-eof", "crash-before-exit");
+    let eof_err = driver
+        .run_exec(&lease_eof, &inv_eof, Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            eof_err,
+            VmError::Backend {
+                backend: "transport",
+                ..
+            }
+        ),
+        "control EOF without SessionExited MUST error (never exit_code=0), got {eof_err:?}"
+    );
+    host_eof.close().await;
+    guest_eof_task.await.unwrap();
+
+    // 3. Timeout across VM acquisition + RAII external cancellation lease release
+    //    + explicit next_depth in host_child_env + full GatewayBinding (config_patches + unset_env + all prompt files)!
+    let tmp = TempDir::new().unwrap();
+    let fake_slow = Arc::new(FakeVmBackend::new());
+    fake_slow.set_faults(FakeFaultConfig {
+        ensure_delay: Some(Duration::from_millis(160)),
+        ..FakeFaultConfig::default()
+    });
+    let mgr_slow = Arc::new(VmManager::new(
+        Arc::clone(&fake_slow) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    ));
+    let reg = Arc::new(AgentRegistry::builtin());
+    let orch_slow = ExecOrchestrator::new(Arc::clone(&reg), Arc::clone(&mgr_slow));
+    let spec_slow = sample_spec(
+        tmp.path(),
+        "acct-acq-to",
+        "vm-acq-to",
+        Duration::from_secs(60),
+    );
+    let started = Instant::now();
+    let acq_err = orch_slow
+        .execute(OrchestratedExecParams {
+            agent: "codex".into(),
+            vm_spec: spec_slow,
+            gateway_ctx: sample_gateway_ctx(),
+            gateway_loopback_port: 18080,
+            guest_cwd: "/workspace".into(),
+            request: ExecRequest::new("slow-boot"),
+            timeout_override: Some(Duration::from_millis(35)),
+            host_call_depth_override: Some(0),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(acq_err, VmError::Timeout(_)));
+    assert!(started.elapsed() < Duration::from_millis(120));
+
+    // Wait for cancelled boot cleanup to finish
+    for _ in 0..30 {
+        if !fake_slow.is_running("vm-acq-to") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    mgr_slow.shutdown_all(false).await.unwrap();
+
+    // External future cancellation MUST release VmSessionLease via RAII drop guard!
+    struct BlockingDriver {
+        entered: Arc<tokio::sync::Notify>,
+    }
+    impl ExecSessionDriver for BlockingDriver {
+        fn run_exec<'a>(
+            &'a self,
+            _lease: &'a VmSessionLease,
+            _invocation: &'a CompiledExecInvocation,
+            _timeout: Duration,
+        ) -> DriverFuture<'a, Result<RawExecOutput, VmError>> {
+            Box::pin(async move {
+                self.entered.notify_one();
+                std::future::pending::<Result<RawExecOutput, VmError>>().await
+            })
+        }
+    }
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let mgr_cancel = Arc::new(VmManager::new(
+        Arc::new(FakeVmBackend::new()),
+        VmManagerConfig::default(),
+    ));
+    let orch_cancel = Arc::new(ExecOrchestrator::with_driver(
+        Arc::clone(&reg),
+        Arc::clone(&mgr_cancel),
+        Arc::new(BlockingDriver {
+            entered: Arc::clone(&entered),
+        }),
+    ));
+    let spec_cancel = sample_spec(
+        tmp.path(),
+        "acct-ext-cancel",
+        "vm-ext-cancel",
+        Duration::from_secs(60),
+    );
+    let orch_task = tokio::spawn({
+        let orch = Arc::clone(&orch_cancel);
+        async move {
+            let _ = orch
+                .execute(OrchestratedExecParams {
+                    agent: "claude".into(),
+                    vm_spec: spec_cancel,
+                    gateway_ctx: sample_gateway_ctx(),
+                    gateway_loopback_port: 18080,
+                    guest_cwd: "/workspace".into(),
+                    request: ExecRequest::new("block-forever"),
+                    timeout_override: Some(Duration::from_secs(30)),
+                    host_call_depth_override: Some(0),
+                })
+                .await;
+        }
+    });
+    entered.notified().await;
+    assert_eq!(mgr_cancel.list_active_vms()[0].active_session_ids.len(), 1);
+    orch_task.abort();
+    let _ = orch_task.await;
+    assert!(
+        mgr_cancel.list_active_vms()[0]
+            .active_session_ids
+            .is_empty(),
+        "RAII drop guard MUST release VmSessionLease when execute() future is cancelled externally"
+    );
+    mgr_cancel.shutdown_all(false).await.unwrap();
+
+    // Full GatewayBinding (config_patches + unset_env + multiple prompt files) + next_depth!
+    const MULTI_SPEC: AgentSpec = AgentSpec {
+        id: "multi-agent",
+        aliases: &["ma"],
+        display_name: "Multi File Agent",
+        binary_name: "multi-agent",
+        platform: "custom",
+        layer2_binary_relpath: "bin/multi-agent",
+        supports_stream_json: false,
+    };
+    struct MultiFileAdapter;
+    impl AgentAdapter for MultiFileAdapter {
+        fn spec(&self) -> &'static AgentSpec {
+            &MULTI_SPEC
+        }
+        fn gateway_binding(&self, ctx: &GatewayContext) -> GatewayBinding {
+            let mut set_env = base_gateway_env(ctx);
+            set_env.insert("MULTI_TOKEN".into(), ctx.session_token.clone());
+            let unset_env = compute_unset_env(&set_env);
+            GatewayBinding {
+                set_env,
+                unset_env,
+                config_patches: vec![GuestConfigFile::merge_toml(
+                    ".multi/config.toml",
+                    "enabled = true\n",
+                    0o600,
+                )],
+                subprocess_scrub_keys: vec!["MULTI_TOKEN".into()],
+            }
+        }
+        fn prompt_injection(&self) -> PromptInjection {
+            PromptInjection {
+                cli_args: vec!["--prompt".into(), "/run/sys-state/p1.txt".into()],
+                guest_files: vec![
+                    GuestConfigFile::replace("/run/sys-state/p1.txt", "primary-prompt", 0o644),
+                    GuestConfigFile::replace(".multi/rules/p2.md", "secondary-prompt", 0o644),
+                ],
+            }
+        }
+        fn build_exec_plan(&self, req: &ExecRequest) -> ExecPlan {
+            let mut extra_env = BTreeMap::new();
+            // Intentionally inject a key listed in unset_env (HTTP_PROXY) to verify unset_env strips it!
+            extra_env.insert("HTTP_PROXY".into(), "http://should-be-unset".into());
+            ExecPlan {
+                argv: vec!["multi-agent".into(), "run".into()],
+                stdin_payload: Some(req.prompt.clone()),
+                extra_env,
+                read_only_workspace: true,
+                workstation_enabled: false,
+            }
+        }
+        fn parse_exec_output(&self, stdout: &str, _stderr: &str, exit_code: i32) -> ExecResult {
+            ExecResult {
+                agent: "multi-agent".into(),
+                session_id: None,
+                answer: stdout.trim().into(),
+                exit_code,
+                usage: None,
+                raw_events: Vec::new(),
+            }
+        }
+        fn workflow_assets(&self) -> WorkflowAssetSpec {
+            MOCK_FIFTH_ASSETS
+        }
+        fn session_store(&self) -> SessionStoreSpec {
+            MOCK_FIFTH_STORE
+        }
+    }
+
+    let mut reg_multi = AgentRegistry::builtin();
+    reg_multi.register(Arc::new(MultiFileAdapter)).unwrap();
+
+    // Verify wire delivery of StartSession + WorkflowAssetSync (config_patches + extra prompt file)
+    // AND unset_env stripping + host_child_env isolation!
+    let fake_bind = Arc::new(FakeVmBackend::new());
+    let synced_relpaths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let synced_cb = Arc::clone(&synced_relpaths);
+    fake_bind.set_guest_hook(Arc::new(move |_handle, guest_tr| {
+        let synced = Arc::clone(&synced_cb);
+        tokio::spawn(async move {
+            let mut ctrl = None;
+            let mut exec = None;
+            while ctrl.is_none() || exec.is_none() {
+                let Some(s) = guest_tr.accept_channel().await else {
+                    return;
+                };
+                match s.channel() {
+                    ChannelKind::Control => ctrl = Some(s),
+                    ChannelKind::Exec => exec = Some(s),
+                    _ => {}
+                }
+            }
+            let ctrl = ctrl.unwrap();
+            let exec = exec.unwrap();
+            let env1 = ctrl.recv_control().await.unwrap().unwrap();
+            let session_id = match env1.payload {
+                ControlMessage::StartSession {
+                    session_id,
+                    env,
+                    prompt_file_path,
+                    prompt_content,
+                    ..
+                } => {
+                    assert!(
+                        !env.contains_key("HTTP_PROXY"),
+                        "unset_env key must be stripped from StartSession.env"
+                    );
+                    assert!(!env.contains_key(HOST_CALL_DEPTH_ENV));
+                    assert_eq!(prompt_file_path.as_deref(), Some("/run/sys-state/p1.txt"));
+                    assert_eq!(prompt_content.as_deref(), Some("primary-prompt"));
+                    session_id
+                }
+                other => panic!("expected StartSession, got {other:?}"),
+            };
+            let env2 = ctrl.recv_control().await.unwrap().unwrap();
+            match env2.payload {
+                ControlMessage::WorkflowAssetSync { files, .. } => {
+                    *synced.lock().unwrap() = files.into_iter().map(|f| f.rel_path).collect();
+                }
+                other => panic!("expected WorkflowAssetSync for config_patches + extra prompt files, got {other:?}"),
+            }
+            let _ = exec.recv().await;
+            exec.send(Bytes::from_static(b"multi-ok")).await.unwrap();
+            exec.finish().await.unwrap();
+            ctrl.send_control(&ControlEnvelope::new(
+                env1.id,
+                ControlMessage::SessionExited {
+                    session_id,
+                    exit_code: 0,
+                    signal: None,
+                },
+            ))
+            .await
+            .unwrap();
+            let _ = ctrl.recv_control().await;
+            guest_tr.close().await;
+        });
+    }));
+
+    let mgr_bind = Arc::new(VmManager::new(
+        fake_bind as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    ));
+    let orch_bind = ExecOrchestrator::new(Arc::new(reg_multi), Arc::clone(&mgr_bind));
+    let spec_bind = sample_spec(
+        tmp.path(),
+        "acct-multi",
+        "vm-multi",
+        Duration::from_secs(60),
+    );
+    let multi_res = orch_bind
+        .execute(OrchestratedExecParams {
+            agent: "multi-agent".into(),
+            vm_spec: spec_bind.clone(),
+            gateway_ctx: sample_gateway_ctx(),
+            gateway_loopback_port: 18080,
+            guest_cwd: "/workspace".into(),
+            request: ExecRequest::new("go"),
+            timeout_override: Some(Duration::from_secs(3)),
+            host_call_depth_override: Some(1),
+        })
+        .await
+        .unwrap();
+    assert_eq!(multi_res.answer, "multi-ok");
+    assert_eq!(
+        *synced_relpaths.lock().unwrap(),
+        vec![
+            ".multi/config.toml".to_string(),
+            ".multi/rules/p2.md".to_string(),
+        ]
+    );
+    mgr_bind.shutdown_all(false).await.unwrap();
+
+    // Also inspect CompiledExecInvocation directly via custom driver to verify
+    // explicit next_depth propagation in host_child_env + Codex config_patches!
+    struct InspectingDriver {
+        captured: Arc<std::sync::Mutex<Option<CompiledExecInvocation>>>,
+    }
+    impl ExecSessionDriver for InspectingDriver {
+        fn run_exec<'a>(
+            &'a self,
+            _lease: &'a VmSessionLease,
+            invocation: &'a CompiledExecInvocation,
+            _timeout: Duration,
+        ) -> DriverFuture<'a, Result<RawExecOutput, VmError>> {
+            *self.captured.lock().unwrap() = Some(invocation.clone());
+            Box::pin(async {
+                Ok(RawExecOutput {
+                    stdout: "inspected".into(),
+                    stderr: String::new(),
+                    exit_code: 0,
+                })
+            })
+        }
+    }
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let mgr_insp = Arc::new(VmManager::new(
+        Arc::new(FakeVmBackend::new()),
+        VmManagerConfig::default(),
+    ));
+    let orch_insp = ExecOrchestrator::with_driver(
+        Arc::clone(&reg),
+        Arc::clone(&mgr_insp),
+        Arc::new(InspectingDriver {
+            captured: Arc::clone(&captured),
+        }),
+    );
+    let _ = orch_insp
+        .execute(OrchestratedExecParams {
+            agent: "codex".into(),
+            vm_spec: spec_bind,
+            gateway_ctx: sample_gateway_ctx(),
+            gateway_loopback_port: 18080,
+            guest_cwd: "/workspace".into(),
+            request: ExecRequest::new("check-codex"),
+            timeout_override: Some(Duration::from_secs(3)),
+            host_call_depth_override: Some(1),
+        })
+        .await
+        .unwrap();
+    let inv = captured.lock().unwrap().take().unwrap();
+    assert_eq!(inv.next_host_call_depth, 2);
+    assert_eq!(
+        inv.host_child_env
+            .get(HOST_CALL_DEPTH_ENV)
+            .map(String::as_str),
+        Some("2"),
+        "next_depth MUST be propagated explicitly in host_child_env"
+    );
+    assert!(
+        !inv.guest_env.contains_key(HOST_CALL_DEPTH_ENV),
+        "host recursion depth MUST NEVER enter guest_env"
+    );
+    assert!(
+        inv.config_patches
+            .iter()
+            .any(|p| p.guest_path == ".codex/config.toml"),
+        "full GatewayBinding config_patches must be preserved"
+    );
+    assert!(
+        inv.unset_env.iter().any(|k| k == "HTTP_PROXY"),
+        "full GatewayBinding unset_env must be preserved"
+    );
+    mgr_insp.shutdown_all(false).await.unwrap();
+}
+
+// =========================================================================
+// Helpers
+// =========================================================================
+
+fn hex_decode_64(s: &str) -> [u8; 64] {
+    let bytes = s.as_bytes();
+    assert_eq!(bytes.len(), 128);
+    let mut out = [0u8; 64];
+    for i in 0..64 {
+        let hi = (bytes[i * 2] as char).to_digit(16).unwrap() as u8;
+        let lo = (bytes[i * 2 + 1] as char).to_digit(16).unwrap() as u8;
+        out[i] = (hi << 4) | lo;
+    }
+    out
+}
+
+/// Safe in-memory blocking pipe pair for testing synchronous handshake I/O.
+fn os_pipe_pair() -> (ChannelReader, ChannelWriter) {
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    (
+        ChannelReader {
+            rx,
+            buf: std::collections::VecDeque::new(),
+        },
+        ChannelWriter { tx },
+    )
+}
+
+struct ChannelReader {
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    buf: std::collections::VecDeque<u8>,
+}
+
+impl std::io::Read for ChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.buf.is_empty() {
+            match self.rx.recv() {
+                Ok(chunk) => self.buf.extend(chunk),
+                Err(_) => return Ok(0),
+            }
+        }
+        let mut n = 0;
+        while n < out.len() {
+            if let Some(b) = self.buf.pop_front() {
+                out[n] = b;
+                n += 1;
+            } else {
+                break;
+            }
+        }
+        Ok(n)
+    }
+}
+
+struct ChannelWriter {
+    tx: std::sync::mpsc::Sender<Vec<u8>>,
+}
+
+impl std::io::Write for ChannelWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.tx
+            .send(buf.to_vec())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "channel closed"))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}

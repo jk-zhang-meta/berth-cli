@@ -1,0 +1,941 @@
+//! Per-account shared Micro-VM lifecycle orchestrator (`VmManager`).
+//!
+//! Guarantees:
+//! - **1 shared Micro-VM per active `account_key`**: concurrent interactive
+//!   terminals and `berth exec` calls for the same account reuse one booted VM
+//!   and `GuestTransport`, each receiving a unique `session_id` (isolated
+//!   `mntns + netns` inside `berth-guestd`).
+//! - **Full cross-account parallelism**: per-account async locks allow
+//!   distinct accounts to boot, execute, and shut down concurrently without
+//!   blocking one another.
+//! - **Single-writer lock on `home.img`**: acquires both an in-process registry
+//!   guard and an OS-level exclusive advisory lock (`home.img.lock`), failing
+//!   closed with [`VmError::LockConflict`] on contention.
+//! - **Idle auto-shutdown with `fstrim`**: once a VM has zero active sessions
+//!   for `idle_timeout` (default 20 min, configurable within policy),
+//!   [`VmManager::reap_idle_vms`] sends `ControlMessage::Shutdown { fstrim: true }`,
+//!   invokes `backend.shutdown_graceful(handle, true, grace)`, and releases
+//!   both the `home.img` lock and any pinned [`ImageStore`] reference.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use berth_protocol::ControlMessage;
+use tokio::sync::Mutex as AsyncMutex;
+use uuid::Uuid;
+
+use crate::vm::backend::{
+    AccountVmSpec, DEFAULT_IDLE_SHUTDOWN_TIMEOUT, DEFAULT_SHUTDOWN_GRACE, VmBackend, VmError,
+    VmHandle,
+};
+use crate::vm::image_store::ImageStore;
+use crate::vm::transport::GuestTransport;
+
+/// Configuration for [`VmManager`].
+#[derive(Debug, Clone)]
+pub struct VmManagerConfig {
+    pub default_idle_timeout: Duration,
+    pub shutdown_grace: Duration,
+    pub fstrim_on_idle_shutdown: bool,
+}
+
+impl Default for VmManagerConfig {
+    fn default() -> Self {
+        Self {
+            default_idle_timeout: DEFAULT_IDLE_SHUTDOWN_TIMEOUT,
+            shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
+            fstrim_on_idle_shutdown: true,
+        }
+    }
+}
+
+/// Metadata recorded for one active terminal or `exec` session sharing a VM.
+#[derive(Debug, Clone)]
+pub struct ActiveSessionInfo {
+    pub session_id: String,
+    pub label: String,
+    pub started_at: Instant,
+}
+
+/// Active session lease returned by [`VmManager::acquire_session`].
+///
+/// Multiple concurrent leases for the same `account_key` share the same
+/// [`VmHandle`] and [`GuestTransport`], while carrying distinct `session_id`s.
+#[derive(Clone)]
+pub struct VmSessionLease {
+    pub account_key: String,
+    pub session_id: String,
+    pub handle: VmHandle,
+    pub transport: GuestTransport,
+}
+
+impl std::fmt::Debug for VmSessionLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmSessionLease")
+            .field("account_key", &self.account_key)
+            .field("session_id", &self.session_id)
+            .field("vm_id", &self.handle.vm_id)
+            .field("runtime_id", &self.handle.runtime_id)
+            .finish()
+    }
+}
+
+/// Snapshot of a running account VM managed by [`VmManager`].
+#[derive(Debug, Clone)]
+pub struct ManagedVmSnapshot {
+    pub account_key: String,
+    pub handle: VmHandle,
+    pub active_session_ids: Vec<String>,
+    pub idle_since: Option<Instant>,
+    pub idle_timeout: Duration,
+}
+
+/// Single-writer exclusive lock guard for an account's `home.img` disk.
+struct HomeDiskLock {
+    lock_path: PathBuf,
+    _file: File,
+}
+
+impl HomeDiskLock {
+    fn acquire(home_disk_path: &Path) -> Result<Self, VmError> {
+        let lock_path = lock_path_for_home_disk(home_disk_path);
+        if let Some(parent) = lock_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        {
+            let mut active = in_process_disk_locks()
+                .lock()
+                .expect("home disk lock table poisoned");
+            if active.contains(&lock_path) {
+                return Err(VmError::LockConflict(format!(
+                    "home disk '{}' is already exclusively locked by another active VM",
+                    home_disk_path.display()
+                )));
+            }
+            active.insert(lock_path.clone());
+        }
+
+        let file_res = (|| -> Result<File, VmError> {
+            let file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)?;
+            file.try_lock().map_err(|_| {
+                VmError::LockConflict(format!(
+                    "home disk '{}' is exclusively locked by another process ({})",
+                    home_disk_path.display(),
+                    lock_path.display()
+                ))
+            })?;
+            Ok(file)
+        })();
+
+        match file_res {
+            Ok(file) => Ok(Self {
+                lock_path,
+                _file: file,
+            }),
+            Err(err) => {
+                in_process_disk_locks()
+                    .lock()
+                    .expect("home disk lock table poisoned")
+                    .remove(&lock_path);
+                Err(err)
+            }
+        }
+    }
+}
+
+impl Drop for HomeDiskLock {
+    fn drop(&mut self) {
+        in_process_disk_locks()
+            .lock()
+            .expect("home disk lock table poisoned")
+            .remove(&self.lock_path);
+    }
+}
+
+fn in_process_disk_locks() -> &'static StdMutex<HashSet<PathBuf>> {
+    static LOCKS: OnceLock<StdMutex<HashSet<PathBuf>>> = OnceLock::new();
+    LOCKS.get_or_init(|| StdMutex::new(HashSet::new()))
+}
+
+fn lock_path_for_home_disk(home_disk: &Path) -> PathBuf {
+    let mut name = home_disk
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| "home.img".into());
+    name.push(".lock");
+    home_disk.with_file_name(name)
+}
+
+struct ImagePin {
+    store: Arc<ImageStore>,
+    vm_id: String,
+    released: bool,
+}
+
+impl ImagePin {
+    fn acquire(store: &Arc<ImageStore>, vm_id: &str, generation_id: &str) -> Result<Self, VmError> {
+        store.acquire_ref(vm_id, Some(generation_id))?;
+        Ok(Self {
+            store: Arc::clone(store),
+            vm_id: vm_id.to_string(),
+            released: false,
+        })
+    }
+
+    /// Releases the on-disk `refs/<vm_id>.ref` ONLY after VM termination is confirmed
+    /// (or when boot failed before starting a VM). Dropping without calling this
+    /// preserves the on-disk pin defensively so GC cannot reclaim a live VM's generation.
+    fn release_confirmed(mut self) {
+        if !self.released {
+            self.released = true;
+            let _ = self.store.release_ref(&self.vm_id);
+        }
+    }
+}
+
+/// Exclusive ownership bundle holding `HomeDiskLock` and optional `ImagePin`
+/// until VM termination is confirmed.
+struct VmResourceLease {
+    home_lock: Option<HomeDiskLock>,
+    image_pin: Option<ImagePin>,
+}
+
+impl VmResourceLease {
+    fn new(home_lock: HomeDiskLock, image_pin: Option<ImagePin>) -> Self {
+        Self {
+            home_lock: Some(home_lock),
+            image_pin,
+        }
+    }
+
+    fn release_confirmed(mut self) {
+        if let Some(pin) = self.image_pin.take() {
+            pin.release_confirmed();
+        }
+        let _ = self.home_lock.take();
+    }
+}
+
+struct ManagedAccountVm {
+    handle: VmHandle,
+    transport: GuestTransport,
+    sessions: BTreeMap<String, ActiveSessionInfo>,
+    idle_since: Option<Instant>,
+    idle_timeout: Duration,
+    resources: VmResourceLease,
+}
+
+/// Holds exclusive disk lock + image pin for a VM whose termination could not yet
+/// be confirmed (both graceful shutdown and force_kill failed), preventing disk
+/// corruption or GC deletion until termination succeeds.
+struct RetainedUnconfirmedVm {
+    account_key: String,
+    handle: VmHandle,
+    resources: VmResourceLease,
+}
+
+/// Platform-agnostic Micro-VM lifecycle orchestrator managing 1 shared VM per `account_key`.
+pub struct VmManager {
+    backend: Arc<dyn VmBackend>,
+    image_store: Option<Arc<ImageStore>>,
+    config: VmManagerConfig,
+    account_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    vms: Arc<StdMutex<HashMap<String, ManagedAccountVm>>>,
+    retained_unconfirmed: Arc<StdMutex<HashMap<String, RetainedUnconfirmedVm>>>,
+}
+
+impl VmManager {
+    pub fn new(backend: Arc<dyn VmBackend>, config: VmManagerConfig) -> Self {
+        Self {
+            backend,
+            image_store: None,
+            config,
+            account_locks: StdMutex::new(HashMap::new()),
+            vms: Arc::new(StdMutex::new(HashMap::new())),
+            retained_unconfirmed: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn with_image_store(mut self, image_store: Arc<ImageStore>) -> Self {
+        self.image_store = Some(image_store);
+        self
+    }
+
+    pub fn backend(&self) -> &Arc<dyn VmBackend> {
+        &self.backend
+    }
+
+    /// Number of VMs whose termination has not yet been confirmed and whose
+    /// `HomeDiskLock` + `ImagePin` remain defensively held.
+    pub fn retained_unconfirmed_count(&self) -> usize {
+        self.retained_unconfirmed
+            .lock()
+            .expect("retained_unconfirmed lock poisoned")
+            .len()
+    }
+
+    fn account_lock(&self, account_key: &str) -> Arc<AsyncMutex<()>> {
+        let mut guard = self
+            .account_locks
+            .lock()
+            .expect("account_locks mutex poisoned");
+        Arc::clone(
+            guard
+                .entry(account_key.to_string())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    /// Acquires a unique session on the shared Micro-VM for `spec.account_key`.
+    ///
+    /// - Reuses an already-running VM for `spec.account_key` without rebooting.
+    /// - If a cached VM's transport is closed, explicitly retires/terminates that
+    ///   stale VM entry under the account lock before cold-booting a replacement.
+    /// - Executes boot (`ensure_vm` + `open_transport`) inside a cancellation-safe
+    ///   supervisor task that holds `HomeDiskLock` and `ImagePin` until VM
+    ///   termination is confirmed if the caller cancels mid-boot or open fails.
+    pub async fn acquire_session(
+        &self,
+        spec: &AccountVmSpec,
+        session_label: impl Into<String>,
+    ) -> Result<VmSessionLease, VmError> {
+        spec.validate()?;
+        let acct_lock = self.account_lock(&spec.account_key);
+        let acct_guard = acct_lock.lock_owned().await;
+
+        let session_id = format!("sess-{}", Uuid::new_v4());
+        let label = session_label.into();
+
+        let (reply_tx, reply_rx) =
+            tokio::sync::oneshot::channel::<Result<VmSessionLease, VmError>>();
+
+        let backend = Arc::clone(&self.backend);
+        let image_store = self.image_store.clone();
+        let vms = Arc::clone(&self.vms);
+        let retained = Arc::clone(&self.retained_unconfirmed);
+        let config = self.config.clone();
+        let spec_owned = spec.clone();
+
+        tokio::spawn(async move {
+            let _acct_guard = acct_guard;
+
+            if reply_tx.is_closed() {
+                return;
+            }
+
+            // Fast path: reuse existing live VM, OR extract stale closed-transport VM for retirement.
+            let stale_entry = {
+                let mut map = vms.lock().expect("vms lock poisoned");
+                match map.get_mut(&spec_owned.account_key) {
+                    Some(entry) if !entry.transport.is_closed() => {
+                        entry.idle_since = None;
+                        entry.sessions.insert(
+                            session_id.clone(),
+                            ActiveSessionInfo {
+                                session_id: session_id.clone(),
+                                label,
+                                started_at: Instant::now(),
+                            },
+                        );
+                        let lease = VmSessionLease {
+                            account_key: spec_owned.account_key.clone(),
+                            session_id: session_id.clone(),
+                            handle: entry.handle.clone(),
+                            transport: entry.transport.clone(),
+                        };
+                        drop(map);
+                        if reply_tx.send(Ok(lease)).is_err() {
+                            release_session_in_map(&vms, &spec_owned.account_key, &session_id);
+                        }
+                        return;
+                    }
+                    Some(_) => map.remove(&spec_owned.account_key),
+                    None => None,
+                }
+            };
+
+            // Explicitly retire/terminate stale cached VM BEFORE cold-booting replacement
+            // so `HomeDiskLock` and `ImagePin` never collide.
+            if let Some(stale) = stale_entry
+                && let Err(err) = teardown_entry_owned(
+                    Arc::clone(&backend),
+                    stale,
+                    false,
+                    config.shutdown_grace,
+                    Arc::clone(&retained),
+                )
+                .await
+            {
+                let _ = reply_tx.send(Err(err));
+                return;
+            }
+
+            // Retry clearing any previously retained unconfirmed VM for this account before boot.
+            if let Err(err) =
+                retry_retained_for_account(&backend, &retained, &spec_owned.account_key).await
+            {
+                let _ = reply_tx.send(Err(err));
+                return;
+            }
+
+            if reply_tx.is_closed() {
+                return;
+            }
+
+            // Cold path: lock home.img single-writer and pin image generation ref.
+            let home_lock = match HomeDiskLock::acquire(&spec_owned.layers.home_disk_path) {
+                Ok(lock) => lock,
+                Err(err) => {
+                    let _ = reply_tx.send(Err(err));
+                    return;
+                }
+            };
+            let image_pin = match image_store.as_ref() {
+                Some(store) => {
+                    match ImagePin::acquire(store, &spec_owned.vm_id, &spec_owned.generation_id) {
+                        Ok(pin) => Some(pin),
+                        Err(err) => {
+                            drop(home_lock);
+                            let _ = reply_tx.send(Err(err));
+                            return;
+                        }
+                    }
+                }
+                None => None,
+            };
+            let resources = VmResourceLease::new(home_lock, image_pin);
+
+            // Boot VM on blocking pool while holding `resources` + `_acct_guard` in this
+            // detached supervisor task (immune to caller future cancellation!).
+            let ensure_backend = Arc::clone(&backend);
+            let ensure_spec = spec_owned.clone();
+            let ensure_join =
+                tokio::task::spawn_blocking(move || ensure_backend.ensure_vm(&ensure_spec)).await;
+            let handle = match ensure_join {
+                Ok(Ok(h)) => h,
+                Ok(Err(err)) => {
+                    resources.release_confirmed();
+                    let _ = reply_tx.send(Err(err));
+                    return;
+                }
+                Err(join_err) => {
+                    resources.release_confirmed();
+                    let _ = reply_tx.send(Err(VmError::Backend {
+                        backend: backend.name(),
+                        message: format!("ensure_vm task failed: {join_err}"),
+                    }));
+                    return;
+                }
+            };
+
+            // If caller cancelled while ensure_vm was in flight, force-kill and confirm
+            // termination BEFORE releasing HomeDiskLock and ImagePin!
+            if reply_tx.is_closed() {
+                let _ = terminate_and_release_or_retain(
+                    &backend,
+                    &handle,
+                    None,
+                    false,
+                    Duration::ZERO,
+                    true,
+                    resources,
+                    &retained,
+                )
+                .await;
+                return;
+            }
+
+            let open_backend = Arc::clone(&backend);
+            let open_handle = handle.clone();
+            let rt_handle = tokio::runtime::Handle::current();
+            let open_join = tokio::task::spawn_blocking(move || {
+                let _enter = rt_handle.enter();
+                open_backend.open_transport(&open_handle)
+            })
+            .await;
+            let transport = match open_join {
+                Ok(Ok(t)) => t,
+                Ok(Err(err)) => {
+                    let _ = terminate_and_release_or_retain(
+                        &backend,
+                        &handle,
+                        None,
+                        false,
+                        Duration::ZERO,
+                        true,
+                        resources,
+                        &retained,
+                    )
+                    .await;
+                    let _ = reply_tx.send(Err(err));
+                    return;
+                }
+                Err(join_err) => {
+                    let _ = terminate_and_release_or_retain(
+                        &backend,
+                        &handle,
+                        None,
+                        false,
+                        Duration::ZERO,
+                        true,
+                        resources,
+                        &retained,
+                    )
+                    .await;
+                    let _ = reply_tx.send(Err(VmError::Backend {
+                        backend: backend.name(),
+                        message: format!("open_transport task failed: {join_err}"),
+                    }));
+                    return;
+                }
+            };
+
+            if reply_tx.is_closed() {
+                let _ = terminate_and_release_or_retain(
+                    &backend,
+                    &handle,
+                    Some(&transport),
+                    false,
+                    Duration::ZERO,
+                    true,
+                    resources,
+                    &retained,
+                )
+                .await;
+                return;
+            }
+
+            let idle_timeout = if spec_owned.idle_timeout.is_zero() {
+                config.default_idle_timeout
+            } else {
+                spec_owned.idle_timeout
+            };
+
+            let mut sessions = BTreeMap::new();
+            sessions.insert(
+                session_id.clone(),
+                ActiveSessionInfo {
+                    session_id: session_id.clone(),
+                    label,
+                    started_at: Instant::now(),
+                },
+            );
+
+            let lease = VmSessionLease {
+                account_key: spec_owned.account_key.clone(),
+                session_id: session_id.clone(),
+                handle: handle.clone(),
+                transport: transport.clone(),
+            };
+
+            vms.lock().expect("vms lock poisoned").insert(
+                spec_owned.account_key.clone(),
+                ManagedAccountVm {
+                    handle: handle.clone(),
+                    transport,
+                    sessions,
+                    idle_since: None,
+                    idle_timeout,
+                    resources,
+                },
+            );
+
+            // If caller dropped receiver in the narrow window after is_closed(),
+            // remove and terminate the newly booted VM cleanly before releasing resources.
+            if reply_tx.send(Ok(lease)).is_err() {
+                let maybe_entry = vms
+                    .lock()
+                    .expect("vms lock poisoned")
+                    .remove(&spec_owned.account_key);
+                if let Some(entry) = maybe_entry {
+                    let _ = teardown_entry_owned(
+                        Arc::clone(&backend),
+                        entry,
+                        false,
+                        Duration::ZERO,
+                        Arc::clone(&retained),
+                    )
+                    .await;
+                }
+            }
+        });
+
+        reply_rx.await.map_err(|_| VmError::Backend {
+            backend: self.backend.name(),
+            message: "VM boot supervisor terminated unexpectedly".into(),
+        })?
+    }
+
+    /// Releases an active session from its account VM.
+    ///
+    /// When the final session disconnects, marks the VM idle so
+    /// [`reap_idle_vms`](Self::reap_idle_vms) will gracefully shut it down with
+    /// `fstrim` after `idle_timeout` elapses.
+    pub async fn release_session(&self, account_key: &str, session_id: &str) -> bool {
+        let acct_lock = self.account_lock(account_key);
+        let _acct_guard = acct_lock.lock().await;
+        release_session_in_map(&self.vms, account_key, session_id)
+    }
+
+    /// Synchronously releases an active session (cancellation-safe for `Drop` guards).
+    pub fn release_session_sync(&self, account_key: &str, session_id: &str) -> bool {
+        release_session_in_map(&self.vms, account_key, session_id)
+    }
+
+    /// Returns snapshots of all currently running account VMs.
+    pub fn list_active_vms(&self) -> Vec<ManagedVmSnapshot> {
+        let vms = self.vms.lock().expect("vms lock poisoned");
+        vms.iter()
+            .map(|(acct, entry)| ManagedVmSnapshot {
+                account_key: acct.clone(),
+                handle: entry.handle.clone(),
+                active_session_ids: entry.sessions.keys().cloned().collect(),
+                idle_since: entry.idle_since,
+                idle_timeout: entry.idle_timeout,
+            })
+            .collect()
+    }
+
+    /// Scans all managed VMs and gracefully shuts down any VM that has had zero
+    /// active sessions for at least its `idle_timeout`, issuing `fstrim: true`.
+    ///
+    /// Returns the list of `account_key`s shut down in this pass.
+    pub async fn reap_idle_vms(&self) -> Result<Vec<String>, VmError> {
+        let candidates: Vec<String> = {
+            let vms = self.vms.lock().expect("vms lock poisoned");
+            let now = Instant::now();
+            vms.iter()
+                .filter_map(|(acct, entry)| {
+                    if entry.sessions.is_empty()
+                        && let Some(since) = entry.idle_since
+                        && now.saturating_duration_since(since) >= entry.idle_timeout
+                    {
+                        return Some(acct.clone());
+                    }
+                    None
+                })
+                .collect()
+        };
+
+        let mut reaped = Vec::new();
+        for acct in candidates {
+            let acct_lock = self.account_lock(&acct);
+            let acct_guard = acct_lock.lock_owned().await;
+
+            // Re-verify under per-account lock that no new session raced in.
+            let should_reap = {
+                let vms = self.vms.lock().expect("vms lock poisoned");
+                vms.get(&acct).is_some_and(|entry| {
+                    entry.sessions.is_empty()
+                        && entry
+                            .idle_since
+                            .is_some_and(|s| s.elapsed() >= entry.idle_timeout)
+                })
+            };
+            if !should_reap {
+                continue;
+            }
+
+            let entry = {
+                let mut vms = self.vms.lock().expect("vms lock poisoned");
+                vms.remove(&acct)
+            };
+            if let Some(entry) = entry {
+                self.teardown_vm_entry_supervised(
+                    entry,
+                    self.config.fstrim_on_idle_shutdown,
+                    acct_guard,
+                )
+                .await?;
+                reaped.push(acct);
+            }
+        }
+        Ok(reaped)
+    }
+
+    /// Spawns a background idle-reaper task polling every `poll_interval`.
+    pub fn spawn_idle_reaper(
+        self: &Arc<Self>,
+        poll_interval: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(poll_interval.max(Duration::from_millis(10)));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                let _ = manager.reap_idle_vms().await;
+            }
+        })
+    }
+
+    /// Explicitly shuts down the Micro-VM for `account_key`.
+    pub async fn shutdown_account(&self, account_key: &str, fstrim: bool) -> Result<bool, VmError> {
+        let acct_lock = self.account_lock(account_key);
+        let acct_guard = acct_lock.lock_owned().await;
+
+        let entry = {
+            let mut vms = self.vms.lock().expect("vms lock poisoned");
+            vms.remove(account_key)
+        };
+        if let Some(entry) = entry {
+            self.teardown_vm_entry_supervised(entry, fstrim, acct_guard)
+                .await?;
+            Ok(true)
+        } else {
+            let cleared =
+                retry_retained_for_account(&self.backend, &self.retained_unconfirmed, account_key)
+                    .await?;
+            drop(acct_guard);
+            Ok(cleared)
+        }
+    }
+
+    /// Shuts down every running Micro-VM managed by this instance.
+    pub async fn shutdown_all(&self, fstrim: bool) -> Result<usize, VmError> {
+        let mut accounts: Vec<String> = {
+            self.vms
+                .lock()
+                .expect("vms lock poisoned")
+                .keys()
+                .cloned()
+                .collect()
+        };
+        {
+            let retained = self
+                .retained_unconfirmed
+                .lock()
+                .expect("retained_unconfirmed lock poisoned");
+            for item in retained.values() {
+                if !accounts.contains(&item.account_key) {
+                    accounts.push(item.account_key.clone());
+                }
+            }
+        }
+        let mut count = 0usize;
+        for acct in accounts {
+            if self.shutdown_account(&acct, fstrim).await? {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    async fn teardown_vm_entry_supervised(
+        &self,
+        entry: ManagedAccountVm,
+        fstrim: bool,
+        acct_guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(), VmError> {
+        let backend = Arc::clone(&self.backend);
+        let retained = Arc::clone(&self.retained_unconfirmed);
+        let grace = self.config.shutdown_grace;
+
+        // Cancellation-safe detached teardown supervisor: even if the caller drops
+        // this future mid-shutdown, the supervisor holds `acct_guard`, `HomeDiskLock`,
+        // and `ImagePin` until termination is confirmed (or retained on failure).
+        let handle = tokio::spawn(async move {
+            let _acct_guard = acct_guard;
+            teardown_entry_owned(backend, entry, fstrim, grace, retained).await
+        });
+
+        handle.await.map_err(|e| VmError::Backend {
+            backend: self.backend.name(),
+            message: format!("VM teardown supervisor failed: {e}"),
+        })?
+    }
+}
+
+fn release_session_in_map(
+    vms: &Arc<StdMutex<HashMap<String, ManagedAccountVm>>>,
+    account_key: &str,
+    session_id: &str,
+) -> bool {
+    let mut map = vms.lock().expect("vms lock poisoned");
+    let Some(entry) = map.get_mut(account_key) else {
+        return false;
+    };
+    let removed = entry.sessions.remove(session_id).is_some();
+    if entry.sessions.is_empty() && entry.idle_since.is_none() {
+        entry.idle_since = Some(Instant::now());
+    }
+    removed
+}
+
+async fn terminate_vm_confirmed(
+    backend: &Arc<dyn VmBackend>,
+    handle: &VmHandle,
+    transport: Option<&GuestTransport>,
+    fstrim: bool,
+    grace: Duration,
+    force_only: bool,
+) -> Result<(), VmError> {
+    if let Some(tr) = transport
+        && !tr.is_closed()
+    {
+        if !force_only {
+            let grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+            let notify_timeout = grace.min(Duration::from_secs(2));
+            let _ = tokio::time::timeout(
+                notify_timeout,
+                tr.send_control(ControlMessage::Shutdown { grace_ms, fstrim }),
+            )
+            .await;
+        }
+        tr.close().await;
+    }
+
+    let mut graceful_err: Option<VmError> = None;
+    if !force_only {
+        let b = Arc::clone(backend);
+        let h = handle.clone();
+        match tokio::task::spawn_blocking(move || b.shutdown_graceful(&h, fstrim, grace)).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    vm_id = %handle.vm_id,
+                    error = %err,
+                    "graceful VM shutdown failed; escalating to force_kill before releasing locks"
+                );
+                graceful_err = Some(err);
+            }
+            Err(join_err) => {
+                graceful_err = Some(VmError::Backend {
+                    backend: backend.name(),
+                    message: format!("shutdown_graceful task failed: {join_err}"),
+                });
+            }
+        }
+    }
+
+    let b = Arc::clone(backend);
+    let h = handle.clone();
+    match tokio::task::spawn_blocking(move || b.force_kill(&h)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(kill_err)) => {
+            if let Some(g_err) = graceful_err {
+                Err(VmError::Backend {
+                    backend: backend.name(),
+                    message: format!(
+                        "graceful shutdown failed ({g_err}) and force_kill failed ({kill_err}); retaining home disk lock and image pin"
+                    ),
+                })
+            } else {
+                Err(kill_err)
+            }
+        }
+        Err(join_err) => Err(VmError::Backend {
+            backend: backend.name(),
+            message: format!(
+                "force_kill task failed ({join_err}); retaining home disk lock and image pin"
+            ),
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn terminate_and_release_or_retain(
+    backend: &Arc<dyn VmBackend>,
+    handle: &VmHandle,
+    transport: Option<&GuestTransport>,
+    fstrim: bool,
+    grace: Duration,
+    force_only: bool,
+    resources: VmResourceLease,
+    retained: &Arc<StdMutex<HashMap<String, RetainedUnconfirmedVm>>>,
+) -> Result<(), VmError> {
+    match terminate_vm_confirmed(backend, handle, transport, fstrim, grace, force_only).await {
+        Ok(()) => {
+            resources.release_confirmed();
+            Ok(())
+        }
+        Err(err) => {
+            retained
+                .lock()
+                .expect("retained_unconfirmed lock poisoned")
+                .insert(
+                    handle.vm_id.clone(),
+                    RetainedUnconfirmedVm {
+                        account_key: handle.account_key.clone(),
+                        handle: handle.clone(),
+                        resources,
+                    },
+                );
+            Err(err)
+        }
+    }
+}
+
+async fn teardown_entry_owned(
+    backend: Arc<dyn VmBackend>,
+    entry: ManagedAccountVm,
+    fstrim: bool,
+    grace: Duration,
+    retained: Arc<StdMutex<HashMap<String, RetainedUnconfirmedVm>>>,
+) -> Result<(), VmError> {
+    terminate_and_release_or_retain(
+        &backend,
+        &entry.handle,
+        Some(&entry.transport),
+        fstrim,
+        grace,
+        false,
+        entry.resources,
+        &retained,
+    )
+    .await
+}
+
+async fn retry_retained_for_account(
+    backend: &Arc<dyn VmBackend>,
+    retained: &Arc<StdMutex<HashMap<String, RetainedUnconfirmedVm>>>,
+    account_key: &str,
+) -> Result<bool, VmError> {
+    let items: Vec<RetainedUnconfirmedVm> = {
+        let mut guard = retained.lock().expect("retained_unconfirmed lock poisoned");
+        let keys: Vec<String> = guard
+            .iter()
+            .filter(|(_, v)| v.account_key == account_key)
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+    };
+
+    if items.is_empty() {
+        return Ok(false);
+    }
+
+    let mut first_err: Option<VmError> = None;
+    for item in items {
+        if let Err(err) = terminate_and_release_or_retain(
+            backend,
+            &item.handle,
+            None,
+            false,
+            Duration::ZERO,
+            true,
+            item.resources,
+            retained,
+        )
+        .await
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    }
+
+    if let Some(err) = first_err {
+        Err(err)
+    } else {
+        Ok(true)
+    }
+}

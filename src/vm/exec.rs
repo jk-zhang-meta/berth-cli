@@ -1,0 +1,572 @@
+//! Agent-agnostic non-interactive `ExecOrchestrator` (`berth exec`).
+//!
+//! Core guarantees:
+//! - **ZERO `match agent`**: dispatches strictly through [`AgentRegistry`] and
+//!   [`AgentAdapter`], so any 5th/6th agent works identically without touching
+//!   orchestrator code.
+//! - **Host-side recursion depth guard (`<= 2`)**: reads `_BERTH_HOST_CALL_DEPTH`
+//!   exclusively on the host (depths `0`, `1`, `2` allowed; depth `>= 3`
+//!   rejected fail-closed with [`VmError::RecursionLimitExceeded`]), propagates
+//!   `next_depth` explicitly in host-child execution env (`host_child_env`), and
+//!   NEVER leaks `_BERTH_HOST_CALL_DEPTH`, `BERTH_*`, or `AGS_BERTH_*` into the
+//!   guest VM!
+//! - **Per-account serialization with `--timeout`**: concurrent `berth exec`
+//!   calls targeting the same `account_key` serialize cleanly on a per-account
+//!   semaphore bounded by the call's timeout budget across queueing, VM
+//!   acquisition, guest execution, and cancellation delivery.
+//! - **Cancellation-safe session lease release**: an RAII drop guard guarantees
+//!   external future cancellation still releases the [`VmSessionLease`] cleanly.
+//! - **Cross-account full parallelism**: distinct accounts acquire independent
+//!   semaphores and execute concurrently.
+
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use bytes::Bytes;
+use tokio::sync::Semaphore;
+
+use berth_protocol::{ChannelKind, ControlMessage, SyncedAssetFile};
+
+use crate::agent_adapter::{
+    AgentRegistry, ExecPlan, ExecRequest, ExecResult, GatewayBinding, GatewayContext,
+    GuestConfigFile, PromptInjection, is_forbidden_berth_env_key,
+};
+use crate::vm::backend::{AccountVmSpec, VmError, sha256_bytes_hex};
+use crate::vm::manager::{VmManager, VmSessionLease};
+use crate::vm::transport::GuestTransport;
+
+/// Host-only environment variable tracking nested `berth exec` call depth.
+/// MUST NEVER be forwarded into the guest VM environment!
+pub const HOST_CALL_DEPTH_ENV: &str = "_BERTH_HOST_CALL_DEPTH";
+
+/// Maximum permitted host recursion depth (`0 -> 1 -> 2` allowed; `>= 3` rejected).
+pub const MAX_HOST_CALL_DEPTH: u32 = 2;
+
+/// Default exec timeout when `ExecRequest::timeout_secs == 0`.
+pub const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Raw process output returned by a guest execution driver prior to adapter parsing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawExecOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
+}
+
+/// Complete, sanitized guest launch payload compiled from an [`AgentAdapter`].
+///
+/// Carries:
+/// - Full [`GatewayBinding`] (`set_env`, `unset_env`, `config_patches`,
+///   `subprocess_scrub_keys`),
+/// - Full [`PromptInjection`] (`cli_args` and ALL `guest_files`),
+/// - Explicit host-only recursion propagation (`next_host_call_depth` &
+///   `host_child_env`), strictly isolated from `guest_env`.
+#[derive(Debug, Clone)]
+pub struct CompiledExecInvocation {
+    pub session_id: String,
+    pub agent_id: String,
+    pub guest_cwd: String,
+    pub plan: ExecPlan,
+    pub gateway_binding: GatewayBinding,
+    pub prompt_injection: PromptInjection,
+    pub guest_env: BTreeMap<String, String>,
+    pub unset_env: Vec<String>,
+    pub config_patches: Vec<GuestConfigFile>,
+    pub subprocess_scrub_keys: Vec<String>,
+    pub next_host_call_depth: u32,
+    /// Host-only environment variables to apply when spawning host-side child
+    /// processes (carries `_BERTH_HOST_CALL_DEPTH=<next_depth>`). MUST NEVER be
+    /// forwarded into the guest VM!
+    pub host_child_env: BTreeMap<String, String>,
+    pub gateway_loopback_port: u16,
+    pub session_token: String,
+}
+
+impl CompiledExecInvocation {
+    /// Returns every guest file required by this session (`config_patches` +
+    /// all `prompt_injection.guest_files`).
+    pub fn all_guest_files(&self) -> Vec<&GuestConfigFile> {
+        self.config_patches
+            .iter()
+            .chain(self.prompt_injection.guest_files.iter())
+            .collect()
+    }
+
+    /// Builds the sanitized [`ControlMessage::StartSession`] contract message,
+    /// honoring `unset_env`, `prompt_injection.cli_args`, and the primary prompt file.
+    pub fn build_start_session_message(&self) -> ControlMessage {
+        let prompt_file = self.prompt_injection.guest_files.first();
+        let mut argv = self.plan.argv.clone();
+        if !self.prompt_injection.cli_args.is_empty() && !argv.is_empty() {
+            let tail = argv.split_off(1);
+            argv.extend(self.prompt_injection.cli_args.iter().cloned());
+            argv.extend(tail);
+        }
+
+        let mut sanitized_env = self.guest_env.clone();
+        for key in &self.unset_env {
+            sanitized_env.remove(key);
+        }
+        sanitized_env.retain(|k, _| {
+            !k.eq_ignore_ascii_case(HOST_CALL_DEPTH_ENV) && !is_forbidden_berth_env_key(k)
+        });
+
+        ControlMessage::StartSession {
+            session_id: self.session_id.clone(),
+            agent: self.agent_id.clone(),
+            argv,
+            env: sanitized_env,
+            guest_cwd: self.guest_cwd.clone(),
+            term: "dumb".to_string(),
+            cols: 120,
+            rows: 40,
+            workstation_enabled: self.plan.workstation_enabled,
+            read_only_workspace: self.plan.read_only_workspace,
+            prompt_file_path: prompt_file.map(|f| f.guest_path.clone()),
+            prompt_content: prompt_file.map(|f| f.content.clone()),
+            gateway_loopback_port: self.gateway_loopback_port,
+            session_token: self.session_token.clone(),
+        }
+    }
+
+    /// Builds an accompanying [`ControlMessage::WorkflowAssetSync`] carrying all
+    /// [`GatewayBinding::config_patches`] and any additional or home-relative
+    /// [`PromptInjection::guest_files`] not covered by `StartSession.prompt_file_path`.
+    pub fn build_session_files_sync_message(&self) -> Option<ControlMessage> {
+        let mut files = Vec::new();
+        for patch in &self.config_patches {
+            files.push(guest_config_file_to_synced_asset(patch));
+        }
+        for (idx, prompt_file) in self.prompt_injection.guest_files.iter().enumerate() {
+            // Primary absolute prompt file (e.g. `/run/sys-state/workstation-prompt.txt`)
+            // is delivered directly in `StartSession`; sync all additional prompt files
+            // as well as any relative guest-home prompt/rule files.
+            if idx == 0 && prompt_file.guest_path.starts_with('/') {
+                continue;
+            }
+            files.push(guest_config_file_to_synced_asset(prompt_file));
+        }
+        if files.is_empty() {
+            return None;
+        }
+        Some(ControlMessage::WorkflowAssetSync {
+            session_id: self.session_id.clone(),
+            generation: 1,
+            files,
+        })
+    }
+}
+
+fn guest_config_file_to_synced_asset(file: &GuestConfigFile) -> SyncedAssetFile {
+    let raw = file.content.as_bytes();
+    SyncedAssetFile {
+        rel_path: file.guest_path.trim_start_matches('/').to_string(),
+        sha256_hex: sha256_bytes_hex(raw),
+        mode: Some(file.mode),
+        data_b64: BASE64.encode(raw),
+    }
+}
+
+/// Builds the explicit host-child environment map carrying `_BERTH_HOST_CALL_DEPTH`.
+pub fn host_child_env_with_depth(next_depth: u32) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    env.insert(HOST_CALL_DEPTH_ENV.to_string(), next_depth.to_string());
+    env
+}
+
+/// Applies `next_depth` explicitly to a host-side child `std::process::Command`.
+pub fn apply_host_child_depth_env(cmd: &mut std::process::Command, next_depth: u32) {
+    cmd.env(HOST_CALL_DEPTH_ENV, next_depth.to_string());
+}
+
+pub type DriverFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Transport-layer seam executing a [`CompiledExecInvocation`] inside a leased VM session.
+pub trait ExecSessionDriver: Send + Sync {
+    fn run_exec<'a>(
+        &'a self,
+        lease: &'a VmSessionLease,
+        invocation: &'a CompiledExecInvocation,
+        timeout: Duration,
+    ) -> DriverFuture<'a, Result<RawExecOutput, VmError>>;
+}
+
+/// Default production [`ExecSessionDriver`] communicating with `berth-guestd`
+/// over [`GuestTransport`](crate::vm::transport::GuestTransport).
+#[derive(Debug, Default)]
+pub struct GuestTransportExecDriver;
+
+impl ExecSessionDriver for GuestTransportExecDriver {
+    fn run_exec<'a>(
+        &'a self,
+        lease: &'a VmSessionLease,
+        invocation: &'a CompiledExecInvocation,
+        timeout: Duration,
+    ) -> DriverFuture<'a, Result<RawExecOutput, VmError>> {
+        Box::pin(async move {
+            let fut = async {
+                // Subscribe to session-scoped control events BEFORE sending StartSession
+                // so concurrent sessions sharing one VM never steal or drop each other's events.
+                let mut control_sub = lease
+                    .transport
+                    .subscribe_session_control(&invocation.session_id)
+                    .await?;
+
+                let start_msg = invocation.build_start_session_message();
+                control_sub.send_control(start_msg).await?;
+
+                if let Some(files_sync_msg) = invocation.build_session_files_sync_message() {
+                    control_sub.send_control(files_sync_msg).await?;
+                }
+
+                let exec_stream = lease.transport.open_channel(ChannelKind::Exec).await?;
+                if let Some(ref stdin_payload) = invocation.plan.stdin_payload {
+                    exec_stream
+                        .send(Bytes::copy_from_slice(stdin_payload.as_bytes()))
+                        .await?;
+                }
+                exec_stream.finish().await?;
+
+                let mut stdout_buf = Vec::new();
+                while let Some(chunk) = exec_stream.recv().await? {
+                    stdout_buf.extend_from_slice(&chunk);
+                }
+
+                let mut exit_code: Option<i32> = None;
+                let mut stderr_msg = String::new();
+                while let Some(env) = control_sub.recv().await? {
+                    match env.payload {
+                        ControlMessage::SessionStarted { .. } => {}
+                        ControlMessage::SessionExited {
+                            session_id,
+                            exit_code: code,
+                            ..
+                        } if session_id == invocation.session_id => {
+                            exit_code = Some(code);
+                            break;
+                        }
+                        ControlMessage::Error { code, message } => {
+                            stderr_msg = format!("{code}: {message}");
+                            exit_code = Some(1);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Treat control EOF without an explicit SessionExited (or Error)
+                // as a transport error — NEVER fabricate exit code 0!
+                let Some(exit_code) = exit_code else {
+                    return Err(VmError::Backend {
+                        backend: "transport",
+                        message: format!(
+                            "control stream reached EOF before receiving SessionExited for session '{}'",
+                            invocation.session_id
+                        ),
+                    });
+                };
+
+                Ok(RawExecOutput {
+                    stdout: String::from_utf8_lossy(&stdout_buf).into_owned(),
+                    stderr: stderr_msg,
+                    exit_code,
+                })
+            };
+
+            match tokio::time::timeout(timeout, fut).await {
+                Ok(res) => res,
+                Err(_) => {
+                    let cancel_timeout =
+                        timeout.clamp(Duration::from_millis(25), Duration::from_secs(1));
+                    let _ = tokio::time::timeout(
+                        cancel_timeout,
+                        lease.transport.send_control(ControlMessage::CancelSession {
+                            session_id: invocation.session_id.clone(),
+                        }),
+                    )
+                    .await;
+                    Err(VmError::Timeout(format!(
+                        "exec session '{}' timed out after {:?}",
+                        invocation.session_id, timeout
+                    )))
+                }
+            }
+        })
+    }
+}
+
+/// Complete host-side parameters for one orchestrated `berth exec` call.
+#[derive(Debug, Clone)]
+pub struct OrchestratedExecParams {
+    pub agent: String,
+    pub vm_spec: AccountVmSpec,
+    pub gateway_ctx: GatewayContext,
+    pub gateway_loopback_port: u16,
+    pub guest_cwd: String,
+    pub request: ExecRequest,
+    /// Optional explicit sub-second/custom timeout override (takes precedence over `request.timeout_secs`).
+    pub timeout_override: Option<Duration>,
+    /// Optional explicit host call depth override (reads `_BERTH_HOST_CALL_DEPTH` when `None`).
+    pub host_call_depth_override: Option<u32>,
+}
+
+/// Reads and parses the host-side `_BERTH_HOST_CALL_DEPTH` environment variable.
+pub fn read_host_call_depth_from_env() -> Result<u32, VmError> {
+    match std::env::var(HOST_CALL_DEPTH_ENV) {
+        Ok(raw) => parse_host_call_depth(&raw),
+        Err(std::env::VarError::NotPresent) => Ok(0),
+        Err(std::env::VarError::NotUnicode(_)) => Err(VmError::InvalidConfig(format!(
+            "{HOST_CALL_DEPTH_ENV} contains non-UTF-8 data"
+        ))),
+    }
+}
+
+/// Parses a raw `_BERTH_HOST_CALL_DEPTH` string (empty defaults to `0`).
+pub fn parse_host_call_depth(raw: &str) -> Result<u32, VmError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    trimmed.parse::<u32>().map_err(|e| {
+        VmError::InvalidConfig(format!(
+            "invalid {HOST_CALL_DEPTH_ENV} value '{trimmed}': {e}"
+        ))
+    })
+}
+
+/// Enforces the host recursion limit (`<= 2` allowed; `>= 3` rejected fail-closed)
+/// and returns the next child depth (`depth + 1`) for host-side child tracking.
+pub fn validate_host_call_depth(current_depth: u32) -> Result<u32, VmError> {
+    if current_depth > MAX_HOST_CALL_DEPTH {
+        return Err(VmError::RecursionLimitExceeded {
+            depth: current_depth,
+            max: MAX_HOST_CALL_DEPTH,
+        });
+    }
+    Ok(current_depth + 1)
+}
+
+/// RAII drop guard ensuring an acquired [`VmSessionLease`] is ALWAYS released
+/// back to [`VmManager`] even if the enclosing `execute()` future is cancelled
+/// externally mid-flight.
+struct SessionLeaseGuard {
+    vm_manager: Arc<VmManager>,
+    account_key: String,
+    session_id: String,
+    transport: GuestTransport,
+    released: bool,
+}
+
+impl SessionLeaseGuard {
+    fn new(vm_manager: Arc<VmManager>, lease: &VmSessionLease) -> Self {
+        Self {
+            vm_manager,
+            account_key: lease.account_key.clone(),
+            session_id: lease.session_id.clone(),
+            transport: lease.transport.clone(),
+            released: false,
+        }
+    }
+
+    async fn release(mut self) {
+        self.released = true;
+        self.vm_manager
+            .release_session(&self.account_key, &self.session_id)
+            .await;
+    }
+}
+
+impl Drop for SessionLeaseGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            self.released = true;
+            // Release synchronously so session accounting updates immediately on drop,
+            // preventing leaked active sessions from blocking idle auto-shutdown.
+            self.vm_manager
+                .release_session_sync(&self.account_key, &self.session_id);
+            if !self.transport.is_closed()
+                && let Ok(rt) = tokio::runtime::Handle::try_current()
+            {
+                let transport = self.transport.clone();
+                let session_id = self.session_id.clone();
+                rt.spawn(async move {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        transport.send_control(ControlMessage::CancelSession { session_id }),
+                    )
+                    .await;
+                });
+            }
+        }
+    }
+}
+
+/// Non-interactive `berth exec` orchestrator backed strictly by [`AgentRegistry`]
+/// and [`VmManager`].
+pub struct ExecOrchestrator {
+    registry: Arc<AgentRegistry>,
+    vm_manager: Arc<VmManager>,
+    driver: Arc<dyn ExecSessionDriver>,
+    account_semaphores: StdMutex<HashMap<String, Arc<Semaphore>>>,
+}
+
+impl ExecOrchestrator {
+    pub fn new(registry: Arc<AgentRegistry>, vm_manager: Arc<VmManager>) -> Self {
+        Self::with_driver(registry, vm_manager, Arc::new(GuestTransportExecDriver))
+    }
+
+    pub fn with_driver(
+        registry: Arc<AgentRegistry>,
+        vm_manager: Arc<VmManager>,
+        driver: Arc<dyn ExecSessionDriver>,
+    ) -> Self {
+        Self {
+            registry,
+            vm_manager,
+            driver,
+            account_semaphores: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    fn account_semaphore(&self, account_key: &str) -> Arc<Semaphore> {
+        let mut guard = self
+            .account_semaphores
+            .lock()
+            .expect("exec account_semaphores lock poisoned");
+        Arc::clone(
+            guard
+                .entry(account_key.to_string())
+                .or_insert_with(|| Arc::new(Semaphore::new(1))),
+        )
+    }
+
+    /// Executes a non-interactive agent turn through [`AgentRegistry`] + [`VmManager`].
+    pub async fn execute(&self, params: OrchestratedExecParams) -> Result<ExecResult, VmError> {
+        let current_depth = match params.host_call_depth_override {
+            Some(d) => d,
+            None => read_host_call_depth_from_env()?,
+        };
+        let next_depth = validate_host_call_depth(current_depth)?;
+        let host_child_env = host_child_env_with_depth(next_depth);
+
+        // Zero `match agent`: strictly resolve through AgentRegistry.
+        let adapter = self
+            .registry
+            .resolve(&params.agent)
+            .ok_or_else(|| VmError::UnknownAgent(params.agent.clone()))?;
+
+        let total_timeout = params.timeout_override.unwrap_or_else(|| {
+            if params.request.timeout_secs == 0 {
+                DEFAULT_EXEC_TIMEOUT
+            } else {
+                Duration::from_secs(params.request.timeout_secs)
+            }
+        });
+        let deadline = Instant::now() + total_timeout;
+
+        // Per-account serialization queue bounded by the caller's timeout.
+        // Cross-account calls use independent semaphores and run fully in parallel.
+        let sem = self.account_semaphore(&params.vm_spec.account_key);
+        let remaining_for_queue = deadline.saturating_duration_since(Instant::now());
+        let _permit = tokio::time::timeout(remaining_for_queue, sem.acquire_owned())
+            .await
+            .map_err(|_| {
+                VmError::Timeout(format!(
+                    "timed out waiting for same-account exec queue for '{}' after {:?}",
+                    params.vm_spec.account_key, total_timeout
+                ))
+            })?
+            .map_err(|_| VmError::Exec("account execution semaphore closed".into()))?;
+
+        let binding = adapter.gateway_binding(&params.gateway_ctx);
+        binding.assert_clean_env().map_err(VmError::InvalidConfig)?;
+
+        let prompt_injection = adapter.prompt_injection();
+        let plan = adapter.build_exec_plan(&params.request);
+
+        let mut guest_env = binding.set_env.clone();
+        for (k, v) in &plan.extra_env {
+            if is_forbidden_berth_env_key(k) || k.eq_ignore_ascii_case(HOST_CALL_DEPTH_ENV) {
+                return Err(VmError::InvalidConfig(format!(
+                    "adapter '{}' attempted to inject forbidden host env key '{k}' into VM",
+                    adapter.spec().id
+                )));
+            }
+            guest_env.insert(k.clone(), v.clone());
+        }
+        // Honor GatewayBinding::unset_env and defensively strip host recursion marker
+        // so neither unset keys nor `_BERTH_HOST_CALL_DEPTH` ever enter the VM.
+        for key in &binding.unset_env {
+            guest_env.remove(key);
+        }
+        guest_env.remove(HOST_CALL_DEPTH_ENV);
+
+        // Enforce timeout across VM acquisition as well!
+        let remaining_for_acquire = deadline.saturating_duration_since(Instant::now());
+        if remaining_for_acquire.is_zero() {
+            return Err(VmError::Timeout(format!(
+                "exec timeout budget exhausted before VM acquisition for '{}'",
+                params.vm_spec.account_key
+            )));
+        }
+        let lease = tokio::time::timeout(
+            remaining_for_acquire,
+            self.vm_manager
+                .acquire_session(&params.vm_spec, format!("exec:{}", adapter.spec().id)),
+        )
+        .await
+        .map_err(|_| {
+            VmError::Timeout(format!(
+                "timed out acquiring VM session for '{}' after {:?}",
+                params.vm_spec.account_key, total_timeout
+            ))
+        })??;
+
+        // RAII drop guard guarantees lease release even if this future is cancelled externally.
+        let lease_guard = SessionLeaseGuard::new(Arc::clone(&self.vm_manager), &lease);
+
+        let invocation = CompiledExecInvocation {
+            session_id: lease.session_id.clone(),
+            agent_id: adapter.spec().id.to_string(),
+            guest_cwd: if params.guest_cwd.trim().is_empty() {
+                "/workspace".to_string()
+            } else {
+                params.guest_cwd
+            },
+            plan,
+            unset_env: binding.unset_env.clone(),
+            config_patches: binding.config_patches.clone(),
+            subprocess_scrub_keys: binding.subprocess_scrub_keys.clone(),
+            gateway_binding: binding,
+            prompt_injection,
+            guest_env,
+            next_host_call_depth: next_depth,
+            host_child_env,
+            gateway_loopback_port: params.gateway_loopback_port,
+            session_token: params.gateway_ctx.session_token.clone(),
+        };
+
+        let remaining_for_exec = deadline.saturating_duration_since(Instant::now());
+        let exec_res = if remaining_for_exec.is_zero() {
+            Err(VmError::Timeout(format!(
+                "exec timeout budget exhausted before guest launch for '{}'",
+                params.vm_spec.account_key
+            )))
+        } else {
+            self.driver
+                .run_exec(&lease, &invocation, remaining_for_exec)
+                .await
+        };
+
+        // Explicit release on normal completion (drop guard handles cancellation/panics).
+        lease_guard.release().await;
+
+        let raw = exec_res?;
+        Ok(adapter.parse_exec_output(&raw.stdout, &raw.stderr, raw.exit_code))
+    }
+}

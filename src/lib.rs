@@ -5,6 +5,7 @@
 //! Library entry point exposing the public API for session conversion.
 //! The binary (`main.rs`) is a thin CLI wrapper around this library.
 
+pub mod agent_adapter;
 pub mod agent_runtime;
 pub mod berth;
 pub mod budget;
@@ -42,3 +43,5 @@ pub mod tool_client;
 pub mod tool_policy;
 pub mod vault_sync;
 pub mod win_bridge;
+pub mod vm;
+pub mod workstation;

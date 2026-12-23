@@ -19,28 +19,45 @@
 //! - Automatically exits with code 0 after `idle_grace_secs` (default 60s) of zero active
 //!   sessions.
 
+#[cfg(unix)]
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+#[cfg(unix)]
 use std::fs::{self, DirBuilder, OpenOptions};
+#[cfg(unix)]
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::net::Shutdown;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
-use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::path::Component;
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(unix)]
 use std::sync::mpsc;
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::thread;
+#[cfg(unix)]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::berth::BerthError;
+#[cfg(unix)]
 use crate::berth::{
-    BERTH_CONFIG_SCHEMA, BerthConfig, BerthError, BerthPaths, IsolationMode,
-    release_lease_with_token,
+    BERTH_CONFIG_SCHEMA, BerthConfig, BerthPaths, IsolationMode, release_lease_with_token,
 };
 
 /// Socket filename under `state_dir` (v2 protocol for Route A — avoids colliding with pre-v2.7 daemons).
@@ -55,13 +72,21 @@ pub const DEFAULT_IDLE_GRACE_SECS: u64 = 60;
 /// Maximum newline-delimited JSON protocol frame length (64 KiB).
 pub const MAX_PROTOCOL_LINE_BYTES: usize = 64 * 1024;
 
+#[cfg(unix)]
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(unix)]
 const SERVER_INITIAL_READ_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(unix)]
 const SESSION_MONITOR_POLL_TIMEOUT: Duration = Duration::from_millis(500);
+#[cfg(unix)]
 const ACCEPT_LOOP_POLL_INTERVAL: Duration = Duration::from_millis(25);
+#[cfg(unix)]
 const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(200);
+#[cfg(unix)]
 const SPAWN_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(unix)]
 const PGID_KILL_GRACE: Duration = Duration::from_millis(300);
+#[cfg(unix)]
 const LEASE_RELEASE_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Returns `<state_dir>/daemon.sock`.
@@ -134,6 +159,7 @@ pub struct DaemonStatus {
     pub cleaned_leases: u64,
 }
 
+#[cfg(unix)]
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum DaemonRequest {
@@ -158,6 +184,7 @@ enum DaemonRequest {
     },
 }
 
+#[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum DaemonResponse {
@@ -177,11 +204,13 @@ enum DaemonResponse {
 }
 
 /// Client handle to a running `berth __daemon` instance.
+#[cfg(unix)]
 pub struct DaemonClient {
     socket_path: PathBuf,
     initial_stream: Mutex<Option<UnixStream>>,
 }
 
+#[cfg(unix)]
 impl fmt::Debug for DaemonClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DaemonClient")
@@ -190,6 +219,7 @@ impl fmt::Debug for DaemonClient {
     }
 }
 
+#[cfg(unix)]
 impl DaemonClient {
     /// Connects to an already-running daemon at `<state_dir>/daemon.sock`.
     pub fn connect(state_dir: &Path) -> Result<Self, BerthError> {
@@ -323,6 +353,7 @@ impl DaemonClient {
 /// receives `SIGKILL`, or unwinds without calling [`Self::end_session`] / [`Self::finish_cleanly`],
 /// the closed UDS stream immediately triggers process-group cleanup, lease release, and ephemeral
 /// path removal in `berth __daemon`.
+#[cfg(unix)]
 pub struct DaemonSessionHandle {
     write_stream: Option<UnixStream>,
     reader: Option<BufReader<UnixStream>>,
@@ -330,6 +361,7 @@ pub struct DaemonSessionHandle {
     finished: bool,
 }
 
+#[cfg(unix)]
 impl fmt::Debug for DaemonSessionHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DaemonSessionHandle")
@@ -339,6 +371,7 @@ impl fmt::Debug for DaemonSessionHandle {
     }
 }
 
+#[cfg(unix)]
 impl DaemonSessionHandle {
     /// Returns the registered session ID.
     pub fn session_id(&self) -> &str {
@@ -422,6 +455,7 @@ impl DaemonSessionHandle {
     }
 }
 
+#[cfg(unix)]
 impl Drop for DaemonSessionHandle {
     fn drop(&mut self) {
         if let Some(stream) = self.write_stream.take() {
@@ -436,6 +470,7 @@ impl Drop for DaemonSessionHandle {
 /// Connects to an existing `berth __daemon` for `state_dir`, or transparently spawns a detached
 /// daemon process (`<bh_exe> __daemon --state-dir <state_dir> --idle-grace-secs 60`) and waits
 /// until its UDS listener is ready.
+#[cfg(unix)]
 pub fn connect_or_spawn(state_dir: &Path, bh_exe: &Path) -> Result<DaemonClient, BerthError> {
     if let Ok(client) = DaemonClient::connect(state_dir) {
         return Ok(client);
@@ -512,6 +547,7 @@ pub fn stop_daemon_with_reason(
 
 /// Raises the soft `RLIMIT_NOFILE` limit toward `target` (clamped by the hard limit),
 /// returning the resulting soft limit.
+#[cfg(unix)]
 fn raise_nofile_soft_limit(target: u64) -> u64 {
     use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
@@ -561,6 +597,7 @@ fn raise_nofile_soft_limit(target: u64) -> u64 {
 /// `<state_dir>/daemon.sock` (mode `0600`), monitors active sessions, cleans orphans and
 /// leases on abrupt disconnect, and exits cleanly after `idle_grace_secs` of inactivity
 /// or upon `SIGTERM`/`SIGINT`/`Stop`.
+#[cfg(unix)]
 pub fn run_daemon_main(state_dir: PathBuf, idle_grace_secs: u64) -> anyhow::Result<()> {
     let _ = raise_nofile_soft_limit(16384);
 
@@ -576,14 +613,126 @@ pub fn run_daemon_main(state_dir: PathBuf, idle_grace_secs: u64) -> anyhow::Resu
     run_daemon_server(state_dir, idle_grace_secs, shutdown, None)
 }
 
+#[cfg(not(unix))]
+fn unix_daemon_unavailable() -> BerthError {
+    BerthError::StrictIsolationUnavailable(
+        "berth background supervisor daemon requires Unix domain sockets and POSIX process groups (Linux/WSL or macOS)"
+            .into(),
+    )
+}
+
+/// Client handle stub for non-Unix hosts where the UDS supervisor daemon is unavailable.
+#[cfg(not(unix))]
+#[derive(Debug)]
+pub struct DaemonClient {
+    _private: (),
+}
+
+#[cfg(not(unix))]
+impl DaemonClient {
+    /// Connects to an already-running daemon at `<state_dir>/daemon.sock`.
+    pub fn connect(state_dir: &Path) -> Result<Self, BerthError> {
+        let _ = state_dir;
+        Err(unix_daemon_unavailable())
+    }
+
+    /// Registers a monitored session.
+    pub fn register_session(
+        &self,
+        reg: SessionRegistration,
+    ) -> Result<DaemonSessionHandle, BerthError> {
+        let _ = reg;
+        Err(unix_daemon_unavailable())
+    }
+
+    /// Queries the daemon's current status snapshot.
+    pub fn status(&self) -> Result<DaemonStatus, BerthError> {
+        Err(unix_daemon_unavailable())
+    }
+
+    /// Requests the daemon to stop cleanly.
+    pub fn stop(&self, force: bool) -> Result<bool, BerthError> {
+        let _ = force;
+        Err(unix_daemon_unavailable())
+    }
+
+    /// Requests the daemon to stop cleanly and returns `(stopped, reason)`.
+    pub fn stop_with_reason(&self, force: bool) -> Result<(bool, Option<String>), BerthError> {
+        let _ = force;
+        Err(unix_daemon_unavailable())
+    }
+}
+
+/// Persistent supervision lease stub for non-Unix hosts.
+#[cfg(not(unix))]
+#[derive(Debug)]
+pub struct DaemonSessionHandle {
+    session_id: String,
+}
+
+#[cfg(not(unix))]
+impl DaemonSessionHandle {
+    /// Returns the registered session ID.
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// Reports the spawned child process group ID to the daemon immediately after spawn.
+    pub fn update_child_pgid(&mut self, child_pgid: i32) -> Result<(), BerthError> {
+        let _ = child_pgid;
+        Err(unix_daemon_unavailable())
+    }
+
+    /// Registers additional ephemeral cleanup paths.
+    pub fn register_cleanup_paths(
+        &mut self,
+        cleanup_paths: Vec<PathBuf>,
+    ) -> Result<(), BerthError> {
+        let _ = cleanup_paths;
+        Err(unix_daemon_unavailable())
+    }
+
+    /// Marks the session's Berth Central lease as already released.
+    pub fn mark_lease_released(&mut self) -> Result<(), BerthError> {
+        Err(unix_daemon_unavailable())
+    }
+
+    /// Signals a clean session exit.
+    pub fn end_session(self) -> Result<(), BerthError> {
+        self.finish_cleanly()
+    }
+
+    /// Signals a clean session exit.
+    pub fn finish_cleanly(self) -> Result<(), BerthError> {
+        Ok(())
+    }
+}
+
+/// Non-Unix stub for `connect_or_spawn`.
+#[cfg(not(unix))]
+pub fn connect_or_spawn(state_dir: &Path, bh_exe: &Path) -> Result<DaemonClient, BerthError> {
+    let _ = (state_dir, bh_exe);
+    Err(unix_daemon_unavailable())
+}
+
+/// Non-Unix stub for `run_daemon_main`.
+#[cfg(not(unix))]
+pub fn run_daemon_main(state_dir: PathBuf, idle_grace_secs: u64) -> anyhow::Result<()> {
+    let _ = (state_dir, idle_grace_secs);
+    Err(unix_daemon_unavailable().into())
+}
+
+#[cfg(unix)]
 struct SigIdGuard(signal_hook::SigId);
 
+#[cfg(unix)]
 impl Drop for SigIdGuard {
     fn drop(&mut self) {
         signal_hook::low_level::unregister(self.0);
     }
 }
 
+#[cfg(unix)]
 struct MonitoredSession {
     session_id: String,
     berth_pid: u32,
@@ -596,6 +745,7 @@ struct MonitoredSession {
     registered_at_unix: u64,
 }
 
+#[cfg(unix)]
 impl MonitoredSession {
     fn summary(&self) -> ActiveSessionSummary {
         ActiveSessionSummary {
@@ -609,6 +759,7 @@ impl MonitoredSession {
     }
 }
 
+#[cfg(unix)]
 struct DaemonState {
     pid: u32,
     daemon_pgid: i32,
@@ -622,6 +773,7 @@ struct DaemonState {
     shutdown: Arc<AtomicBool>,
 }
 
+#[cfg(unix)]
 impl DaemonState {
     fn snapshot_status(&self) -> DaemonStatus {
         let mut active_sessions: Vec<ActiveSessionSummary> = self
@@ -650,6 +802,7 @@ impl DaemonState {
 
 /// Core daemon server loop, also usable directly by in-process integration tests with a
 /// readiness channel and isolated `shutdown` flag.
+#[cfg(unix)]
 fn run_daemon_server(
     state_dir: PathBuf,
     idle_grace_secs: u64,
@@ -823,6 +976,7 @@ fn run_daemon_server(
     Ok(())
 }
 
+#[cfg(unix)]
 fn handle_connection(mut write_stream: UnixStream, state: Arc<DaemonState>) {
     let _ = write_stream.set_nonblocking(false);
     let _ = write_stream.set_read_timeout(Some(SERVER_INITIAL_READ_TIMEOUT));
@@ -918,6 +1072,7 @@ fn handle_connection(mut write_stream: UnixStream, state: Arc<DaemonState>) {
     }
 }
 
+#[cfg(unix)]
 fn handle_registered_session(
     reg: SessionRegistration,
     write_stream: &mut UnixStream,
@@ -1104,6 +1259,7 @@ fn handle_registered_session(
     }
 }
 
+#[cfg(unix)]
 fn remove_session(state: &DaemonState, session_id: &str) -> Option<MonitoredSession> {
     let removed = state
         .sessions
@@ -1114,6 +1270,7 @@ fn remove_session(state: &DaemonState, session_id: &str) -> Option<MonitoredSess
     removed
 }
 
+#[cfg(unix)]
 fn teardown_session(session: MonitoredSession, _clean_exit: bool, state: &Arc<DaemonState>) {
     // 1. Kill child process group (on crash unconditionally; on clean exit if any stray
     //    descendants such as `codex app-server` / MCP / proxy helpers are still alive).
@@ -1159,6 +1316,7 @@ fn teardown_session(session: MonitoredSession, _clean_exit: bool, state: &Arc<Da
     }
 }
 
+#[cfg(unix)]
 fn drain_pending_lease_releases(state: &DaemonState, timeout: Duration) {
     let mut handles: Vec<thread::JoinHandle<()>> = match state.pending_lease_releases.lock() {
         Ok(mut guard) => std::mem::take(&mut *guard),
@@ -1194,6 +1352,7 @@ fn drain_pending_lease_releases(state: &DaemonState, timeout: Duration) {
     }
 }
 
+#[cfg(unix)]
 fn build_lease_release_config(central_base_url: &str) -> BerthConfig {
     let allow_insecure_http_for_tests = central_base_url.starts_with("http://127.0.0.1")
         || central_base_url.starts_with("http://localhost");
@@ -1225,6 +1384,7 @@ fn build_lease_release_config(central_base_url: &str) -> BerthConfig {
 ///
 /// Guards `pgid > 1 && pgid != daemon_pgid && pgid != current_pid`.
 /// Returns `true` if the process group was alive and signaled, `false` if already gone or unsafe.
+#[cfg(unix)]
 fn kill_process_group_reap(pgid: i32, daemon_pgid: i32) -> bool {
     let self_pid = std::process::id() as i32;
     if pgid <= 1 || pgid == daemon_pgid || pgid == self_pid {
@@ -1265,6 +1425,7 @@ fn kill_process_group_reap(pgid: i32, daemon_pgid: i32) -> bool {
 }
 
 /// Removes an ephemeral file, socket, symlink, or directory without risking system or home roots.
+#[cfg(unix)]
 fn safe_cleanup_path(path: &Path) {
     if !is_safe_ephemeral_cleanup_path(path) {
         return;
@@ -1279,6 +1440,7 @@ fn safe_cleanup_path(path: &Path) {
     }
 }
 
+#[cfg(unix)]
 fn is_safe_ephemeral_cleanup_path(path: &Path) -> bool {
     if !path.is_absolute() {
         return false;
@@ -1299,6 +1461,7 @@ fn is_safe_ephemeral_cleanup_path(path: &Path) -> bool {
     true
 }
 
+#[cfg(unix)]
 fn ensure_private_dir_0700(dir: &Path) -> Result<(), BerthError> {
     if !dir.exists() {
         DirBuilder::new()
@@ -1321,6 +1484,7 @@ fn ensure_private_dir_0700(dir: &Path) -> Result<(), BerthError> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn write_json_line<T: Serialize>(stream: &mut UnixStream, msg: &T) -> Result<(), BerthError> {
     let mut bytes = serde_json::to_vec(msg)?;
     if bytes.len() + 1 > MAX_PROTOCOL_LINE_BYTES {
@@ -1338,6 +1502,7 @@ fn write_json_line<T: Serialize>(stream: &mut UnixStream, msg: &T) -> Result<(),
     Ok(())
 }
 
+#[cfg(unix)]
 fn read_json_line<T: DeserializeOwned>(
     reader: &mut BufReader<UnixStream>,
 ) -> Result<Option<T>, BerthError> {
@@ -1365,6 +1530,7 @@ fn read_json_line<T: DeserializeOwned>(
     Ok(Some(parsed))
 }
 
+#[cfg(unix)]
 enum ReadLineEvent<T> {
     Message(T),
     Timeout,
@@ -1372,6 +1538,7 @@ enum ReadLineEvent<T> {
     Error(#[allow(dead_code)] BerthError),
 }
 
+#[cfg(unix)]
 fn read_json_line_interruptible<T: DeserializeOwned>(
     reader: &mut BufReader<UnixStream>,
     buf: &mut Vec<u8>,
@@ -1422,7 +1589,7 @@ fn read_json_line_interruptible<T: DeserializeOwned>(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::net::TcpListener;
