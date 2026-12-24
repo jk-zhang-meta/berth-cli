@@ -4,7 +4,7 @@ Swift Package helper invoked by `AppleVzBackend` (`src/vm/apple_vz.rs`) on Apple
 
 ## Architecture & Security Invariants
 
-- **Direct Linux Kernel Boot**: Uses `VZLinuxBootLoader` with uncompressed ARM64 `Image`, optional `initrd_path`, and `kernel_cmdline` (`console=hvc0 root=/dev/vda ro init=/sbin/berth-guestd`).
+- **Direct Linux Kernel Boot**: Uses `VZLinuxBootLoader` with uncompressed ARM64 `Image`, optional `initrd_path`, and `kernel_cmdline` (`console=hvc0 quiet root=/dev/vda rootfstype=erofs ro init=/sbin/init`).
 - **3-Layer Block Layout (`VZVirtioBlockDeviceConfiguration`)**:
   - `/dev/vda` (`layer1_base`, read-only): Layer 1 immutable EROFS rootfs (`base.erofs`)
   - `/dev/vdb` (`layer2_agents`, read-only): Layer 2 shared EROFS agents (`agents.erofs`)

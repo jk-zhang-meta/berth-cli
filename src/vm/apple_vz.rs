@@ -167,12 +167,17 @@ pub fn build_apple_vz_spec(spec: &AccountVmSpec) -> Result<AppleVzLaunchSpec, Vm
 
     let kernel_cmdline = build_verity_kernel_cmdline(
         &spec.layers,
-        "console=hvc0 root=/dev/vda ro init=/sbin/berth-guestd",
+        "console=hvc0 quiet root=/dev/vda rootfstype=erofs ro init=/sbin/init",
     );
 
-    let vsock_uds_path = spec
+    let default_vsock = spec
         .runtime_dir
         .join(format!("{}-vz-vsock.sock", spec.vm_id));
+    let vsock_uds_path = if default_vsock.to_string_lossy().len() <= 85 {
+        default_vsock
+    } else {
+        spec.runtime_dir.join("vsock.sock")
+    };
     let control_uds_path = spec.runtime_dir.join("vz-ctl.sock");
 
     Ok(AppleVzLaunchSpec {
@@ -216,11 +221,42 @@ impl AppleVzBackend {
         }
     }
 
+    fn is_executable_file(path: &std::path::Path) -> bool {
+        let Ok(meta) = fs::metadata(path) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            (meta.permissions().mode() & 0o111) != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+
     fn resolve_helper(&self) -> Option<PathBuf> {
         if let Some(ref p) = self.config.helper_path {
-            return p.is_file().then(|| p.clone());
+            return Self::is_executable_file(p).then(|| p.clone());
         }
-        which::which("berth-vz").ok()
+        if let Ok(found) = which::which("berth-vz") {
+            return Some(found);
+        }
+        let mut candidates = vec![
+            PathBuf::from("/usr/local/bin/berth-vz"),
+            PathBuf::from("/opt/homebrew/bin/berth-vz"),
+        ];
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            candidates.push(home.join(".local/bin/berth-vz"));
+            candidates.push(home.join(".local/state/berth/vm/berth-vz"));
+        }
+        candidates
+            .into_iter()
+            .find(|p| Self::is_executable_file(p))
     }
 
     /// Sends a newline-delimited JSON memory-control request over `control_uds_path`
@@ -454,35 +490,80 @@ impl VmBackend for AppleVzBackend {
                 reason: "berth-vz helper binary not found".into(),
             })?;
 
+        let console_log_path = spec.runtime_dir.join("console.log");
+        let stderr_log_path = spec.runtime_dir.join("helper.stderr.log");
+        let (stderr_stdio, stderr_capture_err): (Stdio, Option<String>) = {
+            let mut opts = fs::OpenOptions::new();
+            opts.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&stderr_log_path) {
+                Ok(f) => (Stdio::from(f), None),
+                Err(err) => (Stdio::null(), Some(format!("stderr capture unavailable: {err}"))),
+            }
+        };
+
         let mut child = Command::new(&helper)
             .arg("--vm-spec")
             .arg(&spec_file)
             .arg("--control-sock")
             .arg(&vz_spec.control_uds_path)
+            .arg("--console-log")
+            .arg(&console_log_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(stderr_stdio)
             .spawn()
             .map_err(|e| VmError::Backend {
                 backend: BACKEND_NAME,
                 message: format!("spawn {}: {e}", helper.display()),
             })?;
 
+        let read_stderr_tail = |path: &PathBuf| -> String {
+            if let Some(ref cap_err) = stderr_capture_err {
+                return cap_err.clone();
+            }
+            let Ok(bytes) = fs::read(path) else {
+                return String::new();
+            };
+            let tail = if bytes.len() > 2048 {
+                &bytes[bytes.len() - 2048..]
+            } else {
+                &bytes[..]
+            };
+            String::from_utf8_lossy(tail).trim().to_string()
+        };
+
         let deadline = Instant::now() + self.config.startup_timeout;
         while !vz_spec.vsock_uds_path.exists() || !vz_spec.control_uds_path.exists() {
             if let Ok(Some(status)) = child.try_wait() {
+                let err_tail = read_stderr_tail(&stderr_log_path);
+                let suffix = if err_tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {err_tail}")
+                };
                 return Err(VmError::Backend {
                     backend: BACKEND_NAME,
                     message: format!(
-                        "berth-vz exited before opening vsock/control sockets: {status}"
+                        "berth-vz exited before opening vsock/control sockets: {status}{suffix}"
                     ),
                 });
             }
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
+                let err_tail = read_stderr_tail(&stderr_log_path);
+                let suffix = if err_tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (stderr: {err_tail})")
+                };
                 return Err(VmError::Timeout(format!(
-                    "timed out waiting for berth-vz sockets ({}, {})",
+                    "timed out waiting for berth-vz sockets ({}, {}){suffix}",
                     vz_spec.vsock_uds_path.display(),
                     vz_spec.control_uds_path.display()
                 )));

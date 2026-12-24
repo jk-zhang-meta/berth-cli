@@ -185,7 +185,7 @@ pub fn build_firecracker_plan(spec: &AccountVmSpec) -> Result<FirecrackerVmPlan,
 
     let boot_args = build_verity_kernel_cmdline(
         &spec.layers,
-        "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda ro init=/sbin/berth-guestd",
+        "console=ttyS0 quiet reboot=k panic=1 pci=off root=/dev/vda rootfstype=erofs ro init=/sbin/init",
     );
 
     let boot_source = FirecrackerBootSource {

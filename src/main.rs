@@ -9104,13 +9104,12 @@ fn launch_interactive_vm_v2_session(params: VmV2InteractiveLaunchParams<'_>) -> 
         params.account_key,
         params.ready.capabilities.backend_name,
     )?;
-    if params.ready.capabilities.backend_name == "hcs" && !vm_spec.layers.home_disk_path.exists() {
-        ensure_hcs_home_vhdx_exists(
-            &vm_spec.layers.home_disk_path,
-            params.state_dir,
-            params.account_key,
-        )?;
-    }
+    ensure_vm_home_disk_exists(
+        &vm_spec.layers.home_disk_path,
+        params.state_dir,
+        params.account_key,
+        params.ready.capabilities.backend_name,
+    )?;
     let vm_manager = std::sync::Arc::new(
         berth::vm::VmManager::new(
             std::sync::Arc::clone(&params.ready.backend),
@@ -9924,11 +9923,13 @@ fn build_account_vm_spec_from_manifest(
         state_dir.join("cages").join(account_key).join("vm")
     };
     let home_disk_path = vm_account_dir.join(if use_vhdx { "home.vhdx" } else { "home.img" });
-    let runtime_dir = vm_account_dir.join("run");
+    let vm_id = format!("vm-{account_key}");
+    let runtime_dir =
+        resolve_vm_runtime_dir(&vm_account_dir, state_dir, account_key, &vm_id, backend_name)?;
 
     let spec = berth::vm::AccountVmSpec {
         account_key: account_key.to_string(),
-        vm_id: format!("vm-{account_key}"),
+        vm_id,
         generation_id: manifest.generation_id.clone(),
         layers: berth::vm::LayerDiskSpec {
             kernel_path: gen_dir.join(&manifest.kernel.filename),
@@ -9959,6 +9960,166 @@ fn build_account_vm_spec_from_manifest(
     };
     spec.validate()?;
     Ok(spec)
+}
+
+/// Default size for newly provisioned sparse raw Layer 3 `home.img` disks
+/// on non-HCS backends (`apple-vz`, `firecracker`). Matches HCS `home.vhdx`
+/// (4 GiB logical capacity; zero physical blocks allocated until written).
+const DEFAULT_RAW_HOME_IMG_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Maximum UTF-8 byte length reserved for Darwin `sockaddr_un.sun_path`
+/// (103 bytes total minus ~18 bytes headroom for `berth-vz`'s atomic
+/// `.filename.<pid>.tmp` rename suffix).
+const DARWIN_SAFE_UDS_PATH_BYTES: usize = 85;
+
+fn resolve_vm_runtime_dir(
+    vm_account_dir: &Path,
+    state_dir: &Path,
+    account_key: &str,
+    vm_id: &str,
+    backend_name: &str,
+) -> anyhow::Result<PathBuf> {
+    let default_dir = vm_account_dir.join("run");
+    if backend_name != "apple-vz" {
+        return Ok(default_dir);
+    }
+    let long_uds = format!("{vm_id}-vz-vsock.sock");
+    let fits_short_or_long = |dir: &Path| {
+        let ctl_ok = dir.join("vz-ctl.sock").to_string_lossy().len() <= DARWIN_SAFE_UDS_PATH_BYTES;
+        let long_ok = dir.join(&long_uds).to_string_lossy().len() <= DARWIN_SAFE_UDS_PATH_BYTES;
+        let short_ok = dir.join("vsock.sock").to_string_lossy().len() <= DARWIN_SAFE_UDS_PATH_BYTES;
+        ctl_ok && (long_ok || short_ok)
+    };
+    if fits_short_or_long(&default_dir) {
+        return Ok(default_dir);
+    }
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(account_key.as_bytes());
+    let mut short_hash = String::with_capacity(12);
+    for b in &hash[..6] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut short_hash, "{b:02x}");
+    }
+    let state_short = state_dir.join("vm").join("r").join(&short_hash);
+    if fits_short_or_long(&state_short) {
+        return Ok(state_short);
+    }
+    let tmp_short = std::env::temp_dir().join("bvz").join(&short_hash);
+    if fits_short_or_long(&tmp_short) {
+        return Ok(tmp_short);
+    }
+    #[cfg(unix)]
+    {
+        let uid = rustix::process::getuid().as_raw();
+        let root_tmp = PathBuf::from(format!("/tmp/bvz-{uid}")).join(&short_hash);
+        if fits_short_or_long(&root_tmp) {
+            return Ok(root_tmp);
+        }
+    }
+    anyhow::bail!(
+        "unable to place Apple VZ Unix sockets within Darwin sun_path limit ({DARWIN_SAFE_UDS_PATH_BYTES} bytes)"
+    )
+}
+
+/// Ensures the per-account persistent Layer 3 home disk exists before launching
+/// a Micro-VM v2 instance across all backends (`hcs` -> sparse VHDX with strict
+/// Windows ACLs; `apple-vz`/`firecracker` -> 4 GiB sparse raw `home.img` at `0600`).
+fn ensure_vm_home_disk_exists(
+    home_disk_path: &Path,
+    state_dir: &Path,
+    account_key: &str,
+    backend_name: &str,
+) -> anyhow::Result<()> {
+    if home_disk_path.exists() {
+        return Ok(());
+    }
+    if backend_name == "hcs" {
+        ensure_hcs_home_vhdx_exists(home_disk_path, state_dir, account_key)
+    } else {
+        ensure_raw_home_img_exists(home_disk_path)
+    }
+}
+
+/// Atomically provisions a sparse all-zero 4 GiB raw `home.img` (`0600`) for
+/// non-HCS backends without ever overwriting an existing disk image.
+fn ensure_raw_home_img_exists(home_disk_path: &Path) -> anyhow::Result<()> {
+    if home_disk_path.exists() {
+        return Ok(());
+    }
+    let parent = home_disk_path.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            "raw home disk path has no parent directory: {}",
+            home_disk_path.display()
+        )
+    })?;
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            anyhow::anyhow!(
+                "create Micro-VM account disk directory {}: {e}",
+                parent.display()
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let tmp_name = format!(
+        ".{}.{}.{}.tmp",
+        home_disk_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("home.img"),
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let create_res = (|| -> anyhow::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&tmp_path).map_err(|e| {
+            anyhow::anyhow!(
+                "create temporary sparse home disk {}: {e}",
+                tmp_path.display()
+            )
+        })?;
+        file.set_len(DEFAULT_RAW_HOME_IMG_BYTES).map_err(|e| {
+            anyhow::anyhow!(
+                "size sparse home disk {} to {} bytes: {e}",
+                tmp_path.display(),
+                DEFAULT_RAW_HOME_IMG_BYTES
+            )
+        })?;
+        file.sync_all().map_err(|e| {
+            anyhow::anyhow!(
+                "fsync temporary sparse home disk {}: {e}",
+                tmp_path.display()
+            )
+        })?;
+        drop(file);
+
+        // Atomically link into place without ever clobbering a concurrent creator.
+        // Fail closed on any non-AlreadyExists error instead of falling back to racy rename().
+        match std::fs::hard_link(&tmp_path, home_disk_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(link_err) => Err(anyhow::anyhow!(
+                "publish sparse home disk {} atomically via hard_link failed: {link_err}",
+                home_disk_path.display()
+            )),
+        }
+    })();
+
+    let _ = std::fs::remove_file(&tmp_path);
+    create_res
 }
 
 /// Ensures the per-account sparse `home.vhdx` exists with strict compliant Windows ACLs
@@ -10288,13 +10449,12 @@ fn cmd_exec(args: ExecCliArgs, json_mode: bool) -> anyhow::Result<ExitCode> {
         &account_key,
         caps.backend_name,
     )?;
-    if caps.backend_name == "hcs" && !vm_spec.layers.home_disk_path.exists() {
-        ensure_hcs_home_vhdx_exists(
-            &vm_spec.layers.home_disk_path,
-            &paths.state_dir,
-            &account_key,
-        )?;
-    }
+    ensure_vm_home_disk_exists(
+        &vm_spec.layers.home_disk_path,
+        &paths.state_dir,
+        &account_key,
+        caps.backend_name,
+    )?;
     let gateway_loopback_port = shim.listen_addr().port();
     let gateway_ctx = berth::agent_adapter::GatewayContext::new(
         shim.listen_url(),
@@ -14478,6 +14638,56 @@ mod vm_and_exec_cli_tests {
                 .join("accounts")
                 .join("acct-42")
                 .join("home.vhdx")
+        );
+    }
+
+    #[test]
+    fn ensure_raw_home_img_exists_creates_sparse_0600_and_never_clobbers_existing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let disk = tmp.path().join("cages").join("acct-9").join("vm").join("home.img");
+        ensure_raw_home_img_exists(&disk).unwrap();
+
+        let meta = std::fs::metadata(&disk).unwrap();
+        assert_eq!(meta.len(), DEFAULT_RAW_HOME_IMG_BYTES);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+
+        // Replace with sentinel bytes and verify re-running NEVER clobbers existing data.
+        std::fs::write(&disk, b"EXISTING_HOME_DATA").unwrap();
+        ensure_raw_home_img_exists(&disk).unwrap();
+        assert_eq!(std::fs::read(&disk).unwrap(), b"EXISTING_HOME_DATA");
+    }
+
+    #[test]
+    fn apple_vz_runtime_dir_shortens_when_darwin_sun_path_would_overflow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let long_state = tmp
+            .path()
+            .join("Users")
+            .join("very-long-macos-username-here")
+            .join(".local")
+            .join("state")
+            .join("berth");
+        let long_acct = "cage-12345678-1234-5678-9abc-def012345678";
+        let vm_account_dir = long_state.join("cages").join(long_acct).join("vm");
+        let vm_id = format!("vm-{long_acct}");
+
+        let resolved =
+            resolve_vm_runtime_dir(&vm_account_dir, &long_state, long_acct, &vm_id, "apple-vz")
+                .unwrap();
+        assert_ne!(resolved, vm_account_dir.join("run"));
+        assert!(
+            resolved.join("vz-ctl.sock").to_string_lossy().len() <= DARWIN_SAFE_UDS_PATH_BYTES,
+            "resolved control socket must fit within Darwin safe sun_path limit: {}",
+            resolved.display()
+        );
+        assert!(
+            resolved.join("vsock.sock").to_string_lossy().len() <= DARWIN_SAFE_UDS_PATH_BYTES,
+            "resolved vsock socket must fit within Darwin safe sun_path limit: {}",
+            resolved.display()
         );
     }
 

@@ -383,7 +383,7 @@ def main() -> int:
         "vm_id": "vm-mac-1",
         "generation_id": "gen-20261223-001",
         "kernel_path": "/var/lib/berth/images/kernel-aarch64.Image",
-        "kernel_cmdline": "console=hvc0 root=/dev/vda ro init=/sbin/berth-guestd",
+        "kernel_cmdline": "console=hvc0 quiet root=/dev/vda rootfstype=erofs ro init=/sbin/init",
         "vcpu_count": 2,
         "memory_mib": 1024,
         "balloon_enabled": True,

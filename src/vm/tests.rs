@@ -2833,6 +2833,17 @@ async fn hcs_backend_async_codec_verity_cmdline_and_bridge_timeout_guard() {
     let fc_plan = build_firecracker_plan(&spec).unwrap();
     assert!(fc_plan.boot_source.boot_args.contains(&expected_base_arg));
     assert!(fc_plan.boot_source.boot_args.contains(&expected_agents_arg));
+    assert!(
+        !fc_plan
+            .boot_source
+            .boot_args
+            .to_ascii_lowercase()
+            .contains("berth"),
+        "Firecracker default kernel cmdline must contain zero 'berth' branding: {}",
+        fc_plan.boot_source.boot_args
+    );
+    assert!(fc_plan.boot_source.boot_args.contains("rootfstype=erofs"));
+    assert!(fc_plan.boot_source.boot_args.contains("init=/sbin/init"));
 
     let hcs_spec = build_hcs_vm_spec(&spec, "berth-vmhost", DEFAULT_HCS_HVSOCKET_SDDL).unwrap();
     assert!(hcs_spec.kernel_cmd_line.contains(&expected_base_arg));
@@ -2866,6 +2877,13 @@ async fn hcs_backend_async_codec_verity_cmdline_and_bridge_timeout_guard() {
     let vz_spec = build_apple_vz_spec(&spec).unwrap();
     assert!(vz_spec.kernel_cmdline.contains(&expected_base_arg));
     assert!(vz_spec.kernel_cmdline.contains(&expected_agents_arg));
+    assert!(
+        !vz_spec.kernel_cmdline.to_ascii_lowercase().contains("berth"),
+        "Apple VZ default kernel cmdline must contain zero 'berth' branding: {}",
+        vz_spec.kernel_cmdline
+    );
+    assert!(vz_spec.kernel_cmdline.contains("rootfstype=erofs"));
+    assert!(vz_spec.kernel_cmdline.contains("init=/sbin/init"));
 
     // 2. Async mutual HMAC handshake + async control frame codecs over tokio::io::split
     //    (exact full-duplex async path used by Windows NamedPipeClient!).
