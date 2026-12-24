@@ -1,8 +1,8 @@
 [package]
 name = "berth"
-version = "8.2.0"
+version = "8.3.0"
 edition = "2024"
-description = "Berth CLI (bh / berth) — Cage-isolated AI agent launcher and cross-agent session manager"
+description = "Berth CLI (bh / berth) — Hardware Micro-VM isolated AI agent launcher and cross-agent session manager"
 license-file = "LICENSE"
 repository = "https://github.com/jk-zhang-meta/berth-cli"
 keywords = ["cli", "agent", "berth", "session", "claude"]
@@ -31,7 +31,6 @@ colored = "3"
 crossterm = "0.29"
 dirs = "6"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-glob = "0.3"
 json5 = "1.3"
 regex = "1"
 rusqlite = { version = "0.33", features = ["bundled", "backup"] }

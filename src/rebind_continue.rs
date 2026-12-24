@@ -22,7 +22,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags};
 
 use crate::providers::claude_code::project_dir_key;
-use crate::sandbox::AccountCageHome;
+use crate::cage_fs::AccountCageHome;
 
 /// Exact Codex `thread_goals` row identity & revision observed during post-409 inspection.
 /// Next-attempt migration binds automatic `active` promotion strictly to this snapshot so an
@@ -218,7 +218,7 @@ fn bump_launch_epoch(lock_dir: &Path, agent: &str) -> Option<(PathBuf, u64, fs::
         .unwrap_or(0);
     let next = prev.saturating_add(1);
     let tmp_epoch = lock_dir.join(format!(".{agent}.epoch.tmp-{}", uuid::Uuid::new_v4().simple()));
-    crate::sandbox::write_private_file_0600(&tmp_epoch, format!("{next}\n").as_bytes()).ok()?;
+    crate::cage_fs::write_private_file_0600(&tmp_epoch, format!("{next}\n").as_bytes()).ok()?;
     if fs::rename(&tmp_epoch, &epoch_path).is_err() {
         let _ = fs::remove_file(&tmp_epoch);
         return None;
@@ -237,7 +237,7 @@ fn read_launch_epoch(epoch_path: &Path) -> Option<u64> {
 impl CageActiveLaunchGuard {
     pub fn acquire(cage_root_dir: &Path, agent: &str) -> Option<Self> {
         let lock_dir = cage_root_dir.join(".active-launches");
-        crate::sandbox::create_private_dir_all_0700(&lock_dir).ok()?;
+        crate::cage_fs::create_private_dir_all_0700(&lock_dir).ok()?;
         let (epoch_path, my_epoch, _meta_lock) = bump_launch_epoch(&lock_dir, agent)?;
         let agent_prefix = format!("{agent}-");
         let lock_path = lock_dir.join(format!("{agent_prefix}{}.lock", uuid::Uuid::new_v4().simple()));
@@ -401,7 +401,7 @@ pub fn cage_agent_home_env(cage_home: &Path) -> [(&'static str, PathBuf); 5] {
 /// and `/private/Users/...` onto `/Users/...`, `/private/tmp/...` -> `/tmp/...`,
 /// `/private/var/...` -> `/var/...`).
 fn canonicalize_workspace_virtual_path(path: &Path) -> PathBuf {
-    let lex = crate::sandbox::normalize_lexical(path);
+    let lex = crate::cage_fs::normalize_lexical(path);
     let raw = lex.to_string_lossy();
     let trimmed = if raw.len() > 1 {
         raw.trim_end_matches('/')
@@ -442,7 +442,7 @@ fn canonicalize_workspace_virtual_path(path: &Path) -> PathBuf {
 fn equivalent_workspace_paths(workspace: &Path) -> Vec<PathBuf> {
     let canonical = canonicalize_workspace_virtual_path(workspace);
     let mut out = vec![canonical.clone()];
-    let raw_lex = crate::sandbox::normalize_lexical(workspace);
+    let raw_lex = crate::cage_fs::normalize_lexical(workspace);
     if !out.contains(&raw_lex) {
         out.push(raw_lex);
     }
@@ -918,7 +918,7 @@ pub fn migrate_session_for_rebind_checked(
                 "goal/state.json",
             ] {
                 let s = src_dir.join(rel_file);
-                if let Some(bytes) = crate::sandbox::read_optional_regular_file_under_anchor(
+                if let Some(bytes) = crate::cage_fs::read_optional_regular_file_under_anchor(
                     &old_home.home_dir,
                     &s,
                     crate::bundle::MAX_BUNDLE_UNCOMPRESSED_BYTES,
@@ -935,7 +935,7 @@ pub fn migrate_session_for_rebind_checked(
                 .join("conversations")
                 .join(format!("{sid}.db"));
             let src_db = old_home.home_dir.join(&rel_db);
-            if let Some(bytes) = crate::sandbox::read_optional_regular_file_under_anchor(
+            if let Some(bytes) = crate::cage_fs::read_optional_regular_file_under_anchor(
                 &old_home.home_dir,
                 &src_db,
                 crate::bundle::MAX_BUNDLE_UNCOMPRESSED_BYTES,
@@ -1042,7 +1042,7 @@ fn inspect_claude_cage(
         .and_then(|s| s.to_str())
         .map(String::from);
 
-    let Ok(raw_bytes) = crate::sandbox::read_regular_file_under_anchor(
+    let Ok(raw_bytes) = crate::cage_fs::read_regular_file_under_anchor(
         old_home,
         &path,
         crate::bundle::MAX_BUNDLE_UNCOMPRESSED_BYTES,
@@ -1274,7 +1274,7 @@ fn inspect_codex_cage(
         };
     };
 
-    let Ok(raw_bytes) = crate::sandbox::read_regular_file_under_anchor(
+    let Ok(raw_bytes) = crate::cage_fs::read_regular_file_under_anchor(
         old_home,
         &path,
         crate::bundle::MAX_BUNDLE_UNCOMPRESSED_BYTES,
@@ -1519,7 +1519,7 @@ fn inspect_codex_cage(
 
 fn grok_session_matches_workspace(old_home: &Path, session_dir: &Path, workspace: &Path) -> bool {
     let summary_path = session_dir.join("summary.json");
-    if let Ok(Some(raw)) = crate::sandbox::read_optional_regular_file_under_anchor(
+    if let Ok(Some(raw)) = crate::cage_fs::read_optional_regular_file_under_anchor(
         old_home,
         &summary_path,
         2 * 1024 * 1024,
@@ -1560,7 +1560,7 @@ fn grok_updates_contains_prompt_checked(
     if needle.is_empty() {
         return Ok(false);
     }
-    let raw_bytes = crate::sandbox::read_regular_file_under_anchor(
+    let raw_bytes = crate::cage_fs::read_regular_file_under_anchor(
         old_home,
         updates_path,
         crate::bundle::MAX_BUNDLE_UNCOMPRESSED_BYTES,
@@ -1791,7 +1791,7 @@ fn inspect_grok_cage(
 
     // 1. Check `plan_mode.json` for pending user plan approval (fail closed on read/parse error!).
     let plan_mode_path = session_dir.join("plan_mode.json");
-    match crate::sandbox::read_optional_regular_file_under_anchor(
+    match crate::cage_fs::read_optional_regular_file_under_anchor(
         old_home,
         &plan_mode_path,
         4 * 1024 * 1024,
@@ -1854,7 +1854,7 @@ fn inspect_grok_cage(
     //    integrity, and pending human-blocking tools) BEFORE selecting any automatic action!
     let mut active_goal_objective: Option<Option<String>> = None;
     let goal_state_path = session_dir.join("goal").join("state.json");
-    match crate::sandbox::read_optional_regular_file_under_anchor(
+    match crate::cage_fs::read_optional_regular_file_under_anchor(
         old_home,
         &goal_state_path,
         4 * 1024 * 1024,
@@ -1928,7 +1928,7 @@ fn inspect_grok_cage(
     let mut last_turn = LastTurnKind::None;
     let mut last_tool_name: Option<String> = None;
     let mut pending_human_tools: HashMap<String, String> = HashMap::new();
-    let raw_bytes = match crate::sandbox::read_regular_file_under_anchor(
+    let raw_bytes = match crate::cage_fs::read_regular_file_under_anchor(
         old_home,
         &updates_path,
         crate::bundle::MAX_BUNDLE_UNCOMPRESSED_BYTES,
@@ -2161,7 +2161,7 @@ fn inspect_agy_cage(old_home: &Path, min_mtime: Option<SystemTime>) -> DetectedC
     let mut last_turn = LastTurnKind::None;
 
     if let Some(tr_path) = transcript_path.as_deref()
-        && let Ok(raw_bytes) = crate::sandbox::read_regular_file_under_anchor(
+        && let Ok(raw_bytes) = crate::cage_fs::read_regular_file_under_anchor(
             old_home,
             tr_path,
             crate::bundle::MAX_BUNDLE_UNCOMPRESSED_BYTES,
@@ -2666,7 +2666,7 @@ fn stage_codex_sqlite_readonly(
 
     #[cfg(unix)]
     {
-        let Some(dir_fd) = crate::sandbox::open_dir_fd_pinned_optional(anchor, rel)? else {
+        let Some(dir_fd) = crate::cage_fs::open_dir_fd_pinned_optional(anchor, rel)? else {
             return Ok(None);
         };
         if stat_regular_stamp_under_dir_fd(&dir_fd, "goals_1.sqlite")?.is_none() {
@@ -2724,11 +2724,11 @@ fn stage_codex_sqlite_readonly(
                 continue;
             }
 
-            let tmp = crate::sandbox::create_private_tempdir("berth-codex-goals-")?;
+            let tmp = crate::cage_fs::create_private_tempdir("berth-codex-goals-")?;
             let staged_db = tmp.path().join("goals_1.sqlite");
-            crate::sandbox::write_private_file_0600(&staged_db, &db_bytes)?;
+            crate::cage_fs::write_private_file_0600(&staged_db, &db_bytes)?;
             if let Some(ref wb) = wal_bytes_2 {
-                crate::sandbox::write_private_file_0600(&tmp.path().join("goals_1.sqlite-wal"), wb)?;
+                crate::cage_fs::write_private_file_0600(&tmp.path().join("goals_1.sqlite-wal"), wb)?;
             }
             if let Some(ref jb) = journal_bytes_2 {
                 // Reject any cage-supplied rollback journal carrying SQLite's super-journal
@@ -2736,7 +2736,7 @@ fn stage_codex_sqlite_readonly(
                 // bundled SQLite's `readSuperJournal`/`pager_delsuper` from ever accessing or
                 // deleting external host paths outside our private staging directory!
                 validate_rollback_journal_no_super_journal(jb)?;
-                crate::sandbox::write_private_file_0600(
+                crate::cage_fs::write_private_file_0600(
                     &tmp.path().join("goals_1.sqlite-journal"),
                     jb,
                 )?;
@@ -2868,7 +2868,7 @@ impl GoalsMigrationLock {
             .state_dir
             .join("locks")
             .join("goals");
-        crate::sandbox::create_private_dir_all_0700(&lock_dir)?;
+        crate::cage_fs::create_private_dir_all_0700(&lock_dir)?;
         let canon = fs::canonicalize(codex_home).unwrap_or_else(|_| codex_home.to_path_buf());
         let key = crate::bundle::sha256_hex(canon.to_string_lossy().as_bytes());
         let lock_path = lock_dir.join(format!("{}.lock", &key[..32]));
@@ -2981,26 +2981,13 @@ pub struct PinnedCodexGoalMergePayload {
     pub verify_source_status: Option<String>,
     #[serde(default)]
     pub verify_source_updated_at_ms: Option<i64>,
-    /// Optional path inside `/payload` where the helper writes `PinnedCodexGoalMergeOutput` JSON
-    /// when `stdout` (FD 1) carries the pinned source anchor FD in `bwrap --bind-fd 1 /srcdb`.
+    /// Optional path where the helper writes `PinnedCodexGoalMergeOutput` JSON instead of stdout.
     #[serde(default)]
     pub output_path: Option<PathBuf>,
-    /// Optional source `.codex` directory verified on macOS after acquiring `macos_lock_dirs`
+    /// Optional source `.codex` directory verified after acquiring `macos_lock_dirs`
     /// exclusively across both source and destination cages.
     #[serde(default)]
     pub macos_source_codex_dir: Option<PathBuf>,
-    /// Container-side paths (`/locks/lock-0`, ...) of host-only source `.cage-host-access.lock`
-    /// files bind-mounted into Linux `bwrap` so the isolated merge helper itself acquires
-    /// non-blocking `flock(LOCK_EX)` BEFORE resolving `bwrap_source_rel` or opening SQLite,
-    /// holding exclusion across source verification AND destination `COMMIT`!
-    #[serde(default)]
-    pub bwrap_source_lock_files: Vec<PathBuf>,
-    /// Relative path components under `--source-mount` (e.g. `[".codex"]`) resolved strictly
-    /// AFTER acquiring `LOCK_EX` on `bwrap_source_lock_files` inside Linux `bwrap`, so a
-    /// cooperating source session replacing `.codex` before exiting can never leave FD 1 pinned
-    /// to a superseded `.codex` directory!
-    #[serde(default)]
-    pub bwrap_source_rel: Vec<String>,
 }
 
 const PINNED_MERGE_DELETE_SENTINEL: &str = "__berth_delete_if_matching__";
@@ -3365,7 +3352,7 @@ fn write_pinned_merge_output(
         withheld_reason: withheld_reason.clone(),
     })?;
     if let Some(ref out_path) = payload.output_path {
-        crate::sandbox::write_private_file_0600(out_path, &encoded)?;
+        crate::cage_fs::write_private_file_0600(out_path, &encoded)?;
     } else if withheld_reason.is_some() {
         println!("{}", String::from_utf8_lossy(&encoded));
     }
@@ -3394,16 +3381,10 @@ pub fn run_pinned_codex_goal_merge_helper(payload_path: &Path) -> Result<()> {
         .context("decode internal codex goal merge payload")?;
 
     // Acquire host-only exclusive cage locks INSIDE THIS CHILD PROCESS before validating
-    // sidecars/journals or opening SQLite, holding them through SQLite connection close so
-    // exclusion survives parent termination and blocks BOTH R13 workspace VMs AND surviving
-    // R12 account-level VMs!
-    #[cfg(target_os = "macos")]
-    if payload.macos_lock_dirs.is_empty() {
-        anyhow::bail!("macOS pinned codex goal merge helper requires non-empty macos_lock_dirs");
-    }
+    // sidecars/journals or opening SQLite, holding them through SQLite connection close.
     let mut _child_excl_locks: Vec<fs::File> = Vec::with_capacity(payload.macos_lock_dirs.len());
     for lock_dir in &payload.macos_lock_dirs {
-        _child_excl_locks.push(crate::sandbox::try_acquire_cage_host_exclusive_lock(
+        _child_excl_locks.push(crate::cage_fs::try_acquire_cage_host_exclusive_lock(
             lock_dir,
         )?);
     }
@@ -3423,7 +3404,7 @@ pub fn run_pinned_codex_goal_merge_helper(payload_path: &Path) -> Result<()> {
                 .as_ref()
                 .context("macos_source_codex_dir required when verify_source_goal_id is set")?;
             let (src_anchor, src_rel) = codex_home_anchor_and_rel(src_dir);
-            let src_dir_fd = match crate::sandbox::open_dir_fd_pinned(src_anchor, src_rel, false) {
+            let src_dir_fd = match crate::cage_fs::open_dir_fd_pinned(src_anchor, src_rel, false) {
                 Ok(fd) => fd,
                 Err(_) => {
                     write_pinned_merge_output(
@@ -3494,333 +3475,25 @@ pub fn run_pinned_codex_goal_merge_helper(payload_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Single-threaded Unix helper invoked inside an isolated Linux `bwrap --bind-fd 0 /db`
-/// (and optionally `--bind-fd 1 /srcdb`) mount namespace as
-/// `berth __internal-merge-codex-goal --pinned-mount /db /payload/payload.json [--source-mount /srcdb]`.
-///
-/// Because `bwrap --bind-fd` bind-mounts BOTH the kernel-pinned destination `.codex` directory
-/// inode onto `/db` AND (for cross-cage activation) the kernel-pinned source `.codex` directory
-/// inode onto `/srcdb` inside an isolated `--tmpfs /` mount namespace where NO host paths exist,
-/// SQLite can hold `BEGIN IMMEDIATE` on `/srcdb/goals_1.sqlite` across verification and `/db`
-/// `COMMIT` with ZERO absolute host pathname resolution and ZERO `unsafe` code!
-#[cfg(unix)]
-pub fn run_bwrap_mounted_codex_goal_merge_helper(
-    mount_dir: &Path,
-    payload_path: &Path,
-    src_mount_dir: Option<&Path>,
-) -> Result<()> {
-    use rustix::fs::{AtFlags, CWD, Mode, OFlags, openat, statat};
-
-    let dir_fd = openat(
-        CWD,
-        mount_dir,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|e| anyhow::anyhow!("open bwrap-mounted pinned dir {}: {e}", mount_dir.display()))?;
-
-    let payload_bytes = crate::vault_sync::read_regular_file_no_symlink(payload_path)?;
-    let payload: PinnedCodexGoalMergePayload = serde_json::from_slice(&payload_bytes)
-        .context("decode internal bwrap-mounted codex goal merge payload")?;
-
-    let verify_entries = || -> Result<()> {
-        if verify_sqlite_dir_entries_and_journal(&dir_fd)?.is_none() {
-            anyhow::bail!("destination goals_1.sqlite vanished in bwrap-mounted helper");
-        }
-        Ok(())
-    };
-    verify_entries()?;
-
-    let src_lock_ctx: Option<(Vec<fs::File>, rustix::fd::OwnedFd, Connection, (u64, u64))> =
-        if payload.verify_source_goal_id.is_some() {
-            let src_dir = src_mount_dir
-                .context("bwrap --source-mount dir required when verify_source_goal_id is set")?;
-            if payload.bwrap_source_lock_files.is_empty() {
-                anyhow::bail!(
-                    "bwrap-mounted cross-cage activation requires non-empty bwrap_source_lock_files"
-                );
-            }
-            // Acquire host-only exclusive flock(LOCK_EX) on EVERY mounted source cage lock file
-            // BEFORE inspecting `/srcdb` or opening SQLite, holding exclusion across source
-            // verification AND `/db` COMMIT so NO active source `bwrap` session can mutate or
-            // replace `goals_1.sqlite` or `.codex` during promotion!
-            let mut src_excl_locks: Vec<fs::File> =
-                Vec::with_capacity(payload.bwrap_source_lock_files.len());
-            for lock_path in &payload.bwrap_source_lock_files {
-                let lf = fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(lock_path)
-                    .with_context(|| {
-                        format!(
-                            "open bwrap-mounted source cage lock {}",
-                            lock_path.display()
-                        )
-                    })?;
-                match lf.try_lock() {
-                    Ok(()) => src_excl_locks.push(lf),
-                    Err(std::fs::TryLockError::WouldBlock) => {
-                        write_pinned_merge_output(
-                            &payload,
-                            Some(
-                                "source cage has an active concurrent bwrap session holding .cage-host-access.lock; leaving destination non-active and withholding automatic activation"
-                                    .into(),
-                            ),
-                        )?;
-                        return Ok(());
-                    }
-                    Err(std::fs::TryLockError::Error(e)) => {
-                        return Err(anyhow::Error::from(e).context(format!(
-                            "lock bwrap-mounted source cage lock {}",
-                            lock_path.display()
-                        )));
-                    }
-                }
-            }
-            // Resolve the authoritative `.codex` directory strictly AFTER acquiring `LOCK_EX`
-            // on ALL source cage lock files so a cooperating source `bwrap` session that
-            // replaced `.codex` and exited before `LOCK_EX` can NEVER leave `/srcdb` pointing
-            // at a superseded `.codex` directory!
-            let rel_refs: Vec<&str> = payload
-                .bwrap_source_rel
-                .iter()
-                .map(String::as_str)
-                .collect();
-            let src_dir_fd = match crate::sandbox::open_dir_fd_pinned(src_dir, &rel_refs, false) {
-                Ok(fd) => fd,
-                Err(_) => {
-                    write_pinned_merge_output(
-                        &payload,
-                        Some(format!(
-                            "source Codex directory disappeared or became invalid before destination activation for thread `{}`; withholding auto-continue",
-                            payload.thread_id
-                        )),
-                    )?;
-                    return Ok(());
-                }
-            };
-            let Some(src_id) = verify_sqlite_dir_entries_and_journal(&src_dir_fd)? else {
-                write_pinned_merge_output(
-                    &payload,
-                    Some(format!(
-                        "source Codex goals_1.sqlite disappeared before destination activation for thread `{}`; withholding auto-continue",
-                        payload.thread_id
-                    )),
-                )?;
-                return Ok(());
-            };
-            let mut src_subpath = src_dir.to_path_buf();
-            for comp in &payload.bwrap_source_rel {
-                src_subpath.push(comp);
-            }
-            let src_conn = Connection::open_with_flags(
-                src_subpath.join("goals_1.sqlite"),
-                OpenFlags::SQLITE_OPEN_READ_WRITE
-                    | OpenFlags::SQLITE_OPEN_NOFOLLOW
-                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?;
-            let _ = src_conn.execute_batch("PRAGMA trusted_schema = OFF;");
-            Some((src_excl_locks, src_dir_fd, src_conn, src_id))
-        } else {
-            None
-        };
-
-    rustix::process::fchdir(&dir_fd)
-        .map_err(|e| anyhow::anyhow!("fchdir into bwrap-mounted {}: {e}", mount_dir.display()))?;
-
-    let conn = Connection::open_with_flags(
-        "goals_1.sqlite",
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    let _ = conn.execute_batch("PRAGMA trusted_schema = OFF;");
-    let withheld_reason = if let Some((_, ref sfd, ref sconn, (sdev, sino))) = src_lock_ctx {
-        let check_src = || -> Result<()> {
-            let st = statat(sfd, "goals_1.sqlite", AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|e| anyhow::anyhow!("statat bwrap source goals_1.sqlite: {e}"))?;
-            if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file()
-                || st.st_dev as u64 != sdev
-                || st.st_ino as u64 != sino
-            {
-                anyhow::bail!("source goals_1.sqlite changed identity during locked verification");
-            }
-            Ok(())
-        };
-        verify_locked_source_and_upsert(Some((sconn, &check_src)), &conn, &payload)?
-    } else {
-        upsert_goal_row_on_conn(&conn, &payload)?
-    };
-    drop(conn);
-    drop(src_lock_ctx);
-    verify_entries()?;
-    write_pinned_merge_output(&payload, withheld_reason)?;
-    Ok(())
-}
-
-#[cfg(any(target_os = "linux", not(test)))]
-fn parse_pinned_merge_withheld_stdout(stdout: &[u8]) -> Option<String> {
+#[cfg(not(test))]
+fn parse_pinned_merge_withheld_stdout(stdout: &[u8]) -> Result<Option<String>> {
     let text = String::from_utf8_lossy(stdout);
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return None;
+        anyhow::bail!("pinned codex goal merge helper produced empty stdout");
     }
-    serde_json::from_str::<PinnedCodexGoalMergeOutput>(trimmed)
-        .ok()
-        .and_then(|o| o.withheld_reason)
+    let parsed = serde_json::from_str::<PinnedCodexGoalMergeOutput>(trimmed).with_context(|| {
+        format!(
+            "pinned codex goal merge helper produced malformed JSON stdout: {}",
+            trimmed.chars().take(200).collect::<String>()
+        )
+    })?;
+    Ok(parsed.withheld_reason)
 }
 
-/// Spawns `helper_exe` inside a locked-down Linux `bwrap --unshare-all --tmpfs / --bind-fd 0 /db`
-/// mount namespace so the verified `dir_fd` is permanently kernel-mounted at `/db` for the ENTIRE
-/// SQLite merge transaction (eliminating SQLite's `getcwd()` + pathname re-resolution window!).
-#[cfg(target_os = "linux")]
-pub fn spawn_bwrap_pinned_codex_goal_merge(
-    helper_exe: &Path,
-    dir_fd: rustix::fd::OwnedFd,
-    payload: &PinnedCodexGoalMergePayload,
-) -> Result<Option<String>> {
-    spawn_bwrap_pinned_codex_goal_merge_with_source(helper_exe, dir_fd, None, &[], payload)
-}
-
-/// Spawns `helper_exe` inside a locked-down Linux `bwrap` mount namespace binding destination
-/// `dir_fd` onto `/db` (FD 0), optional source `src_dir_fd` onto `/srcdb` (FD 1), and host-only
-/// source `.cage-host-access.lock` files onto `/locks/lock-*` so cross-cage activation holds
-/// BOTH exclusive cage `flock(LOCK_EX)` AND SQLite `BEGIN IMMEDIATE` on `/srcdb/goals_1.sqlite`
-/// across source verification AND `/db/goals_1.sqlite` `COMMIT` inside one isolated helper!
-#[cfg(target_os = "linux")]
-pub fn spawn_bwrap_pinned_codex_goal_merge_with_source(
-    helper_exe: &Path,
-    dir_fd: rustix::fd::OwnedFd,
-    src_dir_fd: Option<rustix::fd::OwnedFd>,
-    src_lock_dirs: &[PathBuf],
-    payload: &PinnedCodexGoalMergePayload,
-) -> Result<Option<String>> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    let tmp = crate::sandbox::create_private_tempdir("berth-goals-merge-")?;
-    let payload_path = tmp.path().join("payload.json");
-    let host_output_path = tmp.path().join("output.json");
-    let mut child_payload = payload.clone();
-    let use_output_file = src_dir_fd.is_some();
-    if use_output_file {
-        child_payload.output_path = Some(PathBuf::from("/payload/output.json"));
-    }
-
-    let mut host_lock_binds: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(src_lock_dirs.len());
-    child_payload.bwrap_source_lock_files.clear();
-    for (idx, lock_dir) in src_lock_dirs.iter().enumerate() {
-        crate::sandbox::create_private_dir_all_0700(lock_dir)?;
-        let host_lock_file = lock_dir.join(".cage-host-access.lock");
-        let _ensure = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&host_lock_file)
-            .with_context(|| {
-                format!(
-                    "prepare host source cage lock file {}",
-                    host_lock_file.display()
-                )
-            })?;
-        let guest_lock_file = PathBuf::from(format!("/locks/lock-{idx}"));
-        child_payload
-            .bwrap_source_lock_files
-            .push(guest_lock_file.clone());
-        host_lock_binds.push((host_lock_file, guest_lock_file));
-    }
-
-    let payload_bytes = serde_json::to_vec(&child_payload)?;
-    crate::sandbox::write_private_file_0600(&payload_path, &payload_bytes)?;
-
-    let bwrap_bin = which::which("bwrap")
-        .context("Linux `bwrap` binary is required for mount-namespace-pinned Codex SQLite merge")?;
-    let mut cmd = std::process::Command::new(bwrap_bin);
-    cmd.args([
-        "--unshare-all",
-        "--die-with-parent",
-        "--tmpfs",
-        "/",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-        "--ro-bind-try",
-        "/usr",
-        "/usr",
-        "--ro-bind-try",
-        "/lib",
-        "/lib",
-        "--ro-bind-try",
-        "/lib64",
-        "/lib64",
-        "--ro-bind-try",
-        "/bin",
-        "/bin",
-        "--ro-bind-try",
-        "/sbin",
-        "/sbin",
-        "--ro-bind-try",
-        "/etc/ld.so.cache",
-        "/etc/ld.so.cache",
-    ]);
-    cmd.arg("--ro-bind").arg(helper_exe).arg("/berth-helper");
-    if use_output_file {
-        cmd.arg("--bind").arg(tmp.path()).arg("/payload");
-    } else {
-        cmd.arg("--ro-bind").arg(tmp.path()).arg("/payload");
-    }
-    if !host_lock_binds.is_empty() {
-        cmd.args(["--dir", "/locks"]);
-        for (host_lf, guest_lf) in &host_lock_binds {
-            cmd.arg("--bind").arg(host_lf).arg(guest_lf);
-        }
-    }
-    cmd.args(["--bind-fd", "0", "/db"]);
-    if let Some(sfd) = src_dir_fd {
-        cmd.args(["--bind-fd", "1", "/srcdb"]);
-        cmd.stdout(std::process::Stdio::from(sfd));
-    }
-    cmd.args([
-        "--chdir",
-        "/db",
-        "/berth-helper",
-        "__internal-merge-codex-goal",
-        "--pinned-mount",
-        "/db",
-        "/payload/payload.json",
-    ]);
-    if use_output_file {
-        cmd.args(["--source-mount", "/srcdb"]);
-    }
-    cmd.stdin(std::process::Stdio::from(dir_fd));
-    let out = cmd
-        .output()
-        .context("spawn bwrap mount-namespace-pinned codex goal merge helper")?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        anyhow::bail!(
-            "bwrap-pinned codex goal merge helper failed ({}): {}",
-            out.status,
-            stderr.trim()
-        );
-    }
-    if use_output_file {
-        let out_bytes = crate::vault_sync::read_regular_file_no_symlink(&host_output_path)
-            .context("read bwrap-pinned codex goal merge output.json")?;
-        let parsed: PinnedCodexGoalMergeOutput = serde_json::from_slice(&out_bytes)
-            .context("decode bwrap-pinned codex goal merge output.json")?;
-        return Ok(parsed.withheld_reason);
-    }
-    Ok(parse_pinned_merge_withheld_stdout(&out.stdout))
-}
-
-/// Merges `payload` into an existing destination `goals_1.sqlite` inside `new_codex_home`.
-/// When `payload.verify_source_goal_id.is_some()` (cross-cage activation), atomically locks
-/// `src_codex_home/goals_1.sqlite` under `BEGIN IMMEDIATE` across source verification AND
-/// destination `COMMIT` on BOTH Linux (`bwrap --bind-fd 0 /db --bind-fd 1 /srcdb`) and macOS
-/// (exclusive host locks on BOTH cages + locked `src_conn` inside the child helper)!
+/// Merges `payload` into an existing destination `goals_1.sqlite` inside `new_codex_home`,
+/// holding host-only exclusive cage locks and SQLite `BEGIN IMMEDIATE` across verification
+/// and destination `COMMIT` inside a single-threaded child helper.
 #[cfg(unix)]
 fn merge_existing_destination_goals_sqlite_pinned(
     new_anchor: &Path,
@@ -3829,15 +3502,15 @@ fn merge_existing_destination_goals_sqlite_pinned(
     src_codex_home: Option<&Path>,
     payload: &PinnedCodexGoalMergePayload,
 ) -> Result<Option<String>> {
-    #[cfg(target_os = "macos")]
-    let collect_macos_lock_dirs = || -> Result<Vec<PathBuf>> {
-        let mut dirs = crate::sandbox::cage_host_lock_dirs_for_home(new_anchor)
+    #[cfg(any(not(test), target_os = "macos"))]
+    let collect_lock_dirs = || -> Result<Vec<PathBuf>> {
+        let mut dirs = crate::cage_fs::cage_host_lock_dirs_for_home(new_anchor)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         if payload.verify_source_goal_id.is_some()
             && let Some(src_home) = src_codex_home
         {
             let (src_anchor, _) = codex_home_anchor_and_rel(src_home);
-            let src_dirs = crate::sandbox::cage_host_lock_dirs_for_home(src_anchor)
+            let src_dirs = crate::cage_fs::cage_host_lock_dirs_for_home(src_anchor)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             for d in src_dirs {
                 if !dirs.contains(&d) {
@@ -3852,80 +3525,38 @@ fn merge_existing_destination_goals_sqlite_pinned(
 
     #[cfg(all(target_os = "macos", test))]
     let _cage_excl_locks: Vec<fs::File> = {
-        let lock_dirs = collect_macos_lock_dirs()?;
+        let lock_dirs = collect_lock_dirs()?;
         let mut locks = Vec::with_capacity(lock_dirs.len());
         for d in &lock_dirs {
-            locks.push(crate::sandbox::try_acquire_cage_host_exclusive_lock(d)?);
+            locks.push(crate::cage_fs::try_acquire_cage_host_exclusive_lock(d)?);
         }
         locks
     };
 
-    let dir_fd = crate::sandbox::open_dir_fd_pinned(new_anchor, new_rel, true)?;
-    let has_db = crate::sandbox::verify_regular_or_absent_under_dir_fd(&dir_fd, "goals_1.sqlite")?;
+    let dir_fd = crate::cage_fs::open_dir_fd_pinned(new_anchor, new_rel, true)?;
+    let has_db = crate::cage_fs::verify_regular_or_absent_under_dir_fd(&dir_fd, "goals_1.sqlite")?;
     if !has_db {
         anyhow::bail!("destination goals_1.sqlite vanished before pinned merge");
     }
     for sidecar in ["goals_1.sqlite-wal", "goals_1.sqlite-shm", "goals_1.sqlite-journal"] {
-        let _ = crate::sandbox::verify_regular_or_absent_under_dir_fd(&dir_fd, sidecar)?;
+        let _ = crate::cage_fs::verify_regular_or_absent_under_dir_fd(&dir_fd, sidecar)?;
     }
     // Reject any persisted destination rollback journal carrying SQLite's super-journal trailer
     // BEFORE spawning the helper or opening SQLite read-write!
     validate_destination_rollback_journal_under_dir_fd(&dir_fd)?;
 
-    #[cfg(all(target_os = "linux", not(test)))]
+    #[cfg(not(test))]
     {
         let _ = new_codex_home;
         let mut child_payload = payload.clone();
-        let (src_anchor_fd, src_lock_dirs) = if payload.verify_source_goal_id.is_some() {
-            let src_home = src_codex_home
-                .context("source codex home required for cross-cage locked activation")?;
-            let (old_anchor, old_rel) = codex_home_anchor_and_rel(src_home);
-            let mut lock_dirs = crate::sandbox::cage_host_lock_dirs_for_home(old_anchor)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            lock_dirs.sort();
-            lock_dirs.dedup();
-            // Bind the immutable cage home anchor (`old_anchor`, which a sandboxed bwrap
-            // agent mounts at `/home/dev` and cannot replace!) on FD 1, and pass `old_rel`
-            // (`.codex`) so the isolated bwrap helper acquires `LOCK_EX` on ALL source cage
-            // lock files FIRST and ONLY THEN resolves the authoritative `.codex` directory!
-            child_payload.bwrap_source_rel = old_rel.iter().map(|s| (*s).to_string()).collect();
-            match crate::sandbox::open_dir_fd_pinned(old_anchor, &[], false) {
-                Ok(fd) => (Some(fd), lock_dirs),
-                Err(_) => {
-                    return Ok(Some(format!(
-                        "source Codex home anchor {} disappeared before destination activation; withholding auto-continue",
-                        old_anchor.display()
-                    )));
-                }
-            }
-        } else {
-            (None, Vec::new())
-        };
-        let exe = std::env::current_exe().context("resolve current berth executable")?;
-        return spawn_bwrap_pinned_codex_goal_merge_with_source(
-            &exe,
-            dir_fd,
-            src_anchor_fd,
-            &src_lock_dirs,
-            &child_payload,
-        );
-    }
-
-    #[cfg(all(not(target_os = "linux"), not(test)))]
-    {
-        let _ = new_codex_home;
-        let mut child_payload = payload.clone();
-        #[cfg(target_os = "macos")]
-        {
-            child_payload.macos_lock_dirs = collect_macos_lock_dirs()?;
-        }
+        child_payload.macos_lock_dirs = collect_lock_dirs()?;
         if child_payload.verify_source_goal_id.is_some() {
             child_payload.macos_source_codex_dir = src_codex_home.map(Path::to_path_buf);
         }
-        let tmp = crate::sandbox::create_private_tempdir("berth-goals-merge-")?;
+        let tmp = crate::cage_fs::create_private_tempdir("berth-goals-merge-")?;
         let payload_path = tmp.path().join("payload.json");
         let payload_bytes = serde_json::to_vec(&child_payload)?;
-        crate::sandbox::write_private_file_0600(&payload_path, &payload_bytes)?;
+        crate::cage_fs::write_private_file_0600(&payload_path, &payload_bytes)?;
         let exe = std::env::current_exe().context("resolve current berth executable")?;
         let out = std::process::Command::new(exe)
             .arg("__internal-merge-codex-goal")
@@ -3941,7 +3572,7 @@ fn merge_existing_destination_goals_sqlite_pinned(
                 stderr.trim()
             );
         }
-        return Ok(parse_pinned_merge_withheld_stdout(&out.stdout));
+        return parse_pinned_merge_withheld_stdout(&out.stdout);
     }
 
     #[cfg(test)]
@@ -3959,17 +3590,17 @@ fn merge_existing_destination_goals_sqlite_pinned(
                 let (old_anchor, old_rel) = codex_home_anchor_and_rel(src_home);
                 #[cfg(target_os = "linux")]
                 let src_excl_locks: Vec<fs::File> = {
-                    let mut lock_dirs = crate::sandbox::cage_host_lock_dirs_for_home(old_anchor)
+                    let mut lock_dirs = crate::cage_fs::cage_host_lock_dirs_for_home(old_anchor)
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
                     lock_dirs.sort();
                     lock_dirs.dedup();
                     let mut locks = Vec::with_capacity(lock_dirs.len());
                     for d in &lock_dirs {
-                        match crate::sandbox::try_acquire_cage_host_exclusive_lock(d) {
+                        match crate::cage_fs::try_acquire_cage_host_exclusive_lock(d) {
                             Ok(lf) => locks.push(lf),
                             Err(_) => {
                                 return Ok(Some(
-                                    "source cage has an active concurrent bwrap session holding .cage-host-access.lock; leaving destination non-active and withholding automatic activation".into(),
+                                    "source cage has an active concurrent Berth session holding .cage-host-access.lock; leaving destination non-active and withholding automatic activation".into(),
                                 ));
                             }
                         }
@@ -3978,7 +3609,7 @@ fn merge_existing_destination_goals_sqlite_pinned(
                 };
                 #[cfg(not(target_os = "linux"))]
                 let src_excl_locks: Vec<fs::File> = Vec::new();
-                let src_dir_fd = match crate::sandbox::open_dir_fd_pinned(old_anchor, old_rel, false)
+                let src_dir_fd = match crate::cage_fs::open_dir_fd_pinned(old_anchor, old_rel, false)
                 {
                     Ok(fd) => fd,
                     Err(_) => {
@@ -4167,14 +3798,14 @@ fn migrate_codex_goal_row(
     let mut _src_cage_excl_locks: Vec<fs::File> = if !same_cage {
         let (old_anchor, _) = codex_home_anchor_and_rel(old_codex_home);
         let (new_anchor_pre, _) = codex_home_anchor_and_rel(new_codex_home);
-        let src_dirs = crate::sandbox::cage_host_lock_dirs_for_home(old_anchor)
+        let src_dirs = crate::cage_fs::cage_host_lock_dirs_for_home(old_anchor)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let dst_dirs = crate::sandbox::cage_host_lock_dirs_for_home(new_anchor_pre)
+        let dst_dirs = crate::cage_fs::cage_host_lock_dirs_for_home(new_anchor_pre)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         let mut locks = Vec::with_capacity(src_dirs.len());
         for d in &src_dirs {
             if !dst_dirs.contains(d) {
-                locks.push(crate::sandbox::try_acquire_cage_host_exclusive_lock(d)?);
+                locks.push(crate::cage_fs::try_acquire_cage_host_exclusive_lock(d)?);
             }
         }
         locks
@@ -4298,17 +3929,15 @@ fn migrate_codex_goal_row(
         verify_source_updated_at_ms: None,
         output_path: None,
         macos_source_codex_dir: None,
-        bwrap_source_lock_files: Vec::new(),
-        bwrap_source_rel: Vec::new(),
     };
 
     let (new_anchor, new_rel) = codex_home_anchor_and_rel(new_codex_home);
 
     #[cfg(unix)]
     {
-        let dir_fd = crate::sandbox::open_dir_fd_pinned(new_anchor, new_rel, true)?;
+        let dir_fd = crate::cage_fs::open_dir_fd_pinned(new_anchor, new_rel, true)?;
         let already_exists =
-            crate::sandbox::verify_regular_or_absent_under_dir_fd(&dir_fd, "goals_1.sqlite")?;
+            crate::cage_fs::verify_regular_or_absent_under_dir_fd(&dir_fd, "goals_1.sqlite")?;
         drop(dir_fd);
 
         if !already_exists && same_cage && payload.require_existing_row {
@@ -4328,17 +3957,17 @@ fn migrate_codex_goal_row(
             // drop before any EEXIST or paused-to-active merge!
             #[cfg(target_os = "macos")]
             let _fresh_dst_excl_locks: Vec<fs::File> = {
-                let dst_dirs = crate::sandbox::cage_host_lock_dirs_for_home(new_anchor)
+                let dst_dirs = crate::cage_fs::cage_host_lock_dirs_for_home(new_anchor)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 let mut locks = Vec::with_capacity(dst_dirs.len());
                 for d in &dst_dirs {
-                    locks.push(crate::sandbox::try_acquire_cage_host_exclusive_lock(d)?);
+                    locks.push(crate::cage_fs::try_acquire_cage_host_exclusive_lock(d)?);
                 }
                 locks
             };
 
             let stage_and_read = |stage_payload: &PinnedCodexGoalMergePayload| -> Result<(Vec<u8>, Option<String>)> {
-                let dst_tmp = crate::sandbox::create_private_tempdir("berth-codex-goals-dst-")?;
+                let dst_tmp = crate::cage_fs::create_private_tempdir("berth-codex-goals-dst-")?;
                 let staged_dst = dst_tmp.path().join("goals_1.sqlite");
                 let vacuum_ok = src
                     .execute("VACUUM INTO ?1", [staged_dst.to_string_lossy().as_ref()])
@@ -4411,7 +4040,7 @@ fn migrate_codex_goal_row(
                     }
                 }
             }
-            if crate::sandbox::publish_new_file_atomically_under_cage_dir(
+            if crate::cage_fs::publish_new_file_atomically_under_cage_dir(
                 new_anchor,
                 new_rel,
                 "goals_1.sqlite",
@@ -4637,7 +4266,7 @@ fn migrate_codex_goal_row(
     {
         let _ = (new_anchor, new_rel, payload, activation_withheld_reason);
         anyhow::bail!(
-            "refusing unpinned non-Unix destination goals_1.sqlite migration under {}; run inside WSL2 Linux bwrap or macOS Seatbelt / Micro-VM",
+            "refusing unpinned non-Unix destination goals_1.sqlite migration under {}; run inside Berth Micro-VM",
             new_codex_home.display()
         )
     }
@@ -4837,7 +4466,7 @@ where
 
 fn extract_codex_rollout_cwd(anchor_home: &Path, path: &Path) -> Option<String> {
     use std::io::{BufRead, BufReader};
-    let f = crate::sandbox::open_regular_file_under_anchor(anchor_home, path).ok()?;
+    let f = crate::cage_fs::open_regular_file_under_anchor(anchor_home, path).ok()?;
     let reader = BufReader::new(f);
     for line in reader.lines().take(16).flatten() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
@@ -4880,7 +4509,7 @@ fn write_cage_rel_bytes(dst_anchor: &Path, rel_path: &Path, bytes: &[u8]) -> Res
         anyhow::bail!("empty relative path while writing into cage");
     };
     let dir_refs: Vec<&str> = rel_dirs.iter().map(String::as_str).collect();
-    crate::sandbox::write_or_replace_file_under_cage_dir(dst_anchor, &dir_refs, filename, bytes)?;
+    crate::cage_fs::write_or_replace_file_under_cage_dir(dst_anchor, &dir_refs, filename, bytes)?;
     Ok(())
 }
 
@@ -4890,7 +4519,7 @@ fn copy_cage_file_anchored(
     dst_anchor: &Path,
     dst_rel: &Path,
 ) -> Result<()> {
-    let bytes = crate::sandbox::read_regular_file_under_anchor(
+    let bytes = crate::cage_fs::read_regular_file_under_anchor(
         src_anchor,
         src_path,
         crate::bundle::MAX_BUNDLE_UNCOMPRESSED_BYTES,
@@ -4920,7 +4549,7 @@ fn copy_dir_tree_anchored(src_anchor: &Path, src_root: &Path, dst_anchor: &Path)
 mod tests {
     use super::*;
     use crate::berth::LeaseCageProfile;
-    use crate::sandbox::prepare_account_cage_home;
+    use crate::cage_fs::prepare_account_cage_home;
     use tempfile::TempDir;
 
     fn cage_profile(tz: &str, cc: &str, locale: &str) -> LeaseCageProfile {
@@ -6063,8 +5692,6 @@ mod tests {
                     verify_source_updated_at_ms: None,
                     output_path: None,
                     macos_source_codex_dir: None,
-                    bwrap_source_lock_files: Vec::new(),
-                    bwrap_source_rel: Vec::new(),
                 };
                 let withheld = upsert_goal_row_on_conn(&c, &stale_payload).unwrap();
                 assert!(
@@ -6349,8 +5976,6 @@ mod tests {
                     verify_source_updated_at_ms: None,
                     output_path: None,
                     macos_source_codex_dir: None,
-                    bwrap_source_lock_files: Vec::new(),
-                    bwrap_source_rel: Vec::new(),
                 };
                 assert!(upsert_goal_row_on_conn(&c, &replace_payload).unwrap().is_none());
                 let (gid, obj, st, tb, tu, ts, cr, up): (String, String, String, Option<i64>, i64, i64, i64, i64) = c
@@ -6490,8 +6115,6 @@ mod tests {
                     verify_source_updated_at_ms: None,
                     output_path: None,
                     macos_source_codex_dir: None,
-                    bwrap_source_lock_files: Vec::new(),
-                    bwrap_source_rel: Vec::new(),
                 };
                 let w_indep = upsert_goal_row_on_conn(&cas_dst, &repair_cas).unwrap();
                 assert!(w_indep.is_some(), "CAS repair must withhold when destination holds independent decision");

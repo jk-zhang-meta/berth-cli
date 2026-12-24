@@ -1,8 +1,8 @@
 //! Authenticated typed tool broker server for sandboxed agents.
 //!
-//! Runs on the host side of a Berth sandbox (over a `0600` Unix domain socket
-//! for Linux/WSL2 `bwrap` or a `127.0.0.1:<ephemeral>` loopback TCP socket for
-//! macOS Seatbelt / Micro-VM) and exposes a narrow, policy-authorized RPC
+//! Runs on the host side of a Berth Micro-VM session (over a `0600` Unix domain
+//! socket or `127.0.0.1:<ephemeral>` loopback TCP socket) and exposes a narrow,
+//! policy-authorized RPC
 //! surface for MeshHarbor operations without leaking host credentials, host
 //! paths, or raw SSH flags into the sandbox.
 

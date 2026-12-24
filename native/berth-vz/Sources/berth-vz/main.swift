@@ -24,7 +24,7 @@ private enum CliAction {
 
 private func printUsage() {
     let usage = """
-    berth-vz \(kBerthVzHelperVersion) — Apple Silicon Virtualization.framework Micro-VM v2 helper
+    berth-vz \(kBerthVzHelperVersion) — Apple Silicon Virtualization.framework Micro-VM helper
 
     USAGE:
       berth-vz --vm-spec <PATH> [OPTIONS]

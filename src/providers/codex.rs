@@ -205,7 +205,7 @@ impl Codex {
             if !is_rollout_file_name(name) || !is_rollout_layout(path, &roots) {
                 continue;
             }
-            let Ok(file) = crate::sandbox::open_regular_file_under_anchor(codex_home, path) else {
+            let Ok(file) = crate::cage_fs::open_regular_file_under_anchor(codex_home, path) else {
                 continue;
             };
             let meta = session_meta_payload_from_file(file);
@@ -256,7 +256,7 @@ impl Codex {
 
     /// Writes a canonical session directly into an explicit `codex_home` (e.g. a Berth Sandbox
     /// cage home), refusing symlinks, and registers the rollout in THAT cage's `state_*.sqlite`
-    /// using `visible_codex_home` (so `rollout_path` matches what Codex sees inside `bwrap`).
+    /// using `visible_codex_home` (so `rollout_path` matches what Codex sees inside the Micro-VM).
     pub fn write_session_to_home(
         &self,
         codex_home: &Path,
@@ -338,7 +338,7 @@ impl Codex {
         let mut content = lines.join("\n");
         content.push('\n');
 
-        let target_path = crate::sandbox::write_new_file_under_cage_dir(
+        let target_path = crate::cage_fs::write_new_file_under_cage_dir(
             cage_home_dir,
             &[".codex", SESSIONS_DIR, &year, &month, &day],
             &filename,

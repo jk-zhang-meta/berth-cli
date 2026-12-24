@@ -641,6 +641,39 @@ impl GenerationManifest {
         pubkey.verify(&canonical, &sig_bytes)
     }
 
+    /// Fast non-hashing presence/size check for declared artifacts (used by `bh status`
+    /// and dry-run paths to avoid hashing hundreds of MiB on every status check).
+    pub fn check_artifacts_present(&self, artifacts_dir: &Path) -> Result<(), VmError> {
+        self.validate(false)?;
+        for art in self.declared_artifacts() {
+            let path = artifacts_dir.join(&art.filename);
+            let meta = fs::symlink_metadata(&path).map_err(|_| {
+                VmError::VerificationFailed(format!(
+                    "missing {} artifact file: {}",
+                    art.label,
+                    path.display()
+                ))
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(VmError::VerificationFailed(format!(
+                    "{} artifact is not a regular file: {}",
+                    art.label,
+                    path.display()
+                )));
+            }
+            if meta.len() != art.size_bytes {
+                return Err(VmError::VerificationFailed(format!(
+                    "{} size mismatch for {}: expected {}, got {}",
+                    art.label,
+                    art.filename,
+                    art.size_bytes,
+                    meta.len()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Verifies every declared on-disk artifact in `artifacts_dir` matches exact
     /// size and lowercase SHA-256 digest.
     pub fn verify_artifacts(&self, artifacts_dir: &Path) -> Result<(), VmError> {
@@ -833,6 +866,21 @@ impl ImageStore {
             manifest.verify_signature(pk)?;
         }
         manifest.verify_artifacts(&gen_dir)?;
+        Ok(manifest)
+    }
+
+    /// Fast generation check (manifest schema + artifact existence/regular-file/size)
+    /// without full SHA-256 hashing of multi-hundred-MiB images.
+    pub fn check_generation_fast(&self, generation_id: &str) -> Result<GenerationManifest, VmError> {
+        let gen_dir = self.generation_dir(generation_id)?;
+        let manifest = GenerationManifest::load_file(&gen_dir.join("manifest.json"))?;
+        if manifest.generation_id != generation_id {
+            return Err(VmError::VerificationFailed(format!(
+                "stored manifest generation_id '{}' != expected '{generation_id}'",
+                manifest.generation_id
+            )));
+        }
+        manifest.check_artifacts_present(&gen_dir)?;
         Ok(manifest)
     }
 

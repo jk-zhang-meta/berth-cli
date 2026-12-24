@@ -19,8 +19,8 @@ pub const NEUTRAL_WORKSTATION_PROMPT_PATH: &str = "/run/sys-state/workstation-pr
 /// - Zero occurrences of internal implementation or isolation terminology.
 pub const NEUTRAL_WORKSTATION_PROMPT: &str = "\
 Your /workspace directory is mounted from the remote host `workstation`.\n\
-Run local file edits, searches, and builds directly inside /workspace.\n\
-For host-specific tools, GPUs, services, or cross-machine commands, run them via `ssh workstation`.\n\
+Run local file edits and searches inside /workspace; for heavy `git` or full-tree scans on large or cloud-synced repos, prefer running them on `workstation`.\n\
+For host-specific tools, GPUs, services, or cross-machine commands, run them directly via `ssh workstation` (its inherited `PATH` already includes user tools; avoid slow `zsh -lic` / `bash -lic`).\n\
 Run the read-only `workstation-info` command whenever you need the remote OS, architecture, or shell details.\n\
 Keep long-running or interactive tasks scoped to the target machine where their dependencies live.";
 

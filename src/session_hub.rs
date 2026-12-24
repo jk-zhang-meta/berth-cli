@@ -29,7 +29,7 @@ use crate::providers::claude_code::{ClaudeCode, project_dir_key};
 use crate::providers::codex::Codex;
 use crate::providers::grok::Grok;
 use crate::providers::{Provider, WriteOptions};
-use crate::sandbox::AccountCageHome;
+use crate::cage_fs::AccountCageHome;
 use crate::vault_sync::{
     BerthQuotaInfo, StoreBackendConfig, VaultRecordSummary, berth_vault_download,
     berth_vault_patch, default_age_identity_path,
@@ -493,7 +493,7 @@ fn collect_provider_homes(
     }
 }
 
-/// Discovers read-only Micro-VM v2 mirrored sessions under
+/// Discovers read-only Micro-VM mirrored sessions under
 /// `<state_dir>/cages/<acct>/sessions-mirror/{claude,codex,agy,grok}/`
 /// WITHOUT booting the Micro-VM, refusing symlinks at every level.
 fn collect_mirrored_cage_sessions(
@@ -694,7 +694,7 @@ fn maybe_push_mirrored_claude_file(
     let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
         return;
     };
-    let Ok(file) = crate::sandbox::open_regular_file_under_anchor(mirror_anchor, path) else {
+    let Ok(file) = crate::cage_fs::open_regular_file_under_anchor(mirror_anchor, path) else {
         return;
     };
     let mut sid = None;
@@ -762,7 +762,7 @@ fn collect_mirrored_codex_dir(
         if fname.starts_with('.') || !fname.ends_with(".jsonl") {
             continue;
         }
-        let Ok(file) = crate::sandbox::open_regular_file_under_anchor(mirror_anchor, path) else {
+        let Ok(file) = crate::cage_fs::open_regular_file_under_anchor(mirror_anchor, path) else {
             continue;
         };
         let fallback_sid = fname
@@ -889,7 +889,7 @@ fn quick_inspect_claude_jsonl(
     cage_anchor: Option<&Path>,
 ) -> Option<UnifiedSessionRow> {
     let file = if let Some(anchor) = cage_anchor {
-        crate::sandbox::open_regular_file_under_anchor(anchor, path).ok()?
+        crate::cage_fs::open_regular_file_under_anchor(anchor, path).ok()?
     } else {
         File::open(path).ok()?
     };
@@ -1011,7 +1011,7 @@ fn quick_inspect_codex_rollout(
     cage_anchor: Option<&Path>,
 ) -> Option<UnifiedSessionRow> {
     let file = if let Some(anchor) = cage_anchor {
-        crate::sandbox::open_regular_file_under_anchor(anchor, path).ok()?
+        crate::cage_fs::open_regular_file_under_anchor(anchor, path).ok()?
     } else {
         File::open(path).ok()?
     };
@@ -1129,7 +1129,7 @@ fn inspect_grok_session_dir(
     }
     let updates = sdir.join("updates.jsonl");
     let meta = if let Some(anchor) = cage_anchor {
-        crate::sandbox::open_regular_file_under_anchor(anchor, &updates)
+        crate::cage_fs::open_regular_file_under_anchor(anchor, &updates)
             .and_then(|f| Ok(f.metadata()?))
             .ok()?
     } else {
@@ -1150,7 +1150,7 @@ fn inspect_grok_session_dir(
     let mut msg_count = 0usize;
     let summary_path = sdir.join("summary.json");
     let summary_raw = if let Some(anchor) = cage_anchor {
-        crate::sandbox::read_optional_regular_file_under_anchor(anchor, &summary_path, 512 * 1024)
+        crate::cage_fs::read_optional_regular_file_under_anchor(anchor, &summary_path, 512 * 1024)
             .ok()
             .flatten()
             .and_then(|b| String::from_utf8(b).ok())
@@ -1194,7 +1194,7 @@ fn inspect_grok_session_dir(
     if workspace.is_empty() {
         let cwd_marker = group_dir.join(".cwd");
         let marker_text = if let Some(anchor) = cage_anchor {
-            crate::sandbox::read_optional_regular_file_under_anchor(anchor, &cwd_marker, 64 * 1024)
+            crate::cage_fs::read_optional_regular_file_under_anchor(anchor, &cwd_marker, 64 * 1024)
                 .ok()
                 .flatten()
                 .and_then(|b| String::from_utf8(b).ok())
@@ -1302,7 +1302,7 @@ fn collect_agy_sessions(
                     .join("logs")
                     .join("transcript.jsonl");
                 let file = if let Some(anchor) = cage_anchor {
-                    match crate::sandbox::open_regular_file_under_anchor(anchor, &transcript) {
+                    match crate::cage_fs::open_regular_file_under_anchor(anchor, &transcript) {
                         Ok(f) => f,
                         Err(_) => continue,
                     }
@@ -1388,7 +1388,7 @@ fn collect_agy_sessions(
                     continue;
                 }
                 let meta = if let Some(anchor) = cage_anchor {
-                    match crate::sandbox::open_regular_file_under_anchor(anchor, &db_path)
+                    match crate::cage_fs::open_regular_file_under_anchor(anchor, &db_path)
                         .and_then(|f| Ok(f.metadata()?))
                     {
                         Ok(m) => m,
@@ -1622,7 +1622,7 @@ pub fn materialize_session_into_cage(
     if let Some(ref src) = row.source_path {
         if src.starts_with(&target_cage_home.home_dir)
             && canonical_agent_name(&row.provider).ok() == Some(target_agent)
-            && crate::sandbox::open_regular_file_under_anchor(&target_cage_home.home_dir, src)
+            && crate::cage_fs::open_regular_file_under_anchor(&target_cage_home.home_dir, src)
                 .is_ok()
         {
             return Ok(PreparedResume {
@@ -2333,7 +2333,7 @@ fn join_cage_rel_path(home_dir: &Path, rel_path: &str) -> Result<PathBuf> {
 
 fn stat_cage_rel_file(home_dir: &Path, rel_path: &str) -> Result<Option<TrackedFileStat>> {
     let full = join_cage_rel_path(home_dir, rel_path)?;
-    let Some(file) = crate::sandbox::open_optional_regular_file_under_anchor(home_dir, &full)?
+    let Some(file) = crate::cage_fs::open_optional_regular_file_under_anchor(home_dir, &full)?
     else {
         return Ok(None);
     };
@@ -2416,14 +2416,14 @@ fn delete_cage_rel_files(home_dir: &Path, rel_paths: &[String], target_agent: &s
             continue;
         };
         if let Err(e) =
-            crate::sandbox::remove_optional_file_under_cage_dir(home_dir, dir_segs, filename)
+            crate::cage_fs::remove_optional_file_under_cage_dir(home_dir, dir_segs, filename)
         {
             errors.push(format!("{rel}: {e}"));
         }
         if target_agent == "agy" && filename.ends_with(".db") {
             for suffix in ["-wal", "-shm"] {
                 let sidecar = format!("{filename}{suffix}");
-                let _ = crate::sandbox::remove_optional_file_under_cage_dir(
+                let _ = crate::cage_fs::remove_optional_file_under_cage_dir(
                     home_dir,
                     dir_segs,
                     &sidecar,
@@ -2439,12 +2439,12 @@ fn delete_cage_rel_files(home_dir: &Path, rel_paths: &[String], target_agent: &s
     for dir_segs in parent_dirs {
         if target_agent == "grok" && dir_segs.len() == 4 && dir_segs[0] == ".grok" {
             let parent: Vec<&str> = dir_segs[..3].iter().map(String::as_str).collect();
-            let _ = crate::sandbox::remove_empty_dir_under_cage_dir(home_dir, &parent, &dir_segs[3]);
+            let _ = crate::cage_fs::remove_empty_dir_under_cage_dir(home_dir, &parent, &dir_segs[3]);
         } else if target_agent == "agy" && dir_segs.len() >= 5 && dir_segs[0] == ".gemini" {
             // Walk up `logs` -> `.system_generated` -> `<sid>` under `brain/`.
             for depth in (3..dir_segs.len()).rev() {
                 let parent: Vec<&str> = dir_segs[..depth].iter().map(String::as_str).collect();
-                let _ = crate::sandbox::remove_empty_dir_under_cage_dir(
+                let _ = crate::cage_fs::remove_empty_dir_under_cage_dir(
                     home_dir,
                     &parent,
                     &dir_segs[depth],
@@ -2558,7 +2558,7 @@ fn clamp_written_cage_files(
     let mut stats = Vec::with_capacity(written_paths.len());
     for abs_path in written_paths {
         let rel = cage_rel_string_from_path(cage_home_dir, abs_path)?;
-        let meta = crate::sandbox::set_regular_file_mtime_under_anchor(
+        let meta = crate::cage_fs::set_regular_file_mtime_under_anchor(
             cage_home_dir,
             abs_path,
             clamped_mtime,
@@ -2659,7 +2659,7 @@ fn sync_workspace_host_sessions_into_cage_impl(
     let mut report = HostSessionSyncReport::default();
     let effective_limit = limit.clamp(MIN_HOST_SESSION_SYNC_LIMIT, MAX_HOST_SESSION_SYNC_LIMIT);
 
-    let _lock = match crate::sandbox::acquire_cage_named_exclusive_lock(
+    let _lock = match crate::cage_fs::acquire_cage_named_exclusive_lock(
         &target_cage_home.root_dir,
         HOST_SESSION_SYNC_LOCK_FILE,
     ) {
@@ -3203,7 +3203,7 @@ fn lookup_exact_synced_host_session_in_ledger(
     target_workspace: &Path,
     requested_id: &str,
 ) -> Option<(String, String)> {
-    let _lock = crate::sandbox::acquire_cage_named_exclusive_lock(
+    let _lock = crate::cage_fs::acquire_cage_named_exclusive_lock(
         &account_home.root_dir,
         HOST_SESSION_SYNC_LOCK_FILE,
     )
@@ -3243,7 +3243,7 @@ fn auto_import_host_resume_with_rows(
 
     // Serialize dedup check + materialization + ledger write under the cage sync lock
     // (after expensive host discovery has already completed outside the lock!).
-    let _lock = match crate::sandbox::acquire_cage_named_exclusive_lock(
+    let _lock = match crate::cage_fs::acquire_cage_named_exclusive_lock(
         &account_home.root_dir,
         HOST_SESSION_SYNC_LOCK_FILE,
     ) {
@@ -3591,9 +3591,9 @@ fn stage_private_session_file(
     } else {
         tmp_root.join("staged").join("conversations")
     };
-    crate::sandbox::create_private_dir_all_0700(&staged_dir)?;
+    crate::cage_fs::create_private_dir_all_0700(&staged_dir)?;
     let staged = staged_dir.join(fname);
-    crate::sandbox::write_private_file_0600(&staged, bytes)?;
+    crate::cage_fs::write_private_file_0600(&staged, bytes)?;
     Ok(staged)
 }
 
@@ -3611,12 +3611,12 @@ fn read_local_row_canonical(row: &UnifiedSessionRow) -> Result<Option<CanonicalS
                     row.session_id
                 )
             })?;
-            let bytes = crate::sandbox::read_regular_file_under_anchor(
+            let bytes = crate::cage_fs::read_regular_file_under_anchor(
                 anchor,
                 src,
                 crate::bundle::MAX_BUNDLE_UNCOMPRESSED_BYTES,
             )?;
-            let tmp = crate::sandbox::create_private_tempdir("berth-cage-src-")?;
+            let tmp = crate::cage_fs::create_private_tempdir("berth-cage-src-")?;
             let fname = src
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -3676,7 +3676,7 @@ pub fn load_canonical_session(
         _ => berth_vault_download(paths, vid, decryption)?.1,
     };
 
-    let tmp = crate::sandbox::create_private_tempdir("berth-unpack-")?;
+    let tmp = crate::cage_fs::create_private_tempdir("berth-unpack-")?;
     let primary = unpacked
         .manifest
         .files
@@ -3730,9 +3730,9 @@ fn read_canonical_file(provider_slug: &str, path: &Path) -> Result<CanonicalSess
             crate::bundle::MAX_BUNDLE_UNCOMPRESSED_BYTES,
         )
         .with_context(|| format!("bounded decompress zstd rollout {}", path.display()))?;
-        let tmp = crate::sandbox::create_private_tempdir("berth-zst-")?;
+        let tmp = crate::cage_fs::create_private_tempdir("berth-zst-")?;
         let out = tmp.path().join("rollout.jsonl");
-        crate::sandbox::write_private_file_0600(&out, &decoded)?;
+        crate::cage_fs::write_private_file_0600(&out, &decoded)?;
         return Codex.read_session(&out);
     }
     let registry = ProviderRegistry::default_registry();
@@ -4822,7 +4822,7 @@ mod tests {
             asn_class: "residential".into(),
             strict_mode: true,
         };
-        let acct = crate::sandbox::prepare_account_cage_home(&state_dir, Some(808), &cage).unwrap();
+        let acct = crate::cage_fs::prepare_account_cage_home(&state_dir, Some(808), &cage).unwrap();
 
         // 1. Host Claude session carrying cross-account signature & original sessionId
         let host_cc_id = "11111111-2222-3333-4444-555555555555";
@@ -5034,7 +5034,7 @@ mod tests {
             asn_class: "residential".into(),
             strict_mode: true,
         };
-        let acct = crate::sandbox::prepare_account_cage_home(&state_dir, Some(809), &cage).unwrap();
+        let acct = crate::cage_fs::prepare_account_cage_home(&state_dir, Some(809), &cage).unwrap();
 
         let cage_cc_dir = acct.home_dir.join(".claude/projects/-workspace");
         fs::create_dir_all(&cage_cc_dir).unwrap();
@@ -5138,7 +5138,7 @@ mod tests {
             asn_class: "residential".into(),
             strict_mode: true,
         };
-        crate::sandbox::prepare_account_cage_home(state_dir, Some(account_id), &cage).unwrap()
+        crate::cage_fs::prepare_account_cage_home(state_dir, Some(account_id), &cage).unwrap()
     }
 
     fn write_host_claude_session(
@@ -6702,7 +6702,7 @@ mod tests {
         let link_parent = cage_home.join("symlink-parent");
         std::os::unix::fs::symlink(&outside, &link_parent).unwrap();
         assert!(
-            crate::sandbox::remove_empty_dir_under_cage_dir(
+            crate::cage_fs::remove_empty_dir_under_cage_dir(
                 &cage_home,
                 &["symlink-parent"],
                 "child",

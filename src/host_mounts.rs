@@ -179,21 +179,6 @@ pub enum PasteRewriteOutcome {
     Blocked { reason: String },
 }
 
-/// Outcome of the interactive `Ctrl+]` attach lookup on Linux/WSL2 `bwrap`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LinuxAttachResult {
-    /// Target already resides inside `/workspace` or an active `/mnt/ext/<alias>` live mount.
-    AlreadyMounted {
-        guest_path: String,
-        access: MountAccess,
-    },
-    /// External single file was atomically snapshotted into RO `/mnt/ext/_files/<safe-name>`.
-    FileSnapshot { guest_path: String },
-    /// Valid external host directory is not yet mounted in this running `bwrap` session;
-    /// caller may offer to persist it to `mounts.json` for subsequent launches.
-    UnmountedDirectory { canonical_path: PathBuf },
-}
-
 pub const SAVED_MOUNTS_SCHEMA_VERSION: u32 = 1;
 
 fn default_saved_mounts_schema() -> u32 {
@@ -1518,55 +1503,6 @@ impl MountSession {
         }
     }
 
-    /// Host-side interactive `Ctrl+]` attach resolver for Linux/WSL2 `bwrap` (where
-    /// `/mnt/ext/_files` supports instant live single-file RO snapshots, existing `/workspace`
-    /// and `/mnt/ext/<alias>` resolve directly, and unmounted directories can be offered for
-    /// persistent saving into `mounts.json`).
-    pub fn attach_for_linux_bwrap(&mut self, raw_path: &str) -> Result<LinuxAttachResult, BerthError> {
-        let expanded = self.guard.parse_and_expand_host_input(raw_path)?;
-        if let Some(ws_guest) = self.map_inside_workspace(&expanded, None, None)? {
-            return Ok(LinuxAttachResult::AlreadyMounted {
-                guest_path: ws_guest,
-                access: MountAccess::Rw,
-            });
-        }
-        let (canon, id, meta) = self.guard.validate_existing_path(&expanded, None, false)?;
-        if let Ok(rel) = canon.strip_prefix(&self.workspace.host_root) {
-            let guest_path = if rel.as_os_str().is_empty() {
-                GUEST_WORKSPACE_ROOT.to_string()
-            } else {
-                format!("{GUEST_WORKSPACE_ROOT}/{}", rel.to_string_lossy())
-            };
-            return Ok(LinuxAttachResult::AlreadyMounted {
-                guest_path,
-                access: MountAccess::Rw,
-            });
-        }
-        if let Some((live_guest, live_access)) = self.map_inside_existing_live_dir(&canon) {
-            return Ok(LinuxAttachResult::AlreadyMounted {
-                guest_path: live_guest,
-                access: live_access,
-            });
-        }
-        if meta.is_file() {
-            if let Some(name) = canon.file_name().and_then(|n| n.to_str()) {
-                if is_sensitive_filename(name) {
-                    return Err(BerthError::InvalidArgument(format!(
-                        "refusing sensitive file `{name}` for external attachment"
-                    )));
-                }
-            }
-            let out = self.grant_file_snapshot_validated(&canon, id)?;
-            Ok(LinuxAttachResult::FileSnapshot {
-                guest_path: out.guest_path,
-            })
-        } else {
-            Ok(LinuxAttachResult::UnmountedDirectory {
-                canonical_path: canon,
-            })
-        }
-    }
-
     fn stage_directory_grant_opts(
         &mut self,
         raw_path: &str,
@@ -2190,16 +2126,6 @@ impl MountSession {
             }
         }
         outcome
-    }
-
-    /// Host-paste rewriter for Linux/WSL2 `bwrap` interactive PTY sessions:
-    /// - Rewrites `/workspace/...` and already-mounted `/mnt/ext/<alias>/...` live paths.
-    /// - Atomically snapshots external single files (including Windows `C:\...` paths and
-    ///   mixed Chinese/English prose pastes) into RO `/mnt/ext/_files/<safe-name>`.
-    /// - Refuses unmounted external directories with an actionable `Ctrl+]` / `bh mount add`
-    ///   hint instead of leaking raw host paths into the guest.
-    pub fn rewrite_host_paste_linux_bwrap(&mut self, pasted: &str) -> PasteRewriteOutcome {
-        self.stage_host_paste_with_options(pasted, false)
     }
 
     /// Two-phase atomic host-side bracketed paste / Finder drag-and-drop processor:
@@ -4389,7 +4315,7 @@ share /mnt/other9p 9p rw,trans=virtio 0 0
         assert_eq!(g_shared.guest_path, "/mnt/ext/shared");
 
         // 1) File inside already-mounted live `/mnt/ext/shared` resolves LIVE (ZERO redundant snapshot!).
-        match session.rewrite_host_paste_linux_bwrap(r"C:\Users\jesus\SharedLib\spec.md 帮我改下这个文件") {
+        match session.stage_host_paste_with_options(r"C:\Users\jesus\SharedLib\spec.md 帮我改下这个文件", false) {
             PasteRewriteOutcome::Rewritten { text, needs_vz_update, .. } => {
                 assert_eq!(text, "/mnt/ext/shared/spec.md 帮我改下这个文件");
                 assert!(!needs_vz_update);
@@ -4402,7 +4328,7 @@ share /mnt/other9p 9p rw,trans=virtio 0 0
         }
 
         // 2) Windows path inside `/workspace` rewrites directly to `/workspace/...`.
-        match session.rewrite_host_paste_linux_bwrap(r"请看 C:\Users\jesus\OneDrive\projA\main.rs 的第1行") {
+        match session.stage_host_paste_with_options(r"请看 C:\Users\jesus\OneDrive\projA\main.rs 的第1行", false) {
             PasteRewriteOutcome::Rewritten { text, .. } => {
                 assert_eq!(text, "请看 /workspace/main.rs 的第1行");
             }
@@ -4410,7 +4336,7 @@ share /mnt/other9p 9p rw,trans=virtio 0 0
         }
 
         // 3) Mixed Chinese + unquoted Windows external file -> instant RO snapshot in `/mnt/ext/_files/`.
-        match session.rewrite_host_paste_linux_bwrap(r"C:\Users\jesus\Documents\shot.png 帮我看这个图") {
+        match session.stage_host_paste_with_options(r"C:\Users\jesus\Documents\shot.png 帮我看这个图", false) {
             PasteRewriteOutcome::Rewritten { text, .. } => {
                 assert_eq!(text, "/mnt/ext/_files/f0001-shot.png 帮我看这个图");
             }
@@ -4418,7 +4344,7 @@ share /mnt/other9p 9p rw,trans=virtio 0 0
         }
 
         // 4) Unquoted Windows path with spaces + Chinese prose!
-        match session.rewrite_host_paste_linux_bwrap(r"C:\Users\jesus\My Docs\a b.png 帮我看这个图") {
+        match session.stage_host_paste_with_options(r"C:\Users\jesus\My Docs\a b.png 帮我看这个图", false) {
             PasteRewriteOutcome::Rewritten { text, .. } => {
                 assert_eq!(text, "/mnt/ext/_files/f0002-a_b.png 帮我看这个图");
             }
@@ -4427,7 +4353,7 @@ share /mnt/other9p 9p rw,trans=virtio 0 0
 
         // 5) Quoted Windows paths + multiline prose preserve newlines & Chinese verbatim!
         let multiline = "帮我对比这两张图：\n\"C:\\Users\\jesus\\My Docs\\a b.png\"\n和 \"C:\\Users\\jesus\\Documents\\shot.png\"";
-        match session.rewrite_host_paste_linux_bwrap(multiline) {
+        match session.stage_host_paste_with_options(multiline, false) {
             PasteRewriteOutcome::Rewritten { text, .. } => {
                 assert_eq!(
                     text,
@@ -4438,13 +4364,13 @@ share /mnt/other9p 9p rw,trans=virtio 0 0
         }
 
         // 6) No-space CJK boundary (`看这个图C:\...\shot.png帮我分析`) & Chinese filename (`截图.png`).
-        match session.rewrite_host_paste_linux_bwrap(r"看这个图C:\Users\jesus\Documents\shot.png帮我分析") {
+        match session.stage_host_paste_with_options(r"看这个图C:\Users\jesus\Documents\shot.png帮我分析", false) {
             PasteRewriteOutcome::Rewritten { text, .. } => {
                 assert_eq!(text, "看这个图/mnt/ext/_files/f0001-shot.png帮我分析");
             }
             other => panic!("expected Rewritten CJK boundary, got {other:?}"),
         }
-        match session.rewrite_host_paste_linux_bwrap(r"C:\Users\jesus\Documents\截图.png 看看") {
+        match session.stage_host_paste_with_options(r"C:\Users\jesus\Documents\截图.png 看看", false) {
             PasteRewriteOutcome::Rewritten { text, .. } => {
                 assert!(text.starts_with("/mnt/ext/_files/f0003-") && text.ends_with(".png 看看"), "got: {text}");
             }
@@ -4453,19 +4379,19 @@ share /mnt/other9p 9p rw,trans=virtio 0 0
 
         // 7) Long filename (> 48 chars) preserves `.png` extension!
         let long_win = format!(r"C:\Users\jesus\Documents\{long_name}");
-        match session.rewrite_host_paste_linux_bwrap(&long_win) {
+        match session.stage_host_paste_with_options(&long_win, false) {
             PasteRewriteOutcome::Rewritten { text, .. } => {
                 assert!(text.ends_with(".png"), "extension must be preserved: {text}");
             }
             other => panic!("expected Rewritten long filename, got {other:?}"),
         }
 
-        // 8) Unmounted external directory on Linux bwrap returns Blocked with `bh mount add` / `Ctrl+]` hint!
-        match session.rewrite_host_paste_linux_bwrap(r"C:\Users\jesus\Documents") {
+        // 8) Unmounted external directory when live dir staging is disabled returns Blocked with hint!
+        match session.stage_host_paste_with_options(r"C:\Users\jesus\Documents", false) {
             PasteRewriteOutcome::Blocked { reason } => {
                 assert!(reason.contains("Ctrl+]") && reason.contains("bh mount add"), "reason: {reason}");
             }
-            other => panic!("expected Blocked for unmounted Linux bwrap dir, got {other:?}"),
+            other => panic!("expected Blocked for unmounted dir, got {other:?}"),
         }
 
         // 9) Security blocks (fail closed — never leak raw host paths!):
@@ -4481,7 +4407,7 @@ share /mnt/other9p 9p rw,trans=virtio 0 0
             "帮我看下 ~/.ssh/id_ed25519",
             "\"C:\\Users\\jesus\\unclosed",
         ] {
-            match session.rewrite_host_paste_linux_bwrap(denied) {
+            match session.stage_host_paste_with_options(denied, false) {
                 PasteRewriteOutcome::Blocked { .. } => {}
                 other => panic!("expected Blocked for `{denied}`, got {other:?}"),
             }
@@ -4499,7 +4425,7 @@ share /mnt/other9p 9p rw,trans=virtio 0 0
             "panic at /home/nonexistent_ci_runner_xyz/work/lib.rs:42",
         ] {
             assert_eq!(
-                session.rewrite_host_paste_linux_bwrap(safe_prose),
+                session.stage_host_paste_with_options(safe_prose, false),
                 PasteRewriteOutcome::Unchanged,
                 "expected Unchanged for `{safe_prose}`"
             );

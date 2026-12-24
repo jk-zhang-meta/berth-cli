@@ -1,4 +1,4 @@
-# `berth-vz` — Apple Silicon Virtualization.framework Micro-VM v2 Helper
+# `berth-vz` — Apple Silicon Virtualization.framework Micro-VM Helper
 
 Swift Package helper invoked by `AppleVzBackend` (`src/vm/apple_vz.rs`) on Apple Silicon macOS (`aarch64-apple-darwin`).
 

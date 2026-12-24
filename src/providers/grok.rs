@@ -167,7 +167,7 @@ impl Grok {
                 .join("sessions")
                 .join(&group_name)
                 .join(".cwd");
-            match crate::sandbox::read_optional_regular_file_under_anchor(
+            match crate::cage_fs::read_optional_regular_file_under_anchor(
                 cage_home_dir,
                 &cwd_marker_path,
                 64 * 1024,
@@ -182,14 +182,14 @@ impl Grok {
                     }
                 }
                 None => {
-                    if let Err(err) = crate::sandbox::write_new_file_under_cage_dir(
+                    if let Err(err) = crate::cage_fs::write_new_file_under_cage_dir(
                         cage_home_dir,
                         &[".grok", "sessions", &group_name],
                         ".cwd",
                         workspace_text.as_bytes(),
                     ) {
                         // Tolerate benign concurrent creation of `.cwd` with identical workspace.
-                        match crate::sandbox::read_optional_regular_file_under_anchor(
+                        match crate::cage_fs::read_optional_regular_file_under_anchor(
                             cage_home_dir,
                             &cwd_marker_path,
                             64 * 1024,
@@ -204,13 +204,13 @@ impl Grok {
         }
 
         let rel_session_dirs = [".grok", "sessions", &group_name, &target_id];
-        let summary_path = crate::sandbox::write_new_file_under_cage_dir(
+        let summary_path = crate::cage_fs::write_new_file_under_cage_dir(
             cage_home_dir,
             &rel_session_dirs,
             "summary.json",
             &summary_bytes,
         )?;
-        let updates_path = match crate::sandbox::write_new_file_under_cage_dir(
+        let updates_path = match crate::cage_fs::write_new_file_under_cage_dir(
             cage_home_dir,
             &rel_session_dirs,
             "updates.jsonl",
@@ -218,12 +218,12 @@ impl Grok {
         ) {
             Ok(path) => path,
             Err(err) => {
-                let _ = crate::sandbox::remove_optional_file_under_cage_dir(
+                let _ = crate::cage_fs::remove_optional_file_under_cage_dir(
                     cage_home_dir,
                     &rel_session_dirs,
                     "summary.json",
                 );
-                let _ = crate::sandbox::remove_empty_dir_under_cage_dir(
+                let _ = crate::cage_fs::remove_empty_dir_under_cage_dir(
                     cage_home_dir,
                     &[".grok", "sessions", &group_name],
                     &target_id,

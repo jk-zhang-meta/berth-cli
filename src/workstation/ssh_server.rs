@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,7 +28,7 @@ use russh::server::{
     Auth, ChannelOpenHandle, Config as SshServerConfig, Handle, Msg, RunningSession, Session,
 };
 use russh::{Channel, ChannelId, ChannelOpenFailure, MethodKind, MethodSet};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
 use crate::workstation::sftp_server::{ExtendedSftpServer, SftpCoherenceHub};
 
@@ -524,39 +524,14 @@ async fn run_host_exec_channel(
     }
     notify_obs(ExecLifecycleEvent::PreSshDrainDone);
 
-    // Step 2: Run host command via native host shell with scrubbed env + incremented depth.
+    // Step 2: Run host command via native host shell with scrubbed env + incremented depth,
+    // streaming stdout/stderr chunks to the SSH channel in real time so long commands never
+    // appear frozen and never deadlock on full OS pipe buffers.
     notify_obs(ExecLifecycleEvent::ExecStart(cmd_str.clone()));
-    let cwd = config.default_cwd.clone();
-    let cmd_for_run = cmd_str.clone();
-    let exec_result = tokio::task::spawn_blocking(move || {
-        run_host_shell_command(&cmd_for_run, &cwd, &scrubbed_env)
-    })
-    .await;
-
-    let (exit_code, stdout, stderr) = match exec_result {
-        Ok(Ok(output)) => {
-            let code = output.status.code().unwrap_or(1) as u32;
-            (code, output.stdout, output.stderr)
-        }
-        Ok(Err(io_err)) => (
-            127u32,
-            Vec::new(),
-            format!("failed to execute host command: {io_err}\n").into_bytes(),
-        ),
-        Err(join_err) => (
-            127u32,
-            Vec::new(),
-            format!("host command task failed: {join_err}\n").into_bytes(),
-        ),
-    };
+    let exit_code =
+        stream_host_shell_command(&cmd_str, &config.default_cwd, &scrubbed_env, &handle, channel_id)
+            .await;
     notify_obs(ExecLifecycleEvent::ExecDone(exit_code));
-
-    if !stdout.is_empty() {
-        let _ = send_channel_chunks(&handle, channel_id, None, &stdout).await;
-    }
-    if !stderr.is_empty() {
-        let _ = send_channel_chunks(&handle, channel_id, Some(1), &stderr).await;
-    }
 
     // Step 3: Push invalidations & await client `barrier-ack@openssh.ext`
     // BEFORE returning SSH exit status! Never return clean `0` if coherence failed.
@@ -592,20 +567,47 @@ async fn run_host_exec_channel(
     let _ = handle.close(channel_id).await;
 }
 
-fn run_host_shell_command(
+async fn pump_pipe_to_ssh_channel<R: AsyncRead + Unpin>(
+    mut reader: R,
+    handle: Handle,
+    channel_id: ChannelId,
+    ext: Option<u32>,
+) {
+    let mut buf = vec![0u8; SSH_OUTPUT_CHUNK_BYTES];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let chunk = bytes::Bytes::copy_from_slice(&buf[..n]);
+                let send_res = match ext {
+                    Some(code) => handle.extended_data(channel_id, code, chunk).await,
+                    None => handle.data(channel_id, chunk).await,
+                };
+                if send_res.is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+async fn stream_host_shell_command(
     cmd: &str,
     cwd: &Path,
     env_vars: &[(OsString, OsString)],
-) -> std::io::Result<std::process::Output> {
+    handle: &Handle,
+    channel_id: ChannelId,
+) -> u32 {
     #[cfg(windows)]
     let mut proc = {
-        let mut c = Command::new("powershell.exe");
+        let mut c = tokio::process::Command::new("powershell.exe");
         c.args(["-NoProfile", "-Command", cmd]);
         c
     };
     #[cfg(not(windows))]
     let mut proc = {
-        let mut c = Command::new("sh");
+        let mut c = tokio::process::Command::new("sh");
         c.args(["-c", cmd]);
         c
     };
@@ -616,7 +618,42 @@ fn run_host_shell_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .kill_on_drop(true);
+
+    let mut child = match proc.spawn() {
+        Ok(c) => c,
+        Err(io_err) => {
+            let msg = format!("failed to execute host command: {io_err}\n");
+            let _ = send_channel_chunks(handle, channel_id, Some(1), msg.as_bytes()).await;
+            return 127;
+        }
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = handle.clone();
+    let stderr_handle = handle.clone();
+
+    let stdout_fut = async move {
+        if let Some(out) = stdout_pipe {
+            pump_pipe_to_ssh_channel(out, stdout_handle, channel_id, None).await;
+        }
+    };
+    let stderr_fut = async move {
+        if let Some(err) = stderr_pipe {
+            pump_pipe_to_ssh_channel(err, stderr_handle, channel_id, Some(1)).await;
+        }
+    };
+
+    let (wait_res, (), ()) = tokio::join!(child.wait(), stdout_fut, stderr_fut);
+    match wait_res {
+        Ok(status) => status.code().unwrap_or(1) as u32,
+        Err(io_err) => {
+            let msg = format!("failed to await host command: {io_err}\n");
+            let _ = send_channel_chunks(handle, channel_id, Some(1), msg.as_bytes()).await;
+            127
+        }
+    }
 }
 
 async fn send_channel_chunks(

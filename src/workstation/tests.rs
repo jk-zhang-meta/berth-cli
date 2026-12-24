@@ -1682,6 +1682,73 @@ async fn ssh_exec_propagates_post_ssh_barrier_failure_with_nonzero_exit() {
     let _ = srv_task.await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn ssh_exec_streams_stdout_before_command_exits() {
+    let sb = TestSandbox::new();
+    let hub = SftpCoherenceHub::new(sb.policy_guard_posix());
+    let client_key = generate_ephemeral_ed25519_keypair("streaming-client").unwrap();
+
+    let cfg = WorkstationSshConfig::new(
+        client_key.public_key().clone(),
+        WorkstationMode::Standard,
+        Arc::clone(&hub),
+        sb.workspace.clone(),
+    )
+    .unwrap();
+
+    let server = WorkstationSshServer::new(cfg);
+    let (handle, authed, srv_task) = connect_in_process_ssh(&server, client_key).await;
+    assert!(authed);
+
+    let mut exec_ch = handle.channel_open_session().await.unwrap();
+    let started = std::time::Instant::now();
+    exec_ch
+        .exec(true, "printf 'FIRST_CHUNK\\n'; sleep 0.6; printf 'SECOND_CHUNK\\n'")
+        .await
+        .unwrap();
+
+    let mut first_elapsed = None;
+    let mut stdout = Vec::new();
+    let mut exit_status = None;
+    while let Some(msg) = exec_ch.wait().await {
+        match msg {
+            ChannelMsg::Data { data } => {
+                stdout.extend_from_slice(&data);
+                if first_elapsed.is_none()
+                    && String::from_utf8_lossy(&stdout).contains("FIRST_CHUNK")
+                {
+                    first_elapsed = Some(started.elapsed());
+                }
+            }
+            ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
+            ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    let total_elapsed = started.elapsed();
+
+    assert_eq!(exit_status, Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&stdout),
+        "FIRST_CHUNK\nSECOND_CHUNK\n"
+    );
+    let first = first_elapsed.expect("FIRST_CHUNK must be received");
+    assert!(
+        first < Duration::from_millis(450),
+        "FIRST_CHUNK should stream before 600ms sleep completes (first={first:?}, total={total_elapsed:?})"
+    );
+    assert!(
+        total_elapsed >= Duration::from_millis(550),
+        "command should still run full sleep (total={total_elapsed:?})"
+    );
+
+    let _ = handle
+        .disconnect(russh::Disconnect::ByApplication, "", "")
+        .await;
+    let _ = srv_task.await;
+}
+
 #[tokio::test]
 async fn sftp_barrier_ack_ordering_under_concurrent_watcher_race() {
     let sb = TestSandbox::new();

@@ -118,7 +118,7 @@ impl ClaudeCode {
                 let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                let Ok(file) = crate::sandbox::open_regular_file_under_anchor(claude_home, &path) else {
+                let Ok(file) = crate::cage_fs::open_regular_file_under_anchor(claude_home, &path) else {
                     continue;
                 };
                 let session_id = claude_session_id_hint_from_file(file)
@@ -270,7 +270,7 @@ impl ClaudeCode {
 
         match target {
             ClaudeWriteTarget::CageHome(cage_home_dir) => {
-                let target_path = crate::sandbox::write_new_file_under_cage_dir(
+                let target_path = crate::cage_fs::write_new_file_under_cage_dir(
                     cage_home_dir,
                     &[".claude", "projects", &dir_key],
                     &filename,

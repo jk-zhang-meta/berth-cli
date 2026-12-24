@@ -298,7 +298,7 @@ checksum = "d86b93f97252c47b41663388e6d155714a9d0c398b99f1005cbc5f978b29f445"
 
 [[package]]
 name = "berth"
-version = "8.2.0"
+version = "8.3.0"
 dependencies = [
  "age",
  "aho-corasick",
@@ -315,7 +315,6 @@ dependencies = [
  "crossterm",
  "dirs",
  "flate2",
- "glob",
  "json5",
  "libc",
  "nix",
@@ -356,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "berth-protocol"
-version = "8.2.0"
+version = "8.3.0"
 dependencies = [
  "bytes",
  "serde",
@@ -2397,12 +2396,6 @@ dependencies = [
  "gix-path",
  "gix-validate",
 ]
-
-[[package]]
-name = "glob"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0cc23270f6e1808e30a928bdc84dea0b9b4136a8bc82338574f23baf47bbd280"
 
 [[package]]
 name = "group"

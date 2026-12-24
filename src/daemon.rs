@@ -1,8 +1,8 @@
 //! Unified cross-platform background session supervisor (`berth __daemon`).
 //!
 //! Guarantees that exiting or abruptly killing `bh` (`SIGKILL`, `SIGHUP`, terminal close,
-//! panic, OOM) NEVER leaves behind orphaned agent subtrees (`codex app-server`, MCP servers,
-//! `bwrap`, `sandbox-exec`, proxy helpers) or unreleased Berth Central leases, and NEVER
+//! panic, OOM) NEVER leaves behind orphaned agent subtrees (VM helpers, MCP servers,
+//! proxy helpers) or unreleased Berth Central leases, and NEVER
 //! mutates host global proxy settings, `scutil`/`networksetup`, `/etc/resolv.conf`, or
 //! firewall rules.
 //!
@@ -57,7 +57,7 @@ use serde::{Deserialize, Serialize};
 use crate::berth::BerthError;
 #[cfg(unix)]
 use crate::berth::{
-    BERTH_CONFIG_SCHEMA, BerthConfig, BerthPaths, IsolationMode, release_lease_with_token,
+    BERTH_CONFIG_SCHEMA, BerthConfig, BerthPaths, release_lease_with_token,
 };
 
 /// Socket filename under `state_dir` (v2 protocol for Route A — avoids colliding with pre-v2.7 daemons).
@@ -1375,7 +1375,6 @@ fn build_lease_release_config(central_base_url: &str) -> BerthConfig {
         user_session: None,
         mgmt_entries,
         zone_preference: "auto".to_string(),
-        isolation_mode: IsolationMode::Auto,
         allow_insecure_http_for_tests,
     }
 }

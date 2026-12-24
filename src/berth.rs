@@ -118,96 +118,34 @@ impl From<serde_json::Error> for BerthError {
     }
 }
 
-/// Client-side cage isolation preference / resolved backend.
+/// Berth enforces a single hardware-isolated Linux Micro-VM execution model
+/// across all supported hosts (Hyper-V HCS on Windows & WSL2, `Virtualization.framework`
+/// on Apple Silicon macOS, and KVM/Firecracker on Native Linux).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum IsolationMode {
-    /// Automatic host-best isolation:
-    /// - macOS (Apple Silicon & Intel) -> native Seatbelt + embedded NFSv3 full-projection (`seatbelt`)
-    /// - Linux / WSL2 -> `bwrap --unshare-net` + full-projection (`sandbox`)
-    /// - Native Windows -> rejected fail-closed (run inside WSL2 Linux instead)
     #[default]
-    Auto,
-    /// Legacy unisolated mode kept only for config deserialization so old configs fail closed
-    /// with an actionable upgrade error; disabled on all platforms for account safety.
-    TzOverlay,
-    /// Native zero-VM kernel sandbox (Linux/WSL2 `bwrap --unshare-net`; on macOS legacy
-    /// persisted `"sandbox"` promotes directly to native `seatbelt`).
-    Sandbox,
-    /// Native macOS Seatbelt (`sandbox-exec`) egress/filesystem isolation paired with
-    /// embedded loopback NFSv3 full virtual path projection (`/Users/Shared/dev`).
-    /// Default enforced backend on macOS (both Apple Silicon and Intel Macs).
-    Seatbelt,
-    /// Explicit opt-in Apple Silicon (`aarch64-apple-darwin`) ARM64 Linux Micro-VM backend
-    /// (`--isolation vm` / `microvm` / `macos-vm`) powered by native `Virtualization.framework`
-    /// with zero `virtio-net` NICs, VirtioFS `/workspace` & `/mnt/ext`, and `virtio-vsock` transport.
     Vm,
-    /// Cross-platform Micro-VM v2 backend (`--isolation vm-v2` / `vm_v2` / `microvm-v2` / `microvm_v2`)
-    /// powered by Firecracker (Linux KVM), Hyper-V HCS (Windows & WSL2), or Apple Silicon
-    /// `Virtualization.framework` with immutable dm-verity EROFS layers, zero `virtio-net`
-    /// NICs, host `smoltcp` userspace egress routing, and SFTP workspace projection.
-    VmV2,
-    /// Requires Linux + zoneinfo + unprivileged `unshare -Ur -m` + no active
-    /// Windows/WSL interop bypass. Fails closed otherwise.
-    Strict,
 }
 
 impl IsolationMode {
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::TzOverlay => "tz-overlay",
-            Self::Sandbox => "sandbox",
-            Self::Seatbelt => "seatbelt",
-            Self::Vm => "vm",
-            Self::VmV2 => "vm-v2",
-            Self::Strict => "strict",
-        }
+        "vm"
     }
 
-    pub fn parse(raw: &str) -> Result<Self, BerthError> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "auto" => Ok(Self::Auto),
-            "tz-overlay" | "tz_overlay" | "env" => Ok(Self::TzOverlay),
-            "sandbox" => Ok(Self::Sandbox),
-            "seatbelt" | "macos-seatbelt" => Ok(Self::Seatbelt),
-            "vm" | "microvm" | "macos-vm" => Ok(Self::Vm),
-            "vm-v2" | "vm_v2" | "microvm-v2" | "microvm_v2" => Ok(Self::VmV2),
-            "strict" => Ok(Self::Strict),
-            other => Err(BerthError::InvalidArgument(format!(
-                "isolation mode must be `auto`, `vm-v2`, `seatbelt`, `vm`, `sandbox`, or `strict`; got `{other}`"
-            ))),
-        }
-    }
-
-    /// Maps resolved backend to the wire value expected by Berth Central's lease API.
+    /// Wire value sent to Berth Central's lease API (`"vm"`).
     pub fn wire_lease_mode(self) -> Self {
-        match self {
-            Self::Seatbelt | Self::Auto => Self::Sandbox,
-            Self::VmV2 => Self::Vm,
-            other => other,
-        }
+        Self::Vm
     }
 
-    /// Returns the honest execution OS identity (`"MacOS"` / `"Linux"`) reported to
-    /// Berth Edge (`X-Berth-Exec-OS`) for a resolved isolation backend on `host_os`:
-    /// - `IsolationMode::Seatbelt` runs native macOS CLIs -> `"MacOS"`.
-    /// - `IsolationMode::Vm` / `IsolationMode::VmV2` run Linux CLIs inside the Micro-VM -> `"Linux"`.
-    /// - Linux/WSL2 `Sandbox` / `Strict` -> `"Linux"`.
-    pub fn effective_exec_os(self, host_os: &str) -> &'static str {
-        match self {
-            Self::Seatbelt => "MacOS",
-            Self::Vm | Self::VmV2 => "Linux",
-            _ => match host_os {
-                "macos" => "MacOS",
-                "windows" => "Windows",
-                _ => "Linux",
-            },
-        }
+    /// Honest execution OS identity reported to Berth Edge (`X-Berth-Exec-OS`):
+    /// every Berth session executes Linux CLIs inside a hardware Micro-VM.
+    pub fn effective_exec_os(self, _host_os: &str) -> &'static str {
+        "Linux"
     }
 }
 
-/// Default on-disk directory holding immutable Micro-VM v2 [`crate::vm::ImageStore`] generations.
+/// Default on-disk directory holding immutable Micro-VM [`crate::vm::ImageStore`] generations.
 ///
 /// Honors `BERTH_VM_STORE_DIR` when set and non-empty so WSL2 hosts can point at
 /// a Windows-accessible store (for example `/mnt/c/Users/<user>/.local/state/berth/vm/images`).
@@ -221,7 +159,7 @@ pub fn default_vm_image_store_dir(state_dir: &Path) -> PathBuf {
     state_dir.join("vm").join("images")
 }
 
-/// Pure, testable live Micro-VM v2 image store directory resolver.
+/// Pure, testable live Micro-VM image store directory resolver.
 ///
 /// Precedence:
 /// 1. Explicit CLI `--store-dir` override (`override_dir`).
@@ -278,7 +216,7 @@ where
     state_dir.join("vm").join("images")
 }
 
-/// Resolves the live CLI Micro-VM v2 image store directory, automatically using
+/// Resolves the live CLI Micro-VM image store directory, automatically using
 /// the Windows user profile on WSL2 when neither `--store-dir` nor
 /// `BERTH_VM_STORE_DIR` nor an explicit state-dir override is set.
 pub fn resolve_live_vm_store_dir(state_dir: &Path, override_dir: Option<&Path>) -> PathBuf {
@@ -295,7 +233,7 @@ pub fn resolve_live_vm_store_dir(state_dir: &Path, override_dir: Option<&Path>) 
 
 /// Returns true when the current host is Apple Silicon macOS — including when running an
 /// x86_64 binary under Rosetta 2 (`sysctl.proc_translated == 1`) so translated binaries
-/// never silently choose the Intel macOS default.
+/// fail closed instead of pretending to run native ARM64 virtualization.
 pub fn is_apple_silicon_host() -> bool {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
@@ -317,181 +255,78 @@ pub fn is_apple_silicon_host() -> bool {
     }
 }
 
-/// Pure platform policy resolver (testable across all OS/arch matrices from any build host).
+/// Pure platform policy resolver verifying whether the current host supports
+/// Berth's unified hardware Micro-VM runtime.
 fn resolve_isolation_backend(
-    chosen: IsolationMode,
     host_os: &str,
     host_arch: &str,
     apple_silicon: bool,
 ) -> Result<IsolationMode, BerthError> {
-    if host_os == "macos" {
-        match chosen {
-            // Native macOS Seatbelt + embedded NFSv3 full-projection is the default on macOS
-            // and works on both Apple Silicon and Intel Macs.
-            IsolationMode::Auto | IsolationMode::Sandbox | IsolationMode::Seatbelt => {
-                Ok(IsolationMode::Seatbelt)
+    match host_os {
+        "macos" => {
+            if !apple_silicon {
+                return Err(BerthError::StrictIsolationUnavailable(
+                    "Berth Micro-VM on macOS requires Apple Silicon (Virtualization.framework)".into(),
+                ));
             }
-            // Apple Silicon ARM64 Linux Micro-VM remains available as an explicit opt-in escape hatch.
-            IsolationMode::Vm => {
-                if !apple_silicon {
-                    return Err(BerthError::StrictIsolationUnavailable(
-                        "`vm` isolation mode requires Apple Silicon macOS; use default native Seatbelt (`--isolation seatbelt` or `auto`) on Intel macOS".into(),
-                    ));
-                }
-                if host_arch != "aarch64" {
-                    return Err(BerthError::StrictIsolationUnavailable(
-                        "running an x86_64 `bh` binary under Rosetta 2 on Apple Silicon; install the native `aarch64-apple-darwin` build for Micro-VM isolation or use default `--isolation seatbelt`".into(),
-                    ));
-                }
-                Ok(IsolationMode::Vm)
+            if host_arch != "aarch64" {
+                return Err(BerthError::StrictIsolationUnavailable(
+                    "running an x86_64 `bh` binary under Rosetta 2 on Apple Silicon; install the native `aarch64-apple-darwin` build for Micro-VM isolation".into(),
+                ));
             }
-            IsolationMode::VmV2 => {
-                if !apple_silicon {
-                    return Err(BerthError::StrictIsolationUnavailable(
-                        "`vm-v2` isolation mode on macOS requires Apple Silicon; use native Seatbelt (`--isolation seatbelt`) on Intel macOS".into(),
-                    ));
-                }
-                if host_arch != "aarch64" {
-                    return Err(BerthError::StrictIsolationUnavailable(
-                        "running an x86_64 `bh` binary under Rosetta 2 on Apple Silicon; install the native `aarch64-apple-darwin` build for `vm-v2` Micro-VM isolation or use `--isolation seatbelt`".into(),
-                    ));
-                }
-                Ok(IsolationMode::VmV2)
-            }
-            IsolationMode::TzOverlay => Err(BerthError::StrictIsolationUnavailable(
-                "unisolated `tz-overlay` mode is disabled for account safety; macOS enforces native Seatbelt (`seatbelt`) or opt-in Apple Silicon Micro-VM (`vm`) isolation".into(),
-            )),
-            IsolationMode::Strict => Err(BerthError::StrictIsolationUnavailable(
-                "`strict` isolation requires Linux unprivileged mount namespaces; use default native Seatbelt (`seatbelt`) or opt-in Micro-VM (`vm`) on macOS".into(),
-            )),
+            Ok(IsolationMode::Vm)
         }
-    } else if host_os == "linux" {
-        match chosen {
-            IsolationMode::Auto | IsolationMode::Sandbox => Ok(IsolationMode::Sandbox),
-            IsolationMode::Strict => Ok(IsolationMode::Strict),
-            IsolationMode::VmV2 => Ok(IsolationMode::VmV2),
-            IsolationMode::TzOverlay => Err(BerthError::StrictIsolationUnavailable(
-                "unisolated `tz-overlay` mode is disabled for account safety; Linux/WSL enforces `bwrap` (`sandbox`) isolation exclusively".into(),
-            )),
-            IsolationMode::Vm => Err(BerthError::StrictIsolationUnavailable(
-                "`vm` isolation mode is only supported on Apple Silicon macOS; use `--isolation sandbox` (`bwrap`) or `--isolation vm-v2` on Linux/WSL".into(),
-            )),
-            IsolationMode::Seatbelt => Err(BerthError::StrictIsolationUnavailable(
-                "`seatbelt` isolation mode is only supported on macOS; use `--isolation sandbox` (`bwrap`) on Linux/WSL".into(),
-            )),
-        }
-    } else if host_os == "windows" && chosen == IsolationMode::VmV2 {
-        Ok(IsolationMode::VmV2)
-    } else {
-        // Native Windows (legacy modes) and any other non-Linux, non-macOS host: fail closed.
-        Err(BerthError::StrictIsolationUnavailable(
-            "Berth CLI does not support native Windows; run inside WSL2 Linux instead".into(),
-        ))
+        "linux" | "windows" => Ok(IsolationMode::Vm),
+        other => Err(BerthError::StrictIsolationUnavailable(format!(
+            "Berth Micro-VM is not supported on host OS `{other}`"
+        ))),
     }
 }
 
-/// Authoritative single resolver from persisted preference + optional CLI override to the
-/// concrete runtime backend, invoked ONCE before auth/lease acquisition across launch, resume,
-/// dry-run, env planning, and execution-OS reporting.
+/// Verifies host platform eligibility and (when `preflight_ready` is true) checks
+/// that the signed Micro-VM image store and host hypervisor backend are ready
+/// BEFORE acquiring any Berth Central lease.
 pub fn resolve_effective_isolation(
-    config_pref: Option<IsolationMode>,
-    cli_override: Option<IsolationMode>,
     state_dir: &Path,
     preflight_ready: bool,
 ) -> Result<IsolationMode, BerthError> {
-    let chosen = cli_override
-        .or(config_pref)
-        .unwrap_or(IsolationMode::Auto);
     let resolved = resolve_isolation_backend(
-        chosen,
         std::env::consts::OS,
         std::env::consts::ARCH,
         is_apple_silicon_host(),
     )?;
 
     if preflight_ready {
-        match resolved {
-            IsolationMode::Vm => {
-                let vm_status = crate::macos_vm::probe_macos_vm(state_dir);
-                if !vm_status.initialized {
-                    return Err(BerthError::StrictIsolationUnavailable(format!(
-                        "Apple Silicon ARM64 Linux Micro-VM is not initialized at {}; run once: `bh sandbox init-vm` (or use default native Seatbelt via `--isolation seatbelt`)",
-                        vm_status.vm_dir.display()
-                    )));
-                }
-            }
-            IsolationMode::VmV2 => {
-                let store_dir = resolve_live_vm_store_dir(state_dir, None);
-                let store = crate::vm::ImageStore::open(&store_dir);
-                let active = store.read_active().map_err(|e| {
-                    BerthError::StrictIsolationUnavailable(format!(
-                        "Micro-VM v2 image store at {} is unreadable ({e}); run `berth vm init` or `berth vm status`",
-                        store_dir.display()
-                    ))
-                })?;
-                let Some(active) = active else {
-                    return Err(BerthError::StrictIsolationUnavailable(format!(
-                        "Micro-VM v2 image store at {} has no active generation; run `berth vm init` (or use `--isolation sandbox` / `--isolation seatbelt` for legacy local launch)",
-                        store_dir.display()
-                    )));
-                };
-                store.verify_generation(&active.active, None).map_err(|e| {
-                    BerthError::StrictIsolationUnavailable(format!(
-                        "Micro-VM v2 active generation `{}` at {} failed verification ({e}); run `berth vm init` or `berth vm rollback`",
-                        active.active,
-                        store_dir.display()
-                    ))
-                })?;
-                let caps = crate::vm::select_host_backend().probe_host();
-                if !caps.available {
-                    let detail = caps
-                        .remediation
-                        .unwrap_or_else(|| caps.details.join("; "));
-                    return Err(BerthError::StrictIsolationUnavailable(format!(
-                        "Micro-VM v2 host backend `{}` is unavailable ({detail}); run `berth vm status` / `berth vm init` or use `--isolation sandbox` / `--isolation seatbelt`",
-                        caps.backend_name
-                    )));
-                }
-            }
-            IsolationMode::Seatbelt => {
-                let probe = crate::sandbox::probe_sandbox_backend();
-                if !probe.available {
-                    return Err(BerthError::StrictIsolationUnavailable(format!(
-                        "{} sandbox is unavailable ({}); no unisolated fallback is permitted",
-                        probe.backend,
-                        probe.notes.join("; ")
-                    )));
-                }
-                if !Path::new("/usr/bin/sandbox-exec").is_file() {
-                    return Err(BerthError::StrictIsolationUnavailable(
-                        "macOS Seatbelt binary `/usr/bin/sandbox-exec` is missing; no unisolated fallback is permitted"
-                            .into(),
-                    ));
-                }
-            }
-            IsolationMode::Sandbox => {
-                let probe = crate::sandbox::probe_sandbox_backend();
-                if !probe.available {
-                    return Err(BerthError::StrictIsolationUnavailable(format!(
-                        "{} sandbox is unavailable ({}); no unisolated fallback is permitted",
-                        probe.backend,
-                        probe.notes.join("; ")
-                    )));
-                }
-            }
-            IsolationMode::Strict => {
-                let caps = probe_host_isolation_capabilities(None);
-                evaluate_isolation(IsolationMode::Strict, "UTC", &caps)?;
-                let probe = crate::sandbox::probe_sandbox_backend();
-                if !probe.available {
-                    return Err(BerthError::StrictIsolationUnavailable(format!(
-                        "{} sandbox is unavailable ({}); no unisolated fallback is permitted",
-                        probe.backend,
-                        probe.notes.join("; ")
-                    )));
-                }
-            }
-            _ => {}
+        let store_dir = resolve_live_vm_store_dir(state_dir, None);
+        let store = crate::vm::ImageStore::open(&store_dir);
+        let active = store.read_active().map_err(|e| {
+            BerthError::StrictIsolationUnavailable(format!(
+                "Micro-VM image store at {} is unreadable ({e}); run `berth vm init` or `berth vm status`",
+                store_dir.display()
+            ))
+        })?;
+        let Some(active) = active else {
+            return Err(BerthError::StrictIsolationUnavailable(format!(
+                "Micro-VM image store at {} has no active generation; run `berth vm init`",
+                store_dir.display()
+            )));
+        };
+        store.verify_generation(&active.active, None).map_err(|e| {
+            BerthError::StrictIsolationUnavailable(format!(
+                "Micro-VM active generation `{}` at {} failed verification ({e}); run `berth vm init` or `berth vm rollback`",
+                active.active,
+                store_dir.display()
+            ))
+        })?;
+        let caps = crate::vm::select_host_backend().probe_host();
+        if !caps.available {
+            let detail = caps
+                .remediation
+                .unwrap_or_else(|| caps.details.join("; "));
+            return Err(BerthError::StrictIsolationUnavailable(format!(
+                "Micro-VM host backend `{}` is unavailable ({detail}); run `berth vm status` or `berth vm init`",
+                caps.backend_name
+            )));
         }
     }
 
@@ -554,7 +389,7 @@ fn default_zone_preference() -> String {
 }
 
 fn default_isolation_mode() -> IsolationMode {
-    IsolationMode::Auto
+    IsolationMode::Vm
 }
 
 fn default_ags_version() -> String {
@@ -649,8 +484,6 @@ pub struct BerthConfig {
     pub mgmt_entries: Vec<String>,
     #[serde(default = "default_zone_preference")]
     pub zone_preference: String,
-    #[serde(default = "default_isolation_mode")]
-    pub isolation_mode: IsolationMode,
     #[serde(default)]
     pub allow_insecure_http_for_tests: bool,
 }
@@ -670,7 +503,6 @@ impl fmt::Debug for BerthConfig {
             .field("user_session", &self.user_session)
             .field("mgmt_entries", &self.mgmt_entries)
             .field("zone_preference", &self.zone_preference)
-            .field("isolation_mode", &self.isolation_mode)
             .field(
                 "allow_insecure_http_for_tests",
                 &self.allow_insecure_http_for_tests,
@@ -3163,7 +2995,6 @@ pub struct HostIsolationCapabilities {
     pub is_wsl: bool,
     pub wsl_interop_active: bool,
     pub zoneinfo_exists: bool,
-    pub unshare_user_mount_works: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3217,165 +3048,36 @@ pub fn probe_host_isolation_capabilities(timezone: Option<&str>) -> HostIsolatio
         && validate_timezone_identifier(tz_to_check).is_ok()
         && Path::new("/usr/share/zoneinfo").join(tz_to_check).is_file();
 
-    let unshare_user_mount_works = is_linux
-        && Command::new("unshare")
-            .args(["-Ur", "-m", "true"])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-
     HostIsolationCapabilities {
         os,
         is_wsl,
         wsl_interop_active,
         zoneinfo_exists,
-        unshare_user_mount_works,
     }
 }
 
 pub fn evaluate_isolation(
-    mode: IsolationMode,
-    timezone: &str,
+    _mode: IsolationMode,
+    _timezone: &str,
     caps: &HostIsolationCapabilities,
 ) -> Result<IsolationReport, BerthError> {
-    let mut blockers = Vec::new();
-    if caps.os != "linux" {
-        blockers.push(format!(
-            "host OS is `{}` (strict isolation requires native Linux)",
+    if !matches!(caps.os.as_str(), "linux" | "macos" | "windows") {
+        return Err(BerthError::StrictIsolationUnavailable(format!(
+            "Berth Micro-VM is not supported on host OS `{}`",
             caps.os
-        ));
+        )));
     }
-    if !caps.zoneinfo_exists {
-        blockers.push(format!("/usr/share/zoneinfo/{timezone} does not exist"));
-    }
-    if caps.is_wsl {
-        blockers.push(
-            "WSL2 host detected (Windows host egress and interop cannot be strictly confined)"
-                .into(),
-        );
-    }
-    if caps.wsl_interop_active {
-        blockers.push("active Windows interop (WSLInterop) bypass detected".into());
-    }
-    if !caps.unshare_user_mount_works {
-        blockers.push("`unshare -Ur -m true` failed (user+mount namespaces unavailable)".into());
-    }
-
-    if caps.os != "linux"
-        && caps.os != "macos"
-        && !(caps.os == "windows" && mode == IsolationMode::VmV2)
-    {
-        return Err(BerthError::StrictIsolationUnavailable(
-            "Berth CLI does not support native Windows; run inside WSL2 Linux instead".into(),
-        ));
-    }
-
-    let strict_eligible = blockers.is_empty();
-    match mode {
-        IsolationMode::Strict => {
-            if !strict_eligible {
-                return Err(BerthError::StrictIsolationUnavailable(format!(
-                    "{}; use `--isolation sandbox` (`bwrap`) on Linux/WSL when strict native Linux controls are unavailable",
-                    blockers.join("; ")
-                )));
-            }
-            Ok(IsolationReport {
-                mode: "strict".to_string(),
-                os_egress_isolation: true,
-                mount_namespace_localtime: true,
-                windows_interop_path_scrubbed: true,
-                strict_eligible: true,
-                strict_blockers: Vec::new(),
-                host_visible_notes: Vec::new(),
-            })
-        }
-        IsolationMode::Seatbelt => {
-            if caps.os != "macos" {
-                return Err(BerthError::StrictIsolationUnavailable(format!(
-                    "`seatbelt` isolation mode is only supported on macOS (host OS is `{}`); use `--isolation sandbox` (`bwrap`) on Linux/WSL",
-                    caps.os
-                )));
-            }
-            Ok(IsolationReport {
-                mode: IsolationMode::Seatbelt.as_str().to_string(),
-                os_egress_isolation: true,
-                mount_namespace_localtime: false,
-                windows_interop_path_scrubbed: true,
-                strict_eligible: false,
-                strict_blockers: Vec::new(),
-                host_visible_notes: vec![
-                    "seatbelt mode enforces native macOS Seatbelt (`sandbox-exec`) egress and sensitive-path isolation on real APFS paths with per-account Cage AI state and TZ/locale environment".into(),
-                ],
-            })
-        }
-        IsolationMode::Auto | IsolationMode::Sandbox => {
-            if caps.os == "macos" {
-                return Ok(IsolationReport {
-                    mode: IsolationMode::Seatbelt.as_str().to_string(),
-                    os_egress_isolation: true,
-                    mount_namespace_localtime: false,
-                    windows_interop_path_scrubbed: true,
-                    strict_eligible: false,
-                    strict_blockers: Vec::new(),
-                    host_visible_notes: vec![
-                        "seatbelt mode enforces native macOS Seatbelt (`sandbox-exec`) egress and filesystem isolation with embedded loopback NFSv3 full path projection and Cage TZ/locale environment".into(),
-                    ],
-                });
-            }
-            Ok(IsolationReport {
-                mode: "sandbox".to_string(),
-                os_egress_isolation: true,
-                mount_namespace_localtime: caps.os == "linux" && caps.zoneinfo_exists,
-                windows_interop_path_scrubbed: true,
-                strict_eligible,
-                strict_blockers: Vec::new(),
-                host_visible_notes: vec![
-                    "sandbox mode routes all outbound network through the Berth Landing proxy with OS-native kernel egress confinement, real host paths, and per-account isolated AI state".into(),
-                ],
-            })
-        }
-        IsolationMode::Vm => {
-            if caps.os != "macos" || !is_apple_silicon_host() || !cfg!(target_arch = "aarch64") {
-                return Err(BerthError::StrictIsolationUnavailable(format!(
-                    "`vm` isolation mode is only supported on native Apple Silicon macOS (host OS is `{}`); use `--isolation sandbox` on Linux/WSL or `--isolation seatbelt` on macOS",
-                    caps.os
-                )));
-            }
-            Ok(IsolationReport {
-                mode: "vm".to_string(),
-                os_egress_isolation: true,
-                mount_namespace_localtime: true,
-                windows_interop_path_scrubbed: true,
-                strict_eligible: true,
-                strict_blockers: Vec::new(),
-                host_visible_notes: vec![
-                    "vm mode runs Linux ARM64 CLIs inside an Apple Silicon Virtualization.framework Micro-VM with zero virtio-net NICs, /workspace VirtioFS, and virtio-vsock proxy transport".into(),
-                ],
-            })
-        }
-        IsolationMode::VmV2 => {
-            if !matches!(caps.os.as_str(), "linux" | "macos" | "windows") {
-                return Err(BerthError::StrictIsolationUnavailable(format!(
-                    "`vm-v2` isolation mode is not supported on host OS `{}`",
-                    caps.os
-                )));
-            }
-            Ok(IsolationReport {
-                mode: IsolationMode::VmV2.as_str().to_string(),
-                os_egress_isolation: true,
-                mount_namespace_localtime: true,
-                windows_interop_path_scrubbed: true,
-                strict_eligible: true,
-                strict_blockers: Vec::new(),
-                host_visible_notes: vec![
-                    "vm-v2 mode runs Linux CLIs inside a hardware-isolated Micro-VM v2 (Firecracker / Hyper-V HCS / Apple VZ) with immutable dm-verity EROFS layers, zero virtio-net NICs, userspace smoltcp egress filtering, and SFTP workspace projection".into(),
-                ],
-            })
-        }
-        IsolationMode::TzOverlay => Err(BerthError::StrictIsolationUnavailable(
-            "unisolated `tz-overlay` mode is disabled for account safety; use kernel sandbox (`bwrap`) on Linux/WSL or native Seatbelt (`seatbelt`) / opt-in Micro-VM (`vm`) on macOS".into(),
-        )),
-    }
+    Ok(IsolationReport {
+        mode: IsolationMode::Vm.as_str().to_string(),
+        os_egress_isolation: true,
+        mount_namespace_localtime: true,
+        windows_interop_path_scrubbed: true,
+        strict_eligible: true,
+        strict_blockers: Vec::new(),
+        host_visible_notes: vec![
+            "Micro-VM runs Linux CLIs inside a hardware-isolated Micro-VM (Firecracker / Hyper-V HCS / Apple VZ) with immutable dm-verity EROFS layers, zero virtio-net NICs, userspace smoltcp egress filtering, and SFTP workspace projection".into(),
+        ],
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3428,8 +3130,7 @@ fn is_windows_drvfs_segment(segment: &str) -> bool {
     bytes.len() == 1 || bytes[1] == b'/'
 }
 
-/// Supported official Anthropic privacy opt-out environment variables shared across
-/// Linux/WSL `bwrap` and macOS Micro-VM launches.
+/// Supported official Anthropic privacy opt-out environment variables for Micro-VM launches.
 ///
 /// Tradeoff (per Anthropic docs): `DISABLE_TELEMETRY=1` and
 /// `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` suppress 1P event logging, Datadog
@@ -3444,9 +3145,8 @@ pub const CLAUDE_PRIVACY_ENV_VARS: &[(&str, &str)] = &[
     ("DISABLE_ERROR_REPORTING", "1"),
 ];
 
-/// Highest-precedence Codex CLI override flags shared across Linux/WSL `bwrap` and
-/// macOS Micro-VM launches so trusted workspace `.codex/config.toml` cannot re-enable
-/// built-in product analytics / Statsig metrics.
+/// Highest-precedence Codex CLI override flags for Micro-VM launches so trusted workspace
+/// `.codex/config.toml` cannot re-enable built-in product analytics / Statsig metrics.
 pub const CODEX_ANALYTICS_DISABLE_ARGS: &[&str] = &["-c", "analytics.enabled=false"];
 
 /// Generates the Codex `model_provider = "berth"` + `[analytics]` + `[model_providers.berth]` +
@@ -4159,7 +3859,6 @@ mod tests {
             user_session: None,
             mgmt_entries: vec![],
             zone_preference: "auto".into(),
-            isolation_mode: IsolationMode::Sandbox,
             allow_insecure_http_for_tests: false,
         };
         assert!(save_config(&paths, &insecure).is_err());
@@ -4210,7 +3909,6 @@ mod tests {
             is_wsl: true,
             wsl_interop_active: true,
             zoneinfo_exists: true,
-            unshare_user_mount_works: true,
         };
         let dirty_path = "/usr/local/bin:/mnt/c/Windows/System32:/usr/bin:/mnt/D/Tools:/bin";
         let shim_url = "http://127.0.0.1:41234";
@@ -4222,12 +3920,12 @@ mod tests {
             shim_url,
             shim_token,
             &cage,
-            IsolationMode::Sandbox,
+            IsolationMode::Vm,
             &caps,
             Some(dirty_path),
         )
         .unwrap();
-        assert_eq!(codex.isolation.mode, "sandbox");
+        assert_eq!(codex.isolation.mode, "vm");
         assert!(codex.isolation.os_egress_isolation);
         assert_eq!(codex.scrubbed_path, "/usr/local/bin:/usr/bin:/bin");
         assert_eq!(codex.set_env["TZ"], "Asia/Tokyo");
@@ -4252,7 +3950,7 @@ mod tests {
             shim_url,
             shim_token,
             &cage,
-            IsolationMode::Sandbox,
+            IsolationMode::Vm,
             &caps,
             Some(dirty_path),
         )
@@ -4270,7 +3968,7 @@ mod tests {
             shim_url,
             shim_token,
             &cage,
-            IsolationMode::Sandbox,
+            IsolationMode::Vm,
             &caps,
             Some(dirty_path),
         )
@@ -4287,7 +3985,7 @@ mod tests {
             shim_url,
             shim_token,
             &cage,
-            IsolationMode::Sandbox,
+            IsolationMode::Vm,
             &caps,
             Some(dirty_path),
         )
@@ -4355,253 +4053,23 @@ mod tests {
     }
 
     #[test]
-    fn strict_isolation_fails_closed_when_unavailable_and_passes_on_clean_linux() {
-        let macos = HostIsolationCapabilities {
-            os: "macos".into(),
-            is_wsl: false,
-            wsl_interop_active: false,
-            zoneinfo_exists: false,
-            unshare_user_mount_works: false,
-        };
-        let err = evaluate_isolation(IsolationMode::Strict, "Asia/Tokyo", &macos).unwrap_err();
-        assert!(matches!(err, BerthError::StrictIsolationUnavailable(_)));
-        assert!(err.to_string().contains("macos"));
-
-        let wsl2 = HostIsolationCapabilities {
-            os: "linux".into(),
-            is_wsl: true,
-            wsl_interop_active: true,
-            zoneinfo_exists: true,
-            unshare_user_mount_works: true,
-        };
-        let err = evaluate_isolation(IsolationMode::Strict, "Asia/Tokyo", &wsl2).unwrap_err();
-        assert!(matches!(err, BerthError::StrictIsolationUnavailable(_)));
-        assert!(err.to_string().contains("WSL2"));
-
-        let no_unshare = HostIsolationCapabilities {
-            os: "linux".into(),
-            is_wsl: false,
-            wsl_interop_active: false,
-            zoneinfo_exists: true,
-            unshare_user_mount_works: false,
-        };
-        assert!(evaluate_isolation(IsolationMode::Strict, "Asia/Tokyo", &no_unshare).is_err());
-
-        let clean_linux = HostIsolationCapabilities {
-            os: "linux".into(),
-            is_wsl: false,
-            wsl_interop_active: false,
-            zoneinfo_exists: true,
-            unshare_user_mount_works: true,
-        };
-        let report =
-            evaluate_isolation(IsolationMode::Strict, "Asia/Tokyo", &clean_linux).unwrap();
-        assert_eq!(report.mode, "strict");
-        assert!(report.os_egress_isolation);
-        assert!(report.mount_namespace_localtime);
-        assert!(report.strict_eligible);
-    }
-
-    #[test]
-    fn macos_defaults_to_seatbelt_with_opt_in_vm_and_windows_fails_closed() {
-        // Native Apple Silicon macOS: `auto`, legacy `sandbox`, and `seatbelt` resolve -> `Seatbelt`.
-        for mode in [
-            IsolationMode::Auto,
-            IsolationMode::Sandbox,
-            IsolationMode::Seatbelt,
-        ] {
-            assert_eq!(
-                resolve_isolation_backend(mode, "macos", "aarch64", true).unwrap(),
-                IsolationMode::Seatbelt,
-                "mode {mode} should resolve to Seatbelt on Apple Silicon macOS"
-            );
-        }
-        // Explicit `--isolation vm` remains supported as opt-in escape hatch on native Apple Silicon.
-        assert_eq!(
-            resolve_isolation_backend(IsolationMode::Vm, "macos", "aarch64", true).unwrap(),
-            IsolationMode::Vm
-        );
-        // `tz-overlay` and `strict` MUST continue failing closed on macOS.
-        for forbidden in [IsolationMode::TzOverlay, IsolationMode::Strict] {
-            let err = resolve_isolation_backend(forbidden, "macos", "aarch64", true).unwrap_err();
-            assert!(
-                matches!(err, BerthError::StrictIsolationUnavailable(_)),
-                "mode {forbidden} must fail closed on Apple Silicon macOS, got {err:?}"
-            );
-        }
-
-        // Intel macOS: native Seatbelt works on Intel Macs too; ONLY `vm`/`tz-overlay`/`strict` fail closed.
-        for mode in [
-            IsolationMode::Auto,
-            IsolationMode::Sandbox,
-            IsolationMode::Seatbelt,
-        ] {
-            assert_eq!(
-                resolve_isolation_backend(mode, "macos", "x86_64", false).unwrap(),
-                IsolationMode::Seatbelt,
-                "Intel macOS mode {mode} should resolve to Seatbelt"
-            );
-        }
-        for forbidden in [
-            IsolationMode::Vm,
-            IsolationMode::TzOverlay,
-            IsolationMode::Strict,
-        ] {
-            let err = resolve_isolation_backend(forbidden, "macos", "x86_64", false).unwrap_err();
-            assert!(
-                matches!(err, BerthError::StrictIsolationUnavailable(_)),
-                "Intel macOS mode {forbidden} must fail closed"
-            );
-        }
-
-        // Rosetta 2 (x86_64 binary on Apple Silicon): Seatbelt works; `vm` fails closed mentioning Rosetta 2.
-        for mode in [
-            IsolationMode::Auto,
-            IsolationMode::Sandbox,
-            IsolationMode::Seatbelt,
-        ] {
-            assert_eq!(
-                resolve_isolation_backend(mode, "macos", "x86_64", true).unwrap(),
-                IsolationMode::Seatbelt
-            );
-        }
-        let rosetta_vm_err =
-            resolve_isolation_backend(IsolationMode::Vm, "macos", "x86_64", true).unwrap_err();
-        assert!(matches!(
-            rosetta_vm_err,
-            BerthError::StrictIsolationUnavailable(_)
-        ));
-        assert!(rosetta_vm_err.to_string().contains("Rosetta 2"));
-
-        // `evaluate_isolation` on macOS: `seatbelt` (and `auto`/`sandbox`) returns honest native Seatbelt report;
-        // `tz-overlay` and `strict` fail closed.
-        let macos = HostIsolationCapabilities {
-            os: "macos".into(),
-            is_wsl: false,
-            wsl_interop_active: false,
-            zoneinfo_exists: false,
-            unshare_user_mount_works: false,
-        };
-        for allowed in [
-            IsolationMode::Seatbelt,
-            IsolationMode::Auto,
-            IsolationMode::Sandbox,
-        ] {
-            let report = evaluate_isolation(allowed, "Asia/Tokyo", &macos).unwrap();
-            assert_eq!(report.mode, "seatbelt");
-            assert!(report.os_egress_isolation);
-            assert!(!report.mount_namespace_localtime);
-            assert!(report.windows_interop_path_scrubbed);
-        }
-        for forbidden in [IsolationMode::TzOverlay, IsolationMode::Strict] {
-            assert!(
-                matches!(
-                    evaluate_isolation(forbidden, "Asia/Tokyo", &macos),
-                    Err(BerthError::StrictIsolationUnavailable(_))
-                ),
-                "evaluate_isolation must reject {forbidden} on macOS"
-            );
-        }
-
-        // Wire lease mode & honest `exec_os` reporting:
-        // Seatbelt -> wire `sandbox`, exec_os `"MacOS"`; Vm -> wire `vm`, exec_os `"Linux"`.
-        assert_eq!(
-            IsolationMode::Seatbelt.wire_lease_mode(),
-            IsolationMode::Sandbox
-        );
-        assert_eq!(IsolationMode::Vm.wire_lease_mode(), IsolationMode::Vm);
-        assert_eq!(IsolationMode::Seatbelt.effective_exec_os("macos"), "MacOS");
-        assert_eq!(IsolationMode::Vm.effective_exec_os("macos"), "Linux");
-        assert_eq!(IsolationMode::Sandbox.effective_exec_os("linux"), "Linux");
-        assert_eq!(IsolationMode::Strict.effective_exec_os("linux"), "Linux");
-
-        // Linux / WSL enforces bwrap (`sandbox` / `strict`) exclusively; `tz-overlay`, `vm`, and `seatbelt` all fail closed.
-        assert_eq!(
-            resolve_isolation_backend(IsolationMode::Auto, "linux", "x86_64", false).unwrap(),
-            IsolationMode::Sandbox
-        );
-        assert_eq!(
-            resolve_isolation_backend(IsolationMode::Sandbox, "linux", "x86_64", false).unwrap(),
-            IsolationMode::Sandbox
-        );
-        assert_eq!(
-            resolve_isolation_backend(IsolationMode::Strict, "linux", "x86_64", false).unwrap(),
-            IsolationMode::Strict
-        );
-        for forbidden in [
-            IsolationMode::TzOverlay,
-            IsolationMode::Vm,
-            IsolationMode::Seatbelt,
-        ] {
-            assert!(
-                matches!(
-                    resolve_isolation_backend(forbidden, "linux", "x86_64", false),
-                    Err(BerthError::StrictIsolationUnavailable(_))
-                ),
-                "Linux must reject {forbidden}"
-            );
-        }
-
-        // Native Windows (and any other non-Linux non-macOS host) MUST reject ALL isolation modes fail-closed.
-        let win_caps = HostIsolationCapabilities {
-            os: "windows".into(),
-            is_wsl: false,
-            wsl_interop_active: false,
-            zoneinfo_exists: false,
-            unshare_user_mount_works: false,
-        };
-        for mode in [
-            IsolationMode::Auto,
-            IsolationMode::Sandbox,
-            IsolationMode::Seatbelt,
-            IsolationMode::Vm,
-            IsolationMode::TzOverlay,
-            IsolationMode::Strict,
-        ] {
-            let err = resolve_isolation_backend(mode, "windows", "x86_64", false).unwrap_err();
-            assert!(
-                matches!(err, BerthError::StrictIsolationUnavailable(_)),
-                "Native Windows must reject {mode}"
-            );
-            assert!(
-                err.to_string()
-                    .contains("Berth CLI does not support native Windows; run inside WSL2 Linux instead"),
-                "unexpected Windows error for {mode}: {err}"
-            );
-
-            let other_err = resolve_isolation_backend(mode, "freebsd", "x86_64", false).unwrap_err();
-            assert!(matches!(other_err, BerthError::StrictIsolationUnavailable(_)));
-
-            let eval_err = evaluate_isolation(mode, "Asia/Tokyo", &win_caps).unwrap_err();
-            assert!(
-                matches!(eval_err, BerthError::StrictIsolationUnavailable(_)),
-                "evaluate_isolation must reject {mode} on native Windows"
-            );
-            assert!(
-                eval_err
-                    .to_string()
-                    .contains("Berth CLI does not support native Windows; run inside WSL2 Linux instead")
-            );
-        }
-
-        // Defense-in-depth: evaluate_isolation rejects `tz-overlay`, `seatbelt`, & `vm` on Linux too.
-        let linux_caps = HostIsolationCapabilities {
-            os: "linux".into(),
-            is_wsl: true,
-            wsl_interop_active: false,
-            zoneinfo_exists: true,
-            unshare_user_mount_works: true,
-        };
-        for forbidden in [
-            IsolationMode::TzOverlay,
-            IsolationMode::Seatbelt,
-            IsolationMode::Vm,
-        ] {
-            assert!(matches!(
-                evaluate_isolation(forbidden, "Asia/Tokyo", &linux_caps),
-                Err(BerthError::StrictIsolationUnavailable(_))
-            ));
-        }
+    fn berth_config_silently_ignores_legacy_isolation_mode_field() {
+        let dir = TempDir::new().unwrap();
+        let paths = BerthPaths::new(dir.path().join("berth.json"), dir.path().join("state"));
+        fs::write(
+            &paths.config_file,
+            r#"{
+                "schema": "ags-berth-v2",
+                "central_url": "https://berth.itachi.fans",
+                "api_key": "sk-test-123",
+                "zone_preference": "auto",
+                "isolation_mode": "vm-v2"
+            }"#,
+        )
+        .unwrap();
+        let loaded = load_config(&paths).unwrap().unwrap();
+        assert_eq!(loaded.central_url, "https://berth.itachi.fans");
+        assert_eq!(loaded.zone_preference, "auto");
     }
 
     #[test]
@@ -4730,7 +4198,6 @@ mod tests {
             user_session: None,
             mgmt_entries: vec![],
             zone_preference: "auto".into(),
-            isolation_mode: IsolationMode::Sandbox,
             allow_insecure_http_for_tests: true,
         };
 
@@ -4741,7 +4208,7 @@ mod tests {
                 work_session_id: Some("ws_42".into()),
                 account_preference: vec!["a@example.com".into()],
                 zone_preference: "auto".into(),
-                isolation_mode: IsolationMode::Sandbox,
+                isolation_mode: IsolationMode::Vm,
                 cohort_hint: None,
                 rebind_ref: None,
                 ags_version: "2".into(),
@@ -4887,7 +4354,6 @@ mod tests {
             user_session: None,
             mgmt_entries: vec![entry_addr.to_string()],
             zone_preference: "cn_mainland".into(),
-            isolation_mode: IsolationMode::Sandbox,
             allow_insecure_http_for_tests: true,
         };
         release_lease(&config, "lease_via_bhe1").unwrap();
@@ -5138,7 +4604,6 @@ mod tests {
             user_session: None,
             mgmt_entries: vec![],
             zone_preference: "auto".into(),
-            isolation_mode: IsolationMode::Sandbox,
             allow_insecure_http_for_tests: true,
         };
 
@@ -5266,56 +4731,37 @@ mod tests {
     }
 
     #[test]
-    fn isolation_mode_vm_v2_parses_serializes_and_resolves_cleanly() {
-        for alias in ["vm-v2", "VM-V2", "vm_v2", "microvm-v2", "microvm_v2"] {
-            assert_eq!(
-                IsolationMode::parse(alias).unwrap(),
-                IsolationMode::VmV2,
-                "alias `{alias}` must parse to IsolationMode::VmV2"
-            );
-        }
-        // Legacy isolation modes remain 100% backward compatible (including `microvm` -> `Vm`).
-        assert_eq!(IsolationMode::parse("vm").unwrap(), IsolationMode::Vm);
-        assert_eq!(IsolationMode::parse("microvm").unwrap(), IsolationMode::Vm);
-        assert_eq!(IsolationMode::parse("MICROVM").unwrap(), IsolationMode::Vm);
-        assert_eq!(IsolationMode::parse("macos-vm").unwrap(), IsolationMode::Vm);
-        assert_eq!(IsolationMode::parse("sandbox").unwrap(), IsolationMode::Sandbox);
-        assert_eq!(IsolationMode::parse("seatbelt").unwrap(), IsolationMode::Seatbelt);
-        assert_eq!(IsolationMode::parse("strict").unwrap(), IsolationMode::Strict);
-        assert_eq!(IsolationMode::parse("auto").unwrap(), IsolationMode::Auto);
-
-        assert_eq!(IsolationMode::VmV2.as_str(), "vm-v2");
+    fn unified_microvm_isolation_serializes_and_resolves_cleanly() {
+        assert_eq!(IsolationMode::Vm.as_str(), "vm");
+        assert_eq!(serde_json::to_string(&IsolationMode::Vm).unwrap(), "\"vm\"");
         assert_eq!(
-            serde_json::to_string(&IsolationMode::VmV2).unwrap(),
-            "\"vm-v2\""
-        );
-        assert_eq!(
-            serde_json::from_str::<IsolationMode>("\"vm-v2\"").unwrap(),
-            IsolationMode::VmV2
+            serde_json::from_str::<IsolationMode>("\"vm\"").unwrap(),
+            IsolationMode::Vm
         );
 
         // Wire lease mode & honest exec_os reporting.
-        assert_eq!(IsolationMode::VmV2.wire_lease_mode(), IsolationMode::Vm);
-        assert_eq!(IsolationMode::VmV2.effective_exec_os("linux"), "Linux");
-        assert_eq!(IsolationMode::VmV2.effective_exec_os("macos"), "Linux");
-        assert_eq!(IsolationMode::VmV2.effective_exec_os("windows"), "Linux");
+        assert_eq!(IsolationMode::Vm.wire_lease_mode(), IsolationMode::Vm);
+        assert_eq!(IsolationMode::Vm.effective_exec_os("linux"), "Linux");
+        assert_eq!(IsolationMode::Vm.effective_exec_os("macos"), "Linux");
+        assert_eq!(IsolationMode::Vm.effective_exec_os("windows"), "Linux");
 
-        // Platform resolution matrix for VmV2.
+        // Platform resolution matrix for unified Micro-VM.
         assert_eq!(
-            resolve_isolation_backend(IsolationMode::VmV2, "linux", "x86_64", false).unwrap(),
-            IsolationMode::VmV2
+            resolve_isolation_backend("linux", "x86_64", false).unwrap(),
+            IsolationMode::Vm
         );
         assert_eq!(
-            resolve_isolation_backend(IsolationMode::VmV2, "windows", "x86_64", false).unwrap(),
-            IsolationMode::VmV2
+            resolve_isolation_backend("windows", "x86_64", false).unwrap(),
+            IsolationMode::Vm
         );
         assert_eq!(
-            resolve_isolation_backend(IsolationMode::VmV2, "macos", "aarch64", true).unwrap(),
-            IsolationMode::VmV2
+            resolve_isolation_backend("macos", "aarch64", true).unwrap(),
+            IsolationMode::Vm
         );
-        assert!(resolve_isolation_backend(IsolationMode::VmV2, "macos", "x86_64", false).is_err());
-        assert!(resolve_isolation_backend(IsolationMode::VmV2, "macos", "x86_64", true).is_err());
-        assert!(resolve_isolation_backend(IsolationMode::VmV2, "freebsd", "x86_64", false).is_err());
+        assert!(resolve_isolation_backend("macos", "x86_64", false).is_err());
+        let rosetta_err = resolve_isolation_backend("macos", "x86_64", true).unwrap_err();
+        assert!(rosetta_err.to_string().contains("Rosetta 2"));
+        assert!(resolve_isolation_backend("freebsd", "x86_64", false).is_err());
 
         for host_os in ["linux", "macos", "windows"] {
             let caps = HostIsolationCapabilities {
@@ -5323,18 +4769,16 @@ mod tests {
                 is_wsl: host_os == "linux",
                 wsl_interop_active: false,
                 zoneinfo_exists: false,
-                unshare_user_mount_works: false,
             };
-            let report = evaluate_isolation(IsolationMode::VmV2, "UTC", &caps).unwrap();
-            assert_eq!(report.mode, "vm-v2");
+            let report = evaluate_isolation(IsolationMode::Vm, "UTC", &caps).unwrap();
+            assert_eq!(report.mode, "vm");
             assert!(report.os_egress_isolation);
             assert!(report.mount_namespace_localtime);
         }
 
-        // Preflight check fails closed when no Micro-VM v2 generation is published yet.
+        // Preflight check fails closed when no Micro-VM generation is published yet.
         let tmp = TempDir::new().unwrap();
-        let err = resolve_effective_isolation(None, Some(IsolationMode::VmV2), tmp.path(), true)
-            .unwrap_err();
+        let err = resolve_effective_isolation(tmp.path(), true).unwrap_err();
         assert!(matches!(err, BerthError::StrictIsolationUnavailable(_)));
         assert!(err.to_string().contains("berth vm init"));
 
@@ -5346,9 +4790,7 @@ mod tests {
             r#"{"active":"gen-corrupt","previous":null,"updated_at":"2026-12-23T00:00:00Z"}"#,
         )
         .unwrap();
-        let err_verify =
-            resolve_effective_isolation(None, Some(IsolationMode::VmV2), tmp.path(), true)
-                .unwrap_err();
+        let err_verify = resolve_effective_isolation(tmp.path(), true).unwrap_err();
         assert!(matches!(
             err_verify,
             BerthError::StrictIsolationUnavailable(_)

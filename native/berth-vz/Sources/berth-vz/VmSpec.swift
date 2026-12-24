@@ -20,7 +20,7 @@ public struct AppleVzBlockDevice: Codable, Equatable, Sendable {
     }
 }
 
-/// Complete Micro-VM v2 launch specification matching Rust `AppleVzLaunchSpec`
+/// Complete Micro-VM launch specification matching Rust `AppleVzLaunchSpec`
 /// (`src/vm/apple_vz.rs`) field-for-field.
 ///
 /// Security invariants (enforced fail-closed):

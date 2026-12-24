@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Wave 3B — Top 5 Mandatory Security & Stability Acceptance Gate Integration Tests
-//! for Berth Micro-VM v2.
+//! for Berth Micro-VM.
 //!
 //! Covers all 5 GA release gates deterministically in-process with zero external
 //! host daemons, zero TCP binds, and zero host config mutations:

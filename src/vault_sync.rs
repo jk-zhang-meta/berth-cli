@@ -2254,7 +2254,7 @@ pub fn sync_sftp_store(
     };
     let local_cache = store_cache_root_for_backend(paths, store_name, &backend)?;
     fs::create_dir_all(&local_cache)?;
-    let tmp = crate::sandbox::create_private_tempdir("berth-sftp-sync-")?;
+    let tmp = crate::cage_fs::create_private_tempdir("berth-sftp-sync-")?;
     let remote_idx_tmp = tmp.path().join(LOCAL_INDEX_FILE);
     let rdir = remote_dir.trim_end_matches('/');
 
@@ -2620,7 +2620,7 @@ pub fn sync_sftp_store(
         if direction != SyncDirection::PullOnly && (pushed_actual > 0 || tombstones_applied > 0) {
             remote_idx.updated_at = Utc::now();
             let push_idx_tmp = tmp.path().join("push-index.json");
-            crate::sandbox::write_private_file_0600(
+            crate::cage_fs::write_private_file_0600(
                 &push_idx_tmp,
                 &serde_json::to_vec_pretty(&remote_idx)?,
             )?;
@@ -2785,7 +2785,7 @@ fn sync_berth_cloud(
     //    All Berth Cloud identity tracking is keyed strictly by `vault_id` (while physical `.bhv1`
     //    blob storage remains content-addressed & ref-counted by `sha256`) so distinct logical
     //    records sharing identical bytes NEVER clobber or unlink each other!
-    let sync_tmp = crate::sandbox::create_private_tempdir("berth-cloud-sync-")?;
+    let sync_tmp = crate::cage_fs::create_private_tempdir("berth-cloud-sync-")?;
     let snap_last_change_seq = local_idx.last_change_seq;
     let snap_reconcile_min_seq = local_idx.pending_reconcile_min_seq.clone();
     let snap_reconcile_gen = local_idx.pending_reconcile_gen.clone();
@@ -3889,7 +3889,7 @@ pub fn save_session_file_to_store_anchored(
     // 2. Read source file safely: when saving from a writable cage, pin every directory & leaf
     //    under `cage_home_anchor` via kernel `dir_fd` (`O_DIRECTORY|O_NOFOLLOW` + `O_NOFOLLOW`)!
     let bytes = if let Some(anchor) = cage_home_anchor {
-        crate::sandbox::read_regular_file_under_anchor(
+        crate::cage_fs::read_regular_file_under_anchor(
             anchor,
             source_file,
             crate::bundle::MAX_BUNDLE_UNCOMPRESSED_BYTES,
@@ -4391,7 +4391,7 @@ mod tests {
         assert!(listing.sessions.is_empty(), "cage discovery must skip symlinked project dirs and leaves");
 
         assert!(
-            crate::sandbox::open_regular_file_under_anchor(
+            crate::cage_fs::open_regular_file_under_anchor(
                 &attacker_home,
                 &attacker_claude.join("projects/stolen/secret.jsonl"),
             )
@@ -4399,7 +4399,7 @@ mod tests {
             "anchored read must refuse symlinked intermediate dir"
         );
         assert!(
-            crate::sandbox::open_regular_file_under_anchor(
+            crate::cage_fs::open_regular_file_under_anchor(
                 &attacker_home,
                 &attacker_claude.join("projects/real/link.jsonl"),
             )
@@ -4558,7 +4558,6 @@ mod tests {
             user_session: None,
             mgmt_entries: Vec::new(),
             zone_preference: "auto".into(),
-            isolation_mode: crate::berth::IsolationMode::Auto,
             allow_insecure_http_for_tests: true,
         };
         crate::berth::save_config(&paths, &cfg).unwrap();
@@ -4929,7 +4928,6 @@ mod tests {
                 user_session: None,
                 mgmt_entries: Vec::new(),
                 zone_preference: "auto".into(),
-                isolation_mode: crate::berth::IsolationMode::Auto,
                 allow_insecure_http_for_tests: true,
             };
             crate::berth::save_config(&paths, &cfg).unwrap();
@@ -5067,7 +5065,6 @@ mod tests {
                 user_session: None,
                 mgmt_entries: Vec::new(),
                 zone_preference: "auto".into(),
-                isolation_mode: crate::berth::IsolationMode::Auto,
                 allow_insecure_http_for_tests: true,
             };
             crate::berth::save_config(&paths, &cfg).unwrap();
@@ -5177,7 +5174,6 @@ mod tests {
                 user_session: None,
                 mgmt_entries: Vec::new(),
                 zone_preference: "auto".into(),
-                isolation_mode: crate::berth::IsolationMode::Auto,
                 allow_insecure_http_for_tests: true,
             };
             crate::berth::save_config(&paths, &cfg).unwrap();
@@ -5293,7 +5289,6 @@ mod tests {
                 user_session: None,
                 mgmt_entries: Vec::new(),
                 zone_preference: "auto".into(),
-                isolation_mode: crate::berth::IsolationMode::Auto,
                 allow_insecure_http_for_tests: true,
             };
             crate::berth::save_config(&paths, &cfg).unwrap();
@@ -5440,7 +5435,6 @@ mod tests {
                 user_session: None,
                 mgmt_entries: Vec::new(),
                 zone_preference: "auto".into(),
-                isolation_mode: crate::berth::IsolationMode::Auto,
                 allow_insecure_http_for_tests: true,
             };
             crate::berth::save_config(&paths, &cfg).unwrap();
@@ -5567,7 +5561,6 @@ mod tests {
                 user_session: None,
                 mgmt_entries: Vec::new(),
                 zone_preference: "auto".into(),
-                isolation_mode: crate::berth::IsolationMode::Auto,
                 allow_insecure_http_for_tests: true,
             };
             crate::berth::save_config(&paths, &cfg).unwrap();
@@ -5671,7 +5664,7 @@ mod tests {
                 .expect("spawn mkfifo");
             assert!(status.success(), "mkfifo failed");
             let started = std::time::Instant::now();
-            let res = crate::sandbox::open_regular_file_under_anchor(fifo_dir.path(), &fifo_path);
+            let res = crate::cage_fs::open_regular_file_under_anchor(fifo_dir.path(), &fifo_path);
             assert!(res.is_err(), "FIFO under cage anchor must be rejected");
             assert!(
                 started.elapsed() < std::time::Duration::from_secs(2),

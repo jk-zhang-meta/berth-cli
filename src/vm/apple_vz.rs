@@ -425,7 +425,7 @@ impl VmBackend for AppleVzBackend {
             details.push(format!("berth-vz helper found: {}", p.display()));
             None
         } else {
-            let msg = "berth-vz helper binary not found (run `bh sandbox init-vm`)".to_string();
+            let msg = "berth-vz helper binary not found (run `bh vm init`)".to_string();
             details.push(msg.clone());
             Some(msg)
         };

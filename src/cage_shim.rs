@@ -653,12 +653,6 @@ pub struct CageShimHandle {
     state: Arc<ShimSharedState>,
     accept_thread: Option<JoinHandle<()>>,
     proxy_thread: Option<JoinHandle<()>>,
-    #[cfg(unix)]
-    unix_bridge_shutdown: Arc<AtomicBool>,
-    #[cfg(unix)]
-    unix_bridge_threads: Vec<JoinHandle<()>>,
-    #[cfg(unix)]
-    unix_bridge_paths: Vec<PathBuf>,
 }
 
 impl CageShim {
@@ -779,12 +773,6 @@ impl CageShim {
             state,
             accept_thread: Some(accept_thread),
             proxy_thread: Some(proxy_thread),
-            #[cfg(unix)]
-            unix_bridge_shutdown: Arc::new(AtomicBool::new(false)),
-            #[cfg(unix)]
-            unix_bridge_threads: Vec::new(),
-            #[cfg(unix)]
-            unix_bridge_paths: Vec::new(),
         })
     }
 }
@@ -960,75 +948,7 @@ impl CageShimHandle {
             .update_lease(new_lease_id, new_token, new_account_id);
     }
 
-    /// Starts private `0600` Unix Domain Socket bridges (`shim.sock` and `proxy.sock`)
-    /// forwarding raw byte streams directly to the host-side `CageShim` and `ForwardProxy`
-    /// so Linux/WSL `--unshare-net` sandboxes need zero external network interfaces.
-    #[cfg(unix)]
-    pub fn start_unix_bridges(
-        &mut self,
-        dir: &std::path::Path,
-    ) -> Result<(PathBuf, PathBuf), BerthError> {
-        use std::os::unix::fs::PermissionsExt;
-        use std::os::unix::net::UnixListener;
-
-        std::fs::create_dir_all(dir)?;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-
-        let shim_sock = dir.join("shim.sock");
-        let proxy_sock = dir.join("proxy.sock");
-        let _ = std::fs::remove_file(&shim_sock);
-        let _ = std::fs::remove_file(&proxy_sock);
-
-        let shim_unix = UnixListener::bind(&shim_sock)?;
-        let _ = std::fs::set_permissions(&shim_sock, std::fs::Permissions::from_mode(0o600));
-        let proxy_unix = UnixListener::bind(&proxy_sock)?;
-        let _ = std::fs::set_permissions(&proxy_sock, std::fs::Permissions::from_mode(0o600));
-
-        self.unix_bridge_shutdown.store(false, Ordering::SeqCst);
-
-        let shim_target = self.listen_addr;
-        let state1 = Arc::clone(&self.state);
-        let bshut1 = Arc::clone(&self.unix_bridge_shutdown);
-        let t1 = thread::Builder::new()
-            .name("ags-unix-shim-bridge".into())
-            .spawn(move || unix_to_tcp_accept_loop(shim_unix, shim_target, state1, bshut1))
-            .map_err(|e| BerthError::Io(format!("spawn unix shim bridge: {e}")))?;
-
-        let proxy_target = self.proxy_addr;
-        let state2 = Arc::clone(&self.state);
-        let bshut2 = Arc::clone(&self.unix_bridge_shutdown);
-        let t2 = thread::Builder::new()
-            .name("ags-unix-proxy-bridge".into())
-            .spawn(move || unix_to_tcp_accept_loop(proxy_unix, proxy_target, state2, bshut2))
-            .map_err(|e| BerthError::Io(format!("spawn unix proxy bridge: {e}")))?;
-
-        self.unix_bridge_threads.push(t1);
-        self.unix_bridge_threads.push(t2);
-        self.unix_bridge_paths.push(shim_sock.clone());
-        self.unix_bridge_paths.push(proxy_sock.clone());
-
-        Ok((shim_sock, proxy_sock))
-    }
-
-    /// Stops and joins Unix Domain Socket bridge listeners BEFORE the temp directory
-    /// holding the socket paths is deleted.
-    #[cfg(unix)]
-    pub fn stop_unix_bridges(&mut self) {
-        self.unix_bridge_shutdown.store(true, Ordering::SeqCst);
-        for sock_path in &self.unix_bridge_paths {
-            let _ = std::os::unix::net::UnixStream::connect(sock_path);
-        }
-        for handle in self.unix_bridge_threads.drain(..) {
-            let _ = handle.join();
-        }
-        for sock_path in self.unix_bridge_paths.drain(..) {
-            let _ = std::fs::remove_file(sock_path);
-        }
-    }
-
     pub fn shutdown(&mut self) {
-        #[cfg(unix)]
-        self.stop_unix_bridges();
         self.state.live_status.notify_all_waiters();
         if !self.state.shutdown.swap(true, Ordering::SeqCst) {
             let _ = TcpStream::connect_timeout(&self.listen_addr, Duration::from_millis(200));
@@ -2280,40 +2200,6 @@ fn proxy_accept_loop(listener: TcpListener, state: Arc<ShimSharedState>) {
             .spawn(move || {
                 let _guard = ActiveConnGuard(Arc::clone(&conn_state));
                 let _ = handle_forward_proxy_conn(stream, &conn_state);
-            });
-    }
-}
-
-#[cfg(unix)]
-fn unix_to_tcp_accept_loop(
-    listener: std::os::unix::net::UnixListener,
-    target: SocketAddr,
-    state: Arc<ShimSharedState>,
-    bridge_shutdown: Arc<AtomicBool>,
-) {
-    for incoming in listener.incoming() {
-        if bridge_shutdown.load(Ordering::SeqCst) || state.shutdown.load(Ordering::SeqCst) {
-            break;
-        }
-        let Ok(unix_stream) = incoming else {
-            if bridge_shutdown.load(Ordering::SeqCst) || state.shutdown.load(Ordering::SeqCst) {
-                break;
-            }
-            continue;
-        };
-        if bridge_shutdown.load(Ordering::SeqCst) || state.shutdown.load(Ordering::SeqCst) {
-            let _ = unix_stream.shutdown(Shutdown::Both);
-            break;
-        }
-        let _ = thread::Builder::new()
-            .name("ags-unix-bridge-conn".into())
-            .spawn(move || {
-                let Ok(tcp) = TcpStream::connect_timeout(&target, Duration::from_secs(5)) else {
-                    let _ = unix_stream.shutdown(Shutdown::Both);
-                    return;
-                };
-                let _ = tcp.set_nodelay(true);
-                crate::sandbox::pipe_tcp_and_unix(tcp, unix_stream);
             });
     }
 }
