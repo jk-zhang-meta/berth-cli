@@ -34,10 +34,10 @@ use tracing::{debug, info, warn};
 
 use crate::fuse_watchdog::{FuseWatchdog, FuseWatchdogError, RevokeOutcome, discover_fuse_conn_id};
 use crate::init::{
-    GUEST_HOME_DIR, GUEST_INBOX_DIR, GUEST_SYS_STATE_DIR, GUEST_WORKFLOW_ASSETS_DIR,
-    GUEST_WORKSPACE_DIR, GUEST_WORKSTATION_MNT_DIR, GuestOsOps, InitError, ManagedPidRegistry,
-    MountFlags, MountSpec, PROC_MOUNTINFO_PATH, contains_forbidden_guest_brand,
-    global_pid_registry,
+    GUEST_HOME_DIR, GUEST_INBOX_DIR, GUEST_SYS_STATE_DIR, GUEST_TOOLS_DIR,
+    GUEST_WORKFLOW_ASSETS_DIR, GUEST_WORKSPACE_DIR, GUEST_WORKSTATION_MNT_DIR, GuestOsOps,
+    InitError, ManagedPidRegistry, MountFlags, MountSpec, PROC_MOUNTINFO_PATH,
+    contains_forbidden_guest_brand, global_pid_registry,
 };
 use crate::session_sync::sha256_hex;
 use crate::status::{
@@ -2106,6 +2106,21 @@ impl SessionManager {
         // ZERO leaked `session_token`).
         let child_env = sanitize_guest_env(&spec.env, &spec.term, GUEST_HOME_DIR);
 
+        // In real LinuxKernel mode, idempotently merge safe writable home
+        // defaults (statusLine, onboarding/workspace trust) for the agent
+        // without clobbering user preferences or following symlinks.
+        if self.namespace_mode == NamespaceMode::LinuxKernel && self.home_dir.is_dir() {
+            seed_guest_agent_home_defaults(
+                &self.home_dir,
+                Path::new(GUEST_TOOLS_DIR),
+                &spec.agent,
+                self.dev_uid,
+                self.dev_gid,
+                self.namespace_mode,
+                self.os_ops.as_ref(),
+            );
+        }
+
         // Resolve working directory safely.
         let spawn_cwd = match self.resolve_spawn_cwd(&paths, &spec.guest_cwd) {
             Ok(cwd) => cwd,
@@ -3718,6 +3733,391 @@ fn persist_workflow_sync_manifest(
         return false;
     }
     true
+}
+
+#[cfg(unix)]
+fn read_regular_file_nofollow_bounded(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
+#[cfg(unix)]
+const MAX_GUEST_SEED_CONFIG_BYTES: usize = 1024 * 1024;
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn merge_writable_home_json<F>(
+    home_dir: &Path,
+    rel_path: &Path,
+    dev_uid: u32,
+    dev_gid: u32,
+    namespace_mode: NamespaceMode,
+    os_ops: &dyn GuestOsOps,
+    mutator: F,
+) -> bool
+where
+    F: FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> bool,
+{
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    if let Some(parent_rel) = rel_path.parent()
+        && !parent_rel.as_os_str().is_empty()
+        && !ensure_home_subdir_no_symlinks(
+            home_dir,
+            parent_rel,
+            dev_uid,
+            dev_gid,
+            namespace_mode,
+            os_ops,
+        )
+    {
+        return false;
+    }
+
+    let dst_path = home_dir.join(rel_path);
+    let (mut obj, orig_sha) = match fs::symlink_metadata(&dst_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (serde_json::Map::new(), None),
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || meta.len() > MAX_GUEST_SEED_CONFIG_BYTES as u64
+            {
+                warn!(
+                    path = %dst_path.display(),
+                    "refusing to seed non-regular, symlink, or oversized guest config"
+                );
+                return false;
+            }
+            let Some(raw) =
+                read_regular_file_nofollow_bounded(&dst_path, MAX_GUEST_SEED_CONFIG_BYTES)
+            else {
+                return false;
+            };
+            let sha = sha256_hex(&raw);
+            let Ok(text) = std::str::from_utf8(&raw) else {
+                warn!(
+                    path = %dst_path.display(),
+                    "refusing to overwrite non-UTF-8 guest JSON config"
+                );
+                return false;
+            };
+            if text.trim().is_empty() {
+                (serde_json::Map::new(), Some(sha))
+            } else {
+                match serde_json::from_str::<serde_json::Value>(text) {
+                    Ok(serde_json::Value::Object(map)) => (map, Some(sha)),
+                    _ => {
+                        warn!(
+                            path = %dst_path.display(),
+                            "refusing to overwrite malformed or non-object guest JSON config"
+                        );
+                        return false;
+                    }
+                }
+            }
+        }
+        Err(_) => return false,
+    };
+
+    if !mutator(&mut obj) {
+        return false;
+    }
+
+    let Ok(payload) = serde_json::to_vec_pretty(&serde_json::Value::Object(obj)) else {
+        return false;
+    };
+    let Some(dst_parent) = dst_path.parent() else {
+        return false;
+    };
+    let seq = CREDENTIAL_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dst_parent.join(format!(".cfg.tmp.{}.{seq}", std::process::id()));
+    let mut tmp_file = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp_path)
+    {
+        Ok(f) => f,
+        Err(err) => {
+            warn!(path = %dst_path.display(), error = %err, "failed to create temp seeded guest config");
+            return false;
+        }
+    };
+    let write_res: Result<(), std::io::Error> = (|| {
+        tmp_file.write_all(&payload)?;
+        tmp_file.write_all(b"\n")?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        warn!(path = %dst_path.display(), error = %err, "failed to stage seeded guest config");
+        return false;
+    }
+
+    if namespace_mode == NamespaceMode::LinuxKernel
+        && let Err(err) = os_ops.chown(&tmp_path, dev_uid, dev_gid)
+    {
+        let _ = fs::remove_file(&tmp_path);
+        warn!(path = %dst_path.display(), error = %err, "failed to chown seeded guest config");
+        return false;
+    }
+
+    match orig_sha {
+        None => match fs::hard_link(&tmp_path, &dst_path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&tmp_path);
+                true
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Target appeared concurrently; leave the concurrent writer intact.
+                let _ = fs::remove_file(&tmp_path);
+                false
+            }
+            Err(_) => {
+                // Fallback when filesystem disallows hard links: re-verify NotFound before rename.
+                if matches!(
+                    fs::symlink_metadata(&dst_path),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                ) && fs::rename(&tmp_path, &dst_path).is_ok()
+                {
+                    true
+                } else {
+                    let _ = fs::remove_file(&tmp_path);
+                    false
+                }
+            }
+        },
+        Some(expected_sha) => {
+            let unchanged = fs::symlink_metadata(&dst_path)
+                .ok()
+                .is_some_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                && read_regular_file_nofollow_bounded(&dst_path, MAX_GUEST_SEED_CONFIG_BYTES)
+                    .is_some_and(|b| sha256_hex(&b).eq_ignore_ascii_case(&expected_sha));
+            if !unchanged {
+                let _ = fs::remove_file(&tmp_path);
+                return false;
+            }
+            if let Err(err) = fs::rename(&tmp_path, &dst_path) {
+                let _ = fs::remove_file(&tmp_path);
+                warn!(path = %dst_path.display(), error = %err, "failed to commit seeded guest config");
+                return false;
+            }
+            true
+        }
+    }
+}
+
+/// Idempotently seeds safe writable agent home defaults (such as interactive
+/// statusLine commands pointing at Layer 2 `/opt/tools/statusline/<agent>.py`,
+/// onboarding completion flags, and `/workspace` trust) without overwriting
+/// existing user preferences or following symlinks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn seed_guest_agent_home_defaults(
+    home_dir: &Path,
+    tools_dir: &Path,
+    agent: &str,
+    dev_uid: u32,
+    dev_gid: u32,
+    namespace_mode: NamespaceMode,
+    os_ops: &dyn GuestOsOps,
+) -> usize {
+    #[cfg(not(unix))]
+    {
+        let _ = (
+            home_dir,
+            tools_dir,
+            agent,
+            dev_uid,
+            dev_gid,
+            namespace_mode,
+            os_ops,
+        );
+        return 0;
+    }
+
+    #[cfg(unix)]
+    {
+        let mut updated = 0usize;
+        match agent {
+            "claude" => {
+                // 1. Writable `<home_dir>/.claude.json`: skip first-run onboarding
+                //    wizard & trust `/workspace` while preserving user keys.
+                if merge_writable_home_json(
+                    home_dir,
+                    Path::new(".claude.json"),
+                    dev_uid,
+                    dev_gid,
+                    namespace_mode,
+                    os_ops,
+                    |root| {
+                        let mut changed = false;
+                        if !root.contains_key("hasCompletedOnboarding") {
+                            root.insert(
+                                "hasCompletedOnboarding".to_string(),
+                                serde_json::Value::Bool(true),
+                            );
+                            changed = true;
+                        }
+                        if !root.contains_key("theme") {
+                            root.insert(
+                                "theme".to_string(),
+                                serde_json::Value::String("dark".to_string()),
+                            );
+                            changed = true;
+                        }
+                        if !root.contains_key("projects") {
+                            root.insert(
+                                "projects".to_string(),
+                                serde_json::Value::Object(serde_json::Map::new()),
+                            );
+                            changed = true;
+                        }
+                        if let Some(proj_map) =
+                            root.get_mut("projects").and_then(|v| v.as_object_mut())
+                        {
+                            if !proj_map.contains_key(GUEST_WORKSPACE_DIR) {
+                                proj_map.insert(
+                                    GUEST_WORKSPACE_DIR.to_string(),
+                                    serde_json::Value::Object(serde_json::Map::new()),
+                                );
+                                changed = true;
+                            }
+                            if let Some(ws) = proj_map
+                                .get_mut(GUEST_WORKSPACE_DIR)
+                                .and_then(|v| v.as_object_mut())
+                            {
+                                if !ws.contains_key("hasTrustDialogAccepted") {
+                                    ws.insert(
+                                        "hasTrustDialogAccepted".to_string(),
+                                        serde_json::Value::Bool(true),
+                                    );
+                                    changed = true;
+                                }
+                                if !ws.contains_key("hasCompletedProjectOnboarding") {
+                                    ws.insert(
+                                        "hasCompletedProjectOnboarding".to_string(),
+                                        serde_json::Value::Bool(true),
+                                    );
+                                    changed = true;
+                                }
+                            }
+                        }
+                        changed
+                    },
+                ) {
+                    updated += 1;
+                }
+
+                // 2. Writable `<home_dir>/.claude/settings.json`: wire built-in
+                //    Layer 2 statusline script (if present) + skip redundant
+                //    dangerous-mode confirmation prompt.
+                let has_statusline = tools_dir.join("statusline/claude.py").is_file();
+                if merge_writable_home_json(
+                    home_dir,
+                    Path::new(".claude/settings.json"),
+                    dev_uid,
+                    dev_gid,
+                    namespace_mode,
+                    os_ops,
+                    |settings| {
+                        let mut changed = false;
+                        if has_statusline && !settings.contains_key("statusLine") {
+                            settings.insert(
+                                "statusLine".to_string(),
+                                serde_json::json!({
+                                    "type": "command",
+                                    "command": format!(
+                                        "python3 -B {}/statusline/claude.py",
+                                        GUEST_TOOLS_DIR
+                                    ),
+                                }),
+                            );
+                            changed = true;
+                        }
+                        if !settings.contains_key("skipDangerousModePermissionPrompt") {
+                            settings.insert(
+                                "skipDangerousModePermissionPrompt".to_string(),
+                                serde_json::Value::Bool(true),
+                            );
+                            changed = true;
+                        }
+                        changed
+                    },
+                ) {
+                    updated += 1;
+                }
+            }
+            "agy" => {
+                let has_statusline = tools_dir.join("statusline/agy.py").is_file();
+                if merge_writable_home_json(
+                    home_dir,
+                    Path::new(".gemini/antigravity-cli/settings.json"),
+                    dev_uid,
+                    dev_gid,
+                    namespace_mode,
+                    os_ops,
+                    |settings| {
+                        let mut changed = false;
+                        if has_statusline && !settings.contains_key("statusLine") {
+                            settings.insert(
+                                "statusLine".to_string(),
+                                serde_json::json!({
+                                    "command": format!(
+                                        "python3 -B {}/statusline/agy.py",
+                                        GUEST_TOOLS_DIR
+                                    ),
+                                }),
+                            );
+                            changed = true;
+                        }
+                        if !settings.contains_key("trustedWorkspaces") {
+                            settings.insert(
+                                "trustedWorkspaces".to_string(),
+                                serde_json::json!([GUEST_WORKSPACE_DIR]),
+                            );
+                            changed = true;
+                        } else if let Some(arr) = settings
+                            .get_mut("trustedWorkspaces")
+                            .and_then(|v| v.as_array_mut())
+                            && !arr
+                                .iter()
+                                .any(|v| v.as_str() == Some(GUEST_WORKSPACE_DIR))
+                        {
+                            arr.push(serde_json::Value::String(GUEST_WORKSPACE_DIR.to_string()));
+                            changed = true;
+                        }
+                        changed
+                    },
+                ) {
+                    updated += 1;
+                }
+            }
+            _ => {}
+        }
+        updated
+    }
 }
 
 /// Projects validated read-only workflow assets from `gen_dir` into
@@ -6912,5 +7312,156 @@ sleep 30
         assert!(projected2.is_empty());
         assert_eq!(fs::read(&decoy).expect("decoy untouched"), b"untouched");
         assert!(!home2.join(".claude/safe.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seed_guest_agent_home_defaults_merges_claude_and_agy_safely_and_is_idempotent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home/dev");
+        let tools = tmp.path().join("opt/tools");
+        fs::create_dir_all(&home).expect("mkdir home");
+        fs::create_dir_all(tools.join("statusline")).expect("mkdir statusline");
+        fs::write(tools.join("statusline/claude.py"), b"print('ok')\n").expect("claude.py");
+        fs::write(tools.join("statusline/agy.py"), b"print('ok')\n").expect("agy.py");
+
+        let ops = MockGuestOsOps::new();
+
+        // 1. Fresh Claude home gets onboarding + /workspace trust + statusLine + skip prompt.
+        let n1 = seed_guest_agent_home_defaults(
+            &home,
+            &tools,
+            "claude",
+            1000,
+            1000,
+            NamespaceMode::Simulated,
+            &ops,
+        );
+        assert_eq!(n1, 2);
+
+        let claude_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(home.join(".claude.json")).expect("read .claude.json"))
+                .expect("parse .claude.json");
+        assert_eq!(claude_json["hasCompletedOnboarding"], true);
+        assert_eq!(claude_json["theme"], "dark");
+        assert_eq!(
+            claude_json["projects"]["/workspace"]["hasTrustDialogAccepted"],
+            true
+        );
+        assert_eq!(
+            claude_json["projects"]["/workspace"]["hasCompletedProjectOnboarding"],
+            true
+        );
+        assert_eq!(
+            fs::symlink_metadata(home.join(".claude.json"))
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let settings_json: serde_json::Value = serde_json::from_slice(
+            &fs::read(home.join(".claude/settings.json")).expect("read settings.json"),
+        )
+        .expect("parse settings.json");
+        assert_eq!(
+            settings_json["statusLine"]["command"],
+            "python3 -B /opt/tools/statusline/claude.py"
+        );
+        assert_eq!(settings_json["skipDangerousModePermissionPrompt"], true);
+
+        // 2. Idempotent second run writes zero files.
+        let n2 = seed_guest_agent_home_defaults(
+            &home,
+            &tools,
+            "claude",
+            1000,
+            1000,
+            NamespaceMode::Simulated,
+            &ops,
+        );
+        assert_eq!(n2, 0);
+
+        // 3. Existing user customizations are preserved verbatim.
+        fs::write(
+            home.join(".claude/settings.json"),
+            r#"{"theme":"light","model":"opus","statusLine":{"type":"command","command":"custom-sl"}}"#,
+        )
+        .expect("write custom settings");
+        let n3 = seed_guest_agent_home_defaults(
+            &home,
+            &tools,
+            "claude",
+            1000,
+            1000,
+            NamespaceMode::Simulated,
+            &ops,
+        );
+        assert_eq!(n3, 1); // only skipDangerousModePermissionPrompt added
+        let merged: serde_json::Value = serde_json::from_slice(
+            &fs::read(home.join(".claude/settings.json")).expect("read merged"),
+        )
+        .expect("parse merged");
+        assert_eq!(merged["theme"], "light");
+        assert_eq!(merged["model"], "opus");
+        assert_eq!(merged["statusLine"]["command"], "custom-sl");
+        assert_eq!(merged["skipDangerousModePermissionPrompt"], true);
+
+        // 4. Symlink targets and malformed JSON are never overwritten.
+        let outside = tmp.path().join("outside.json");
+        fs::write(&outside, b"secret").expect("write outside");
+        let home_sym = tmp.path().join("home-sym/dev");
+        fs::create_dir_all(home_sym.join(".claude")).expect("mkdir home_sym");
+        std::os::unix::fs::symlink(&outside, home_sym.join(".claude.json"))
+            .expect("symlink .claude.json");
+        fs::write(home_sym.join(".claude/settings.json"), b"{not json").expect("corrupt json");
+        let n_sym = seed_guest_agent_home_defaults(
+            &home_sym,
+            &tools,
+            "claude",
+            1000,
+            1000,
+            NamespaceMode::Simulated,
+            &ops,
+        );
+        assert_eq!(n_sym, 0);
+        assert_eq!(fs::read(&outside).expect("outside untouched"), b"secret");
+        assert_eq!(
+            fs::read(home_sym.join(".claude/settings.json")).expect("corrupt untouched"),
+            b"{not json"
+        );
+
+        // 5. Antigravity (`agy`) seeding appends `/workspace` without dropping existing entries.
+        fs::create_dir_all(home.join(".gemini/antigravity-cli")).expect("mkdir agy");
+        fs::write(
+            home.join(".gemini/antigravity-cli/settings.json"),
+            r#"{"trustedWorkspaces":["/tmp/other"]}"#,
+        )
+        .expect("seed agy");
+        let n_agy = seed_guest_agent_home_defaults(
+            &home,
+            &tools,
+            "agy",
+            1000,
+            1000,
+            NamespaceMode::Simulated,
+            &ops,
+        );
+        assert_eq!(n_agy, 1);
+        let agy_cfg: serde_json::Value = serde_json::from_slice(
+            &fs::read(home.join(".gemini/antigravity-cli/settings.json")).expect("read agy"),
+        )
+        .expect("parse agy");
+        assert_eq!(
+            agy_cfg["statusLine"]["command"],
+            "python3 -B /opt/tools/statusline/agy.py"
+        );
+        assert_eq!(
+            agy_cfg["trustedWorkspaces"],
+            serde_json::json!(["/tmp/other", "/workspace"])
+        );
     }
 }

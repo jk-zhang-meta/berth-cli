@@ -8455,8 +8455,9 @@ impl VmV2StatusPublisher {
     }
 }
 
-fn fit_workflow_sync_to_control_cap(
+fn fit_workflow_sync_to_control_cap_with_priority(
     msg: berth_protocol::ControlMessage,
+    priority_paths: &std::collections::HashSet<String>,
 ) -> (Option<berth_protocol::ControlMessage>, usize) {
     let berth_protocol::ControlMessage::WorkflowAssetSync {
         session_id,
@@ -8469,16 +8470,19 @@ fn fit_workflow_sync_to_control_cap(
     if files.is_empty() {
         return (None, 0);
     }
-    // Prioritize core prompt/skill entrypoints and smaller files so oversized
-    // host skill trees never exceed `berth_protocol::MAX_CONTROL_JSON_BYTES`.
+    // Prioritize adapter config/prompt files first, then core prompt/skill
+    // entrypoints and smaller files so oversized host skill trees never exceed
+    // `berth_protocol::MAX_CONTROL_JSON_BYTES` or evict adapter config patches.
     files.sort_by_key(|f| {
         let lower = f.rel_path.to_ascii_lowercase();
-        let tier = if lower.ends_with("claude.md") || lower.ends_with("agents.md") {
+        let tier = if priority_paths.contains(&f.rel_path) {
             0u8
-        } else if lower.ends_with("skill.md") {
+        } else if lower.ends_with("claude.md") || lower.ends_with("agents.md") {
             1u8
-        } else {
+        } else if lower.ends_with("skill.md") {
             2u8
+        } else {
+            3u8
         };
         (tier, f.data_b64.len(), f.rel_path.clone())
     });
@@ -8513,6 +8517,201 @@ fn fit_workflow_sync_to_control_cap(
         kept.pop();
     }
     (None, total_files)
+}
+
+/// Combines adapter-owned `config_patches`/extra prompt files (higher priority)
+/// with host-projected read-only workflow assets into a SINGLE atomic
+/// `WorkflowAssetSync` message so a second generation can never prune adapter
+/// config files (such as `.codex/config.toml`).
+fn merge_workflow_sync_files(
+    priority_files: Vec<berth_protocol::SyncedAssetFile>,
+    host_sync_msg: Option<berth_protocol::ControlMessage>,
+    session_id: &str,
+    generation: u64,
+) -> (Option<berth_protocol::ControlMessage>, usize, usize) {
+    let mut priority_paths = std::collections::HashSet::new();
+    let mut combined = Vec::new();
+    for file in priority_files {
+        if priority_paths.insert(file.rel_path.clone()) {
+            combined.push(file);
+        }
+    }
+    if let Some(berth_protocol::ControlMessage::WorkflowAssetSync { files, .. }) = host_sync_msg {
+        for file in files {
+            if !priority_paths.contains(&file.rel_path) {
+                combined.push(file);
+            }
+        }
+    }
+    if combined.is_empty() {
+        return (None, 0, 0);
+    }
+    let msg = berth_protocol::ControlMessage::WorkflowAssetSync {
+        session_id: session_id.to_string(),
+        generation,
+        files: combined,
+    };
+    let (bounded, skipped_cap) =
+        fit_workflow_sync_to_control_cap_with_priority(msg, &priority_paths);
+    let synced_count = match bounded {
+        Some(berth_protocol::ControlMessage::WorkflowAssetSync { ref files, .. }) => files.len(),
+        _ => 0,
+    };
+    (bounded, synced_count, skipped_cap)
+}
+
+fn is_vm_v2_verbose() -> bool {
+    if let Ok(v) = std::env::var("BERTH_VERBOSE") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("0")
+            && !trimmed.eq_ignore_ascii_case("false")
+        {
+            return true;
+        }
+    }
+    if let Ok(v) = std::env::var("RUST_LOG") {
+        let lower = v.to_ascii_lowercase();
+        if lower.contains("debug") || lower.contains("trace") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Formats a concise one-line summary of skipped host workflow assets so
+/// interactive TUI launches never spam hundreds of stderr lines.
+fn format_workflow_diagnostics_summary(
+    synced_count: usize,
+    diagnostics: &[berth::vm::AssetDiagnostic],
+    skipped_cap: usize,
+) -> Option<String> {
+    let total_skipped = diagnostics.len() + skipped_cap;
+    if total_skipped == 0 {
+        return None;
+    }
+    let mut size_limit = 0usize;
+    let mut symlink = 0usize;
+    let mut unapproved_hook = 0usize;
+    let mut secret_or_cred = 0usize;
+    let mut invalid_path = 0usize;
+    for diag in diagnostics {
+        match diag.kind {
+            berth::vm::AssetDiagnosticKind::SizeLimitExceeded => size_limit += 1,
+            berth::vm::AssetDiagnosticKind::SymlinkEscape => symlink += 1,
+            berth::vm::AssetDiagnosticKind::UnapprovedHook => unapproved_hook += 1,
+            berth::vm::AssetDiagnosticKind::ForbiddenSecretFile
+            | berth::vm::AssetDiagnosticKind::EmbeddedSecret => secret_or_cred += 1,
+            berth::vm::AssetDiagnosticKind::InvalidPath => invalid_path += 1,
+        }
+    }
+    let mut parts = Vec::new();
+    if size_limit > 0 {
+        parts.push(format!("{size_limit} size limit"));
+    }
+    if skipped_cap > 0 {
+        parts.push(format!("{skipped_cap} frame budget"));
+    }
+    if symlink > 0 {
+        parts.push(format!("{symlink} symlink"));
+    }
+    if unapproved_hook > 0 {
+        parts.push(format!("{unapproved_hook} unapproved hook"));
+    }
+    if secret_or_cred > 0 {
+        parts.push(format!("{secret_or_cred} secret/credential"));
+    }
+    if invalid_path > 0 {
+        parts.push(format!("{invalid_path} invalid path"));
+    }
+    Some(format!(
+        "[berth-vm-v2] workflow assets: synced {synced_count} file(s), skipped {total_skipped} ({}; set BERTH_VERBOSE=1 for details)",
+        parts.join(", ")
+    ))
+}
+
+/// Awaits OS termination signals (`SIGTERM` / `SIGHUP` on Unix, Ctrl-C on non-Unix)
+/// so Micro-VM v2 sessions tear down VMs and release `ImageStore` pins cleanly.
+async fn wait_for_termination_signal() -> i32 {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let mut sighup = signal(SignalKind::hangup()).ok();
+        match (sigterm.as_mut(), sighup.as_mut()) {
+            (Some(term), Some(hup)) => {
+                tokio::select! {
+                    _ = term.recv() => 143,
+                    _ = hup.recv() => 129,
+                }
+            }
+            (Some(term), None) => {
+                let _ = term.recv().await;
+                143
+            }
+            (None, Some(hup)) => {
+                let _ = hup.recv().await;
+                129
+            }
+            (None, None) => std::future::pending().await,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        130
+    }
+}
+
+/// Shuts down all managed VMs cleanly, escalating to forced teardown if
+/// graceful shutdown times out or returns an error so neither VMs nor
+/// `ImageStore` pins are leaked.
+async fn shutdown_vm_manager_with_fallback(
+    vm_manager: &berth::vm::VmManager,
+    json_mode: bool,
+) {
+    let graceful = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        vm_manager.shutdown_all(true),
+    )
+    .await;
+    let needs_force = match graceful {
+        Ok(Ok(_)) => false,
+        Ok(Err(err)) => {
+            if !json_mode {
+                eprintln!("[berth-vm-v2] warning: graceful VM shutdown failed ({err}); forcing teardown");
+            }
+            true
+        }
+        Err(_) => {
+            if !json_mode {
+                eprintln!("[berth-vm-v2] warning: graceful VM shutdown timed out; forcing teardown");
+            }
+            true
+        }
+    };
+    if needs_force {
+        if let Err(err) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            vm_manager.shutdown_all(false),
+        )
+        .await
+        {
+            if !json_mode {
+                eprintln!("[berth-vm-v2] warning: forced VM teardown timed out: {err}");
+            }
+        }
+    }
+}
+
+async fn wait_opt_shutdown(rx: &mut Option<tokio::sync::oneshot::Receiver<i32>>) -> i32 {
+    match rx.as_mut() {
+        Some(r) => match r.await {
+            Ok(code) => code,
+            Err(_) => std::future::pending().await,
+        },
+        None => std::future::pending().await,
+    }
 }
 
 /// Complete workspace-bound request passed into `execute_vm_v2_command` / `ExecOrchestrator`.
@@ -8704,21 +8903,25 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                 }
 
                 if early_exit_code.is_none() {
-                    if let Some(files_sync_msg) = invocation.build_session_files_sync_message() {
-                        control_sub.send_control(files_sync_msg).await?;
-                    }
-                    if let Ok(report) = berth::vm::WorkflowAssetProjector::default().project(
-                        &self.host_home,
-                        &self.workflow_assets,
+                    let priority_files = match invocation.build_session_files_sync_message() {
+                        Some(berth_protocol::ControlMessage::WorkflowAssetSync {
+                            files, ..
+                        }) => files,
+                        _ => Vec::new(),
+                    };
+                    let host_sync_msg = berth::vm::WorkflowAssetProjector::default()
+                        .project(&self.host_home, &self.workflow_assets, &invocation.session_id, 1)
+                        .ok()
+                        .filter(|r| !r.projected_files.is_empty())
+                        .map(|r| r.sync_message);
+                    let (bounded_sync, _, _) = merge_workflow_sync_files(
+                        priority_files,
+                        host_sync_msg,
                         &invocation.session_id,
-                        2,
-                    ) && !report.projected_files.is_empty()
-                    {
-                        let (bounded_sync, _skipped) =
-                            fit_workflow_sync_to_control_cap(report.sync_message);
-                        if let Some(sync_msg) = bounded_sync {
-                            control_sub.send_control(sync_msg).await?;
-                        }
+                        1,
+                    );
+                    if let Some(sync_msg) = bounded_sync {
+                        control_sub.send_control(sync_msg).await?;
                     }
                     for att in &self.inbox_attachments {
                         let item = berth::vm::InboxDeliver::from_bytes(
@@ -8930,6 +9133,11 @@ fn launch_interactive_vm_v2_session(params: VmV2InteractiveLaunchParams<'_>) -> 
         .enable_all()
         .build()?;
     rt.block_on(async {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<i32>();
+        let sig_task = tokio::spawn(async move {
+            let code = wait_for_termination_signal().await;
+            let _ = shutdown_tx.send(code);
+        });
         let res = run_interactive_vm_v2_session_async(
             registry,
             std::sync::Arc::clone(&vm_manager),
@@ -8945,9 +9153,11 @@ fn launch_interactive_vm_v2_session(params: VmV2InteractiveLaunchParams<'_>) -> 
             params.agent_args,
             params.json_mode,
             InteractivePtyIo::LiveStdio,
+            Some(shutdown_rx),
         )
         .await;
-        let _ = vm_manager.shutdown_all(true).await;
+        sig_task.abort();
+        shutdown_vm_manager_with_fallback(&vm_manager, params.json_mode).await;
         res
     })
 }
@@ -8968,6 +9178,7 @@ async fn run_interactive_vm_v2_session_async(
     agent_args: &[String],
     json_mode: bool,
     pty_io: InteractivePtyIo,
+    mut shutdown_rx: Option<tokio::sync::oneshot::Receiver<i32>>,
 ) -> anyhow::Result<i32> {
     let gateway_loopback_port = gateway_shim_addr.port();
     let adapter = registry.resolve(agent).ok_or_else(|| {
@@ -8995,9 +9206,13 @@ async fn run_interactive_vm_v2_session_async(
             && !berth::agent_adapter::is_forbidden_berth_env_key(k)
     });
 
-    let vm_lease = vm_manager
-        .acquire_session(&vm_spec, format!("interactive:{}", spec.id))
-        .await?;
+    let vm_lease = tokio::select! {
+        biased;
+        sig_code = wait_opt_shutdown(&mut shutdown_rx) => {
+            return Ok(sig_code);
+        }
+        res = vm_manager.acquire_session(&vm_spec, format!("interactive:{}", spec.id)) => res?,
+    };
     let session_id = vm_lease.session_id.clone();
 
     let mut cleanup = VmV2SessionCleanupGuard {
@@ -9053,7 +9268,23 @@ async fn run_interactive_vm_v2_session_async(
 
         let mut early_exit_code: Option<i32> = None;
         loop {
-            match control_sub.recv().await? {
+            let next_ev = tokio::select! {
+                biased;
+                sig_code = wait_opt_shutdown(&mut shutdown_rx) => {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        vm_lease.transport.send_control(
+                            berth_protocol::ControlMessage::CancelSession {
+                                session_id: session_id.clone(),
+                            },
+                        ),
+                    )
+                    .await;
+                    return Ok(sig_code);
+                }
+                ev = control_sub.recv() => ev?,
+            };
+            match next_ev {
                 Some(env) => match env.payload {
                     berth_protocol::ControlMessage::SessionStarted {
                         session_id: sid, ..
@@ -9101,7 +9332,23 @@ async fn run_interactive_vm_v2_session_async(
             .send_control(workspace.build_mount_grant_control_message(&session_id))
             .await?;
         loop {
-            match control_sub.recv().await? {
+            let next_ev = tokio::select! {
+                biased;
+                sig_code = wait_opt_shutdown(&mut shutdown_rx) => {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        vm_lease.transport.send_control(
+                            berth_protocol::ControlMessage::CancelSession {
+                                session_id: session_id.clone(),
+                            },
+                        ),
+                    )
+                    .await;
+                    return Ok(sig_code);
+                }
+                ev = control_sub.recv() => ev?,
+            };
+            match next_ev {
                 Some(env) => match env.payload {
                     berth_protocol::ControlMessage::MountGrantAck {
                         session_id: sid,
@@ -9135,8 +9382,9 @@ async fn run_interactive_vm_v2_session_async(
             }
         }
 
-        // Sync adapter config patches & additional prompt files (generation 1).
-        let mut gen1_files = Vec::new();
+        // Sync adapter config patches, extra prompt files, and read-only host workflow
+        // assets in ONE atomic generation so adapter files are never pruned by host sync.
+        let mut priority_files = Vec::new();
         for patch in &binding.config_patches {
             let raw = patch.content.as_bytes();
             use base64::Engine as _;
@@ -9147,7 +9395,7 @@ async fn run_interactive_vm_v2_session_async(
                 use std::fmt::Write as _;
                 let _ = write!(&mut sha_hex, "{b:02x}");
             }
-            gen1_files.push(berth_protocol::SyncedAssetFile {
+            priority_files.push(berth_protocol::SyncedAssetFile {
                 rel_path: patch.guest_path.trim_start_matches('/').to_string(),
                 sha256_hex: sha_hex,
                 mode: Some(patch.mode),
@@ -9167,55 +9415,70 @@ async fn run_interactive_vm_v2_session_async(
                 use std::fmt::Write as _;
                 let _ = write!(&mut sha_hex, "{b:02x}");
             }
-            gen1_files.push(berth_protocol::SyncedAssetFile {
+            priority_files.push(berth_protocol::SyncedAssetFile {
                 rel_path: prompt_file.guest_path.trim_start_matches('/').to_string(),
                 sha256_hex: sha_hex,
                 mode: Some(prompt_file.mode),
                 data_b64: base64::engine::general_purpose::STANDARD.encode(raw),
             });
         }
-        if !gen1_files.is_empty() {
-            control_sub
-                .send_control(berth_protocol::ControlMessage::WorkflowAssetSync {
-                    session_id: session_id.clone(),
-                    generation: 1,
-                    files: gen1_files,
-                })
-                .await?;
-        }
 
-        // Project read-only host workflow assets via `WorkflowAssetProjector` (generation 2).
-        match berth::vm::WorkflowAssetProjector::default().project(
+        let (host_sync_msg, diagnostics) = match berth::vm::WorkflowAssetProjector::default().project(
             real_home,
             &adapter.workflow_assets(),
             &session_id,
-            2,
+            1,
         ) {
             Ok(report) => {
-                if !json_mode {
-                    for diag in &report.diagnostics {
-                        eprintln!(
-                            "[berth-vm-v2] workflow asset skipped ({:?}): {} ({})",
-                            diag.kind, diag.rel_path, diag.message
-                        );
-                    }
-                }
-                if !report.projected_files.is_empty() {
-                    let (bounded_sync, skipped_cap) =
-                        fit_workflow_sync_to_control_cap(report.sync_message);
-                    if skipped_cap > 0 && !json_mode {
-                        eprintln!(
-                            "[berth-vm-v2] workflow asset sync capped to control frame budget ({skipped_cap} large files omitted)"
-                        );
-                    }
-                    if let Some(sync_msg) = bounded_sync {
-                        control_sub.send_control(sync_msg).await?;
-                    }
-                }
+                let msg = if report.projected_files.is_empty() {
+                    None
+                } else {
+                    Some(report.sync_message)
+                };
+                (msg, report.diagnostics)
             }
             Err(err) => {
                 if !json_mode {
                     eprintln!("[berth-vm-v2] warning: workflow asset projection skipped: {err}");
+                }
+                (None, Vec::new())
+            }
+        };
+
+        let (bounded_sync, synced_count, skipped_cap) =
+            merge_workflow_sync_files(priority_files, host_sync_msg, &session_id, 1);
+        if !json_mode {
+            if is_vm_v2_verbose() {
+                for diag in &diagnostics {
+                    eprintln!(
+                        "[berth-vm-v2] workflow asset skipped ({:?}): {} ({})",
+                        diag.kind, diag.rel_path, diag.message
+                    );
+                }
+            }
+            if let Some(summary) =
+                format_workflow_diagnostics_summary(synced_count, &diagnostics, skipped_cap)
+            {
+                eprintln!("{summary}");
+            }
+        }
+        if let Some(sync_msg) = bounded_sync {
+            tokio::select! {
+                biased;
+                sig_code = wait_opt_shutdown(&mut shutdown_rx) => {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        vm_lease.transport.send_control(
+                            berth_protocol::ControlMessage::CancelSession {
+                                session_id: session_id.clone(),
+                            },
+                        ),
+                    )
+                    .await;
+                    return Ok(sig_code);
+                }
+                res = control_sub.send_control(sync_msg) => {
+                    res?;
                 }
             }
         }
@@ -9345,7 +9608,27 @@ async fn run_interactive_vm_v2_session_async(
         };
 
         let mut exit_code: Option<i32> = None;
-        while let Some(env) = control_sub.recv().await? {
+        loop {
+            let next_ev = tokio::select! {
+                biased;
+                sig_code = wait_opt_shutdown(&mut shutdown_rx) => {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        vm_lease.transport.send_control(
+                            berth_protocol::ControlMessage::CancelSession {
+                                session_id: session_id.clone(),
+                            },
+                        ),
+                    )
+                    .await;
+                    exit_code = Some(sig_code);
+                    break;
+                }
+                ev = control_sub.recv() => ev?,
+            };
+            let Some(env) = next_ev else {
+                break;
+            };
             match env.payload {
                 berth_protocol::ControlMessage::SessionExited {
                     session_id: sid,
@@ -10060,16 +10343,32 @@ fn cmd_exec(args: ExecCliArgs, json_mode: bool) -> anyhow::Result<ExitCode> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    let mut terminated_signal_code: Option<i32> = None;
     let exec_res = rt.block_on(async {
-        let res = execute_vm_v2_command(registry, std::sync::Arc::clone(&vm_manager), cmd_req).await;
-        let _ = vm_manager.shutdown_all(true).await;
+        let res = tokio::select! {
+            biased;
+            sig_code = wait_for_termination_signal() => {
+                terminated_signal_code = Some(sig_code);
+                None
+            }
+            out = execute_vm_v2_command(registry, std::sync::Arc::clone(&vm_manager), cmd_req) => {
+                Some(out)
+            }
+        };
+        shutdown_vm_manager_with_fallback(&vm_manager, json_mode).await;
         res
     });
 
     shim.shutdown();
     lease_guard.release_now();
 
-    let result = exec_res?;
+    if let Some(sig_code) = terminated_signal_code {
+        return Ok(u8::try_from(sig_code)
+            .map(ExitCode::from)
+            .unwrap_or(ExitCode::FAILURE));
+    }
+
+    let result = exec_res.expect("exec result present when not terminated by signal")?;
     if let Some(ref out_path) = args.output {
         berth::berth::write_private_file_atomic(out_path, result.answer.as_bytes())?;
     }
@@ -14094,6 +14393,7 @@ mod vm_and_exec_cli_tests {
                         input: b"hello interactive\n".to_vec(),
                         output: std::sync::Arc::clone(&captured_out),
                     },
+                    None,
                 )
                 .await
                 .unwrap();
@@ -14178,6 +14478,275 @@ mod vm_and_exec_cli_tests {
                 .join("accounts")
                 .join("acct-42")
                 .join("home.vhdx")
+        );
+    }
+
+    #[test]
+    fn workflow_diagnostics_summary_and_single_sync_merge_preserve_adapter_priority() {
+        use berth::vm::{AssetDiagnostic, AssetDiagnosticKind};
+
+        assert!(format_workflow_diagnostics_summary(5, &[], 0).is_none());
+
+        let diags = vec![
+            AssetDiagnostic {
+                kind: AssetDiagnosticKind::SizeLimitExceeded,
+                rel_path: "skills/huge/a.py".into(),
+                message: "too big".into(),
+            },
+            AssetDiagnostic {
+                kind: AssetDiagnosticKind::SizeLimitExceeded,
+                rel_path: "skills/huge/b.py".into(),
+                message: "too big".into(),
+            },
+            AssetDiagnostic {
+                kind: AssetDiagnosticKind::SymlinkEscape,
+                rel_path: "skills/tdd".into(),
+                message: "symlink".into(),
+            },
+            AssetDiagnostic {
+                kind: AssetDiagnosticKind::UnapprovedHook,
+                rel_path: "hooks/pre.sh".into(),
+                message: "unapproved".into(),
+            },
+        ];
+        let summary = format_workflow_diagnostics_summary(12, &diags, 3).unwrap();
+        assert!(summary.contains("synced 12 file(s), skipped 7"));
+        assert!(summary.contains("2 size limit"));
+        assert!(summary.contains("3 frame budget"));
+        assert!(summary.contains("1 symlink"));
+        assert!(summary.contains("1 unapproved hook"));
+        assert!(summary.contains("BERTH_VERBOSE=1"));
+
+        let adapter_file = berth_protocol::SyncedAssetFile {
+            rel_path: ".codex/config.toml".into(),
+            sha256_hex: "aa".repeat(32),
+            mode: Some(0o600),
+            data_b64: "YWRhcHRlcg==".into(),
+        };
+        let colliding_host_file = berth_protocol::SyncedAssetFile {
+            rel_path: ".codex/config.toml".into(),
+            sha256_hex: "bb".repeat(32),
+            mode: Some(0o444),
+            data_b64: "aG9zdA==".into(),
+        };
+        let extra_host_file = berth_protocol::SyncedAssetFile {
+            rel_path: "CLAUDE.md".into(),
+            sha256_hex: "cc".repeat(32),
+            mode: Some(0o444),
+            data_b64: "aGk=".into(),
+        };
+        let host_msg = berth_protocol::ControlMessage::WorkflowAssetSync {
+            session_id: "s-merge".into(),
+            generation: 1,
+            files: vec![colliding_host_file, extra_host_file],
+        };
+        let (merged, synced_count, skipped_cap) =
+            merge_workflow_sync_files(vec![adapter_file], Some(host_msg), "s-merge", 1);
+        assert_eq!(synced_count, 2);
+        assert_eq!(skipped_cap, 0);
+        let Some(berth_protocol::ControlMessage::WorkflowAssetSync {
+            generation, files, ..
+        }) = merged
+        else {
+            panic!("expected WorkflowAssetSync");
+        };
+        assert_eq!(generation, 1);
+        let cfg = files.iter().find(|f| f.rel_path == ".codex/config.toml").unwrap();
+        assert_eq!(cfg.data_b64, "YWRhcHRlcg==", "adapter config must win over host file");
+        assert!(files.iter().any(|f| f.rel_path == "CLAUDE.md"));
+    }
+
+    #[test]
+    fn interactive_vm_v2_termination_signal_cancels_session_and_releases_store_pin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_dir = tmp.path().join("store");
+        let stage_dir = tmp.path().join("stage");
+        let manifest = publish_verified_test_generation(&store_dir, &stage_dir, "gen-sigterm");
+        let store = std::sync::Arc::new(berth::vm::ImageStore::open(&store_dir));
+        let ws_dir = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let real_home = tmp.path().join("home");
+        std::fs::create_dir_all(&real_home).unwrap();
+
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let vm_spec = build_account_vm_spec_from_manifest(
+            &store,
+            &manifest,
+            &state_dir,
+            "acct-sig",
+            "fake",
+        )
+        .unwrap();
+        let vm_id = vm_spec.vm_id.clone();
+        let cfg_dir = tmp.path().join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let ws_binding = std::sync::Arc::new(
+            VmV2WorkspaceBinding::build(&ws_dir, &real_home, &state_dir, &cfg_dir, false).unwrap(),
+        );
+
+        let saw_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_cancel_hook = std::sync::Arc::clone(&saw_cancel);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let ready_tx_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(ready_tx)));
+        let fake = std::sync::Arc::new(berth::vm::FakeVmBackend::new());
+        fake.set_guest_hook(std::sync::Arc::new(move |_handle, guest_tr| {
+            let saw_cancel = std::sync::Arc::clone(&saw_cancel_hook);
+            let ready_tx_slot = std::sync::Arc::clone(&ready_tx_slot);
+            tokio::spawn(async move {
+                let Some(ctrl) = guest_tr.accept_channel().await else {
+                    return;
+                };
+                let Ok(Some(start_env)) = ctrl.recv_control().await else {
+                    return;
+                };
+                let sid = match start_env.payload {
+                    berth_protocol::ControlMessage::StartSession { session_id, .. } => session_id,
+                    _ => return,
+                };
+                let _ = ctrl
+                    .send_control(&berth_protocol::ControlEnvelope::new(
+                        1,
+                        berth_protocol::ControlMessage::SessionStarted {
+                            session_id: sid.clone(),
+                            pid: 42,
+                        },
+                    ))
+                    .await;
+                let _net = guest_tr.accept_channel().await;
+                while let Ok(Some(env)) = ctrl.recv_control().await {
+                    match env.payload {
+                        berth_protocol::ControlMessage::MountGrant {
+                            session_id,
+                            mount_id,
+                            ..
+                        } => {
+                            let _ = ctrl
+                                .send_control(&berth_protocol::ControlEnvelope::new(
+                                    2,
+                                    berth_protocol::ControlMessage::MountGrantAck {
+                                        session_id,
+                                        mount_id,
+                                        ok: true,
+                                        error: None,
+                                    },
+                                ))
+                                .await;
+                            // Signal readiness once Pty stream is opened by host.
+                            let tr_bg = guest_tr.clone();
+                            let ready_bg = std::sync::Arc::clone(&ready_tx_slot);
+                            tokio::spawn(async move {
+                                while let Some(s) = tr_bg.accept_channel().await {
+                                    if s.channel() == berth_protocol::ChannelKind::Pty
+                                        && let Some(tx) = ready_bg.lock().unwrap().take()
+                                    {
+                                        let _ = tx.send(());
+                                    }
+                                }
+                            });
+                        }
+                        berth_protocol::ControlMessage::CancelSession { session_id }
+                            if session_id == sid =>
+                        {
+                            saw_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }));
+
+        let mut shim = berth::cage_shim::CageShim::start(berth::cage_shim::CageShimConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            ingress_url: "http://127.0.0.1:9".to_string(),
+            lease_id: "lease-sigterm-test".to_string(),
+            lease_token: "tok-lease-secret".to_string(),
+            work_session_id: "ws-sigterm-test".to_string(),
+            cage_tz: "UTC".to_string(),
+            cage_country: "US".to_string(),
+            cage_strict: true,
+            rebind_file: None,
+            ready_file: None,
+            upstream_timeout: std::time::Duration::from_secs(5),
+            abort_retries_on_rebind: false,
+            exec_os: "Linux".to_string(),
+            exec_os_version: "Micro-VM v2".to_string(),
+            exec_arch: "x64".to_string(),
+            initial_account_id: Some(7),
+            platform: "anthropic".to_string(),
+        })
+        .unwrap();
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let exit_code = rt.block_on(async {
+            let vm_manager = std::sync::Arc::new(
+                berth::vm::VmManager::new(
+                    std::sync::Arc::clone(&fake) as std::sync::Arc<dyn berth::vm::VmBackend>,
+                    berth::vm::VmManagerConfig::default(),
+                )
+                .with_image_store(std::sync::Arc::clone(&store)),
+            );
+            let registry = std::sync::Arc::new(berth::agent_adapter::AgentRegistry::builtin());
+            let gateway_ctx = berth::agent_adapter::GatewayContext::new(
+                shim.listen_url(),
+                shim.shim_token(),
+                "UTC",
+                "en_US.UTF-8",
+                "US",
+            );
+            let upstream: std::sync::Arc<dyn berth::vm::UpstreamEgressConnector> =
+                std::sync::Arc::new(CageShimUpstreamConnector::new(
+                    shim.proxy_addr(),
+                    shim.proxy_token(),
+                ));
+            let (sig_tx, sig_rx) = tokio::sync::oneshot::channel::<i32>();
+            tokio::spawn(async move {
+                let _ = ready_rx.await;
+                let _ = sig_tx.send(143);
+            });
+            let code = run_interactive_vm_v2_session_async(
+                registry,
+                std::sync::Arc::clone(&vm_manager),
+                vm_spec,
+                ws_binding,
+                "claude",
+                "acct-sig",
+                &real_home,
+                gateway_ctx,
+                shim.listen_addr(),
+                shim.status_handle(),
+                upstream,
+                &[],
+                true,
+                InteractivePtyIo::Memory {
+                    input: Vec::new(),
+                    output: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                },
+                Some(sig_rx),
+            )
+            .await
+            .unwrap();
+            vm_manager.shutdown_all(true).await.unwrap();
+            code
+        });
+        shim.shutdown();
+
+        assert_eq!(exit_code, 143);
+        assert!(
+            saw_cancel.load(std::sync::atomic::Ordering::SeqCst),
+            "guest must receive CancelSession on SIGTERM"
+        );
+        assert!(
+            store.list_refs().unwrap().is_empty(),
+            "ImageStore live pin MUST be released cleanly after SIGTERM teardown"
+        );
+        assert!(
+            !fake.is_running(&vm_id) && !fake.shutdown_records().is_empty(),
+            "VM must be shut down cleanly after SIGTERM teardown"
         );
     }
 }
