@@ -2147,14 +2147,13 @@ async fn gate3_zero_credential_or_brand_leakage_and_egress_firewall() {
         }
     }
 
-    // Adapter-specific invariants: Claude subprocess env scrub & Grok base URL.
+    // Adapter-specific invariants: Claude avoids nested bwrap env-scrub inside Micro-VM & Grok base URL.
     let claude_binding = registry.resolve("claude").unwrap().gateway_binding(&ctx);
-    assert_eq!(
-        claude_binding
+    assert!(
+        !claude_binding
             .set_env
-            .get("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB")
-            .map(String::as_str),
-        Some("1")
+            .contains_key("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"),
+        "hardware Micro-VM must not force Claude's nested bwrap sandbox"
     );
 
     let grok_binding = registry.resolve("grok").unwrap().gateway_binding(&ctx);
@@ -2171,7 +2170,7 @@ async fn gate3_zero_credential_or_brand_leakage_and_egress_firewall() {
     assert!(assert_prompt_is_neutral("Berth sandbox marker").is_err());
 
     let tmp = TempDir::new().expect("tempdir");
-    let spec = sample_vm_spec(
+    let mut spec = sample_vm_spec(
         tmp.path(),
         "acct-gate3",
         "vm-gate3",
@@ -2185,6 +2184,13 @@ async fn gate3_zero_credential_or_brand_leakage_and_egress_firewall() {
         !cmdline.to_ascii_lowercase().contains("berth"),
         "kernel cmdline must be brand-neutral: {cmdline}"
     );
+
+    // Direct-to-EROFS boot (initrd_path: None) must keep /proc/cmdline completely clean.
+    spec.layers.initrd_path = None;
+    let direct_cmdline =
+        build_verity_kernel_cmdline(&spec.layers, "console=ttyS0 reboot=k panic=1");
+    assert!(!direct_cmdline.contains("sys.base_verity="));
+    assert!(!direct_cmdline.contains("sys.agents_verity="));
 
     // WorkstationStateJson contains zero `berth` or `sandbox` substrings.
     for (mode, shell, os) in [
@@ -4008,4 +4014,318 @@ async fn gate5_mux_fairness_exec_recursion_and_5th_agent_extensibility() {
         "EOF without SessionExited MUST fail as transport error (never exit 0), got {eof_err:?}"
     );
     mgr_eof.shutdown_all(false).await.unwrap();
+}
+
+#[test]
+fn gate_wave3_vm_init_and_update_cli_download_and_offline_modes() {
+    use base64::Engine as _;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let arch = berth::vm::current_host_vm_arch().expect("supported host arch");
+
+    // Generate Ed25519 keypair via openssl for signing test generations.
+    let priv_pem = tmp.path().join("release-priv.pem");
+    let pub_pem = tmp.path().join("release-pub.pem");
+    assert!(
+        Command::new("openssl")
+            .args(["genpkey", "-algorithm", "ED25519", "-out"])
+            .arg(&priv_pem)
+            .status()
+            .expect("openssl required")
+            .success()
+    );
+    assert!(
+        Command::new("openssl")
+            .args(["pkey", "-in"])
+            .arg(&priv_pem)
+            .args(["-pubout", "-out"])
+            .arg(&pub_pem)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let build_signed = |gen_id: &str, created_at: &str, base_bytes: &[u8]| -> (berth::vm::GenerationManifest, Vec<(String, Vec<u8>)>) {
+        let k_bytes = format!("kernel-{gen_id}").into_bytes();
+        let a_bytes = b"shared-agents-layer".to_vec();
+        let mut manifest = berth::vm::GenerationManifest {
+            schema_version: berth::vm::GENERATION_SCHEMA_VERSION,
+            generation_id: gen_id.to_string(),
+            arch: arch.to_string(),
+            created_at: created_at.to_string(),
+            kernel: berth::vm::KernelArtifact {
+                filename: "vmlinux".into(),
+                sha256: sha256_hex(&k_bytes),
+                size_bytes: k_bytes.len() as u64,
+            },
+            base_layer: berth::vm::BaseLayerArtifact {
+                filename: "base.erofs".into(),
+                sha256: sha256_hex(base_bytes),
+                verity_root_hash: "1".repeat(64),
+                verity_salt: "deadbeef".into(),
+                data_blocks: 64,
+                size_bytes: base_bytes.len() as u64,
+                verity_layout: Some(berth::vm::VerityLayout::Appended),
+                verity_filename: None,
+                verity_sha256: None,
+                verity_size_bytes: None,
+                vhdx_filename: None,
+                vhdx_sha256: None,
+                vhdx_size_bytes: None,
+            },
+            agents_layer: berth::vm::AgentsLayerArtifact {
+                filename: "agents.erofs".into(),
+                sha256: sha256_hex(&a_bytes),
+                verity_root_hash: "2".repeat(64),
+                verity_salt: "cafebabe".into(),
+                data_blocks: 32,
+                size_bytes: a_bytes.len() as u64,
+                agents: vec![berth::vm::AgentManifestEntry {
+                    id: "claude".into(),
+                    version: "2.1.0".into(),
+                    sha256: "3".repeat(64),
+                }],
+                verity_layout: Some(berth::vm::VerityLayout::Appended),
+                verity_filename: None,
+                verity_sha256: None,
+                verity_size_bytes: None,
+                vhdx_filename: None,
+                vhdx_sha256: None,
+                vhdx_size_bytes: None,
+            },
+            signature_ed25519_b64: String::new(),
+        };
+        let msg_file = tmp.path().join(format!("msg-{gen_id}.bin"));
+        let sig_file = tmp.path().join(format!("sig-{gen_id}.bin"));
+        fs::write(&msg_file, manifest.canonical_payload_bytes().unwrap()).unwrap();
+        assert!(
+            Command::new("openssl")
+                .args(["pkeyutl", "-sign", "-inkey"])
+                .arg(&priv_pem)
+                .args(["-rawin", "-in"])
+                .arg(&msg_file)
+                .args(["-out"])
+                .arg(&sig_file)
+                .status()
+                .unwrap()
+                .success()
+        );
+        manifest.signature_ed25519_b64 = base64::engine::general_purpose::STANDARD
+            .encode(fs::read(&sig_file).unwrap());
+        let files = vec![
+            ("vmlinux".to_string(), k_bytes),
+            ("base.erofs".to_string(), base_bytes.to_vec()),
+            ("agents.erofs".to_string(), a_bytes),
+        ];
+        (manifest, files)
+    };
+
+    let routes: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+
+    let routes_bg = Arc::clone(&routes);
+    let stop_bg = Arc::clone(&stop);
+    let srv = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut br = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    if br.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    loop {
+                        let mut hdr = String::new();
+                        if br.read_line(&mut hdr).unwrap_or(0) == 0 || hdr == "\r\n" || hdr == "\n" {
+                            break;
+                        }
+                    }
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                    let maybe_body = routes_bg.lock().unwrap().get(path).cloned();
+                    match maybe_body {
+                        Some(body) => {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(&body);
+                        }
+                        None => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+                            );
+                        }
+                    }
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let load_gen = |manifest: &berth::vm::GenerationManifest, files: &[(String, Vec<u8>)]| {
+        let mut map = routes.lock().unwrap();
+        map.clear();
+        map.insert(
+            format!("/{arch}/manifest.json"),
+            serde_json::to_vec_pretty(manifest).unwrap(),
+        );
+        for (name, bytes) in files {
+            map.insert(format!("/{arch}/{name}"), bytes.clone());
+        }
+    };
+
+    let berth_bin = env!("CARGO_BIN_EXE_berth");
+    let store_dir = tmp.path().join("vm-store");
+    let xdg_state = tmp.path().join("xdg-state");
+    let xdg_config = tmp.path().join("xdg-config");
+    let base_url = format!("http://127.0.0.1:{port}");
+
+    // 1. `berth vm init --offline --json` initializes store without network access.
+    let offline_out = Command::new(berth_bin)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("BERTH_NO_AUTO_UPDATE", "1")
+        .args([
+            "vm",
+            "init",
+            "--offline",
+            "--store-dir",
+            store_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run berth vm init --offline");
+    assert!(
+        offline_out.status.success(),
+        "offline init failed: {}",
+        String::from_utf8_lossy(&offline_out.stderr)
+    );
+    let offline_json: serde_json::Value =
+        serde_json::from_slice(&offline_out.stdout).expect("parse offline json");
+    assert_eq!(offline_json["initialized"], true);
+    assert!(offline_json["published"].is_null());
+    assert_eq!(offline_json["vhdx_acls_applied"], false);
+
+    // 2. `--release-url` WITHOUT `--pubkey` still enforces compiled-in signing key (fails closed!).
+    let (m1, f1) = build_signed("gen-cli-1", "2026-12-24T01:00:00Z", b"base-v1");
+    load_gen(&m1, &f1);
+    let untrusted_out = Command::new(berth_bin)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("BERTH_NO_AUTO_UPDATE", "1")
+        .args([
+            "vm",
+            "init",
+            "--release-url",
+            &base_url,
+            "--store-dir",
+            store_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run berth vm init with untrusted mirror");
+    assert!(
+        !untrusted_out.status.success(),
+        "--release-url must NEVER disable default Ed25519 signature verification"
+    );
+
+    // 3. `berth vm init --release-url <url> --pubkey <pub> --json` downloads & publishes gen-cli-1.
+    let init_out = Command::new(berth_bin)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("BERTH_NO_AUTO_UPDATE", "1")
+        .args([
+            "vm",
+            "init",
+            "--release-url",
+            &base_url,
+            "--pubkey",
+            pub_pem.to_str().unwrap(),
+            "--store-dir",
+            store_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run berth vm init");
+    assert!(
+        init_out.status.success(),
+        "vm init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let init_json: serde_json::Value =
+        serde_json::from_slice(&init_out.stdout).expect("parse init json");
+    assert_eq!(init_json["published"]["active"], "gen-cli-1");
+    assert_eq!(init_json["already_up_to_date"], false);
+
+    // 4. Re-running `berth vm init` reports already_up_to_date = true.
+    let init_again = Command::new(berth_bin)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("BERTH_NO_AUTO_UPDATE", "1")
+        .args([
+            "vm",
+            "init",
+            "--release-url",
+            &base_url,
+            "--pubkey",
+            pub_pem.to_str().unwrap(),
+            "--store-dir",
+            store_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run berth vm init again");
+    assert!(init_again.status.success());
+    let init_again_json: serde_json::Value =
+        serde_json::from_slice(&init_again.stdout).expect("parse init again json");
+    assert_eq!(init_again_json["already_up_to_date"], true);
+
+    // 5. `berth vm update --release-url <url> --pubkey <pub> --json` upgrades gen-cli-1 -> gen-cli-2.
+    let (m2, f2) = build_signed("gen-cli-2", "2026-12-24T02:00:00Z", b"base-v2-updated");
+    load_gen(&m2, &f2);
+    let update_out = Command::new(berth_bin)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("BERTH_NO_AUTO_UPDATE", "1")
+        .args([
+            "vm",
+            "update",
+            "--release-url",
+            &base_url,
+            "--pubkey",
+            pub_pem.to_str().unwrap(),
+            "--store-dir",
+            store_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run berth vm update");
+    assert!(
+        update_out.status.success(),
+        "vm update failed: {}",
+        String::from_utf8_lossy(&update_out.stderr)
+    );
+    let update_json: serde_json::Value =
+        serde_json::from_slice(&update_out.stdout).expect("parse update json");
+    assert_eq!(update_json["active"], "gen-cli-2");
+    assert_eq!(update_json["previous"], "gen-cli-1");
+    assert_eq!(update_json["already_up_to_date"], false);
+
+    stop.store(true, Ordering::Release);
+    let _ = srv.join();
 }

@@ -13,7 +13,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -23,8 +23,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::vm::backend::{
     AccountVmSpec, HostVmCapabilities, MemoryPolicy, VmBackend, VmError, VmHandle,
-    build_verity_kernel_cmdline, ct_eq, decode_hex_32, detect_hcs_mode, encode_hex, hmac_sha256,
+    build_verity_kernel_cmdline, ct_eq, decode_hex_32, detect_hcs_mode, detect_wsl2, encode_hex,
+    hmac_sha256,
 };
+use crate::vm::image_store::GenerationManifest;
 use crate::vm::transport::GuestTransport;
 
 const BACKEND_NAME: &str = "hcs";
@@ -42,6 +44,15 @@ pub const DEFAULT_HCS_HVSOCKET_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
 
 /// Default `berth-vmhost` schema version (`2.2`, minimum for `LinuxKernelDirect`).
 pub const HCS_MIN_SCHEMA_VERSION: HcsSchemaVersion = HcsSchemaVersion { major: 2, minor: 2 };
+
+/// Default maximum wait time (in ms) for guest `AF_VSOCK` readiness after `HcsStartComputeSystem`.
+pub const DEFAULT_HCS_BOOT_WAIT_TIMEOUT_MS: u32 = 15_000;
+
+/// Minimum RPC timeout (in ms) for heavyweight VM lifecycle calls (`EnsureVm`, `ShutdownVm`).
+const MIN_LIFECYCLE_RPC_TIMEOUT_MS: u32 = 30_000;
+
+/// Sleep interval between transient `OpenHvSocket` retries while Linux boots inside HCS.
+const HCS_BOOT_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Execution transport mode selected automatically by [`HcsBackend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,18 +76,137 @@ pub struct HcsConfig {
     pub hv_socket_sddl: String,
     pub mode_override: Option<HcsExecutionMode>,
     pub connect_timeout_ms: u32,
+    pub boot_wait_timeout_ms: u32,
+    pub com1_named_pipe: Option<String>,
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Converts a Windows drive path (`C:\Users\Alice` or `D:/Profiles/User`) into
+/// its WSL2 `/mnt/<drive>/...` mount path. Rejects UNC, relative, or traversal paths.
+pub fn windows_path_to_wsl_mnt(win_path: &str) -> Option<PathBuf> {
+    let trimmed = win_path.trim().trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b == 0 || b < 0x20) {
+        return None;
+    }
+    let normalized = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    let bytes = normalized.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return None;
+    }
+    let drive = (bytes[0] as char).to_ascii_lowercase();
+    let rest = &normalized[2..];
+    if !rest.is_empty() && !rest.starts_with('\\') && !rest.starts_with('/') {
+        return None;
+    }
+    let mut out = PathBuf::from(format!("/mnt/{drive}"));
+    for component in rest.split(['\\', '/']) {
+        if component.is_empty() || component == "." {
+            continue;
+        }
+        if component == ".." {
+            return None;
+        }
+        out.push(component);
+    }
+    Some(out)
+}
+
+/// Resolves the real Windows user profile folder on WSL2 using Windows' own
+/// `Environment.GetFolderPath('UserProfile')`, converting `<DRIVE>:\...` to
+/// `/mnt/<drive>/...`. Cached per process; never guesses `$USER` or hardcodes `C:`.
+pub fn resolve_wsl2_windows_profile_mnt() -> Option<PathBuf> {
+    if !detect_wsl2() {
+        return None;
+    }
+    static CACHED: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let output = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "[Environment]::GetFolderPath('UserProfile')",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let mnt = windows_path_to_wsl_mnt(&stdout)?;
+            mnt.is_dir().then_some(mnt)
+        })
+        .clone()
+}
+
+fn discover_default_hcs_auth_key() -> Option<PathBuf> {
+    if let Some(explicit) = non_empty_env("BERTH_VMHOST_AUTH_KEY") {
+        return Some(PathBuf::from(explicit));
+    }
+    if let Some(store_dir) = non_empty_env("BERTH_VM_STORE_DIR") {
+        let store_path = PathBuf::from(store_dir);
+        if let Some(parent) = store_path.parent() {
+            let candidate = parent.join("vmhost.key");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            if let Some(grandparent) = parent.parent() {
+                let candidate = grandparent.join("vmhost.key");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    if let Some(user_profile) = std::env::var_os("USERPROFILE") {
+        let base = PathBuf::from(user_profile)
+            .join(".local")
+            .join("state")
+            .join("berth");
+        for candidate in [base.join("vm").join("vmhost.key"), base.join("vmhost.key")] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if detect_wsl2()
+        && let Some(win_profile) = resolve_wsl2_windows_profile_mnt()
+    {
+        let base = win_profile.join(".local").join("state").join("berth");
+        for candidate in [base.join("vm").join("vmhost.key"), base.join("vmhost.key")] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 impl Default for HcsConfig {
     fn default() -> Self {
+        let pipe_path =
+            non_empty_env("BERTH_VMHOST_PIPE").unwrap_or_else(|| r"\\.\pipe\Berth\vmhost".into());
         Self {
-            pipe_path: r"\\.\pipe\Berth\vmhost".to_string(),
-            auth_key_file: None,
+            pipe_path,
+            auth_key_file: discover_default_hcs_auth_key(),
             bridge_exe_path: None,
             owner: "berth-vmhost".to_string(),
             hv_socket_sddl: DEFAULT_HCS_HVSOCKET_SDDL.to_string(),
             mode_override: None,
             connect_timeout_ms: 5_000,
+            boot_wait_timeout_ms: DEFAULT_HCS_BOOT_WAIT_TIMEOUT_MS,
+            com1_named_pipe: non_empty_env("BERTH_VMHOST_COM1_PIPE"),
         }
     }
 }
@@ -112,6 +242,8 @@ pub struct HcsLinuxKernelDirectVmSpec {
     pub hv_socket_system_id: Option<String>,
     pub vsock_ports: Vec<u32>,
     pub hv_socket_sddl: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub com1_named_pipe: Option<String>,
 }
 
 /// Probe report matching `berth_vmhost::hcs_ffi::HcsProbeReport`.
@@ -267,6 +399,123 @@ pub fn to_windows_path(path: &Path) -> Result<String, VmError> {
     )))
 }
 
+/// Summary of applying & verifying read-only Windows VHDX ACLs via `berth-vmhost.exe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VhdxAclReport {
+    pub vhdx_acls_applied: bool,
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// Returns all declared `.vhdx` disk paths (`base_layer.vhdx_filename`,
+/// `agents_layer.vhdx_filename`) inside `gen_dir`.
+pub fn collect_manifest_vhdx_paths(gen_dir: &Path, manifest: &GenerationManifest) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(ref f) = manifest.base_layer.vhdx_filename {
+        paths.push(gen_dir.join(f));
+    }
+    if let Some(ref f) = manifest.agents_layer.vhdx_filename {
+        paths.push(gen_dir.join(f));
+    }
+    paths
+}
+
+/// Applies and verifies strict read-only Windows DACLs on all `.vhdx` files in a
+/// published generation directory when running on Windows or WSL2.
+///
+/// - On non-Windows / non-WSL2 hosts (`HcsExecutionMode::Unsupported`) or when the
+///   manifest declares no `.vhdx` files, returns `vhdx_acls_applied: false` with no warning.
+/// - When `vmhost_bin` is missing on Windows/WSL2, returns `vhdx_acls_applied: false`
+///   with an actionable remediation warning.
+/// - When `vmhost_bin` IS present, invokes
+///   `berth-vmhost.exe --apply-disk-acl --path <WIN_PATH> --read-only` (with `Stdin::null()`)
+///   for every `.vhdx` file and fails closed on any non-zero exit or non-compliant audit!
+pub fn apply_hcs_vhdx_ro_acls(
+    gen_dir: &Path,
+    manifest: &GenerationManifest,
+    vmhost_bin: Option<&Path>,
+    mode: HcsExecutionMode,
+) -> Result<VhdxAclReport, VmError> {
+    let vhdx_paths = collect_manifest_vhdx_paths(gen_dir, manifest);
+    if mode == HcsExecutionMode::Unsupported || vhdx_paths.is_empty() {
+        return Ok(VhdxAclReport {
+            vhdx_acls_applied: false,
+            files: Vec::new(),
+            warning: None,
+        });
+    }
+
+    let Some(exe) = vmhost_bin else {
+        return Ok(VhdxAclReport {
+            vhdx_acls_applied: false,
+            files: vhdx_paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+            warning: Some(
+                "berth-vmhost.exe not found in PATH, executable dir, <state_dir>/vm/bin, or <win_profile>/.local/bin; Windows read-only VHDX ACLs were NOT applied. Install berth-vmhost.exe and re-run `berth vm init` before launching HCS Micro-VMs."
+                    .to_string(),
+            ),
+        });
+    };
+
+    let mut applied_files = Vec::with_capacity(vhdx_paths.len());
+    for vhdx_path in &vhdx_paths {
+        let win_path = to_windows_path(vhdx_path)?;
+        let output = Command::new(exe)
+            .args(["--apply-disk-acl", "--path", &win_path, "--read-only"])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| VmError::Backend {
+                backend: BACKEND_NAME,
+                message: format!(
+                    "failed to invoke '{}' --apply-disk-acl for '{}': {e}",
+                    exe.display(),
+                    win_path
+                ),
+            })?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success() {
+            return Err(VmError::Backend {
+                backend: BACKEND_NAME,
+                message: format!(
+                    "`{} --apply-disk-acl --path {win_path} --read-only` failed ({}): {} {}",
+                    exe.display(),
+                    output.status,
+                    stderr.trim(),
+                    stdout.trim()
+                ),
+            });
+        }
+        let val: serde_json::Value = serde_json::from_str(stdout.trim()).map_err(|e| {
+            VmError::VerificationFailed(format!(
+                "berth-vmhost returned malformed ACL audit JSON for '{win_path}': {e} (output: {})",
+                stdout.trim()
+            ))
+        })?;
+        let ok_flag = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        let compliant_flag = val
+            .get("acl_compliant")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !ok_flag || !compliant_flag {
+            return Err(VmError::VerificationFailed(format!(
+                "berth-vmhost did not confirm compliant read-only ACL for '{win_path}': {}",
+                stdout.trim()
+            )));
+        }
+        applied_files.push(win_path);
+    }
+
+    Ok(VhdxAclReport {
+        vhdx_acls_applied: true,
+        files: applied_files,
+        warning: None,
+    })
+}
+
 /// Builds a validated `berth-vmhost` [`HcsLinuxKernelDirectVmSpec`] from [`AccountVmSpec`].
 pub fn build_hcs_vm_spec(
     spec: &AccountVmSpec,
@@ -318,7 +567,7 @@ pub fn build_hcs_vm_spec(
 
     let kernel_cmd_line = build_verity_kernel_cmdline(
         &spec.layers,
-        "console=hvc0 root=/dev/sda ro init=/sbin/berth-guestd",
+        "console=hvc0 quiet root=/dev/sda rootfstype=erofs ro init=/sbin/init",
     );
 
     Ok(HcsLinuxKernelDirectVmSpec {
@@ -334,6 +583,7 @@ pub fn build_hcs_vm_spec(
         hv_socket_system_id: None,
         vsock_ports: spec.all_vsock_ports(),
         hv_socket_sddl: hv_socket_sddl.trim().to_string(),
+        com1_named_pipe: None,
     })
 }
 
@@ -769,6 +1019,21 @@ impl HcsBackend {
         Duration::from_millis(u64::from(self.config.connect_timeout_ms.max(10)))
     }
 
+    fn rpc_timeout_for(&self, request: &HcsControlRequest) -> Duration {
+        let ms = match request {
+            HcsControlRequest::EnsureVm { .. } | HcsControlRequest::ShutdownVm { .. } => {
+                self.config.connect_timeout_ms.max(MIN_LIFECYCLE_RPC_TIMEOUT_MS)
+            }
+            _ => self.config.connect_timeout_ms.max(10),
+        };
+        Duration::from_millis(u64::from(ms))
+    }
+
+    fn is_transient_hvsocket_boot_error(message: &str) -> bool {
+        let lower = message.to_ascii_lowercase();
+        lower.contains("af_hyperv connect") || lower.contains("not ready")
+    }
+
     fn spawn_wsl2_bridge(&self) -> Result<BridgeChildGuard, VmError> {
         let exe = self
             .resolve_bridge_exe()
@@ -797,7 +1062,7 @@ impl HcsBackend {
         request: &HcsControlRequest,
     ) -> Result<HcsControlResponse, VmError> {
         validate_local_pipe_path(&self.config.pipe_path)?;
-        let rpc_timeout = self.rpc_timeout();
+        let rpc_timeout = self.rpc_timeout_for(request);
         match self.execution_mode() {
             HcsExecutionMode::Wsl2Bridge => {
                 let mut guard = self.spawn_wsl2_bridge()?;
@@ -1048,7 +1313,18 @@ impl VmBackend for HcsBackend {
     }
 
     fn ensure_vm(&self, spec: &AccountVmSpec) -> Result<VmHandle, VmError> {
-        let hcs_spec = build_hcs_vm_spec(spec, &self.config.owner, &self.config.hv_socket_sddl)?;
+        let mut hcs_spec =
+            build_hcs_vm_spec(spec, &self.config.owner, &self.config.hv_socket_sddl)?;
+        if hcs_spec.com1_named_pipe.is_none()
+            && let Some(ref pipe) = self.config.com1_named_pipe
+        {
+            validate_local_pipe_path(pipe)?;
+            hcs_spec.com1_named_pipe = Some(pipe.clone());
+            if !hcs_spec.kernel_cmd_line.contains("console=ttyS0") {
+                hcs_spec.kernel_cmd_line =
+                    format!("console=ttyS0,115200n8 {}", hcs_spec.kernel_cmd_line);
+            }
+        }
         let resp = self.send_control_rpc(&HcsControlRequest::EnsureVm {
             vm_id: spec.vm_id.clone(),
             spec: Box::new(hcs_spec),
@@ -1092,69 +1368,90 @@ impl VmBackend for HcsBackend {
             message: "tokio runtime is required to open GuestTransport".into(),
         })?;
         validate_local_pipe_path(&self.config.pipe_path)?;
-        let rpc_timeout = self.rpc_timeout();
+        let boot_wait = Duration::from_millis(u64::from(self.config.boot_wait_timeout_ms));
+        let rpc_timeout = self.rpc_timeout().max(boot_wait);
+        let boot_deadline = Instant::now() + boot_wait;
 
         match self.execution_mode() {
             HcsExecutionMode::Wsl2Bridge => {
-                let mut guard = self.spawn_wsl2_bridge()?;
-                let mut stdin = guard.take_stdin()?;
-                let mut stdout = guard.take_stdout()?;
-                let open_req = HcsControlRequest::OpenHvSocket {
-                    vm_id: handle.vm_id.clone(),
-                    port: handle.vsock_port,
+                let (guard, mut stdin, mut stdout) = loop {
+                    let mut guard = self.spawn_wsl2_bridge()?;
+                    let mut stdin = guard.take_stdin()?;
+                    let mut stdout = guard.take_stdout()?;
+                    let open_req = HcsControlRequest::OpenHvSocket {
+                        vm_id: handle.vm_id.clone(),
+                        port: handle.vsock_port,
+                    };
+
+                    let (tx, rx) = std::sync::mpsc::channel::<
+                        Result<(ChildStdin, ChildStdout, Option<HcsControlResponse>), VmError>,
+                    >();
+                    std::thread::spawn(move || {
+                        let res = (|| {
+                            write_hcs_control_frame(&mut stdin, &open_req)?;
+                            let resp: Option<HcsControlResponse> =
+                                read_hcs_control_frame(&mut stdout)?;
+                            Ok((stdin, stdout, resp))
+                        })();
+                        let _ = tx.send(res);
+                    });
+
+                    let attempt_timeout = rpc_timeout
+                        .min(
+                            boot_deadline
+                                .saturating_duration_since(Instant::now())
+                                .max(Duration::from_millis(200)),
+                        );
+                    let (stdin, stdout, resp) = match rx.recv_timeout(attempt_timeout) {
+                        Ok(Ok(parts)) => parts,
+                        Ok(Err(err)) => {
+                            guard.kill_and_reap();
+                            return Err(err);
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            guard.kill_and_reap();
+                            return Err(VmError::Timeout(format!(
+                                "berth-bridge.exe OpenHvSocket timed out after {attempt_timeout:?}"
+                            )));
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            guard.kill_and_reap();
+                            return Err(VmError::Backend {
+                                backend: BACKEND_NAME,
+                                message:
+                                    "berth-bridge.exe OpenHvSocket worker terminated unexpectedly"
+                                        .into(),
+                            });
+                        }
+                    };
+
+                    match resp {
+                        Some(HcsControlResponse::StreamReady { .. }) => {
+                            break (guard, stdin, stdout);
+                        }
+                        Some(HcsControlResponse::Error { message }) => {
+                            guard.kill_and_reap();
+                            if Self::is_transient_hvsocket_boot_error(&message)
+                                && Instant::now() < boot_deadline
+                            {
+                                let remaining = boot_deadline.saturating_duration_since(Instant::now());
+                                std::thread::sleep(HCS_BOOT_RETRY_INTERVAL.min(remaining));
+                                continue;
+                            }
+                            return Err(VmError::Backend {
+                                backend: BACKEND_NAME,
+                                message,
+                            });
+                        }
+                        other => {
+                            guard.kill_and_reap();
+                            return Err(VmError::Backend {
+                                backend: BACKEND_NAME,
+                                message: format!("unexpected OpenHvSocket response: {other:?}"),
+                            });
+                        }
+                    }
                 };
-
-                let (tx, rx) = std::sync::mpsc::channel::<
-                    Result<(ChildStdin, ChildStdout, Option<HcsControlResponse>), VmError>,
-                >();
-                std::thread::spawn(move || {
-                    let res = (|| {
-                        write_hcs_control_frame(&mut stdin, &open_req)?;
-                        let resp: Option<HcsControlResponse> = read_hcs_control_frame(&mut stdout)?;
-                        Ok((stdin, stdout, resp))
-                    })();
-                    let _ = tx.send(res);
-                });
-
-                let (mut stdin, mut stdout, resp) = match rx.recv_timeout(rpc_timeout) {
-                    Ok(Ok(parts)) => parts,
-                    Ok(Err(err)) => {
-                        guard.kill_and_reap();
-                        return Err(err);
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        guard.kill_and_reap();
-                        return Err(VmError::Timeout(format!(
-                            "berth-bridge.exe OpenHvSocket timed out after {rpc_timeout:?}"
-                        )));
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        guard.kill_and_reap();
-                        return Err(VmError::Backend {
-                            backend: BACKEND_NAME,
-                            message: "berth-bridge.exe OpenHvSocket worker terminated unexpectedly"
-                                .into(),
-                        });
-                    }
-                };
-
-                match resp {
-                    Some(HcsControlResponse::StreamReady { .. }) => {}
-                    Some(HcsControlResponse::Error { message }) => {
-                        guard.kill_and_reap();
-                        return Err(VmError::Backend {
-                            backend: BACKEND_NAME,
-                            message,
-                        });
-                    }
-                    other => {
-                        guard.kill_and_reap();
-                        return Err(VmError::Backend {
-                            backend: BACKEND_NAME,
-                            message: format!("unexpected OpenHvSocket response: {other:?}"),
-                        });
-                    }
-                }
 
                 // Bridge blocking stdio of berth-bridge.exe into an async duplex stream for StreamMux.
                 // Both relay threads share the RAII BridgeChildGuard so the child is guaranteed
@@ -1219,36 +1516,61 @@ impl VmBackend for HcsBackend {
                     };
 
                     let pipe = block_on_tokio_handle(&rt_handle, async move {
-                        let pipe = open_windows_named_pipe(&pipe_path, rpc_timeout).await?;
-                        let (mut pipe_rd, mut pipe_wr) = tokio::io::split(pipe);
-                        tokio::time::timeout(rpc_timeout, async {
-                            if let Some(ref key) = auth_key {
-                                hcs_client_handshake_async(&mut pipe_rd, &mut pipe_wr, key).await?;
-                            }
-                            write_hcs_control_frame_async(&mut pipe_wr, &open_req).await?;
-                            let resp: Option<HcsControlResponse> =
-                                read_hcs_control_frame_async(&mut pipe_rd).await?;
-                            match resp {
-                                Some(HcsControlResponse::StreamReady { .. }) => Ok(()),
+                        loop {
+                            let attempt_timeout = rpc_timeout.min(
+                                boot_deadline
+                                    .saturating_duration_since(Instant::now())
+                                    .max(Duration::from_millis(200)),
+                            );
+                            let pipe = open_windows_named_pipe(&pipe_path, attempt_timeout).await?;
+                            let (mut pipe_rd, mut pipe_wr) = tokio::io::split(pipe);
+                            let attempt = tokio::time::timeout(attempt_timeout, async {
+                                if let Some(ref key) = auth_key {
+                                    hcs_client_handshake_async(&mut pipe_rd, &mut pipe_wr, key)
+                                        .await?;
+                                }
+                                write_hcs_control_frame_async(&mut pipe_wr, &open_req).await?;
+                                let resp: Option<HcsControlResponse> =
+                                    read_hcs_control_frame_async(&mut pipe_rd).await?;
+                                Ok::<_, VmError>(resp)
+                            })
+                            .await
+                            .map_err(|_| {
+                                VmError::Timeout(format!(
+                                    "Windows Named Pipe OpenHvSocket timed out after {attempt_timeout:?}"
+                                ))
+                            })??;
+
+                            match attempt {
+                                Some(HcsControlResponse::StreamReady { .. }) => {
+                                    return Ok::<_, VmError>(pipe_rd.unsplit(pipe_wr));
+                                }
                                 Some(HcsControlResponse::Error { message }) => {
-                                    Err(VmError::Backend {
+                                    drop((pipe_rd, pipe_wr));
+                                    if Self::is_transient_hvsocket_boot_error(&message)
+                                        && Instant::now() < boot_deadline
+                                    {
+                                        let remaining =
+                                            boot_deadline.saturating_duration_since(Instant::now());
+                                        tokio::time::sleep(HCS_BOOT_RETRY_INTERVAL.min(remaining))
+                                            .await;
+                                        continue;
+                                    }
+                                    return Err(VmError::Backend {
                                         backend: BACKEND_NAME,
                                         message,
-                                    })
+                                    });
                                 }
-                                other => Err(VmError::Backend {
-                                    backend: BACKEND_NAME,
-                                    message: format!("unexpected OpenHvSocket response: {other:?}"),
-                                }),
+                                other => {
+                                    return Err(VmError::Backend {
+                                        backend: BACKEND_NAME,
+                                        message: format!(
+                                            "unexpected OpenHvSocket response: {other:?}"
+                                        ),
+                                    });
+                                }
                             }
-                        })
-                        .await
-                        .map_err(|_| {
-                            VmError::Timeout(format!(
-                                "Windows Named Pipe OpenHvSocket timed out after {rpc_timeout:?}"
-                            ))
-                        })??;
-                        Ok::<_, VmError>(pipe_rd.unsplit(pipe_wr))
+                        }
                     })?;
 
                     Ok(GuestTransport::new(berth_protocol::StreamMux::new_client(

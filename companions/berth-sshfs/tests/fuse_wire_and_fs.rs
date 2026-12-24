@@ -880,3 +880,864 @@ async fn fuse_rename2_noreplace_uses_atomic_sftp_rename_and_rejects_unsupported_
         assert_eq!(st.read_file("/dst.txt"), Some(b"source-bytes".to_vec()));
     }
 }
+
+#[allow(clippy::too_many_arguments)]
+fn build_setattr_body(
+    valid: u32,
+    fh: u64,
+    size: u64,
+    atime: u64,
+    mtime: u64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+) -> BytesMut {
+    let mut out = BytesMut::with_capacity(88);
+    out.put_u32_le(valid);
+    out.put_u32_le(0); // padding
+    out.put_u64_le(fh);
+    out.put_u64_le(size);
+    out.put_u64_le(0); // lock_owner
+    out.put_u64_le(atime);
+    out.put_u64_le(mtime);
+    out.put_u64_le(0); // ctime
+    out.put_u32_le(0); // atimensec
+    out.put_u32_le(0); // mtimensec
+    out.put_u32_le(0); // ctimensec
+    out.put_u32_le(mode);
+    out.put_u32_le(0); // unused4
+    out.put_u32_le(uid);
+    out.put_u32_le(gid);
+    out.put_u32_le(0); // unused5
+    debug_assert_eq!(out.len(), 88);
+    out
+}
+
+#[test]
+fn fuse_attr_ownership_squashing_and_mode_preservation() {
+    // 1. Host root-owned dir (0755) and file (0644) squashed to uid=1000, gid=1000.
+    let dir_sftp = SftpAttrs {
+        size: Some(4096),
+        uid: Some(0),
+        gid: Some(0),
+        permissions: Some(libc::S_IFDIR | 0o755),
+        mtime: Some(1_700_000_000),
+        ..SftpAttrs::default()
+    };
+    let dir_attr = FuseAttr::from_sftp(2, &dir_sftp, 1000, 1000, Some(1000), Some(1000), 2);
+    assert_eq!(dir_attr.uid, 1000);
+    assert_eq!(dir_attr.gid, 1000);
+    assert_eq!(dir_attr.mode, libc::S_IFDIR | 0o755);
+
+    let file_sftp = SftpAttrs {
+        size: Some(42),
+        uid: Some(0),
+        gid: Some(0),
+        permissions: Some(libc::S_IFREG | 0o644),
+        mtime: Some(1_700_000_000),
+        ..SftpAttrs::default()
+    };
+    let file_attr = FuseAttr::from_sftp(3, &file_sftp, 1000, 1000, Some(1000), Some(1000), 1);
+    assert_eq!(file_attr.uid, 1000);
+    assert_eq!(file_attr.gid, 1000);
+    assert_eq!(file_attr.mode, libc::S_IFREG | 0o644);
+
+    // 2. Read-only 0444 mode MUST stay 0444 (never OR'd with 0700 -> 0744).
+    let ro_sftp = SftpAttrs {
+        size: Some(10),
+        uid: Some(0),
+        gid: Some(0),
+        permissions: Some(libc::S_IFREG | 0o444),
+        ..SftpAttrs::default()
+    };
+    let ro_attr = FuseAttr::from_sftp(4, &ro_sftp, 1000, 1000, Some(1000), Some(1000), 1);
+    assert_eq!(ro_attr.uid, 1000);
+    assert_eq!(ro_attr.gid, 1000);
+    assert_eq!(ro_attr.mode, libc::S_IFREG | 0o444);
+
+    // 3. Executable 0755 bit MUST be preserved accurately.
+    let exec_sftp = SftpAttrs {
+        size: Some(100),
+        uid: Some(0),
+        gid: Some(0),
+        permissions: Some(libc::S_IFREG | 0o755),
+        ..SftpAttrs::default()
+    };
+    let exec_attr = FuseAttr::from_sftp(5, &exec_sftp, 1000, 1000, Some(1000), Some(1000), 1);
+    assert_eq!(exec_attr.uid, 1000);
+    assert_eq!(exec_attr.gid, 1000);
+    assert_eq!(exec_attr.mode, libc::S_IFREG | 0o755);
+
+    // 4. Independent explicit `Some(0)` overrides MUST take effect (never fall back to remote uid/gid).
+    let remote_nonroot = SftpAttrs {
+        size: Some(12),
+        uid: Some(1001),
+        gid: Some(2002),
+        permissions: Some(libc::S_IFREG | 0o640),
+        ..SftpAttrs::default()
+    };
+    let force_uid_zero = FuseAttr::from_sftp(6, &remote_nonroot, 500, 500, Some(0), None, 1);
+    assert_eq!(force_uid_zero.uid, 0);
+    assert_eq!(force_uid_zero.gid, 2002);
+    assert_eq!(force_uid_zero.mode, libc::S_IFREG | 0o640);
+
+    let force_gid_zero = FuseAttr::from_sftp(7, &remote_nonroot, 500, 500, None, Some(0), 1);
+    assert_eq!(force_gid_zero.uid, 1001);
+    assert_eq!(force_gid_zero.gid, 0);
+
+    let force_both_zero = FuseAttr::from_sftp(8, &remote_nonroot, 500, 500, Some(0), Some(0), 1);
+    assert_eq!(force_both_zero.uid, 0);
+    assert_eq!(force_both_zero.gid, 0);
+
+    // 5. Unforced (`None`) preserves remote uid/gid and falls back to default when absent.
+    let unforced_present = FuseAttr::from_sftp(9, &remote_nonroot, 500, 600, None, None, 1);
+    assert_eq!(unforced_present.uid, 1001);
+    assert_eq!(unforced_present.gid, 2002);
+
+    let remote_missing_ids = SftpAttrs {
+        size: Some(1),
+        permissions: Some(libc::S_IFREG | 0o600),
+        ..SftpAttrs::default()
+    };
+    let unforced_fallback = FuseAttr::from_sftp(10, &remote_missing_ids, 500, 600, None, None, 1);
+    assert_eq!(unforced_fallback.uid, 500);
+    assert_eq!(unforced_fallback.gid, 600);
+
+    // 6. CLI `-o uid=0,gid=0` parses to `Some(0)` (distinct from omitted `None`).
+    let CliAction::Mount(zero_args) =
+        parse_args(["u@127.0.0.1:/w", "/mnt", "-o", "uid=0,gid=0"]).unwrap()
+    else {
+        panic!("expected Mount");
+    };
+    assert_eq!(zero_args.uid, Some(0));
+    assert_eq!(zero_args.gid, Some(0));
+
+    let CliAction::Mount(omitted_args) = parse_args(["u@127.0.0.1:/w", "/mnt"]).unwrap() else {
+        panic!("expected Mount");
+    };
+    assert_eq!(omitted_args.uid, None);
+    assert_eq!(omitted_args.gid, None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_mount_flags_always_include_nosuid_and_nodev() {
+    let rw_opts = LinuxMountOptions {
+        fsname: "agent@10.0.0.1:/workspace".to_owned(),
+        read_only: false,
+        allow_other: true,
+        default_permissions: true,
+        uid: 1000,
+        gid: 1000,
+        max_read_buf: 1024 * 1024,
+    };
+    let rw_flags = rw_opts.mount_flags();
+    assert_ne!(rw_flags & (libc::MS_NOSUID as libc::c_ulong), 0);
+    assert_ne!(rw_flags & (libc::MS_NODEV as libc::c_ulong), 0);
+    assert_eq!(rw_flags & (libc::MS_RDONLY as libc::c_ulong), 0);
+
+    let ro_opts = LinuxMountOptions {
+        read_only: true,
+        ..rw_opts
+    };
+    let ro_flags = ro_opts.mount_flags();
+    assert_ne!(ro_flags & (libc::MS_NOSUID as libc::c_ulong), 0);
+    assert_ne!(ro_flags & (libc::MS_NODEV as libc::c_ulong), 0);
+    assert_ne!(ro_flags & (libc::MS_RDONLY as libc::c_ulong), 0);
+}
+
+#[tokio::test]
+async fn fuse_forced_ownership_consistent_across_all_attr_returning_opcodes() {
+    let (client_io, server_io) = tokio::io::duplex(512 * 1024);
+    let mut init_state = MockServerState::with_root_owner(0, 0);
+    init_state.put_dir_mode("/dir", libc::S_IFDIR | 0o755);
+    init_state.put_file_mode("/rw.txt", b"hello", libc::S_IFREG | 0o644);
+    init_state.put_file_mode("/ro.txt", b"readonly", libc::S_IFREG | 0o444);
+    init_state.put_file_mode("/run.sh", b"#!/bin/sh\n", libc::S_IFREG | 0o755);
+
+    let _server = spawn_mock_sftp_server(server_io, init_state, MockServerOptions::default());
+    let (sftp, _rx) = SftpClient::connect_stream(client_io, SftpClientConfig::default())
+        .await
+        .unwrap();
+
+    let cache = Arc::new(InodeTable::new(
+        "/",
+        CacheConfig {
+            attr_ttl: Duration::from_secs(60),
+            entry_ttl: Duration::from_secs(60),
+            dir_ttl: Duration::from_secs(60),
+            default_uid: 1000,
+            default_gid: 1000,
+            force_uid: Some(1000),
+            force_gid: Some(1000),
+        },
+    ));
+    let fs = FuseFilesystem::new(
+        sftp,
+        Arc::clone(&cache),
+        InFlightWriteBarrier::new(),
+        FuseFsConfig::default(),
+    );
+
+    // 1. GETATTR on root (host 0:0, 0755 -> 1000:1000, 0755).
+    let ga_rep = fs
+        .handle_raw_request(&build_fuse_request(
+            FUSE_GETATTR,
+            1,
+            FUSE_ROOT_ID,
+            &[0u8; 16],
+        ))
+        .await
+        .unwrap();
+    let mut cur = &ga_rep[..];
+    assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, 0);
+    let root_attr = FuseAttrOut::decode(&mut cur).unwrap().attr;
+    assert_eq!(root_attr.uid, 1000);
+    assert_eq!(root_attr.gid, 1000);
+    assert_eq!(root_attr.mode, libc::S_IFDIR | 0o755);
+
+    // 2. LOOKUP on dir (0755), rw.txt (0644), ro.txt (0444), run.sh (0755).
+    let mut rw_ino = 0u64;
+    for (idx, (name, expected_mode)) in [
+        ("dir", libc::S_IFDIR | 0o755),
+        ("rw.txt", libc::S_IFREG | 0o644),
+        ("ro.txt", libc::S_IFREG | 0o444),
+        ("run.sh", libc::S_IFREG | 0o755),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut body = BytesMut::from(name.as_bytes());
+        body.put_u8(0);
+        let rep = fs
+            .handle_raw_request(&build_fuse_request(
+                FUSE_LOOKUP,
+                10 + idx as u64,
+                FUSE_ROOT_ID,
+                &body,
+            ))
+            .await
+            .unwrap();
+        let mut cur = &rep[..];
+        assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, 0);
+        let entry = FuseEntryOut::decode(&mut cur).unwrap();
+        assert_eq!(entry.attr.uid, 1000, "LOOKUP uid mismatch for {name}");
+        assert_eq!(entry.attr.gid, 1000, "LOOKUP gid mismatch for {name}");
+        assert_eq!(
+            entry.attr.mode, expected_mode,
+            "LOOKUP mode mismatch for {name}"
+        );
+        if name == "rw.txt" {
+            rw_ino = entry.nodeid;
+        }
+    }
+
+    // 3. READDIRPLUS on root.
+    let opendir_rep = fs
+        .handle_raw_request(&build_fuse_request(
+            FUSE_OPENDIR,
+            20,
+            FUSE_ROOT_ID,
+            &[0u8; 8],
+        ))
+        .await
+        .unwrap();
+    let mut cur = &opendir_rep[..];
+    assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, 0);
+    let dir_fh = FuseOpenOut::decode(&mut cur).unwrap().fh;
+
+    let mut rd_body = BytesMut::new();
+    FuseReadIn {
+        fh: dir_fh,
+        offset: 0,
+        size: 8192,
+        read_flags: 0,
+        lock_owner: 0,
+        flags: 0,
+        padding: 0,
+    }
+    .encode(&mut rd_body);
+    let rdp_rep = fs
+        .handle_raw_request(&build_fuse_request(
+            FUSE_READDIRPLUS,
+            21,
+            FUSE_ROOT_ID,
+            &rd_body,
+        ))
+        .await
+        .unwrap();
+    let mut cur = &rdp_rep[..];
+    assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, 0);
+    let dirents = decode_direntplus_stream(cur).unwrap();
+    for d in dirents.iter().filter(|d| d.name != "." && d.name != "..") {
+        assert_eq!(d.entry_out.attr.uid, 1000, "READDIRPLUS uid for {}", d.name);
+        assert_eq!(d.entry_out.attr.gid, 1000, "READDIRPLUS gid for {}", d.name);
+        if d.name == "ro.txt" {
+            assert_eq!(d.entry_out.attr.mode, libc::S_IFREG | 0o444);
+        } else if d.name == "run.sh" {
+            assert_eq!(d.entry_out.attr.mode, libc::S_IFREG | 0o755);
+        }
+    }
+
+    // 4. CREATE (host creates as 0:0 -> mapped to 1000:1000).
+    let mut create_body = BytesMut::new();
+    create_body.put_u32_le((libc::O_RDWR | libc::O_CREAT) as u32);
+    create_body.put_u32_le(0o640);
+    create_body.put_u32_le(0);
+    create_body.put_u32_le(0);
+    create_body.put_slice(b"created.txt\0");
+    let create_rep = fs
+        .handle_raw_request(&build_fuse_request(
+            FUSE_CREATE,
+            30,
+            FUSE_ROOT_ID,
+            &create_body,
+        ))
+        .await
+        .unwrap();
+    let mut cur = &create_rep[..];
+    assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, 0);
+    let created_entry = FuseEntryOut::decode(&mut cur).unwrap();
+    assert_eq!(created_entry.attr.uid, 1000);
+    assert_eq!(created_entry.attr.gid, 1000);
+    assert_eq!(created_entry.attr.mode, libc::S_IFREG | 0o640);
+
+    // 5. MKDIR (host creates as 0:0 -> mapped to 1000:1000).
+    let mut mkdir_body = BytesMut::new();
+    mkdir_body.put_u32_le(0o750);
+    mkdir_body.put_u32_le(0);
+    mkdir_body.put_slice(b"newdir\0");
+    let mkdir_rep = fs
+        .handle_raw_request(&build_fuse_request(
+            FUSE_MKDIR,
+            31,
+            FUSE_ROOT_ID,
+            &mkdir_body,
+        ))
+        .await
+        .unwrap();
+    let mut cur = &mkdir_rep[..];
+    assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, 0);
+    let mkdir_entry = FuseEntryOut::decode(&mut cur).unwrap();
+    assert_eq!(mkdir_entry.attr.uid, 1000);
+    assert_eq!(mkdir_entry.attr.gid, 1000);
+    assert_eq!(mkdir_entry.attr.mode, libc::S_IFDIR | 0o750);
+
+    // 6. MKNOD (host creates as 0:0 -> mapped to 1000:1000).
+    let mut mknod_body = BytesMut::new();
+    mknod_body.put_u32_le(libc::S_IFREG | 0o600);
+    mknod_body.put_u32_le(0);
+    mknod_body.put_u32_le(0);
+    mknod_body.put_u32_le(0);
+    mknod_body.put_slice(b"nod.txt\0");
+    let mknod_rep = fs
+        .handle_raw_request(&build_fuse_request(
+            FUSE_MKNOD,
+            32,
+            FUSE_ROOT_ID,
+            &mknod_body,
+        ))
+        .await
+        .unwrap();
+    let mut cur = &mknod_rep[..];
+    assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, 0);
+    let mknod_entry = FuseEntryOut::decode(&mut cur).unwrap();
+    assert_eq!(mknod_entry.attr.uid, 1000);
+    assert_eq!(mknod_entry.attr.gid, 1000);
+    assert_eq!(mknod_entry.attr.mode, libc::S_IFREG | 0o600);
+
+    // 7. SYMLINK (host creates as 0:0 -> mapped to 1000:1000).
+    let sym_rep = fs
+        .handle_raw_request(&build_fuse_request(
+            FUSE_SYMLINK,
+            33,
+            FUSE_ROOT_ID,
+            b"sym.lnk\0rw.txt\0",
+        ))
+        .await
+        .unwrap();
+    let mut cur = &sym_rep[..];
+    assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, 0);
+    let sym_entry = FuseEntryOut::decode(&mut cur).unwrap();
+    assert_eq!(sym_entry.attr.uid, 1000);
+    assert_eq!(sym_entry.attr.gid, 1000);
+    assert_eq!(sym_entry.attr.mode, libc::S_IFLNK | 0o777);
+
+    // 8. LINK (hardlink of host 0:0 file -> mapped to 1000:1000).
+    let mut link_body = BytesMut::new();
+    link_body.put_u64_le(rw_ino);
+    link_body.put_slice(b"rw-hard.txt\0");
+    let link_rep = fs
+        .handle_raw_request(&build_fuse_request(FUSE_LINK, 34, FUSE_ROOT_ID, &link_body))
+        .await
+        .unwrap();
+    let mut cur = &link_rep[..];
+    assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, 0);
+    let link_entry = FuseEntryOut::decode(&mut cur).unwrap();
+    assert_eq!(link_entry.attr.uid, 1000);
+    assert_eq!(link_entry.attr.gid, 1000);
+    assert_eq!(link_entry.attr.mode, libc::S_IFREG | 0o644);
+
+    // 9. SETATTR (mode + mtime -> mapped to 1000:1000 & cache refreshed).
+    let sa_body = build_setattr_body(
+        FATTR_MODE | FATTR_MTIME,
+        0,
+        0,
+        0,
+        1_700_000_777,
+        0o755,
+        0,
+        0,
+    );
+    let sa_rep = fs
+        .handle_raw_request(&build_fuse_request(FUSE_SETATTR, 35, rw_ino, &sa_body))
+        .await
+        .unwrap();
+    let mut cur = &sa_rep[..];
+    assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, 0);
+    let sa_attr = FuseAttrOut::decode(&mut cur).unwrap().attr;
+    assert_eq!(sa_attr.uid, 1000);
+    assert_eq!(sa_attr.gid, 1000);
+    assert_eq!(sa_attr.mode, libc::S_IFREG | 0o755);
+    assert_eq!(sa_attr.mtime, 1_700_000_777);
+    assert_eq!(cache.get_cached_attr(rw_ino), Some(sa_attr));
+}
+
+#[tokio::test]
+async fn fuse_setattr_forced_ownership_eperm_noop_mixed_partial_unforced_and_erofs() {
+    // --- Case 1: Both force_uid=Some(1000) and force_gid=Some(1000) on host 0:0 file ---
+    {
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let mut init_state = MockServerState::with_root_owner(0, 0);
+        init_state.put_file_mode("/f.txt", b"0123456789", libc::S_IFREG | 0o644);
+        let server = spawn_mock_sftp_server(server_io, init_state, MockServerOptions::default());
+        let (sftp, _rx) = SftpClient::connect_stream(client_io, SftpClientConfig::default())
+            .await
+            .unwrap();
+        let cache = Arc::new(InodeTable::new(
+            "/",
+            CacheConfig {
+                attr_ttl: Duration::from_secs(60),
+                entry_ttl: Duration::from_secs(60),
+                dir_ttl: Duration::from_secs(60),
+                default_uid: 1000,
+                default_gid: 1000,
+                force_uid: Some(1000),
+                force_gid: Some(1000),
+            },
+        ));
+        let fs = FuseFilesystem::new(
+            sftp,
+            Arc::clone(&cache),
+            InFlightWriteBarrier::new(),
+            FuseFsConfig::default(),
+        );
+
+        let rep = fs
+            .handle_raw_request(&build_fuse_request(
+                FUSE_LOOKUP,
+                1,
+                FUSE_ROOT_ID,
+                b"f.txt\0",
+            ))
+            .await
+            .unwrap();
+        let mut cur = &rep[..];
+        assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, 0);
+        let f_ino = FuseEntryOut::decode(&mut cur).unwrap().nodeid;
+
+        // 1a. Changing uid away from forced 1000 -> -EPERM, zero SFTP setstat calls.
+        let rep = fs
+            .handle_raw_request(&build_fuse_request(
+                FUSE_SETATTR,
+                2,
+                f_ino,
+                &build_setattr_body(FATTR_UID, 0, 0, 0, 0, 0, 0, 0),
+            ))
+            .await
+            .unwrap();
+        let mut cur = &rep[..];
+        assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, -libc::EPERM);
+
+        // 1b. Changing gid away from forced 1000 -> -EPERM.
+        let rep = fs
+            .handle_raw_request(&build_fuse_request(
+                FUSE_SETATTR,
+                3,
+                f_ino,
+                &build_setattr_body(FATTR_GID, 0, 0, 0, 0, 0, 0, 2000),
+            ))
+            .await
+            .unwrap();
+        let mut cur = &rep[..];
+        assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, -libc::EPERM);
+
+        // 1c. Mixed FATTR_SIZE | FATTR_UID with mismatched uid -> -EPERM before mutating size!
+        let rep = fs
+            .handle_raw_request(&build_fuse_request(
+                FUSE_SETATTR,
+                4,
+                f_ino,
+                &build_setattr_body(FATTR_SIZE | FATTR_UID, 0, 2, 0, 0, 0, 999, 0),
+            ))
+            .await
+            .unwrap();
+        let mut cur = &rep[..];
+        assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, -libc::EPERM);
+        assert!(server.state.lock().unwrap().setstat_log.is_empty());
+        assert_eq!(
+            server
+                .state
+                .lock()
+                .unwrap()
+                .read_file("/f.txt")
+                .unwrap()
+                .len(),
+            10
+        );
+
+        // 1d. Same forced uid/gid -> no-op, succeeds with ZERO SFTP setstat sent!
+        let rep = fs
+            .handle_raw_request(&build_fuse_request(
+                FUSE_SETATTR,
+                5,
+                f_ino,
+                &build_setattr_body(FATTR_UID | FATTR_GID, 0, 0, 0, 0, 0, 1000, 1000),
+            ))
+            .await
+            .unwrap();
+        let mut cur = &rep[..];
+        assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, 0);
+        let attr = FuseAttrOut::decode(&mut cur).unwrap().attr;
+        assert_eq!(attr.uid, 1000);
+        assert_eq!(attr.gid, 1000);
+        assert!(server.state.lock().unwrap().setstat_log.is_empty());
+
+        // 1e. Mixed FATTR_SIZE | FATTR_UID with same forced uid -> forwards ONLY size, refreshes cache.
+        let rep = fs
+            .handle_raw_request(&build_fuse_request(
+                FUSE_SETATTR,
+                6,
+                f_ino,
+                &build_setattr_body(FATTR_SIZE | FATTR_UID, 0, 4, 0, 0, 0, 1000, 0),
+            ))
+            .await
+            .unwrap();
+        let mut cur = &rep[..];
+        assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, 0);
+        let attr = FuseAttrOut::decode(&mut cur).unwrap().attr;
+        assert_eq!(attr.size, 4);
+        assert_eq!(attr.uid, 1000);
+        assert_eq!(attr.gid, 1000);
+        assert_eq!(cache.get_cached_attr(f_ino), Some(attr));
+        {
+            let st = server.state.lock().unwrap();
+            assert_eq!(st.setstat_log.len(), 1);
+            assert_eq!(st.setstat_log[0].size, Some(4));
+            assert_eq!(st.setstat_log[0].uid, None);
+            assert_eq!(st.setstat_log[0].gid, None);
+        }
+
+        // 1f. Mixed FATTR_MODE | FATTR_MTIME -> forwards mode & mtime without uid/gid, refreshes cache.
+        let rep = fs
+            .handle_raw_request(&build_fuse_request(
+                FUSE_SETATTR,
+                7,
+                f_ino,
+                &build_setattr_body(
+                    FATTR_MODE | FATTR_MTIME,
+                    0,
+                    0,
+                    0,
+                    1_700_000_888,
+                    0o750,
+                    0,
+                    0,
+                ),
+            ))
+            .await
+            .unwrap();
+        let mut cur = &rep[..];
+        assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, 0);
+        let attr = FuseAttrOut::decode(&mut cur).unwrap().attr;
+        assert_eq!(attr.mode, libc::S_IFREG | 0o750);
+        assert_eq!(attr.mtime, 1_700_000_888);
+        assert_eq!(attr.uid, 1000);
+        assert_eq!(attr.gid, 1000);
+        assert_eq!(cache.get_cached_attr(f_ino), Some(attr));
+        {
+            let st = server.state.lock().unwrap();
+            assert_eq!(st.setstat_log.len(), 2);
+            assert_eq!(st.setstat_log[1].permissions, Some(0o750));
+            assert_eq!(st.setstat_log[1].mtime, Some(1_700_000_888));
+            assert_eq!(st.setstat_log[1].uid, None);
+            assert_eq!(st.setstat_log[1].gid, None);
+        }
+
+        // 1g. Mixed FATTR_FH | FATTR_SIZE | FATTR_GID (open handle fsetstat path).
+        let mut open_body = BytesMut::new();
+        open_body.put_u32_le(libc::O_RDWR as u32);
+        open_body.put_u32_le(0);
+        let open_rep = fs
+            .handle_raw_request(&build_fuse_request(FUSE_OPEN, 8, f_ino, &open_body))
+            .await
+            .unwrap();
+        let mut cur = &open_rep[..];
+        assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, 0);
+        let fh = FuseOpenOut::decode(&mut cur).unwrap().fh;
+
+        let rep = fs
+            .handle_raw_request(&build_fuse_request(
+                FUSE_SETATTR,
+                9,
+                f_ino,
+                &build_setattr_body(FATTR_FH | FATTR_SIZE | FATTR_GID, fh, 2, 0, 0, 0, 0, 1000),
+            ))
+            .await
+            .unwrap();
+        let mut cur = &rep[..];
+        assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, 0);
+        let attr = FuseAttrOut::decode(&mut cur).unwrap().attr;
+        assert_eq!(attr.size, 2);
+        assert_eq!(attr.uid, 1000);
+        assert_eq!(attr.gid, 1000);
+        {
+            let st = server.state.lock().unwrap();
+            assert_eq!(st.setstat_log.len(), 3);
+            assert_eq!(st.setstat_log[2].size, Some(2));
+            assert_eq!(st.setstat_log[2].uid, None);
+            assert_eq!(st.setstat_log[2].gid, None);
+        }
+    }
+
+    // --- Case 2: Explicit force_uid=Some(0), force_gid=Some(0) on remote 1000:1000 file ---
+    {
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let mut init_state = MockServerState::with_root_owner(1000, 1000);
+        init_state.put_file("/z.txt", b"zero");
+        let server = spawn_mock_sftp_server(server_io, init_state, MockServerOptions::default());
+        let (sftp, _rx) = SftpClient::connect_stream(client_io, SftpClientConfig::default())
+            .await
+            .unwrap();
+        let fs = FuseFilesystem::new(
+            sftp,
+            Arc::new(InodeTable::new(
+                "/",
+                CacheConfig {
+                    default_uid: 1000,
+                    default_gid: 1000,
+                    force_uid: Some(0),
+                    force_gid: Some(0),
+                    ..CacheConfig::default()
+                },
+            )),
+            InFlightWriteBarrier::new(),
+            FuseFsConfig::default(),
+        );
+
+        let rep = fs
+            .handle_raw_request(&build_fuse_request(
+                FUSE_LOOKUP,
+                1,
+                FUSE_ROOT_ID,
+                b"z.txt\0",
+            ))
+            .await
+            .unwrap();
+        let mut cur = &rep[..];
+        assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, 0);
+        let entry = FuseEntryOut::decode(&mut cur).unwrap();
+        assert_eq!(entry.attr.uid, 0);
+        assert_eq!(entry.attr.gid, 0);
+
+        // Matching forced 0:0 is a no-op.
+        let rep = fs
+            .handle_raw_request(&build_fuse_request(
+                FUSE_SETATTR,
+                2,
+                entry.nodeid,
+                &build_setattr_body(FATTR_UID | FATTR_GID, 0, 0, 0, 0, 0, 0, 0),
+            ))
+            .await
+            .unwrap();
+        let mut cur = &rep[..];
+        assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, 0);
+        assert!(server.state.lock().unwrap().setstat_log.is_empty());
+
+        // Attempting to change to 1000 returns -EPERM.
+        let rep = fs
+            .handle_raw_request(&build_fuse_request(
+                FUSE_SETATTR,
+                3,
+                entry.nodeid,
+                &build_setattr_body(FATTR_UID, 0, 0, 0, 0, 0, 1000, 0),
+            ))
+            .await
+            .unwrap();
+        let mut cur = &rep[..];
+        assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, -libc::EPERM);
+    }
+
+    // --- Case 3: Partial force (force_uid=Some(1000), force_gid=None) preserves remote uid ---
+    {
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let mut init_state = MockServerState::with_root_owner(501, 501);
+        init_state.put_file("/p.txt", b"partial");
+        let server = spawn_mock_sftp_server(server_io, init_state, MockServerOptions::default());
+        let (sftp, _rx) = SftpClient::connect_stream(client_io, SftpClientConfig::default())
+            .await
+            .unwrap();
+        let fs = FuseFilesystem::new(
+            sftp,
+            Arc::new(InodeTable::new(
+                "/",
+                CacheConfig {
+                    default_uid: 1000,
+                    default_gid: 1000,
+                    force_uid: Some(1000),
+                    force_gid: None,
+                    ..CacheConfig::default()
+                },
+            )),
+            InFlightWriteBarrier::new(),
+            FuseFsConfig::default(),
+        );
+
+        let rep = fs
+            .handle_raw_request(&build_fuse_request(
+                FUSE_LOOKUP,
+                1,
+                FUSE_ROOT_ID,
+                b"p.txt\0",
+            ))
+            .await
+            .unwrap();
+        let mut cur = &rep[..];
+        assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, 0);
+        let entry = FuseEntryOut::decode(&mut cur).unwrap();
+        assert_eq!(entry.attr.uid, 1000);
+        assert_eq!(entry.attr.gid, 501);
+
+        let rep = fs
+            .handle_raw_request(&build_fuse_request(
+                FUSE_SETATTR,
+                2,
+                entry.nodeid,
+                &build_setattr_body(FATTR_GID, 0, 0, 0, 0, 0, 0, 2000),
+            ))
+            .await
+            .unwrap();
+        let mut cur = &rep[..];
+        assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, 0);
+        let attr = FuseAttrOut::decode(&mut cur).unwrap().attr;
+        assert_eq!(attr.uid, 1000);
+        assert_eq!(attr.gid, 2000);
+        let st = server.state.lock().unwrap();
+        assert_eq!(st.setstat_log.len(), 1);
+        assert_eq!(st.setstat_log[0].uid, Some(501));
+        assert_eq!(st.setstat_log[0].gid, Some(2000));
+    }
+
+    // --- Case 4: Unforced (force_uid=None, force_gid=None) preserves existing forwarding ---
+    {
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let mut init_state = MockServerState::with_root_owner(1000, 1000);
+        init_state.put_file("/u.txt", b"unforced");
+        let server = spawn_mock_sftp_server(server_io, init_state, MockServerOptions::default());
+        let (sftp, _rx) = SftpClient::connect_stream(client_io, SftpClientConfig::default())
+            .await
+            .unwrap();
+        let fs = FuseFilesystem::new(
+            sftp,
+            Arc::new(InodeTable::new("/", CacheConfig::default())),
+            InFlightWriteBarrier::new(),
+            FuseFsConfig::default(),
+        );
+
+        let rep = fs
+            .handle_raw_request(&build_fuse_request(
+                FUSE_LOOKUP,
+                1,
+                FUSE_ROOT_ID,
+                b"u.txt\0",
+            ))
+            .await
+            .unwrap();
+        let mut cur = &rep[..];
+        assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, 0);
+        let f_ino = FuseEntryOut::decode(&mut cur).unwrap().nodeid;
+
+        let rep = fs
+            .handle_raw_request(&build_fuse_request(
+                FUSE_SETATTR,
+                2,
+                f_ino,
+                &build_setattr_body(FATTR_UID | FATTR_GID, 0, 0, 0, 0, 0, 501, 502),
+            ))
+            .await
+            .unwrap();
+        let mut cur = &rep[..];
+        assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, 0);
+        let attr = FuseAttrOut::decode(&mut cur).unwrap().attr;
+        assert_eq!(attr.uid, 501);
+        assert_eq!(attr.gid, 502);
+        let st = server.state.lock().unwrap();
+        assert_eq!(st.setstat_log.len(), 1);
+        assert_eq!(st.setstat_log[0].uid, Some(501));
+        assert_eq!(st.setstat_log[0].gid, Some(502));
+    }
+
+    // --- Case 5: read_only mount rejects SETATTR with -EROFS ---
+    {
+        let (client_io, server_io) = tokio::io::duplex(128 * 1024);
+        let mut init_state = MockServerState::with_root_owner(0, 0);
+        init_state.put_file("/ro.txt", b"immutable");
+        let _server = spawn_mock_sftp_server(server_io, init_state, MockServerOptions::default());
+        let (sftp, _rx) = SftpClient::connect_stream(client_io, SftpClientConfig::default())
+            .await
+            .unwrap();
+        let fs = FuseFilesystem::new(
+            sftp,
+            Arc::new(InodeTable::new(
+                "/",
+                CacheConfig {
+                    default_uid: 1000,
+                    default_gid: 1000,
+                    force_uid: Some(1000),
+                    force_gid: Some(1000),
+                    ..CacheConfig::default()
+                },
+            )),
+            InFlightWriteBarrier::new(),
+            FuseFsConfig {
+                read_only: true,
+                ..FuseFsConfig::default()
+            },
+        );
+
+        let rep = fs
+            .handle_raw_request(&build_fuse_request(
+                FUSE_LOOKUP,
+                1,
+                FUSE_ROOT_ID,
+                b"ro.txt\0",
+            ))
+            .await
+            .unwrap();
+        let mut cur = &rep[..];
+        assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, 0);
+        let ro_ino = FuseEntryOut::decode(&mut cur).unwrap().nodeid;
+
+        for (unique, body) in [
+            (2, build_setattr_body(FATTR_SIZE, 0, 0, 0, 0, 0, 0, 0)),
+            (3, build_setattr_body(FATTR_UID, 0, 0, 0, 0, 0, 0, 0)),
+        ] {
+            let rep = fs
+                .handle_raw_request(&build_fuse_request(FUSE_SETATTR, unique, ro_ino, &body))
+                .await
+                .unwrap();
+            let mut cur = &rep[..];
+            assert_eq!(FuseOutHeader::decode(&mut cur).unwrap().error, -libc::EROFS);
+        }
+    }
+}

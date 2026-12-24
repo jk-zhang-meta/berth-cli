@@ -18,6 +18,8 @@ use berth_sshfs::sftp_wire::*;
 pub struct MockNode {
     pub is_dir: bool,
     pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
     pub data: Arc<Mutex<Vec<u8>>>,
     pub symlink_target: Option<String>,
     pub mtime: u32,
@@ -28,6 +30,8 @@ impl MockNode {
         Self {
             is_dir: false,
             mode: libc::S_IFREG | 0o644,
+            uid: 1000,
+            gid: 1000,
             data: Arc::new(Mutex::new(content.to_vec())),
             symlink_target: None,
             mtime: 1_700_000_000,
@@ -38,6 +42,8 @@ impl MockNode {
         Self {
             is_dir: true,
             mode: libc::S_IFDIR | 0o755,
+            uid: 1000,
+            gid: 1000,
             data: Arc::new(Mutex::new(Vec::new())),
             symlink_target: None,
             mtime: 1_700_000_000,
@@ -48,10 +54,23 @@ impl MockNode {
         Self {
             is_dir: false,
             mode: libc::S_IFLNK | 0o777,
+            uid: 1000,
+            gid: 1000,
             data: Arc::new(Mutex::new(target.as_bytes().to_vec())),
             symlink_target: Some(target.to_owned()),
             mtime: 1_700_000_000,
         }
+    }
+
+    pub fn with_owner(mut self, uid: u32, gid: u32) -> Self {
+        self.uid = uid;
+        self.gid = gid;
+        self
+    }
+
+    pub fn with_mode(mut self, mode: u32) -> Self {
+        self.mode = mode;
+        self
     }
 
     pub fn to_attrs(&self, nlink: u32) -> SftpAttrs {
@@ -62,8 +81,8 @@ impl MockNode {
         };
         SftpAttrs {
             size: Some(size),
-            uid: Some(1000),
-            gid: Some(1000),
+            uid: Some(self.uid),
+            gid: Some(self.gid),
             permissions: Some(self.mode),
             atime: Some(self.mtime),
             mtime: Some(self.mtime),
@@ -101,6 +120,8 @@ pub struct MockServerState {
     pub open_files: HashMap<Vec<u8>, String>,
     pub open_dirs: HashMap<Vec<u8>, (String, bool)>,
     pub next_handle: u32,
+    pub default_uid: u32,
+    pub default_gid: u32,
     pub lstat_count: usize,
     pub stat_count: usize,
     pub fsync_count: usize,
@@ -109,6 +130,7 @@ pub struct MockServerState {
     pub hardlink_count: usize,
     pub readdirplus_count: usize,
     pub standard_readdir_count: usize,
+    pub setstat_log: Vec<SftpAttrs>,
     pub write_chunks: Vec<(u64, usize)>,
     pub barrier_acks: Vec<u64>,
     pub ack_event_log: Vec<(u64, std::time::Instant)>,
@@ -116,17 +138,50 @@ pub struct MockServerState {
 
 impl MockServerState {
     pub fn with_root() -> Self {
-        let mut s = Self::default();
-        s.nodes.insert("/".to_owned(), MockNode::dir());
+        Self::with_root_owner(1000, 1000)
+    }
+
+    pub fn with_root_owner(uid: u32, gid: u32) -> Self {
+        let mut s = Self {
+            default_uid: uid,
+            default_gid: gid,
+            ..Self::default()
+        };
+        s.nodes
+            .insert("/".to_owned(), MockNode::dir().with_owner(uid, gid));
         s
     }
 
     pub fn put_file(&mut self, path: &str, data: &[u8]) {
-        self.nodes.insert(path.to_owned(), MockNode::file(data));
+        self.nodes.insert(
+            path.to_owned(),
+            MockNode::file(data).with_owner(self.default_uid, self.default_gid),
+        );
+    }
+
+    pub fn put_file_mode(&mut self, path: &str, data: &[u8], mode: u32) {
+        self.nodes.insert(
+            path.to_owned(),
+            MockNode::file(data)
+                .with_owner(self.default_uid, self.default_gid)
+                .with_mode(mode),
+        );
     }
 
     pub fn put_dir(&mut self, path: &str) {
-        self.nodes.insert(path.to_owned(), MockNode::dir());
+        self.nodes.insert(
+            path.to_owned(),
+            MockNode::dir().with_owner(self.default_uid, self.default_gid),
+        );
+    }
+
+    pub fn put_dir_mode(&mut self, path: &str, mode: u32) {
+        self.nodes.insert(
+            path.to_owned(),
+            MockNode::dir()
+                .with_owner(self.default_uid, self.default_gid)
+                .with_mode(mode),
+        );
     }
 
     pub fn read_file(&self, path: &str) -> Option<Vec<u8>> {
@@ -341,7 +396,7 @@ fn handle_mock_packet(
         } => {
             if !s.nodes.contains_key(&filename) {
                 if (pflags & SSH_FXF_CREAT) != 0 {
-                    let mut node = MockNode::file(&[]);
+                    let mut node = MockNode::file(&[]).with_owner(s.default_uid, s.default_gid);
                     if let Some(m) = attrs.permissions {
                         node.mode = libc::S_IFREG | (m & 0o7777);
                     }
@@ -451,6 +506,7 @@ fn handle_mock_packet(
             }
         }
         SftpPacket::Setstat { id, path, attrs } => {
+            s.setstat_log.push(attrs.clone());
             let Some(node) = s.nodes.get_mut(&path) else {
                 return Some(status_err(id, SftpStatusCode::NoSuchFile, "no such file"));
             };
@@ -460,12 +516,19 @@ fn handle_mock_packet(
             if let Some(perm) = attrs.permissions {
                 node.mode = (node.mode & libc::S_IFMT) | (perm & 0o7777);
             }
+            if let Some(uid) = attrs.uid {
+                node.uid = uid;
+            }
+            if let Some(gid) = attrs.gid {
+                node.gid = gid;
+            }
             if let Some(mt) = attrs.mtime {
                 node.mtime = mt;
             }
             Some(status_ok(id))
         }
         SftpPacket::Fsetstat { id, handle, attrs } => {
+            s.setstat_log.push(attrs.clone());
             let Some(path) = s.open_files.get(&handle.0).cloned() else {
                 return Some(status_err(id, SftpStatusCode::Failure, "bad handle"));
             };
@@ -477,6 +540,15 @@ fn handle_mock_packet(
             }
             if let Some(perm) = attrs.permissions {
                 node.mode = (node.mode & libc::S_IFMT) | (perm & 0o7777);
+            }
+            if let Some(uid) = attrs.uid {
+                node.uid = uid;
+            }
+            if let Some(gid) = attrs.gid {
+                node.gid = gid;
+            }
+            if let Some(mt) = attrs.mtime {
+                node.mtime = mt;
             }
             Some(status_ok(id))
         }
@@ -516,11 +588,15 @@ fn handle_mock_packet(
                 Some(status_err(id, SftpStatusCode::NoSuchFile, "no such file"))
             }
         }
-        SftpPacket::Mkdir { id, path, .. } => {
+        SftpPacket::Mkdir { id, path, attrs } => {
             if s.nodes.contains_key(&path) {
                 return Some(status_err(id, SftpStatusCode::Failure, "file exists"));
             }
-            s.nodes.insert(path, MockNode::dir());
+            let mut node = MockNode::dir().with_owner(s.default_uid, s.default_gid);
+            if let Some(m) = attrs.permissions {
+                node.mode = libc::S_IFDIR | (m & 0o7777);
+            }
+            s.nodes.insert(path, node);
             Some(status_ok(id))
         }
         SftpPacket::Rmdir { id, path } => {
@@ -593,7 +669,8 @@ fn handle_mock_packet(
             linkpath,
             targetpath,
         } => {
-            s.nodes.insert(linkpath, MockNode::symlink(&targetpath));
+            let node = MockNode::symlink(&targetpath).with_owner(s.default_uid, s.default_gid);
+            s.nodes.insert(linkpath, node);
             Some(status_ok(id))
         }
         SftpPacket::Extended { id, request, data } => match request.as_str() {

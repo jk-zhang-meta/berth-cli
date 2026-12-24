@@ -27,6 +27,16 @@ enum Command {
         path: PathBuf,
         size_mb: u64,
     },
+    CreateVhdx {
+        path: PathBuf,
+        size_mb: u64,
+        owner_sid: Option<String>,
+    },
+    ApplyDiskAcl {
+        path: PathBuf,
+        read_only: bool,
+        owner_sid: Option<String>,
+    },
     Serve {
         pipe: Option<String>,
         owner_sid: Option<String>,
@@ -54,7 +64,8 @@ where
     let mut expect_bytes: Option<u64> = None;
     let mut timeout_secs: u64 = 30;
     let mut vhdx_path: Option<PathBuf> = None;
-    let mut size_mb: u64 = 16;
+    let mut size_mb: Option<u64> = None;
+    let mut read_only = false;
 
     while i < list.len() {
         match list[i].as_str() {
@@ -62,6 +73,9 @@ where
             "--probe-hcs" => cmd_kind = Some("probe"),
             "--selftest-pipe" => cmd_kind = Some("selftest"),
             "--selftest-vhdx" => cmd_kind = Some("selftest_vhdx"),
+            "--create-vhdx" => cmd_kind = Some("create_vhdx"),
+            "--apply-disk-acl" => cmd_kind = Some("apply_disk_acl"),
+            "--read-only" => read_only = true,
             "--serve" => cmd_kind = Some("serve"),
             "--pipe" => {
                 i += 1;
@@ -82,7 +96,7 @@ where
                 let v = list
                     .get(i)
                     .ok_or_else(|| anyhow::anyhow!("--size-mb requires an integer size in MiB"))?;
-                size_mb = v.parse::<u64>().context("invalid --size-mb integer")?;
+                size_mb = Some(v.parse::<u64>().context("invalid --size-mb integer")?);
             }
             "--owner-sid" => {
                 i += 1;
@@ -141,7 +155,30 @@ where
             let path = vhdx_path.ok_or_else(|| {
                 anyhow::anyhow!("--selftest-vhdx requires --path <C:\\...\\test.vhdx>")
             })?;
-            Ok(Command::SelftestVhdx { path, size_mb })
+            Ok(Command::SelftestVhdx {
+                path,
+                size_mb: size_mb.unwrap_or(16),
+            })
+        }
+        Some("create_vhdx") => {
+            let path = vhdx_path.ok_or_else(|| {
+                anyhow::anyhow!("--create-vhdx requires --path <C:\\...\\home.vhdx>")
+            })?;
+            Ok(Command::CreateVhdx {
+                path,
+                size_mb: size_mb.unwrap_or(4096),
+                owner_sid,
+            })
+        }
+        Some("apply_disk_acl") => {
+            let path = vhdx_path.ok_or_else(|| {
+                anyhow::anyhow!("--apply-disk-acl requires --path <C:\\...\\disk.vhdx>")
+            })?;
+            Ok(Command::ApplyDiskAcl {
+                path,
+                read_only,
+                owner_sid,
+            })
         }
         Some("serve") => Ok(Command::Serve {
             pipe,
@@ -149,7 +186,7 @@ where
             auth_key_file,
         }),
         _ => bail!(
-            "must specify one of --probe-hcs, --selftest-pipe, --selftest-vhdx, or --serve (try --help)"
+            "must specify one of --probe-hcs, --selftest-pipe, --selftest-vhdx, --create-vhdx, --apply-disk-acl, or --serve (try --help)"
         ),
     }
 }
@@ -162,6 +199,8 @@ fn print_usage() {
            berth-vmhost --probe-hcs\n\
            berth-vmhost --selftest-pipe [--pipe <\\\\.\\pipe\\...>] [--auth-key-file <path>] [--mode ping|echo] [--expect-bytes <N>] [--timeout-secs <N>]\n\
            berth-vmhost --selftest-vhdx --path <C:\\...\\test.vhdx> [--size-mb <N>]\n\
+           berth-vmhost --create-vhdx --path <C:\\...\\home.vhdx> [--size-mb <N>] [--owner-sid <SID>]\n\
+           berth-vmhost --apply-disk-acl --path <C:\\...\\disk.vhdx> [--read-only] [--owner-sid <SID>]\n\
            berth-vmhost --serve [--pipe <\\\\.\\pipe\\Berth\\<SID>>] [--owner-sid <SID>] [--auth-key-file <path>]",
         env!("CARGO_PKG_VERSION")
     );
@@ -177,7 +216,8 @@ mod server_win {
         encode_hex, generate_random_32, validate_sid_string, write_protected_auth_key_file,
     };
     use berth_vmhost::vhdx::{
-        create_sparse_vhdx, inspect_vhdx_file, validate_disk_path_acl, validate_vhdx_path,
+        apply_disk_acl, create_sparse_vhdx, inspect_vhdx_file, validate_disk_path_acl,
+        validate_vhdx_path,
     };
     use berth_vmhost::{
         ControlRequest, ControlResponse, LiveVmCheck, ManagedVmMetadata, ReconcileDecision,
@@ -249,6 +289,110 @@ mod server_win {
             "region_table_checksum": format!("0x{:08x}", info.region_table_checksum),
             "crc32c_valid": true,
             "cleaned_up": cleaned_up,
+        });
+        println!("{summary}");
+        std::io::stdout().flush()?;
+        Ok(())
+    }
+
+    pub fn run_create_vhdx(
+        path: PathBuf,
+        size_mb: u64,
+        owner_sid_override: Option<String>,
+    ) -> Result<()> {
+        let path_str = path.to_string_lossy().into_owned();
+        validate_vhdx_path(&path_str)
+            .with_context(|| format!("validate VHDX path '{path_str}'"))?;
+        let owner_sid = match owner_sid_override {
+            Some(sid) => {
+                validate_sid_string(&sid)?;
+                sid
+            }
+            None => current_process_user_sid().context("resolve current process user SID")?,
+        };
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create parent directory {}", parent.display()))?;
+        }
+
+        let created = if !path.exists() {
+            create_sparse_vhdx(&path, size_mb).with_context(|| {
+                format!("create sparse VHDX via VirtDisk.dll at {}", path.display())
+            })?;
+            true
+        } else {
+            false
+        };
+
+        let info = inspect_vhdx_file(&path)
+            .with_context(|| format!("inspect VHDX at {}", path.display()))?;
+        let sddl = apply_disk_acl(&path, &owner_sid, false)
+            .with_context(|| format!("apply strict disk ACL to {}", path.display()))?;
+        let audit = validate_disk_path_acl(&path, &owner_sid)
+            .with_context(|| format!("audit disk ACL on {}", path.display()))?;
+        if !audit.compliant {
+            bail!(
+                "applied disk ACL failed compliance audit on '{}': {:?}",
+                path.display(),
+                audit.violations
+            );
+        }
+
+        let summary = serde_json::json!({
+            "ok": true,
+            "created": created,
+            "path": path_str,
+            "size_mb": size_mb,
+            "file_size_bytes": info.file_size_bytes,
+            "owner_sid": owner_sid,
+            "sddl": sddl,
+            "acl_compliant": audit.compliant,
+        });
+        println!("{summary}");
+        std::io::stdout().flush()?;
+        Ok(())
+    }
+
+    pub fn run_apply_disk_acl(
+        path: PathBuf,
+        read_only: bool,
+        owner_sid_override: Option<String>,
+    ) -> Result<()> {
+        let path_str = path.to_string_lossy().into_owned();
+        validate_vhdx_path(&path_str)
+            .with_context(|| format!("validate VHDX path '{path_str}'"))?;
+        if !path.is_file() {
+            bail!("VHDX file does not exist: {}", path.display());
+        }
+        let owner_sid = match owner_sid_override {
+            Some(sid) => {
+                validate_sid_string(&sid)?;
+                sid
+            }
+            None => current_process_user_sid().context("resolve current process user SID")?,
+        };
+
+        let sddl = apply_disk_acl(&path, &owner_sid, read_only)
+            .with_context(|| format!("apply strict disk ACL to {}", path.display()))?;
+        let audit = validate_disk_path_acl(&path, &owner_sid)
+            .with_context(|| format!("audit disk ACL on {}", path.display()))?;
+        if !audit.compliant {
+            bail!(
+                "applied disk ACL failed compliance audit on '{}': {:?}",
+                path.display(),
+                audit.violations
+            );
+        }
+
+        let summary = serde_json::json!({
+            "ok": true,
+            "path": path_str,
+            "read_only": read_only,
+            "owner_sid": owner_sid,
+            "sddl": sddl,
+            "acl_compliant": audit.compliant,
         });
         println!("{summary}");
         std::io::stdout().flush()?;
@@ -590,7 +734,15 @@ mod server_win {
             };
         };
 
-        let desired_digest = match spec.normalized_spec_digest() {
+        let mut effective_spec = spec.clone();
+        if !owner_sid.is_empty() && !effective_spec.hv_socket_sddl.contains(owner_sid) {
+            effective_spec.hv_socket_sddl = format!(
+                "{}(A;;FA;;;{owner_sid})",
+                effective_spec.hv_socket_sddl.trim()
+            );
+        }
+
+        let desired_digest = match effective_spec.normalized_spec_digest() {
             Ok(d) => d,
             Err(err) => {
                 return ControlResponse::Error {
@@ -598,7 +750,7 @@ mod server_win {
                 };
             }
         };
-        let config_json = match spec.to_hcs_json() {
+        let config_json = match effective_spec.to_hcs_json() {
             Ok(j) => j,
             Err(err) => {
                 return ControlResponse::Error {
@@ -851,14 +1003,32 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::SelftestVhdx { path, size_mb } => server_win::run_selftest_vhdx(path, size_mb),
         #[cfg(windows)]
+        Command::CreateVhdx {
+            path,
+            size_mb,
+            owner_sid,
+        } => server_win::run_create_vhdx(path, size_mb, owner_sid),
+        #[cfg(windows)]
+        Command::ApplyDiskAcl {
+            path,
+            read_only,
+            owner_sid,
+        } => server_win::run_apply_disk_acl(path, read_only, owner_sid),
+        #[cfg(windows)]
         Command::Serve {
             pipe,
             owner_sid,
             auth_key_file,
         } => server_win::run_serve(pipe, owner_sid, auth_key_file),
         #[cfg(not(windows))]
-        Command::SelftestPipe { .. } | Command::SelftestVhdx { .. } | Command::Serve { .. } => {
-            bail!("--selftest-pipe, --selftest-vhdx, and --serve require Windows APIs")
+        Command::SelftestPipe { .. }
+        | Command::SelftestVhdx { .. }
+        | Command::CreateVhdx { .. }
+        | Command::ApplyDiskAcl { .. }
+        | Command::Serve { .. } => {
+            bail!(
+                "--selftest-pipe, --selftest-vhdx, --create-vhdx, --apply-disk-acl, and --serve require Windows APIs"
+            )
         }
     }
 }
@@ -921,6 +1091,64 @@ mod tests {
                 auth_key_file: Some(PathBuf::from(r"C:\Temp\auth.key")),
             }
         );
+        assert_eq!(
+            parse_args([
+                "--create-vhdx",
+                "--path",
+                r"C:\Users\alice\.local\state\berth\vm\accounts\acct-1\home.vhdx",
+            ])
+            .unwrap(),
+            Command::CreateVhdx {
+                path: PathBuf::from(
+                    r"C:\Users\alice\.local\state\berth\vm\accounts\acct-1\home.vhdx"
+                ),
+                size_mb: 4096,
+                owner_sid: None,
+            }
+        );
+        assert_eq!(
+            parse_args([
+                "--create-vhdx",
+                "--path",
+                r"C:\Temp\home.vhdx",
+                "--size-mb",
+                "8192",
+                "--owner-sid",
+                "S-1-5-21-1-2-3-1001",
+            ])
+            .unwrap(),
+            Command::CreateVhdx {
+                path: PathBuf::from(r"C:\Temp\home.vhdx"),
+                size_mb: 8192,
+                owner_sid: Some("S-1-5-21-1-2-3-1001".into()),
+            }
+        );
+        assert!(parse_args(["--create-vhdx"]).is_err());
+
+        assert_eq!(
+            parse_args([
+                "--apply-disk-acl",
+                "--path",
+                r"C:\Temp\base.vhdx",
+                "--read-only",
+            ])
+            .unwrap(),
+            Command::ApplyDiskAcl {
+                path: PathBuf::from(r"C:\Temp\base.vhdx"),
+                read_only: true,
+                owner_sid: None,
+            }
+        );
+        assert_eq!(
+            parse_args(["--apply-disk-acl", "--path", r"C:\Temp\home.vhdx"]).unwrap(),
+            Command::ApplyDiskAcl {
+                path: PathBuf::from(r"C:\Temp\home.vhdx"),
+                read_only: false,
+                owner_sid: None,
+            }
+        );
+        assert!(parse_args(["--apply-disk-acl"]).is_err());
+
         assert!(parse_args(["--unknown"]).is_err());
     }
 }

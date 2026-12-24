@@ -944,17 +944,20 @@ class TestImageConfigsAndGuestNeutrality(unittest.TestCase):
         }
         expected = {
             "bash",
+            "bubblewrap",
             "ca-certificates",
             "coreutils",
             "curl",
+            "e2fsprogs",
             "fd-find",
             "git",
             "iproute2",
             "jq",
             "openssh-client",
             "procps",
-            "python3-minimal",
+            "python3",
             "ripgrep",
+            "socat",
             "tzdata",
             "util-linux",
         }

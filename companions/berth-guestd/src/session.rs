@@ -18,24 +18,26 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
-use berth_protocol::{BarrierPhase, MuxStream, SyncedAssetFile};
+use berth_protocol::{BarrierPhase, ChannelKind, MuxStream, StreamMux, SyncedAssetFile};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::fuse_watchdog::{FuseWatchdog, FuseWatchdogError, RevokeOutcome, discover_fuse_conn_id};
 use crate::init::{
-    GUEST_HOME_DIR, GUEST_INBOX_DIR, GUEST_SYS_STATE_DIR, GUEST_WORKSPACE_DIR,
-    GUEST_WORKSTATION_MNT_DIR, GuestOsOps, InitError, ManagedPidRegistry, MountFlags, MountSpec,
-    PROC_MOUNTINFO_PATH, contains_forbidden_guest_brand, global_pid_registry,
+    GUEST_HOME_DIR, GUEST_INBOX_DIR, GUEST_SYS_STATE_DIR, GUEST_WORKFLOW_ASSETS_DIR,
+    GUEST_WORKSPACE_DIR, GUEST_WORKSTATION_MNT_DIR, GuestOsOps, InitError, ManagedPidRegistry,
+    MountFlags, MountSpec, PROC_MOUNTINFO_PATH, contains_forbidden_guest_brand,
+    global_pid_registry,
 };
 use crate::session_sync::sha256_hex;
 use crate::status::{
@@ -43,9 +45,13 @@ use crate::status::{
     publish_workstation_prompt,
 };
 
+#[cfg(unix)]
+pub use pty_unix::run_exec_trampoline;
+
 /// Default session-local IPv4 CIDR assigned to each isolated `netns`'s `tun0`.
 pub const SESSION_TUN_IFNAME: &str = "tun0";
 pub const SESSION_TUN_IPV4_CIDR: &str = "10.200.0.2/24";
+pub const SESSION_TUN_GATEWAY_IPV4: &str = "10.200.0.1";
 pub const SESSION_TUN_MTU: u32 = 1500;
 
 /// Default host-side SFTP VIP reachable inside each session's isolated `netns`.
@@ -53,6 +59,17 @@ pub const SESSION_SSHFS_HOST: &str = "10.200.0.10";
 pub const SESSION_SSHFS_PORT: u16 = 22;
 pub const DEFAULT_SSHFS_BIN: &str = "/usr/bin/sshfs";
 pub const DEFAULT_SSHFS_READY_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Neutral filenames written into `/run/sys-state/` for `ssh workstation`.
+pub const WORKSTATION_ID_FILENAME: &str = "workstation_id";
+pub const WORKSTATION_KNOWN_HOSTS_FILENAME: &str = "workstation_known_hosts";
+
+/// Neutral relative directory and filename for the persisted workflow asset
+/// ownership manifest under `<home_dir>`.
+const SYNC_MANIFEST_REL_DIR: &str = ".local/state";
+const SYNC_MANIFEST_FILENAME: &str = ".sync-manifest.json";
+
+static CREDENTIAL_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Initial JSON header sent as the first frame on `ChannelKind::Pty` and
 /// `ChannelKind::NetFrame` streams to bind the stream to an exact `session_id`.
@@ -426,21 +443,94 @@ fn write_secret_file_0600(path: &Path, content: &[u8]) -> Result<(), SessionErro
     Ok(())
 }
 
+fn shred_and_remove_file(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.is_file()
+    {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+        if let Ok(mut f) = OpenOptions::new().write(true).open(path) {
+            let zeros = vec![0u8; meta.len().min(65_536) as usize];
+            let _ = f.write_all(&zeros);
+            let _ = f.sync_all();
+        }
+        let _ = fs::remove_file(path);
+    }
+}
+
 fn shred_and_remove_key_dir(dir: &Path) {
     for name in ["identity", "host.pub"] {
-        let p = dir.join(name);
-        if let Ok(meta) = fs::symlink_metadata(&p)
-            && meta.is_file()
-        {
-            if let Ok(mut f) = OpenOptions::new().write(true).open(&p) {
-                let zeros = vec![0u8; meta.len().min(65_536) as usize];
-                let _ = f.write_all(&zeros);
-                let _ = f.sync_all();
-            }
-            let _ = fs::remove_file(&p);
-        }
+        shred_and_remove_file(&dir.join(name));
     }
     let _ = fs::remove_dir_all(dir);
+}
+
+fn atomic_write_session_file(
+    dir: &Path,
+    filename: &str,
+    data: &[u8],
+    mode: u32,
+    chown_owner: Option<(&dyn GuestOsOps, u32, u32)>,
+) -> Result<PathBuf, SessionError> {
+    let target = dir.join(filename);
+    let seq = CREDENTIAL_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".{filename}.tmp.{}.{seq}", std::process::id()));
+
+    let res: Result<(), SessionError> = (|| {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path).map_err(|source| SessionError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        file.write_all(data).map_err(|source| SessionError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        file.sync_all().map_err(|source| SessionError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        drop(file);
+
+        if let Some((os_ops, uid, gid)) = chown_owner {
+            os_ops.chown(&tmp_path, uid, gid)?;
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode)).map_err(|source| {
+                SessionError::Io {
+                    path: tmp_path.clone(),
+                    source,
+                }
+            })?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+
+        fs::rename(&tmp_path, &target).map_err(|source| SessionError::Io {
+            path: target.clone(),
+            source,
+        })?;
+        Ok(())
+    })();
+
+    if let Err(err) = res {
+        shred_and_remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(target)
 }
 
 impl MountRunner for LinuxSshfsMountRunner {
@@ -1027,17 +1117,180 @@ impl SessionNetRouter {
     }
 }
 
+/// Dropping the write end closes the start-gate pipe and wakes the
+/// `--exec-trampoline` child to `chdir(<guest_cwd>)` and `execvp(argv)`.
+struct StartGate {
+    #[cfg(unix)]
+    _write_fd: std::os::fd::OwnedFd,
+}
+
+struct GatewayConnTasksGuard {
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl GatewayConnTasksGuard {
+    fn new() -> Self {
+        Self {
+            handles: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, handle: JoinHandle<()>) {
+        self.handles.retain(|h| !h.is_finished());
+        self.handles.push(handle);
+    }
+}
+
+impl Drop for GatewayConnTasksGuard {
+    fn drop(&mut self) {
+        for handle in self.handles.drain(..) {
+            handle.abort();
+        }
+    }
+}
+
+async fn proxy_gateway_connection(
+    session_id: String,
+    tcp: tokio::net::TcpStream,
+    mux: Arc<StreamMux>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _ = tcp.set_nodelay(true);
+    let bind_bytes = match (StreamBind {
+        session_id: session_id.clone(),
+    })
+    .encode_bytes()
+    {
+        Ok(b) => b,
+        Err(err) => {
+            warn!(session_id = %session_id, error = %err, "failed to encode gateway StreamBind");
+            return;
+        }
+    };
+
+    let stream = match mux.open_stream(ChannelKind::Gateway).await {
+        Ok(s) => s,
+        Err(err) => {
+            debug!(session_id = %session_id, error = %err, "failed to open ChannelKind::Gateway stream");
+            return;
+        }
+    };
+
+    if let Err(err) = stream.send_message(bind_bytes).await {
+        debug!(session_id = %session_id, error = %err, "failed to send Gateway StreamBind");
+        let _ = stream.cancel().await;
+        return;
+    }
+
+    let (mut tcp_rd, mut tcp_wr) = tcp.into_split();
+    let (mux_rd, mux_wr) = stream.split();
+
+    let tcp_to_mux = async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match tcp_rd.read(&mut buf).await {
+                Ok(0) => {
+                    let _ = mux_wr.finish().await;
+                    break;
+                }
+                Ok(n) => {
+                    if mux_wr
+                        .send(Bytes::copy_from_slice(&buf[..n]))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    let _ = mux_wr.cancel().await;
+                    break;
+                }
+            }
+        }
+    };
+
+    let mux_to_tcp = async move {
+        loop {
+            match mux_rd.recv().await {
+                Ok(Some(chunk)) => {
+                    if tcp_wr.write_all(&chunk).await.is_err() {
+                        let _ = mux_rd.cancel().await;
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    let _ = tcp_wr.shutdown().await;
+                    break;
+                }
+                Err(_) => {
+                    let _ = tcp_wr.shutdown().await;
+                    break;
+                }
+            }
+        }
+    };
+
+    tokio::join!(tcp_to_mux, mux_to_tcp);
+}
+
+pub(crate) fn spawn_gateway_proxy_task(
+    session_id: String,
+    std_listener: std::net::TcpListener,
+    mux: Weak<StreamMux>,
+) -> Result<JoinHandle<()>, SessionError> {
+    std_listener
+        .set_nonblocking(true)
+        .map_err(|e| SessionError::NetSetup(format!("gateway listener set_nonblocking: {e}")))?;
+    let listener = tokio::net::TcpListener::from_std(std_listener)
+        .map_err(|e| SessionError::NetSetup(format!("gateway listener from_std: {e}")))?;
+
+    Ok(tokio::spawn(async move {
+        let mut conn_guard = GatewayConnTasksGuard::new();
+        loop {
+            match listener.accept().await {
+                Ok((tcp, _peer)) => {
+                    let Some(mux_arc) = mux.upgrade() else {
+                        debug!(session_id = %session_id, "mux dropped; stopping gateway proxy");
+                        break;
+                    };
+                    let sid = session_id.clone();
+                    conn_guard.push(tokio::spawn(async move {
+                        proxy_gateway_connection(sid, tcp, mux_arc).await;
+                    }));
+                }
+                Err(err) => {
+                    debug!(session_id = %session_id, error = %err, "gateway loopback accept error");
+                    break;
+                }
+            }
+        }
+    }))
+}
+
 /// Active isolated session context managed by [`SessionManager`].
 pub struct SessionContext {
     pub session_id: String,
+    pub agent: String,
     pub pid: u32,
     pub paths: SessionPaths,
     pub workstation_enabled: bool,
     pub read_only_workspace: bool,
     pub gateway_loopback_port: u16,
+    namespace_mode: NamespaceMode,
+    home_dir: PathBuf,
+    dev_uid: u32,
+    dev_gid: u32,
+    os_ops: Arc<dyn GuestOsOps>,
     pty_master: Option<Arc<pty_unix::PtyMaster>>,
+    exec_pipes: Mutex<Option<pty_unix::ExecPipes>>,
+    exec_attach_notify: Notify,
+    cancel_requested: AtomicBool,
     pty_pump_task: Mutex<Option<JoinHandle<()>>>,
     tun_pump_task: Mutex<Option<JoinHandle<()>>>,
+    gateway_proxy_task: Mutex<Option<JoinHandle<()>>>,
+    start_gate: Mutex<Option<StartGate>>,
     net_router: Arc<SessionNetRouter>,
     net_ready: bool,
     mounts: Mutex<BTreeMap<String, SessionMountMeta>>,
@@ -1047,7 +1300,27 @@ pub struct SessionContext {
     exited: Mutex<bool>,
 }
 
+impl Drop for SessionContext {
+    fn drop(&mut self) {
+        self.release_start_gate();
+        if let Ok(mut slot) = self.gateway_proxy_task.lock()
+            && let Some(task) = slot.take()
+        {
+            task.abort();
+        }
+        self.shred_workstation_identity();
+    }
+}
+
 impl SessionContext {
+    /// Releases the synchronous `--exec-trampoline` start gate (idempotent),
+    /// waking the child to `chdir(<guest_cwd>)` and `execvp` its target argv.
+    pub fn release_start_gate(&self) {
+        if let Ok(mut slot) = self.start_gate.lock() {
+            drop(slot.take());
+        }
+    }
+
     /// Returns `true` when this session's isolated `netns`/`tun0` path and pump
     /// passed readiness verification prior to `SessionStarted`.
     #[must_use]
@@ -1079,7 +1352,8 @@ impl SessionContext {
             .attach_stream(self.session_id.clone(), stream);
     }
 
-    /// Attaches a `ChannelKind::Pty` stream bidirectionally to this session's PTY.
+    /// Attaches a `ChannelKind::Pty` stream bidirectionally to this session's PTY
+    /// and releases the `--exec-trampoline` start gate.
     pub fn attach_pty_stream(&self, stream: MuxStream) -> Result<(), SessionError> {
         let Some(master) = self.pty_master.as_ref().map(Arc::clone) else {
             return Err(SessionError::Pty(
@@ -1094,7 +1368,120 @@ impl SessionContext {
         if let Some(prev) = slot.replace(task) {
             prev.abort();
         }
+        drop(slot);
+        self.release_start_gate();
         Ok(())
+    }
+
+    /// Attaches a `ChannelKind::Exec` stream to this session's clean pipe I/O
+    /// (when spawned with `term == "dumb"`) or non-echo PTY fallback, and
+    /// releases the `--exec-trampoline` start gate.
+    pub fn attach_exec_stream(&self, stream: MuxStream) -> Result<(), SessionError> {
+        let sid = self.session_id.clone();
+        let task = if let Some(pipes) = self.exec_pipes.lock().expect("exec pipes lock").take() {
+            self.exec_attach_notify.notify_waiters();
+            tokio::spawn(async move {
+                pty_unix::pump_exec_pipes(sid, pipes, stream).await;
+            })
+        } else if let Some(master) = self.pty_master.as_ref().map(Arc::clone) {
+            if let Err(err) = master.configure_exec_mode() {
+                warn!(session_id = %self.session_id, error = %err, "failed to disable PTY echo/ONLCR for exec stream");
+            }
+            tokio::spawn(async move {
+                pty_unix::pump_pty_stream(sid, master, stream).await;
+            })
+        } else {
+            return Err(SessionError::Pty(
+                "session has no active exec pipes or PTY master".to_string(),
+            ));
+        };
+
+        let mut slot = self.pty_pump_task.lock().expect("pty pump lock");
+        if let Some(prev) = slot.replace(task) {
+            prev.abort();
+        }
+        drop(slot);
+        self.release_start_gate();
+        Ok(())
+    }
+
+    async fn wait_for_exec_attach_if_pending(&self) {
+        let notified = self.exec_attach_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let still_pending = !self.cancel_requested.load(Ordering::SeqCst)
+            && self.exec_pipes.lock().expect("exec pipes lock").is_some();
+        if !still_pending {
+            return;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), notified).await;
+    }
+
+    fn signal_cancel_waiters(&self) {
+        self.cancel_requested.store(true, Ordering::SeqCst);
+        self.exec_attach_notify.notify_waiters();
+    }
+
+    /// Attaches a pre-bound loopback `TcpListener` to forward incoming
+    /// connections from this session over `ChannelKind::Gateway` on `mux`.
+    pub fn attach_gateway_listener(
+        &self,
+        std_listener: std::net::TcpListener,
+        mux: Weak<StreamMux>,
+    ) -> Result<(), SessionError> {
+        let task = spawn_gateway_proxy_task(self.session_id.clone(), std_listener, mux)?;
+        let mut slot = self.gateway_proxy_task.lock().expect("gateway proxy lock");
+        if let Some(prev) = slot.replace(task) {
+            prev.abort();
+        }
+        Ok(())
+    }
+
+    fn write_workstation_ssh_credentials(
+        &self,
+        ssh_private_key_openssh: &str,
+        ssh_host_pubkey_openssh: &str,
+    ) -> Result<(), SessionError> {
+        let id_owner = (self.namespace_mode == NamespaceMode::LinuxKernel).then_some((
+            self.os_ops.as_ref(),
+            self.dev_uid,
+            self.dev_gid,
+        ));
+        let kh_owner = (self.namespace_mode == NamespaceMode::LinuxKernel).then_some((
+            self.os_ops.as_ref(),
+            0u32,
+            0u32,
+        ));
+
+        atomic_write_session_file(
+            &self.paths.sys_state_dir,
+            WORKSTATION_ID_FILENAME,
+            ssh_private_key_openssh.as_bytes(),
+            0o400,
+            id_owner,
+        )?;
+        let known_hosts_line = format!(
+            "{} {}\n",
+            SESSION_SSHFS_HOST,
+            ssh_host_pubkey_openssh.trim()
+        );
+        if let Err(err) = atomic_write_session_file(
+            &self.paths.sys_state_dir,
+            WORKSTATION_KNOWN_HOSTS_FILENAME,
+            known_hosts_line.as_bytes(),
+            0o444,
+            kh_owner,
+        ) {
+            self.shred_workstation_identity();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Zero-overwrites and removes `workstation_id` from this session's
+    /// isolated `sys-state` directory.
+    pub fn shred_workstation_identity(&self) {
+        shred_and_remove_file(&self.paths.sys_state_dir.join(WORKSTATION_ID_FILENAME));
     }
 
     /// Resizes the session's PTY and delivers `SIGWINCH`.
@@ -1422,6 +1809,25 @@ impl SessionContext {
             }
         }
 
+        // In real LinuxKernel mode (when `/home/dev` exists), project safe
+        // read-only regular files into `/home/dev/.{claude,codex,gemini,grok}/...`
+        // copied from `gen_dir` with a persisted neutral ownership manifest,
+        // without ever touching writable session history or user-owned files.
+        if self.namespace_mode == NamespaceMode::LinuxKernel && self.home_dir.is_dir() {
+            let rel_paths: Vec<PathBuf> = validated.iter().map(|(p, _, _)| p.clone()).collect();
+            let _ = project_workflow_assets_to_home_dir(
+                &self.home_dir,
+                &gen_dir,
+                &self.agent,
+                generation,
+                &rel_paths,
+                self.namespace_mode,
+                self.dev_uid,
+                self.dev_gid,
+                self.os_ops.as_ref(),
+            );
+        }
+
         *gen_guard = Some(generation);
         Ok(gen_dir)
     }
@@ -1437,6 +1843,8 @@ impl SessionContext {
         let doc = serde_json::json!({
             "enabled": self.workstation_enabled,
             "read_only_workspace": self.read_only_workspace,
+            "shell": "/bin/bash",
+            "workspace": GUEST_WORKSPACE_DIR,
             "workspace_path": GUEST_WORKSPACE_DIR,
             "mount_root": GUEST_WORKSTATION_MNT_DIR,
             "mounts": mounts,
@@ -1493,11 +1901,21 @@ impl SessionContext {
 
     fn mark_exited(&self) {
         *self.exited.lock().expect("exited lock") = true;
+        self.release_start_gate();
         self.net_router.shutdown();
         if let Some(task) = self.tun_pump_task.lock().expect("tun pump lock").take() {
             task.abort();
         }
-        // `pty_pump_task` finishes naturally once the PTY master reaches EOF/EIO
+        if let Some(task) = self
+            .gateway_proxy_task
+            .lock()
+            .expect("gateway proxy lock")
+            .take()
+        {
+            task.abort();
+        }
+        self.shred_workstation_identity();
+        // `pty_pump_task` finishes naturally once the PTY master / exec pipes reach EOF
         // and the peer acknowledges stream close (bounded internally).
     }
 }
@@ -1505,6 +1923,7 @@ impl SessionContext {
 /// Manages all concurrent isolated sessions inside `berth-guestd`.
 pub struct SessionManager {
     sessions_base_dir: PathBuf,
+    home_dir: PathBuf,
     namespace_mode: NamespaceMode,
     dev_uid: u32,
     dev_gid: u32,
@@ -1514,6 +1933,7 @@ pub struct SessionManager {
     mount_runner: Arc<dyn MountRunner>,
     pid_registry: Arc<ManagedPidRegistry>,
     exit_tx: mpsc::Sender<SessionExitEvent>,
+    mux: Mutex<Option<Weak<StreamMux>>>,
     sessions: Mutex<BTreeMap<String, Arc<SessionContext>>>,
 }
 
@@ -1562,6 +1982,7 @@ impl SessionManager {
     ) -> Self {
         Self {
             sessions_base_dir,
+            home_dir: PathBuf::from(GUEST_HOME_DIR),
             namespace_mode,
             dev_uid,
             dev_gid,
@@ -1571,8 +1992,44 @@ impl SessionManager {
             mount_runner,
             pid_registry: Arc::clone(global_pid_registry()),
             exit_tx,
+            mux: Mutex::new(None),
             sessions: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Sets the guest home directory used for non-secret workflow asset projection.
+    #[must_use]
+    pub fn with_home_dir(mut self, home_dir: PathBuf) -> Self {
+        self.home_dir = home_dir;
+        self
+    }
+
+    /// Attaches the active server [`StreamMux`] so sessions with a loopback
+    /// gateway port can open `ChannelKind::Gateway` proxy streams.
+    pub fn attach_mux(&self, mux: &Arc<StreamMux>) {
+        *self.mux.lock().expect("mux lock") = Some(Arc::downgrade(mux));
+    }
+
+    /// Detaches the active [`StreamMux`] when the transport closes.
+    pub fn detach_mux(&self) {
+        *self.mux.lock().expect("mux lock") = None;
+    }
+
+    /// Attaches a pre-bound loopback `TcpListener` for `session_id` using the
+    /// currently attached [`StreamMux`].
+    pub fn attach_gateway_listener_for_session(
+        &self,
+        session_id: &str,
+        std_listener: std::net::TcpListener,
+    ) -> Result<(), SessionError> {
+        let ctx = self
+            .get(session_id)
+            .ok_or_else(|| SessionError::UnknownSession(session_id.to_string()))?;
+        let mux_weak =
+            self.mux.lock().expect("mux lock").clone().ok_or_else(|| {
+                SessionError::NetSetup("no active StreamMux attached".to_string())
+            })?;
+        ctx.attach_gateway_listener(std_listener, mux_weak)
     }
 
     #[must_use]
@@ -1658,14 +2115,17 @@ impl SessionManager {
             }
         };
 
-        // Spawn PTY-attached child process under `pid_registry.lock_spawn()` so
+        let use_pipes = spec.term.eq_ignore_ascii_case("dumb");
+
+        // Spawn PTY or pipe-attached child process under `pid_registry.lock_spawn()` so
         // PID-1 `reap_zombies()` can NEVER reap this child before registration!
         let spawn_res = {
             let _spawn_guard = self.pid_registry.lock_spawn();
-            pty_unix::spawn_pty_process(
+            pty_unix::spawn_session_process(
                 &spec.argv,
                 &child_env,
                 &spawn_cwd,
+                use_pipes,
                 spec.cols.max(1),
                 spec.rows.max(1),
                 self.namespace_mode,
@@ -1674,12 +2134,12 @@ impl SessionManager {
                 self.dev_uid,
                 self.dev_gid,
             )
-            .map(|(pid, pty_master, child)| {
+            .map(|(pid, session_io, start_gate, child)| {
                 let managed_exit_rx = self.pid_registry.register_locked(pid);
-                (pid, pty_master, child, managed_exit_rx)
+                (pid, session_io, start_gate, child, managed_exit_rx)
             })
         };
-        let (pid, pty_master, mut child, mut managed_exit_rx) = match spawn_res {
+        let (pid, session_io, start_gate, mut child, mut managed_exit_rx) = match spawn_res {
             Ok(tup) => tup,
             Err(err) => {
                 self.status_registry.unregister_session(&spec.session_id);
@@ -1689,34 +2149,41 @@ impl SessionManager {
 
         let net_router = Arc::new(SessionNetRouter::new());
 
-        // Verify `tun0` netns configuration and pump task readiness BEFORE
-        // registering the session or sending `SessionStarted` (fail closed!).
+        // Verify `tun0` netns configuration, default route, loopback gateway listener,
+        // and pump task readiness BEFORE registering the session or sending
+        // `SessionStarted` (fail closed!).
         #[cfg(target_os = "linux")]
-        let tun_pump_task = if self.namespace_mode == NamespaceMode::LinuxKernel {
+        let (tun_pump_task, gateway_proxy_task) = if self.namespace_mode
+            == NamespaceMode::LinuxKernel
+        {
             if pid == 0 {
                 self.cleanup_failed_start(&spec.session_id, pid, &mut child)
                     .await;
+                drop(start_gate);
                 return Err(SessionError::NetSetup(
                     "spawned session has invalid pid 0".to_string(),
                 ));
             }
+            let gw_port = spec.gateway_loopback_port;
             let tun_setup = tokio::task::spawn_blocking(move || {
                 pty_unix::open_tun_in_pid_netns(
                     pid,
                     SESSION_TUN_IFNAME,
                     SESSION_TUN_IPV4_CIDR,
                     SESSION_TUN_MTU,
+                    gw_port,
                 )
             })
             .await
             .map_err(|e| SessionError::NetSetup(format!("tun setup join error: {e}")))
             .and_then(|r| r);
 
-            let tun_fd = match tun_setup {
-                Ok(fd) => fd,
+            let (tun_fd, gateway_listener) = match tun_setup {
+                Ok(pair) => pair,
                 Err(err) => {
                     self.cleanup_failed_start(&spec.session_id, pid, &mut child)
                         .await;
+                    drop(start_gate);
                     return Err(err);
                 }
             };
@@ -1724,34 +2191,69 @@ impl SessionManager {
             let Some(ep) = net_router.take_guest_endpoint() else {
                 self.cleanup_failed_start(&spec.session_id, pid, &mut child)
                     .await;
+                drop(start_gate);
                 return Err(SessionError::NetSetup(
                     "session net router endpoint unavailable".to_string(),
                 ));
             };
 
-            match pty_unix::spawn_linux_tun_pump(spec.session_id.clone(), tun_fd, ep).await {
-                Ok(handle) => Some(handle),
-                Err(err) => {
-                    self.cleanup_failed_start(&spec.session_id, pid, &mut child)
-                        .await;
-                    return Err(err);
+            let tun_handle =
+                match pty_unix::spawn_linux_tun_pump(spec.session_id.clone(), tun_fd, ep).await {
+                    Ok(handle) => handle,
+                    Err(err) => {
+                        self.cleanup_failed_start(&spec.session_id, pid, &mut child)
+                            .await;
+                        drop(start_gate);
+                        return Err(err);
+                    }
+                };
+
+            let gw_handle = if let Some(std_listener) = gateway_listener {
+                let mux_weak = self.mux.lock().expect("mux lock").clone();
+                if let Some(mw) = mux_weak {
+                    match spawn_gateway_proxy_task(spec.session_id.clone(), std_listener, mw) {
+                        Ok(h) => Some(h),
+                        Err(err) => {
+                            tun_handle.abort();
+                            self.cleanup_failed_start(&spec.session_id, pid, &mut child)
+                                .await;
+                            drop(start_gate);
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    warn!(
+                        session_id = %spec.session_id,
+                        port = gw_port,
+                        "gateway loopback port requested without attached StreamMux"
+                    );
+                    None
                 }
-            }
+            } else {
+                None
+            };
+
+            (Some(tun_handle), gw_handle)
         } else {
             if !net_router.is_ready() {
                 self.cleanup_failed_start(&spec.session_id, pid, &mut child)
                     .await;
+                drop(start_gate);
                 return Err(SessionError::NetSetup(
                     "simulated session net router is not ready".to_string(),
                 ));
             }
-            None
+            (None, None)
         };
         #[cfg(not(target_os = "linux"))]
-        let tun_pump_task: Option<JoinHandle<()>> = {
+        let (tun_pump_task, gateway_proxy_task): (
+            Option<JoinHandle<()>>,
+            Option<JoinHandle<()>>,
+        ) = {
             if self.namespace_mode == NamespaceMode::LinuxKernel {
                 self.cleanup_failed_start(&spec.session_id, pid, &mut child)
                     .await;
+                drop(start_gate);
                 return Err(SessionError::NetSetup(
                     "LinuxKernel netns tun0 requires Linux".to_string(),
                 ));
@@ -1759,23 +2261,40 @@ impl SessionManager {
             if !net_router.is_ready() {
                 self.cleanup_failed_start(&spec.session_id, pid, &mut child)
                     .await;
+                drop(start_gate);
                 return Err(SessionError::NetSetup(
                     "simulated session net router is not ready".to_string(),
                 ));
             }
-            None
+            (None, None)
+        };
+
+        let (pty_master, exec_pipes) = match session_io {
+            pty_unix::SessionIo::Pty(master) => (Some(Arc::new(master)), None),
+            pty_unix::SessionIo::Pipes(pipes) => (None, Some(pipes)),
         };
 
         let ctx = Arc::new(SessionContext {
             session_id: spec.session_id.clone(),
+            agent: spec.agent.clone(),
             pid,
             paths,
             workstation_enabled: spec.workstation_enabled,
             read_only_workspace: spec.read_only_workspace,
             gateway_loopback_port: spec.gateway_loopback_port,
-            pty_master: Some(Arc::new(pty_master)),
+            namespace_mode: self.namespace_mode,
+            home_dir: self.home_dir.clone(),
+            dev_uid: self.dev_uid,
+            dev_gid: self.dev_gid,
+            os_ops: Arc::clone(&self.os_ops),
+            pty_master,
+            exec_pipes: Mutex::new(exec_pipes),
+            exec_attach_notify: Notify::new(),
+            cancel_requested: AtomicBool::new(false),
             pty_pump_task: Mutex::new(None),
             tun_pump_task: Mutex::new(tun_pump_task),
+            gateway_proxy_task: Mutex::new(gateway_proxy_task),
+            start_gate: Mutex::new(start_gate),
             net_router,
             net_ready: true,
             mounts: Mutex::new(BTreeMap::new()),
@@ -1827,6 +2346,13 @@ impl SessionManager {
                 }
             };
             pid_registry.unregister(pid);
+
+            if let Some(c) = ctx_weak.upgrade() {
+                // If a fast non-interactive exec command exited before the host
+                // opened ChannelKind::Exec to drain its buffered pipes, wait
+                // briefly for attach before removing the session and emitting SessionExited.
+                c.wait_for_exec_attach_if_pending().await;
+            }
 
             let remaining_handles = if let Some(c) = ctx_weak.upgrade() {
                 c.mark_exited();
@@ -1981,6 +2507,20 @@ impl SessionManager {
             return Err(err);
         }
 
+        if ctx.workstation_enabled
+            && let Err(err) = ctx.write_workstation_ssh_credentials(
+                &mount_req.ssh_private_key_openssh,
+                &mount_req.ssh_host_pubkey_openssh,
+            )
+        {
+            let _ = self
+                .fuse_watchdog
+                .revoke_mount(&spec.session_id, &spec.mount_id, true);
+            let _ = self.mount_runner.unmount(&handle);
+            let _ = ctx.remove_mount(&spec.mount_id);
+            return Err(err);
+        }
+
         Ok(handle)
     }
 
@@ -2002,6 +2542,7 @@ impl SessionManager {
                 self.mount_runner.unmount(&handle)?;
             }
             ctx.remove_mount(mount_id)?;
+            ctx.shred_workstation_identity();
         }
         Ok(outcome)
     }
@@ -2059,13 +2600,16 @@ impl SessionManager {
         Ok(ctx.advance_barrier_seq(confirmed_seq))
     }
 
-    /// Cancels an active session: sends `SIGTERM`, aborts its FUSE mounts, and
+    /// Cancels an active session: sends `SIGTERM`, aborts its FUSE mounts,
+    /// releases any pending start gate so the child can never hang, and
     /// schedules `SIGKILL` escalation if it does not exit promptly.
     pub fn cancel_session(&self, session_id: &str) -> Result<(), SessionError> {
         let ctx = self
             .get(session_id)
             .ok_or_else(|| SessionError::UnknownSession(session_id.to_string()))?;
+        ctx.signal_cancel_waiters();
         let _ = ctx.send_signal(libc::SIGTERM);
+        ctx.release_start_gate();
         let _ = self.fuse_watchdog.abort_session_mounts(session_id);
 
         let ctx_kill = Arc::clone(&ctx);
@@ -2094,7 +2638,9 @@ impl SessionManager {
         }
 
         for ctx in &active {
+            ctx.signal_cancel_waiters();
             let _ = ctx.send_signal(libc::SIGTERM);
+            ctx.release_start_gate();
         }
 
         let deadline = tokio::time::Instant::now() + Duration::from_millis(grace_ms.min(30_000));
@@ -2346,11 +2892,172 @@ pub fn validate_session_id(session_id: &str) -> Result<(), SessionError> {
     Ok(())
 }
 
+#[cfg(any(test, all(target_os = "linux", target_env = "musl")))]
+fn normalize_glibc_locale_name(locale: &str) -> String {
+    let (without_mod, modifier) = match locale.split_once('@') {
+        Some((prefix, m)) => (prefix, Some(m)),
+        None => (locale, None),
+    };
+    let mut normalized = match without_mod.split_once('.') {
+        Some((lang, codeset)) => {
+            let clean_codeset: String = codeset
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            format!("{lang}.{clean_codeset}")
+        }
+        None => without_mod.to_string(),
+    };
+    if let Some(m) = modifier {
+        normalized.push('@');
+        normalized.push_str(m);
+    }
+    normalized
+}
+
+#[cfg(any(test, all(target_os = "linux", target_env = "musl")))]
+fn check_glibc_locale_in_dir(locale_dir: &Path, locale: &str) -> bool {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    if locale.is_empty()
+        || locale.trim().is_empty()
+        || locale.contains('\0')
+        || locale.contains('/')
+        || locale.contains('\\')
+        || locale == "."
+        || locale == ".."
+    {
+        return false;
+    }
+
+    let normalized = normalize_glibc_locale_name(locale);
+    if locale_dir.join(locale).join("LC_CTYPE").is_file()
+        || (normalized != locale && locale_dir.join(&normalized).join("LC_CTYPE").is_file())
+    {
+        return true;
+    }
+
+    // Parse glibc's `/usr/lib/locale/locale-archive` (locarchive.h) directly
+    // with zero subprocesses when running as a static musl binary inside a
+    // glibc-based Linux guest rootfs.
+    let archive_path = locale_dir.join("locale-archive");
+    let Ok(mut file) = fs::File::open(&archive_path) else {
+        return false;
+    };
+    let mut hdr_bytes = [0u8; 56];
+    if file.read_exact(&mut hdr_bytes).is_err() {
+        return false;
+    }
+    let read_u32 = |off: usize| -> u32 {
+        u32::from_ne_bytes([
+            hdr_bytes[off],
+            hdr_bytes[off + 1],
+            hdr_bytes[off + 2],
+            hdr_bytes[off + 3],
+        ])
+    };
+    const LOCALE_ARCHIVE_MAGIC: u32 = 0xde02_0109;
+    if read_u32(0) != LOCALE_ARCHIVE_MAGIC {
+        return false;
+    }
+    let namehash_offset = u64::from(read_u32(8));
+    let namehash_size = read_u32(16) as usize;
+    let string_offset = u64::from(read_u32(20));
+    let string_used = read_u32(24) as usize;
+
+    const MAX_NAMEHASH_ENTRIES: usize = 1_000_000;
+    const MAX_STRING_TABLE_BYTES: usize = 16 * 1024 * 1024;
+    if namehash_size == 0
+        || namehash_size > MAX_NAMEHASH_ENTRIES
+        || string_used == 0
+        || string_used > MAX_STRING_TABLE_BYTES
+    {
+        return false;
+    }
+
+    let Some(namehash_bytes_len) = namehash_size.checked_mul(12) else {
+        return false;
+    };
+    let mut namehash_buf = vec![0u8; namehash_bytes_len];
+    if file.seek(SeekFrom::Start(namehash_offset)).is_err()
+        || file.read_exact(&mut namehash_buf).is_err()
+    {
+        return false;
+    }
+
+    let mut string_buf = vec![0u8; string_used];
+    if file.seek(SeekFrom::Start(string_offset)).is_err()
+        || file.read_exact(&mut string_buf).is_err()
+    {
+        return false;
+    }
+
+    let target_exact = locale.as_bytes();
+    let target_norm = normalized.as_bytes();
+    for slot in namehash_buf.as_chunks::<12>().0 {
+        let name_offset = u64::from(u32::from_ne_bytes([slot[4], slot[5], slot[6], slot[7]]));
+        let locrec_offset = u32::from_ne_bytes([slot[8], slot[9], slot[10], slot[11]]);
+        if locrec_offset == 0 || name_offset < string_offset {
+            continue;
+        }
+        let rel = (name_offset - string_offset) as usize;
+        if rel >= string_buf.len() {
+            continue;
+        }
+        let tail = &string_buf[rel..];
+        let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+        let entry_name = &tail[..end];
+        if entry_name == target_exact || entry_name == target_norm {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Returns `true` when `locale` is installed and usable in the guest environment
+/// without spawning any subprocesses.
+///
+/// On glibc/BSD/macOS Unix targets this queries `libc::newlocale(LC_ALL_MASK, ...)`.
+/// On static Linux musl builds (where musl's `newlocale` accepts arbitrary
+/// nonexistent names while guest child processes dynamically link glibc),
+/// POSIX built-ins (`C`, `POSIX`, `C.UTF-8`, `C.utf8`) are checked via `newlocale`
+/// and all other locales are verified directly against `/usr/lib/locale` and
+/// `/usr/lib/locale/locale-archive`.
+#[must_use]
+pub fn is_locale_available(locale: &str) -> bool {
+    if locale.is_empty() || locale.trim().is_empty() || locale.contains('\0') {
+        return false;
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    {
+        if matches!(locale, "C" | "POSIX" | "C.UTF-8" | "C.utf8") {
+            return true;
+        }
+        check_glibc_locale_in_dir(Path::new("/usr/lib/locale"), locale)
+    }
+
+    #[cfg(all(unix, not(all(target_os = "linux", target_env = "musl"))))]
+    {
+        pty_unix::is_locale_available_libc(locale)
+    }
+
+    #[cfg(not(unix))]
+    {
+        matches!(locale, "C" | "POSIX" | "C.UTF-8" | "C.utf8")
+    }
+}
+
 /// Filters and constructs a strictly neutral environment for the guest child.
 ///
 /// Any key containing `"berth"` (case-insensitive) or `"session_token"` is
 /// unconditionally stripped so no product branding or supervisor secret ever
-/// enters the guest process environment.
+/// enters the guest process environment. Requested `LANG` and `LC_*` locale
+/// variables are validated against installed guest locales (falling back to
+/// `LANG=C.UTF-8` and omitting unavailable `LC_*` variables) while preserving
+/// `TZ` untouched.
 #[must_use]
 pub fn sanitize_guest_env(
     requested: &BTreeMap<String, String>,
@@ -2381,6 +3088,18 @@ pub fn sanitize_guest_env(
             || contains_forbidden_guest_brand(k)
             || k.eq_ignore_ascii_case("SESSION_TOKEN")
         {
+            continue;
+        }
+        if k == "LANG" {
+            if is_locale_available(v) {
+                env.insert(k.clone(), v.clone());
+            }
+            continue;
+        }
+        if k.starts_with("LC_") {
+            if is_locale_available(v) {
+                env.insert(k.clone(), v.clone());
+            }
             continue;
         }
         env.insert(k.clone(), v.clone());
@@ -2718,6 +3437,615 @@ fn ensure_no_symlink_components(root: &Path, target_dir: &Path) -> Result<(), Se
     Ok(())
 }
 
+fn agent_config_dir_for_agent(agent: &str) -> Option<&'static str> {
+    match agent.to_ascii_lowercase().as_str() {
+        "claude" | "cc" | "claude-code" => Some(".claude"),
+        "codex" | "cod" => Some(".codex"),
+        "agy" | "antigravity" => Some(".gemini"),
+        "grok" | "xai" => Some(".grok"),
+        _ => None,
+    }
+}
+
+fn is_protected_session_history_path(rel_path: &Path) -> bool {
+    const PROTECTED_DIRS: &[&str] = &["projects", "sessions", "todos", "debug", "telemetry"];
+    for comp in rel_path.components() {
+        if let Component::Normal(os) = comp {
+            let lower = os.to_string_lossy().to_ascii_lowercase();
+            if PROTECTED_DIRS.contains(&lower.as_str()) {
+                return true;
+            }
+        }
+    }
+    if let Some(name) = rel_path.file_name().and_then(|n| n.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if lower == "history.jsonl"
+            || lower.ends_with(".jsonl")
+            || lower.ends_with(".db")
+            || lower.ends_with(".sqlite")
+            || lower.ends_with(".sqlite3")
+            || lower.ends_with(".wal")
+            || lower.ends_with(".shm")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ProjectedAssetEntry {
+    rel_path: String,
+    generation: u64,
+    sha256: String,
+    mode: u32,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct WorkflowSyncManifest {
+    entries: BTreeMap<String, ProjectedAssetEntry>,
+}
+
+#[cfg(unix)]
+fn rel_path_to_posix_key(path: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(seg) => parts.push(seg.to_str()?.to_string()),
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+#[cfg(unix)]
+fn read_regular_file_nofollow(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+#[cfg(unix)]
+fn read_regular_file_sha256_nofollow(path: &Path) -> Option<String> {
+    read_regular_file_nofollow(path).map(|bytes| sha256_hex(&bytes))
+}
+
+#[cfg(unix)]
+fn verify_existing_dir_no_symlinks(root: &Path, rel_dir: &Path) -> bool {
+    let mut cur = root.to_path_buf();
+    for comp in rel_dir.components() {
+        let Component::Normal(part) = comp else {
+            return false;
+        };
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn ensure_home_subdir_no_symlinks(
+    home_dir: &Path,
+    rel_dir: &Path,
+    dev_uid: u32,
+    dev_gid: u32,
+    namespace_mode: NamespaceMode,
+    os_ops: &dyn GuestOsOps,
+) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut cur = home_dir.to_path_buf();
+    for comp in rel_dir.components() {
+        let Component::Normal(part) = comp else {
+            return false;
+        };
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return false;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Err(mk_err) = fs::create_dir(&cur) {
+                    warn!(path = %cur.display(), error = %mk_err, "failed to create guest dir");
+                    return false;
+                }
+                let _ = fs::set_permissions(&cur, fs::Permissions::from_mode(0o750));
+                if namespace_mode == NamespaceMode::LinuxKernel {
+                    let _ = os_ops.chown(&cur, dev_uid, dev_gid);
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn load_workflow_sync_manifest(home_dir: &Path) -> Option<WorkflowSyncManifest> {
+    let rel_dir = Path::new(SYNC_MANIFEST_REL_DIR);
+    let state_dir = home_dir.join(rel_dir);
+    let manifest_path = state_dir.join(SYNC_MANIFEST_FILENAME);
+
+    if !state_dir.exists() {
+        // Verify no symlink exists along `.local` or `.local/state`.
+        let mut cur = home_dir.to_path_buf();
+        for comp in rel_dir.components() {
+            if let Component::Normal(part) = comp {
+                cur.push(part);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => return None,
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(_) => return None,
+                }
+            }
+        }
+        return Some(WorkflowSyncManifest::default());
+    }
+
+    if !verify_existing_dir_no_symlinks(home_dir, rel_dir) {
+        warn!(path = %state_dir.display(), "refusing symlink component in sync manifest directory");
+        return None;
+    }
+
+    match fs::symlink_metadata(&manifest_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                warn!(path = %manifest_path.display(), "refusing non-regular sync manifest path");
+                return None;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Some(WorkflowSyncManifest::default());
+        }
+        Err(err) => {
+            warn!(path = %manifest_path.display(), error = %err, "failed to stat sync manifest");
+            return None;
+        }
+    }
+
+    let Some(raw) = read_regular_file_nofollow(&manifest_path) else {
+        warn!(path = %manifest_path.display(), "failed to read sync manifest safely");
+        return None;
+    };
+    match serde_json::from_slice::<WorkflowSyncManifest>(&raw) {
+        Ok(manifest) => Some(manifest),
+        Err(err) => {
+            warn!(path = %manifest_path.display(), error = %err, "ignoring corrupt sync manifest (preserving existing files)");
+            Some(WorkflowSyncManifest::default())
+        }
+    }
+}
+
+#[cfg(unix)]
+fn persist_workflow_sync_manifest(
+    home_dir: &Path,
+    manifest: &WorkflowSyncManifest,
+    dev_uid: u32,
+    dev_gid: u32,
+    namespace_mode: NamespaceMode,
+    os_ops: &dyn GuestOsOps,
+) -> bool {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let rel_dir = Path::new(SYNC_MANIFEST_REL_DIR);
+    if !ensure_home_subdir_no_symlinks(
+        home_dir,
+        rel_dir,
+        dev_uid,
+        dev_gid,
+        namespace_mode,
+        os_ops,
+    ) {
+        return false;
+    }
+
+    let state_dir = home_dir.join(rel_dir);
+    let manifest_path = state_dir.join(SYNC_MANIFEST_FILENAME);
+    if let Ok(meta) = fs::symlink_metadata(&manifest_path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        warn!(path = %manifest_path.display(), "refusing to overwrite non-regular sync manifest");
+        return false;
+    }
+
+    let Ok(payload) = serde_json::to_vec_pretty(manifest) else {
+        return false;
+    };
+
+    let seq = CREDENTIAL_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = state_dir.join(format!(".sync-manifest.tmp.{}.{seq}", std::process::id()));
+    let write_res: Result<(), std::io::Error> = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp_path)?;
+        file.write_all(&payload)?;
+        file.sync_all()?;
+        drop(file);
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        warn!(path = %tmp_path.display(), error = %err, "failed to write temp sync manifest");
+        return false;
+    }
+
+    if namespace_mode == NamespaceMode::LinuxKernel
+        && let Err(err) = os_ops.chown(&tmp_path, 0, 0)
+    {
+        let _ = fs::remove_file(&tmp_path);
+        warn!(path = %tmp_path.display(), error = %err, "failed to chown temp sync manifest");
+        return false;
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(&manifest_path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return false;
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, &manifest_path) {
+        let _ = fs::remove_file(&tmp_path);
+        warn!(path = %manifest_path.display(), error = %err, "failed to persist sync manifest");
+        return false;
+    }
+    true
+}
+
+/// Projects validated read-only workflow assets from `gen_dir` into
+/// `<home_dir>/.{claude,codex,gemini,grok}/...` as regular read-only files
+/// (`0444` or `0555`, owned `0:0` in `LinuxKernel` mode) tracked by a persisted
+/// neutral manifest at `<home_dir>/.local/state/.sync-manifest.json`.
+///
+/// Guarantees:
+/// - Never projects symlinks into `<home_dir>` (eliminates `/run/sys-state/workflow/gen-*`
+///   `realpath` leaks) while cleanly migrating legacy `/run/sys-state/workflow/current/...`
+///   symlinks to regular files.
+/// - Never follows or clobbers non-legacy symlinks, unmanaged files, user-modified
+///   files (SHA-256 mismatch against manifest), credentials, or conversation history.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn project_workflow_assets_to_home_dir(
+    home_dir: &Path,
+    gen_dir: &Path,
+    agent: &str,
+    generation: u64,
+    rel_paths: &[PathBuf],
+    namespace_mode: NamespaceMode,
+    dev_uid: u32,
+    dev_gid: u32,
+    os_ops: &dyn GuestOsOps,
+) -> BTreeSet<PathBuf> {
+    let mut active_files = BTreeSet::new();
+    #[cfg(not(unix))]
+    {
+        let _ = (
+            home_dir,
+            gen_dir,
+            agent,
+            generation,
+            rel_paths,
+            namespace_mode,
+            dev_uid,
+            dev_gid,
+            os_ops,
+        );
+        return active_files;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let Some(loaded_manifest) = load_workflow_sync_manifest(home_dir) else {
+            return active_files;
+        };
+
+        let workflow_current_prefix = format!("{GUEST_WORKFLOW_ASSETS_DIR}/current/");
+        let mut next_manifest = WorkflowSyncManifest::default();
+
+        for rel in rel_paths {
+            let first_comp = rel
+                .components()
+                .next()
+                .and_then(|c| match c {
+                    Component::Normal(s) => s.to_str(),
+                    _ => None,
+                })
+                .unwrap_or("");
+
+            let home_rel = if matches!(first_comp, ".claude" | ".codex" | ".gemini" | ".grok") {
+                rel.clone()
+            } else if let Some(ai_dir) = agent_config_dir_for_agent(agent) {
+                Path::new(ai_dir).join(rel)
+            } else {
+                continue;
+            };
+
+            let Some(home_rel_key) = rel_path_to_posix_key(&home_rel) else {
+                continue;
+            };
+
+            if contains_forbidden_guest_brand(&rel.to_string_lossy())
+                || contains_forbidden_guest_brand(&home_rel_key)
+                || is_forbidden_credential_path(&home_rel)
+                || is_protected_session_history_path(&home_rel)
+            {
+                continue;
+            }
+
+            let src_path = gen_dir.join(rel);
+            if ensure_no_symlink_components(gen_dir, &src_path).is_err() {
+                continue;
+            }
+            let Ok(src_meta) = fs::symlink_metadata(&src_path) else {
+                continue;
+            };
+            if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+                continue;
+            }
+            let dst_mode = if (src_meta.permissions().mode() & 0o111) != 0 {
+                0o555
+            } else {
+                0o444
+            };
+            let Some(src_bytes) = read_regular_file_nofollow(&src_path) else {
+                continue;
+            };
+            let src_sha = sha256_hex(&src_bytes);
+
+            // Walk parent directories under `home_dir`, creating missing dirs with
+            // `0750` (`dev_uid:dev_gid` in `LinuxKernel` mode) and refusing ANY symlink.
+            let Some(parent_rel) = home_rel.parent() else {
+                continue;
+            };
+            if !ensure_home_subdir_no_symlinks(
+                home_dir,
+                parent_rel,
+                dev_uid,
+                dev_gid,
+                namespace_mode,
+                os_ops,
+            ) {
+                continue;
+            }
+
+            let dst_path = home_dir.join(&home_rel);
+            enum ReplacePolicy {
+                CreateNew,
+                ReplaceLegacySymlink,
+                ReplaceManagedFile(String),
+            }
+            let policy = match fs::symlink_metadata(&dst_path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => ReplacePolicy::CreateNew,
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let Ok(existing_target) = fs::read_link(&dst_path) else {
+                        continue;
+                    };
+                    if existing_target
+                        .to_string_lossy()
+                        .starts_with(&workflow_current_prefix)
+                    {
+                        ReplacePolicy::ReplaceLegacySymlink
+                    } else {
+                        // Refuse symlink collision!
+                        continue;
+                    }
+                }
+                Ok(meta) if meta.file_type().is_file() => {
+                    let Some(prev_entry) = loaded_manifest.entries.get(&home_rel_key) else {
+                        // Unmanaged pre-existing regular file -> preserve untouched!
+                        continue;
+                    };
+                    let Some(disk_sha) = read_regular_file_sha256_nofollow(&dst_path) else {
+                        continue;
+                    };
+                    if !disk_sha.eq_ignore_ascii_case(&prev_entry.sha256) {
+                        // User-modified managed file -> preserve untouched!
+                        continue;
+                    }
+                    ReplacePolicy::ReplaceManagedFile(prev_entry.sha256.clone())
+                }
+                Ok(_) | Err(_) => continue,
+            };
+
+            let Some(dst_parent) = dst_path.parent() else {
+                continue;
+            };
+            let seq = CREDENTIAL_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = dst_parent.join(format!(".wf.tmp.{}.{seq}", std::process::id()));
+
+            let stage_res: Result<(), std::io::Error> = (|| {
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&tmp_path)?;
+                file.write_all(&src_bytes)?;
+                file.sync_all()?;
+                drop(file);
+                fs::set_permissions(&tmp_path, fs::Permissions::from_mode(dst_mode))?;
+                Ok(())
+            })();
+            if let Err(err) = stage_res {
+                let _ = fs::remove_file(&tmp_path);
+                warn!(path = %dst_path.display(), error = %err, "failed to stage workflow asset copy");
+                continue;
+            }
+
+            if namespace_mode == NamespaceMode::LinuxKernel
+                && let Err(err) = os_ops.chown(&tmp_path, 0, 0)
+            {
+                let _ = fs::remove_file(&tmp_path);
+                warn!(path = %dst_path.display(), error = %err, "failed to chown workflow asset copy");
+                continue;
+            }
+
+            let installed = match policy {
+                ReplacePolicy::CreateNew => match fs::hard_link(&tmp_path, &dst_path) {
+                    Ok(()) => {
+                        let _ = fs::remove_file(&tmp_path);
+                        true
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let _ = fs::remove_file(&tmp_path);
+                        false
+                    }
+                    Err(_) => {
+                        // Fallback if filesystem disallows hard links: re-verify NotFound then rename.
+                        match fs::symlink_metadata(&dst_path) {
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                if let Err(rn_err) = fs::rename(&tmp_path, &dst_path) {
+                                    let _ = fs::remove_file(&tmp_path);
+                                    warn!(path = %dst_path.display(), error = %rn_err, "failed to install workflow asset copy");
+                                    false
+                                } else {
+                                    true
+                                }
+                            }
+                            _ => {
+                                let _ = fs::remove_file(&tmp_path);
+                                false
+                            }
+                        }
+                    }
+                },
+                ReplacePolicy::ReplaceLegacySymlink => {
+                    let still_legacy = fs::symlink_metadata(&dst_path)
+                        .ok()
+                        .is_some_and(|m| m.file_type().is_symlink())
+                        && fs::read_link(&dst_path).ok().is_some_and(|t| {
+                            t.to_string_lossy().starts_with(&workflow_current_prefix)
+                        });
+                    if !still_legacy {
+                        let _ = fs::remove_file(&tmp_path);
+                        false
+                    } else if let Err(err) = fs::rename(&tmp_path, &dst_path) {
+                        let _ = fs::remove_file(&tmp_path);
+                        warn!(path = %dst_path.display(), error = %err, "failed to migrate legacy workflow symlink");
+                        false
+                    } else {
+                        true
+                    }
+                }
+                ReplacePolicy::ReplaceManagedFile(expected_sha) => {
+                    let still_managed = fs::symlink_metadata(&dst_path)
+                        .ok()
+                        .is_some_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                        && read_regular_file_sha256_nofollow(&dst_path)
+                            .is_some_and(|s| s.eq_ignore_ascii_case(&expected_sha));
+                    if !still_managed {
+                        let _ = fs::remove_file(&tmp_path);
+                        false
+                    } else if let Err(err) = fs::rename(&tmp_path, &dst_path) {
+                        let _ = fs::remove_file(&tmp_path);
+                        warn!(path = %dst_path.display(), error = %err, "failed to update managed workflow asset copy");
+                        false
+                    } else {
+                        true
+                    }
+                }
+            };
+
+            if installed {
+                next_manifest.entries.insert(
+                    home_rel_key.clone(),
+                    ProjectedAssetEntry {
+                        rel_path: home_rel_key,
+                        generation,
+                        sha256: src_sha,
+                        mode: dst_mode,
+                    },
+                );
+                active_files.insert(dst_path);
+            }
+        }
+
+        // Stale cleanup: remove only regular files recorded in the persisted
+        // manifest that are no longer active AND still match their recorded SHA-256.
+        for (old_key, old_entry) in &loaded_manifest.entries {
+            if next_manifest.entries.contains_key(old_key) {
+                continue;
+            }
+            let Ok(old_rel) = validate_workflow_rel_path(old_key) else {
+                continue;
+            };
+            let first_comp = old_rel
+                .components()
+                .next()
+                .and_then(|c| match c {
+                    Component::Normal(s) => s.to_str(),
+                    _ => None,
+                })
+                .unwrap_or("");
+            if !matches!(first_comp, ".claude" | ".codex" | ".gemini" | ".grok")
+                || is_forbidden_credential_path(&old_rel)
+                || is_protected_session_history_path(&old_rel)
+            {
+                continue;
+            }
+            let Some(old_parent_rel) = old_rel.parent() else {
+                continue;
+            };
+            if !verify_existing_dir_no_symlinks(home_dir, old_parent_rel) {
+                continue;
+            }
+            let old_path = home_dir.join(&old_rel);
+            let Ok(meta) = fs::symlink_metadata(&old_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                continue;
+            }
+            let Some(disk_sha) = read_regular_file_sha256_nofollow(&old_path) else {
+                continue;
+            };
+            if disk_sha.eq_ignore_ascii_case(&old_entry.sha256) {
+                let _ = fs::remove_file(&old_path);
+            }
+        }
+
+        let _ = persist_workflow_sync_manifest(
+            home_dir,
+            &next_manifest,
+            dev_uid,
+            dev_gid,
+            namespace_mode,
+            os_ops,
+        );
+
+        active_files
+    }
+}
+
 fn make_tree_writable_for_cleanup(root: &Path) {
     #[cfg(unix)]
     {
@@ -2751,13 +4079,12 @@ mod pty_unix {
     #![allow(unsafe_code)]
 
     use std::collections::BTreeMap;
-    use std::ffi::CString;
-    use std::io;
+    use std::ffi::{CString, OsString};
+    use std::io::{self, Read as _, Write as _};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
-    #[cfg(target_os = "linux")]
     use std::os::unix::process::CommandExt as StdCommandExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Stdio;
     use std::sync::Arc;
     #[cfg(target_os = "linux")]
@@ -2768,15 +4095,134 @@ mod pty_unix {
     use berth_protocol::MuxStream;
     use bytes::Bytes;
     use tokio::io::unix::AsyncFd;
-    use tokio::process::{Child, Command};
+    use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
     use tracing::debug;
 
-    use super::{NamespaceMode, SessionError, SessionPaths};
+    use super::{NamespaceMode, SESSION_TUN_GATEWAY_IPV4, SessionError, SessionPaths, StartGate};
     #[cfg(target_os = "linux")]
     use crate::init::global_pid_registry;
     use crate::init::{
         GUEST_INBOX_DIR, GUEST_SYS_STATE_DIR, GUEST_WORKSPACE_DIR, GUEST_WORKSTATION_MNT_DIR,
     };
+
+    /// Synchronous `--exec-trampoline` entrypoint invoked via:
+    /// `/sbin/init --exec-trampoline --gate-fd <FD> --cwd <PATH> -- <prog> [args...]`
+    ///
+    /// Waits on `<FD>` until EOF (or a wake byte), closes `<FD>`, `chdir`s into
+    /// `<PATH>` (now resolving onto the live FUSE mount), and replaces this
+    /// process in-place via `execvp(<prog>, argv)` preserving the exact PID.
+    pub fn run_exec_trampoline(args: &[OsString]) -> ! {
+        let mut gate_fd: Option<RawFd> = None;
+        let mut cwd: Option<PathBuf> = None;
+        let mut idx = 0usize;
+
+        while idx < args.len() {
+            match args[idx].to_str() {
+                Some("--gate-fd") => {
+                    idx += 1;
+                    let Some(raw) = args.get(idx).and_then(|s| s.to_str()) else {
+                        let _ = writeln!(io::stderr(), "exec trampoline: missing --gate-fd value");
+                        std::process::exit(126);
+                    };
+                    match raw.parse::<RawFd>() {
+                        Ok(fd) if fd >= 3 => gate_fd = Some(fd),
+                        _ => {
+                            let _ =
+                                writeln!(io::stderr(), "exec trampoline: invalid --gate-fd {raw}");
+                            std::process::exit(126);
+                        }
+                    }
+                    idx += 1;
+                }
+                Some("--cwd") => {
+                    idx += 1;
+                    let Some(raw) = args.get(idx) else {
+                        let _ = writeln!(io::stderr(), "exec trampoline: missing --cwd value");
+                        std::process::exit(126);
+                    };
+                    cwd = Some(PathBuf::from(raw));
+                    idx += 1;
+                }
+                Some("--") => {
+                    idx += 1;
+                    break;
+                }
+                other => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "exec trampoline: unexpected argument {other:?}"
+                    );
+                    std::process::exit(126);
+                }
+            }
+        }
+
+        let Some(fd) = gate_fd else {
+            let _ = writeln!(io::stderr(), "exec trampoline: --gate-fd is required");
+            std::process::exit(126);
+        };
+        let Some(target_cwd) = cwd else {
+            let _ = writeln!(io::stderr(), "exec trampoline: --cwd is required");
+            std::process::exit(126);
+        };
+        let Some(prog) = args.get(idx) else {
+            let _ = writeln!(io::stderr(), "exec trampoline: missing target command");
+            std::process::exit(126);
+        };
+        let prog_args = &args[idx + 1..];
+
+        // SAFETY: `fd` was explicitly inherited across exec as the read end of
+        // the start-gate pipe (`fd >= 3`), and is uniquely owned by this process.
+        let mut gate_file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let mut wake_buf = [0u8; 1];
+        loop {
+            match gate_file.read(&mut wake_buf) {
+                Ok(_) => break,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "exec trampoline: start gate read failed: {err}"
+                    );
+                    std::process::exit(126);
+                }
+            }
+        }
+        drop(gate_file);
+
+        if let Err(err) = std::env::set_current_dir(&target_cwd) {
+            let _ = writeln!(
+                io::stderr(),
+                "exec trampoline: chdir '{}' failed: {err}",
+                target_cwd.display()
+            );
+            std::process::exit(126);
+        }
+
+        let err = std::process::Command::new(prog).args(prog_args).exec();
+        let _ = writeln!(
+            io::stderr(),
+            "exec trampoline: failed to exec '{}': {err}",
+            Path::new(prog).display()
+        );
+        let code = if err.kind() == io::ErrorKind::NotFound {
+            127
+        } else {
+            126
+        };
+        std::process::exit(code);
+    }
+
+    pub(crate) struct ExecPipes {
+        stdin: ChildStdin,
+        stdout: ChildStdout,
+        stderr: ChildStderr,
+    }
+
+    pub(crate) enum SessionIo {
+        Pty(PtyMaster),
+        Pipes(ExecPipes),
+    }
 
     pub(crate) struct PtyMaster {
         async_fd: AsyncFd<OwnedFd>,
@@ -2785,6 +4231,30 @@ mod pty_unix {
     impl PtyMaster {
         pub(crate) fn resize(&self, cols: u16, rows: u16) -> Result<(), SessionError> {
             set_pty_winsize(self.async_fd.as_raw_fd(), cols, rows)
+        }
+
+        pub(crate) fn configure_exec_mode(&self) -> Result<(), SessionError> {
+            let fd = self.async_fd.as_raw_fd();
+            let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+            // SAFETY: `fd` is an open PTY master fd and `termios` is valid writable memory.
+            if unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) } < 0 {
+                return Err(SessionError::Pty(format!(
+                    "tcgetattr failed: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+            // SAFETY: `tcgetattr` succeeded and initialized `termios`.
+            let mut t = unsafe { termios.assume_init() };
+            t.c_lflag &= !(libc::ECHO | libc::ECHONL);
+            t.c_oflag &= !(libc::OPOST | libc::ONLCR);
+            // SAFETY: `fd` is open and `t` is a valid termios struct.
+            if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &t) } < 0 {
+                return Err(SessionError::Pty(format!(
+                    "tcsetattr failed: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+            Ok(())
         }
 
         async fn read_chunk(&self, buf: &mut [u8]) -> io::Result<usize> {
@@ -2879,14 +4349,120 @@ mod pty_unix {
 
         let mut host_task = tokio::spawn(host_to_pty);
         pty_to_host.await;
-        // Keep the reader half alive briefly after sending `FIN` so `StreamMux`
+        // Keep the reader half alive after sending `FIN` so `StreamMux`
         // flushes all queued PTY output + `FIN` frames before the stream handle
-        // drops (avoiding an urgent `CANCEL` purge if the peer hasn't sent `FIN` yet).
-        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut host_task)
+        // drops (avoiding an urgent `CANCEL` purge if the peer hasn't sent `FIN` yet;
+        // wakes immediately on peer `FIN` or `mux.close()`).
+        if tokio::time::timeout(std::time::Duration::from_secs(10), &mut host_task)
             .await
             .is_err()
         {
             host_task.abort();
+        }
+    }
+
+    pub(crate) async fn pump_exec_pipes(session_id: String, pipes: ExecPipes, stream: MuxStream) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let ExecPipes {
+            mut stdin,
+            mut stdout,
+            mut stderr,
+        } = pipes;
+        let (reader, writer) = stream.split();
+
+        let sid_in = session_id.clone();
+        let mut host_task = tokio::spawn(async move {
+            while let Ok(Some(chunk)) = reader.recv().await {
+                if stdin.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+            let _ = stdin.shutdown().await;
+            drop(stdin);
+            debug!(session_id = %sid_in, "exec host->stdin loop ended (clean EOF)");
+        });
+
+        let sid_err = session_id.clone();
+        let mut stderr_task = tokio::spawn(async move {
+            const MAX_STDERR_CAPTURE: usize = 64 * 1024;
+            let mut captured = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stderr.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let remaining = MAX_STDERR_CAPTURE.saturating_sub(captured.len());
+                        if remaining > 0 {
+                            captured.extend_from_slice(&buf[..n.min(remaining)]);
+                        }
+                    }
+                }
+            }
+            if !captured.is_empty() {
+                debug!(
+                    session_id = %sid_err,
+                    stderr_bytes = captured.len(),
+                    "exec child emitted stderr"
+                );
+            }
+            captured
+        });
+
+        let mut stdout_bytes = 0usize;
+        let mut buf = vec![0u8; 8192];
+        loop {
+            match stdout.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    stdout_bytes += n;
+                    if writer
+                        .send(Bytes::copy_from_slice(&buf[..n]))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+
+        match tokio::time::timeout(std::time::Duration::from_secs(2), &mut stderr_task).await {
+            Ok(Ok(stderr_buf)) if stdout_bytes == 0 && !stderr_buf.is_empty() => {
+                let _ = writer.send(Bytes::from(stderr_buf)).await;
+            }
+            Err(_) => {
+                stderr_task.abort();
+            }
+            _ => {}
+        }
+
+        let _ = writer.finish().await;
+        debug!(session_id = %session_id, stdout_bytes, "exec stdout->host loop ended");
+
+        if tokio::time::timeout(std::time::Duration::from_secs(10), &mut host_task)
+            .await
+            .is_err()
+        {
+            host_task.abort();
+        }
+    }
+
+    #[cfg(not(all(target_os = "linux", target_env = "musl")))]
+    pub(crate) fn is_locale_available_libc(locale: &str) -> bool {
+        let Ok(cstr) = CString::new(locale) else {
+            return false;
+        };
+        // SAFETY: `cstr` is a valid NUL-terminated locale name; `newlocale` with
+        // null base allocates a standalone `locale_t` which we immediately free.
+        let loc =
+            unsafe { libc::newlocale(libc::LC_ALL_MASK, cstr.as_ptr(), std::ptr::null_mut()) };
+        if loc.is_null() {
+            false
+        } else {
+            // SAFETY: `loc` is a valid non-null handle returned by `newlocale`.
+            unsafe { libc::freelocale(loc) };
+            true
         }
     }
 
@@ -3041,11 +4617,14 @@ mod pty_unix {
     }
 
     fn dup_fd(fd: RawFd) -> Result<OwnedFd, SessionError> {
+        // Duplicate with `F_DUPFD_CLOEXEC` (starting at fd >= 3) so concurrent
+        // `fork+exec` calls in sibling sessions/tests never inherit this slave
+        // PTY fd, while `Stdio::from` still dup2s it onto 0/1/2 cleanly.
         // SAFETY: `fd` is an open file descriptor.
-        let duped = unsafe { libc::dup(fd) };
+        let duped = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
         if duped < 0 {
             return Err(SessionError::Pty(format!(
-                "dup failed: {}",
+                "fcntl(F_DUPFD_CLOEXEC) failed: {}",
                 io::Error::last_os_error()
             )));
         }
@@ -3060,11 +4639,21 @@ mod pty_unix {
         read_only: bool,
     }
 
+    #[cfg(target_os = "linux")]
+    struct PreExecLinuxNs {
+        root_c: CString,
+        proc_fstype_c: CString,
+        proc_target_c: CString,
+        proc_opts_c: CString,
+        binds: Vec<PreExecNsBind>,
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn spawn_pty_process(
+    pub(crate) fn spawn_session_process(
         argv: &[String],
         env: &BTreeMap<String, String>,
         cwd: &Path,
+        use_pipes: bool,
         cols: u16,
         rows: u16,
         namespace_mode: NamespaceMode,
@@ -3072,65 +4661,136 @@ mod pty_unix {
         read_only_workspace: bool,
         dev_uid: u32,
         dev_gid: u32,
-    ) -> Result<(u32, PtyMaster, Child), SessionError> {
-        let (master_fd, slave_fd) = open_pty_pair(cols, rows)?;
-        let stdin_fd = dup_fd(slave_fd.as_raw_fd())?;
-        let stdout_fd = dup_fd(slave_fd.as_raw_fd())?;
-        let stderr_fd = dup_fd(slave_fd.as_raw_fd())?;
-
-        // Pre-allocate all CStrings BEFORE fork so `pre_exec` performs ZERO
-        // heap allocations (strictly async-signal-safe!).
-        let cwd_c = CString::new(cwd.as_os_str().as_bytes())
-            .map_err(|_| SessionError::Spawn("cwd contains interior NUL".to_string()))?;
+    ) -> Result<(u32, SessionIo, Option<StartGate>, Child), SessionError> {
+        let pty_fds = if use_pipes {
+            None
+        } else {
+            let (master_fd, slave_fd) = open_pty_pair(cols, rows)?;
+            let stdin_fd = dup_fd(slave_fd.as_raw_fd())?;
+            let stdout_fd = dup_fd(slave_fd.as_raw_fd())?;
+            let stderr_fd = dup_fd(slave_fd.as_raw_fd())?;
+            Some((master_fd, slave_fd, stdin_fd, stdout_fd, stderr_fd))
+        };
 
         #[cfg(target_os = "linux")]
-        let (root_c, ns_binds) = if namespace_mode == NamespaceMode::LinuxKernel {
+        let (linux_ns, gate_pipe, current_exe) = if namespace_mode == NamespaceMode::LinuxKernel {
             let mk_c = |p: &Path| {
                 CString::new(p.as_os_str().as_bytes())
                     .map_err(|_| SessionError::Spawn("path contains interior NUL".to_string()))
             };
-            let root = CString::new("/").expect("valid cstr");
-            let binds = vec![
-                PreExecNsBind {
-                    source: mk_c(&paths.sys_state_dir)?,
-                    target: CString::new(GUEST_SYS_STATE_DIR).expect("valid cstr"),
-                    read_only: true,
-                },
-                PreExecNsBind {
-                    source: mk_c(&paths.inbox_dir)?,
-                    target: CString::new(GUEST_INBOX_DIR).expect("valid cstr"),
-                    read_only: false,
-                },
-                PreExecNsBind {
-                    source: mk_c(&paths.workspace_dir)?,
-                    target: CString::new(GUEST_WORKSPACE_DIR).expect("valid cstr"),
-                    read_only: read_only_workspace,
-                },
-                PreExecNsBind {
-                    source: mk_c(&paths.workstation_dir)?,
-                    target: CString::new(GUEST_WORKSTATION_MNT_DIR).expect("valid cstr"),
-                    read_only: false,
-                },
-            ];
-            (Some(root), binds)
+            // Pre-allocate ALL CStrings BEFORE `fork` so `pre_exec` performs
+            // ZERO heap allocations (strictly async-signal-safe).
+            let ns = PreExecLinuxNs {
+                root_c: CString::new("/").expect("valid cstr"),
+                proc_fstype_c: CString::new("proc").expect("valid cstr"),
+                proc_target_c: CString::new("/proc").expect("valid cstr"),
+                proc_opts_c: CString::new("hidepid=2").expect("valid cstr"),
+                binds: vec![
+                    PreExecNsBind {
+                        source: mk_c(&paths.sys_state_dir)?,
+                        target: CString::new(GUEST_SYS_STATE_DIR).expect("valid cstr"),
+                        read_only: true,
+                    },
+                    PreExecNsBind {
+                        source: mk_c(&paths.inbox_dir)?,
+                        target: CString::new(GUEST_INBOX_DIR).expect("valid cstr"),
+                        read_only: false,
+                    },
+                    PreExecNsBind {
+                        source: mk_c(&paths.workspace_dir)?,
+                        target: CString::new(GUEST_WORKSPACE_DIR).expect("valid cstr"),
+                        read_only: read_only_workspace,
+                    },
+                    PreExecNsBind {
+                        source: mk_c(&paths.workstation_dir)?,
+                        target: CString::new(GUEST_WORKSTATION_MNT_DIR).expect("valid cstr"),
+                        read_only: false,
+                    },
+                ],
+            };
+            let (gate_rd, gate_wr) = open_cloexec_pipe().map_err(|e| {
+                SessionError::Spawn(format!("failed to create start-gate pipe: {e}"))
+            })?;
+            let exe = std::env::current_exe().map_err(|e| {
+                SessionError::Spawn(format!("failed to resolve current_exe for trampoline: {e}"))
+            })?;
+            (Some(ns), Some((gate_rd, gate_wr)), Some(exe))
         } else {
-            (None, Vec::new())
+            (None, None, None)
         };
         #[cfg(not(target_os = "linux"))]
         let _ = (namespace_mode, paths, read_only_workspace, dev_uid, dev_gid);
 
+        // Pre-allocate chdir target CString BEFORE fork so `pre_exec` performs
+        // ZERO heap allocations (strictly async-signal-safe!).
+        // In LinuxKernel trampoline mode, `pre_exec` chdirs to `/` and the
+        // trampoline chdirs to `cwd` AFTER the host mounts FUSE onto `/workspace`.
+        #[cfg(target_os = "linux")]
+        let pre_exec_cwd_c = if gate_pipe.is_some() {
+            CString::new("/").expect("valid cstr")
+        } else {
+            CString::new(cwd.as_os_str().as_bytes())
+                .map_err(|_| SessionError::Spawn("cwd contains interior NUL".to_string()))?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let pre_exec_cwd_c = CString::new(cwd.as_os_str().as_bytes())
+            .map_err(|_| SessionError::Spawn("cwd contains interior NUL".to_string()))?;
+
+        #[cfg(target_os = "linux")]
+        let (gate_rd_raw, gate_rd_owner, start_gate) = match gate_pipe {
+            Some((rd, wr)) => (
+                Some(rd.as_raw_fd()),
+                Some(rd),
+                Some(StartGate { _write_fd: wr }),
+            ),
+            None => (None, None, None),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let start_gate: Option<StartGate> = None;
+
         // Intentionally do NOT call `cmd.current_dir(cwd)` here: Rust runs
         // `Command::current_dir` BEFORE `pre_exec`, which would resolve `cwd`
         // in the root mount namespace rather than after `CLONE_NEWNS` bind-mounts!
-        // Instead, `libc::chdir(cwd_c)` runs strictly AFTER namespace bind-mounts
-        // inside `pre_exec`.
-        let mut cmd = Command::new(&argv[0]);
-        cmd.args(&argv[1..]);
+        #[cfg(target_os = "linux")]
+        let mut cmd = if let (Some(exe), Some(rd_raw)) = (&current_exe, gate_rd_raw) {
+            let mut c = Command::new(exe);
+            c.arg("--exec-trampoline")
+                .arg("--gate-fd")
+                .arg(rd_raw.to_string())
+                .arg("--cwd")
+                .arg(cwd)
+                .arg("--")
+                .args(argv);
+            c
+        } else {
+            let mut c = Command::new(&argv[0]);
+            c.args(&argv[1..]);
+            c
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mut cmd = {
+            let mut c = Command::new(&argv[0]);
+            c.args(&argv[1..]);
+            c
+        };
+
         cmd.env_clear();
         cmd.envs(env);
-        cmd.stdin(Stdio::from(stdin_fd));
-        cmd.stdout(Stdio::from(stdout_fd));
-        cmd.stderr(Stdio::from(stderr_fd));
+
+        let (master_fd_opt, slave_fd_opt) = match pty_fds {
+            Some((master_fd, slave_fd, stdin_fd, stdout_fd, stderr_fd)) => {
+                cmd.stdin(Stdio::from(stdin_fd));
+                cmd.stdout(Stdio::from(stdout_fd));
+                cmd.stderr(Stdio::from(stderr_fd));
+                (Some(master_fd), Some(slave_fd))
+            }
+            None => {
+                cmd.stdin(Stdio::piped());
+                cmd.stdout(Stdio::piped());
+                cmd.stderr(Stdio::piped());
+                (None, None)
+            }
+        };
 
         // SAFETY: Inside `pre_exec`, only async-signal-safe syscalls are called
         // using pre-allocated CStrings.
@@ -3139,19 +4799,21 @@ mod pty_unix {
                 if libc::setsid() < 0 {
                     return Err(io::Error::last_os_error());
                 }
-                // Attach controlling terminal to fd 0 (stdin = slave PTY).
-                if libc::ioctl(0, libc::TIOCSCTTY as libc::Ioctl, 0) < 0 {
-                    return Err(io::Error::last_os_error());
+                if !use_pipes {
+                    // Attach controlling terminal to fd 0 (stdin = slave PTY).
+                    if libc::ioctl(0, libc::TIOCSCTTY as libc::Ioctl, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
                 }
 
                 #[cfg(target_os = "linux")]
-                if let Some(root) = &root_c {
+                if let Some(ns) = &linux_ns {
                     if libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWNET) < 0 {
                         return Err(io::Error::last_os_error());
                     }
                     if libc::mount(
                         std::ptr::null(),
-                        root.as_ptr(),
+                        ns.root_c.as_ptr(),
                         std::ptr::null(),
                         libc::MS_REC | libc::MS_PRIVATE,
                         std::ptr::null(),
@@ -3159,7 +4821,7 @@ mod pty_unix {
                     {
                         return Err(io::Error::last_os_error());
                     }
-                    for bind in &ns_binds {
+                    for bind in &ns.binds {
                         if libc::mount(
                             bind.source.as_ptr(),
                             bind.target.as_ptr(),
@@ -3189,6 +4851,22 @@ mod pty_unix {
                             }
                         }
                     }
+                    // Mount a fresh private procfs with `hidepid=2` inside this
+                    // session's isolated mount namespace so the unprivileged child
+                    // cannot inspect root supervisor or sibling session processes.
+                    if libc::mount(
+                        ns.proc_fstype_c.as_ptr(),
+                        ns.proc_target_c.as_ptr(),
+                        ns.proc_fstype_c.as_ptr(),
+                        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                        ns.proc_opts_c.as_ptr().cast(),
+                    ) < 0
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if libc::setgroups(0, std::ptr::null()) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
                     if dev_gid > 0 && libc::setgid(dev_gid) < 0 {
                         return Err(io::Error::last_os_error());
                     }
@@ -3197,9 +4875,16 @@ mod pty_unix {
                     }
                 }
 
-                // Enter guest_cwd AFTER `CLONE_NEWNS` bind-mounts (and privilege drop)
-                // so the child resolves its working directory inside the isolated mount view.
-                if libc::chdir(cwd_c.as_ptr()) < 0 {
+                #[cfg(target_os = "linux")]
+                if let Some(rd_raw) = gate_rd_raw {
+                    // Inherit ONLY `gate_rd` across exec into `--exec-trampoline`.
+                    if libc::fcntl(rd_raw, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+
+                // Enter target dir AFTER `CLONE_NEWNS` bind-mounts (and privilege drop).
+                if libc::chdir(pre_exec_cwd_c.as_ptr()) < 0 {
                     return Err(io::Error::last_os_error());
                 }
 
@@ -3207,17 +4892,44 @@ mod pty_unix {
             });
         }
 
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| SessionError::Spawn(format!("failed to spawn {}: {e}", argv[0])))?;
-        // Close parent's copy of slave PTY immediately so master sees clean EOF on exit.
-        drop(slave_fd);
+
+        // Close parent's copies of slave PTY and start-gate read end immediately.
+        drop(slave_fd_opt);
+        #[cfg(target_os = "linux")]
+        drop(gate_rd_owner);
 
         let pid = child.id().unwrap_or(0);
-        // SAFETY: `master_fd` is a uniquely owned, valid, non-blocking PTY master fd.
-        let async_fd = unsafe { AsyncFd::register(master_fd) }
-            .map_err(|e| SessionError::Pty(format!("AsyncFd registration failed: {e}")))?;
-        Ok((pid, PtyMaster { async_fd }, child))
+        let session_io =
+            match master_fd_opt {
+                Some(master_fd) => {
+                    // SAFETY: `master_fd` is a uniquely owned, valid, non-blocking PTY master fd.
+                    let async_fd = unsafe { AsyncFd::register(master_fd) }.map_err(|e| {
+                        SessionError::Pty(format!("AsyncFd registration failed: {e}"))
+                    })?;
+                    SessionIo::Pty(PtyMaster { async_fd })
+                }
+                None => {
+                    let stdin = child.stdin.take().ok_or_else(|| {
+                        SessionError::Spawn("missing piped child stdin".to_string())
+                    })?;
+                    let stdout = child.stdout.take().ok_or_else(|| {
+                        SessionError::Spawn("missing piped child stdout".to_string())
+                    })?;
+                    let stderr = child.stderr.take().ok_or_else(|| {
+                        SessionError::Spawn("missing piped child stderr".to_string())
+                    })?;
+                    SessionIo::Pipes(ExecPipes {
+                        stdin,
+                        stdout,
+                        stderr,
+                    })
+                }
+            };
+
+        Ok((pid, session_io, start_gate, child))
     }
 
     /// Opens a Linux `/dev/net/tun` interface (`IFF_TUN | IFF_NO_PI`) inside
@@ -3277,15 +4989,17 @@ mod pty_unix {
 
     /// Enters the child session's `/proc/<pid>/ns/net` on a dedicated short-lived
     /// OS thread, verifies namespace isolation, allocates `tun0`, assigns
-    /// `ipv4_cidr` + `mtu`, verifies `tun0` is UP with the configured address,
-    /// and returns the `tun0` fd bound permanently to that session's netns.
+    /// `ipv4_cidr` + `mtu` + default route via `10.200.0.1`, verifies `tun0` is
+    /// UP with the configured address, optionally binds `127.0.0.1:<gateway_loopback_port>`
+    /// inside that isolated netns, and returns `(tun_fd, gateway_listener)`.
     #[cfg(target_os = "linux")]
     pub(crate) fn open_tun_in_pid_netns(
         pid: u32,
         ifname: &str,
         ipv4_cidr: &str,
         mtu: u32,
-    ) -> Result<OwnedFd, SessionError> {
+        gateway_loopback_port: u16,
+    ) -> Result<(OwnedFd, Option<std::net::TcpListener>), SessionError> {
         use std::os::unix::fs::MetadataExt;
 
         let ifname = ifname.to_string();
@@ -3333,17 +5047,54 @@ mod pty_unix {
             run_checked_ip(&["addr", "add", &ipv4_cidr, "dev", &ifname])?;
             let mtu_str = mtu.to_string();
             run_checked_ip(&["link", "set", "dev", &ifname, "mtu", &mtu_str, "up"])?;
+            run_checked_ip(&[
+                "route",
+                "add",
+                "default",
+                "via",
+                SESSION_TUN_GATEWAY_IPV4,
+                "dev",
+                &ifname,
+            ])?;
 
             verify_tun_interface_ready(&ifname, &ipv4_cidr)?;
-            Ok(tun_fd)
+
+            let gateway_listener = if gateway_loopback_port > 0 {
+                let listener = std::net::TcpListener::bind(("127.0.0.1", gateway_loopback_port))
+                    .map_err(|e| {
+                        SessionError::NetSetup(format!(
+                            "failed to bind loopback gateway 127.0.0.1:{gateway_loopback_port} in session netns: {e}"
+                        ))
+                    })?;
+                listener.set_nonblocking(true).map_err(|e| {
+                    SessionError::NetSetup(format!(
+                        "failed to set nonblocking on loopback gateway listener: {e}"
+                    ))
+                })?;
+                Some(listener)
+            } else {
+                None
+            };
+
+            Ok((tun_fd, gateway_listener))
         })
         .join()
         .map_err(|_| SessionError::NetSetup("netns tun helper thread panicked".to_string()))?
     }
 
     #[cfg(target_os = "linux")]
+    fn resolve_ip_tool() -> &'static str {
+        for candidate in ["/sbin/ip", "/usr/sbin/ip", "/usr/bin/ip", "/bin/ip"] {
+            if Path::new(candidate).exists() {
+                return candidate;
+            }
+        }
+        "ip"
+    }
+
+    #[cfg(target_os = "linux")]
     fn run_checked_ip(args: &[&str]) -> Result<(), SessionError> {
-        let out = std::process::Command::new("ip")
+        let out = std::process::Command::new(resolve_ip_tool())
             .args(args)
             .output()
             .map_err(|e| SessionError::NetSetup(format!("failed to execute `ip {args:?}`: {e}")))?;
@@ -3361,7 +5112,8 @@ mod pty_unix {
 
     #[cfg(target_os = "linux")]
     fn verify_tun_interface_ready(ifname: &str, ipv4_cidr: &str) -> Result<(), SessionError> {
-        let out = std::process::Command::new("ip")
+        let ip_bin = resolve_ip_tool();
+        let out = std::process::Command::new(ip_bin)
             .args(["-o", "-4", "addr", "show", "dev", ifname])
             .output()
             .map_err(|e| {
@@ -3381,7 +5133,7 @@ mod pty_unix {
             )));
         }
 
-        let link_out = std::process::Command::new("ip")
+        let link_out = std::process::Command::new(ip_bin)
             .args(["-o", "link", "show", "dev", ifname])
             .output()
             .map_err(|e| {
@@ -3972,6 +5724,93 @@ mod tests {
         assert_eq!(clean.get("HOME").map(String::as_str), Some("/home/dev"));
     }
 
+    #[test]
+    fn sanitize_guest_env_validates_locale_and_preserves_tz() {
+        let mut req = BTreeMap::new();
+        req.insert("LANG".to_string(), "en_SG.UTF-8".to_string());
+        req.insert("LC_ALL".to_string(), "en_SG.UTF-8".to_string());
+        req.insert("LC_CTYPE".to_string(), "xx_INVALID.UTF-8".to_string());
+        req.insert("LC_TIME".to_string(), "C.UTF-8".to_string());
+        req.insert("LC_MESSAGES".to_string(), "".to_string());
+        req.insert("TZ".to_string(), "Asia/Singapore".to_string());
+
+        let clean = sanitize_guest_env(&req, "xterm-256color", GUEST_HOME_DIR);
+        assert_eq!(clean.get("LANG").map(String::as_str), Some("C.UTF-8"));
+        assert!(!clean.contains_key("LC_ALL"));
+        assert!(!clean.contains_key("LC_CTYPE"));
+        assert!(!clean.contains_key("LC_MESSAGES"));
+        assert_eq!(clean.get("LC_TIME").map(String::as_str), Some("C.UTF-8"));
+        assert_eq!(
+            clean.get("TZ").map(String::as_str),
+            Some("Asia/Singapore")
+        );
+
+        let mut valid_req = BTreeMap::new();
+        valid_req.insert("LANG".to_string(), "C.UTF-8".to_string());
+        valid_req.insert("LC_ALL".to_string(), "C.UTF-8".to_string());
+        let valid_clean = sanitize_guest_env(&valid_req, "xterm-256color", GUEST_HOME_DIR);
+        assert_eq!(valid_clean.get("LANG").map(String::as_str), Some("C.UTF-8"));
+        assert_eq!(
+            valid_clean.get("LC_ALL").map(String::as_str),
+            Some("C.UTF-8")
+        );
+        assert!(is_locale_available("C"));
+        assert!(is_locale_available("POSIX"));
+        assert!(is_locale_available("C.UTF-8"));
+        assert!(!is_locale_available(""));
+        assert!(!is_locale_available("en_SG.UTF-8"));
+    }
+
+    #[test]
+    fn glibc_locale_dir_and_archive_lookup_handles_normalized_names() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let loc_dir = tmp.path().join("locale");
+        fs::create_dir_all(loc_dir.join("C.utf8")).expect("mkdir C.utf8");
+        fs::write(loc_dir.join("C.utf8/LC_CTYPE"), b"stub").expect("write LC_CTYPE");
+
+        // Build a minimal valid glibc locale-archive containing `en_US.utf8`.
+        let mut archive = Vec::new();
+        let magic: u32 = 0xde02_0109;
+        let namehash_off: u32 = 56;
+        let namehash_size: u32 = 2;
+        let string_off: u32 = namehash_off + namehash_size * 12;
+        let name_bytes = b"en_US.utf8\0";
+        let hdr: [u32; 14] = [
+            magic,
+            0,
+            namehash_off,
+            1,
+            namehash_size,
+            string_off,
+            name_bytes.len() as u32,
+            name_bytes.len() as u32,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        for word in hdr {
+            archive.extend_from_slice(&word.to_ne_bytes());
+        }
+        // Empty slot 0
+        archive.extend_from_slice(&[0u8; 12]);
+        // Live slot 1 pointing to string_off with non-zero locrec_offset
+        archive.extend_from_slice(&1u32.to_ne_bytes());
+        archive.extend_from_slice(&string_off.to_ne_bytes());
+        archive.extend_from_slice(&128u32.to_ne_bytes());
+        archive.extend_from_slice(name_bytes);
+        fs::write(loc_dir.join("locale-archive"), &archive).expect("write archive");
+
+        assert!(check_glibc_locale_in_dir(&loc_dir, "C.UTF-8"));
+        assert!(check_glibc_locale_in_dir(&loc_dir, "C.utf8"));
+        assert!(check_glibc_locale_in_dir(&loc_dir, "en_US.UTF-8"));
+        assert!(check_glibc_locale_in_dir(&loc_dir, "en_US.utf8"));
+        assert!(!check_glibc_locale_in_dir(&loc_dir, "en_SG.UTF-8"));
+        assert!(!check_glibc_locale_in_dir(&loc_dir, "../etc/passwd"));
+    }
+
     #[tokio::test]
     async fn workflow_asset_sync_rejects_symlink_escapes_and_credential_filenames() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -4559,5 +6398,519 @@ sleep 30
             "PID-1 reap_zombies MUST NOT steal exit status from SessionManager"
         );
         assert_eq!(ev.signal, None);
+    }
+
+    #[test]
+    fn session_neutrality_constants_contain_zero_forbidden_brand_strings() {
+        for val in [
+            SESSION_TUN_IFNAME,
+            SESSION_TUN_IPV4_CIDR,
+            SESSION_TUN_GATEWAY_IPV4,
+            SESSION_SSHFS_HOST,
+            WORKSTATION_ID_FILENAME,
+            WORKSTATION_KNOWN_HOSTS_FILENAME,
+            SYNC_MANIFEST_REL_DIR,
+            SYNC_MANIFEST_FILENAME,
+        ] {
+            assert!(
+                !contains_forbidden_guest_brand(val),
+                "session guest constant leaked brand identifier: {val}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn workstation_ssh_identity_and_known_hosts_created_on_grant_and_shredded_on_revoke_and_exit()
+     {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (mgr, _ops, _runner, mut exit_rx) = make_test_manager(tmp.path());
+
+        // 1. Session with workstation_enabled = true writes 0400 workstation_id and 0444 known_hosts.
+        let ctx = mgr
+            .start_session(StartSessionSpec {
+                session_id: "sess-ssh-cred".to_string(),
+                agent: "claude".to_string(),
+                argv: vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "sleep 20".to_string(),
+                ],
+                env: BTreeMap::new(),
+                guest_cwd: "/workspace".to_string(),
+                term: "xterm-256color".to_string(),
+                cols: 80,
+                rows: 24,
+                workstation_enabled: true,
+                read_only_workspace: false,
+                prompt_file_path: None,
+                prompt_content: None,
+                gateway_loopback_port: 0,
+            })
+            .await
+            .expect("start session");
+
+        let priv_key = "-----BEGIN OPENSSH PRIVATE KEY-----\nWORKSTATION_TEST_KEY\n-----END OPENSSH PRIVATE KEY-----\n";
+        let host_pub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITESTHOSTKEY";
+        mgr.grant_mount(MountGrantSpec {
+            session_id: "sess-ssh-cred".to_string(),
+            mount_id: "m-ws".to_string(),
+            mount_point: "/workspace".to_string(),
+            export_name: "repo".to_string(),
+            read_only: false,
+            ssh_user: "workstation".to_string(),
+            ssh_private_key_openssh: priv_key.to_string(),
+            ssh_host_pubkey_openssh: host_pub.to_string(),
+            explicit_conn_id: Some(77),
+        })
+        .expect("grant mount");
+
+        let id_path = ctx.paths.sys_state_dir.join(WORKSTATION_ID_FILENAME);
+        let kh_path = ctx
+            .paths
+            .sys_state_dir
+            .join(WORKSTATION_KNOWN_HOSTS_FILENAME);
+        assert_eq!(fs::read_to_string(&id_path).expect("read id"), priv_key);
+        assert_eq!(
+            fs::read_to_string(&kh_path).expect("read kh"),
+            format!("{SESSION_SSHFS_HOST} {host_pub}\n")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&id_path)
+                    .expect("id meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o400
+            );
+            assert_eq!(
+                fs::metadata(&kh_path)
+                    .expect("kh meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o444
+            );
+        }
+
+        // Revoking the mount shreds and removes workstation_id immediately.
+        mgr.revoke_mount("sess-ssh-cred", "m-ws", false)
+            .expect("revoke mount");
+        assert!(
+            !id_path.exists(),
+            "workstation_id must be shredded and removed on revoke_mount"
+        );
+
+        // Re-grant and then cancel session -> mark_exited also shreds workstation_id.
+        mgr.grant_mount(MountGrantSpec {
+            session_id: "sess-ssh-cred".to_string(),
+            mount_id: "m-ws-2".to_string(),
+            mount_point: "/workspace".to_string(),
+            export_name: "repo".to_string(),
+            read_only: false,
+            ssh_user: "workstation".to_string(),
+            ssh_private_key_openssh: priv_key.to_string(),
+            ssh_host_pubkey_openssh: host_pub.to_string(),
+            explicit_conn_id: Some(78),
+        })
+        .expect("re-grant mount");
+        assert!(id_path.exists());
+
+        mgr.cancel_session("sess-ssh-cred").expect("cancel");
+        let ev = tokio::time::timeout(Duration::from_secs(5), exit_rx.recv())
+            .await
+            .expect("exit timeout")
+            .expect("exit event");
+        assert_eq!(ev.session_id, "sess-ssh-cred");
+        assert!(
+            !id_path.exists(),
+            "workstation_id must be shredded and removed on session exit"
+        );
+
+        // 2. Session with workstation_enabled = false MUST NOT write workstation_id.
+        let ctx_no_ws = mgr
+            .start_session(StartSessionSpec {
+                session_id: "sess-no-ws".to_string(),
+                agent: "claude".to_string(),
+                argv: vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "sleep 10".to_string(),
+                ],
+                env: BTreeMap::new(),
+                guest_cwd: "/workspace".to_string(),
+                term: "xterm-256color".to_string(),
+                cols: 80,
+                rows: 24,
+                workstation_enabled: false,
+                read_only_workspace: true,
+                prompt_file_path: None,
+                prompt_content: None,
+                gateway_loopback_port: 0,
+            })
+            .await
+            .expect("start no-ws session");
+        mgr.grant_mount(MountGrantSpec {
+            session_id: "sess-no-ws".to_string(),
+            mount_id: "m-ro".to_string(),
+            mount_point: "/workspace".to_string(),
+            export_name: "repo".to_string(),
+            read_only: true,
+            ssh_user: "workstation".to_string(),
+            ssh_private_key_openssh: priv_key.to_string(),
+            ssh_host_pubkey_openssh: host_pub.to_string(),
+            explicit_conn_id: Some(79),
+        })
+        .expect("grant ro mount");
+        assert!(
+            !ctx_no_ws
+                .paths
+                .sys_state_dir
+                .join(WORKSTATION_ID_FILENAME)
+                .exists()
+        );
+        assert!(
+            !ctx_no_ws
+                .paths
+                .sys_state_dir
+                .join(WORKSTATION_KNOWN_HOSTS_FILENAME)
+                .exists()
+        );
+
+        mgr.drain_all_sessions(500).await;
+    }
+
+    #[cfg(unix)]
+    fn write_staged_gen(base: &Path, gen_num: u64, files: &[(&str, &[u8], u32)]) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let gen_dir = base.join(format!("gen-{gen_num}"));
+        fs::create_dir_all(&gen_dir).expect("mkdir gen");
+        for (rel, body, mode) in files {
+            let dst = gen_dir.join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).expect("mkdir staged parent");
+            }
+            fs::write(&dst, body).expect("write staged");
+            fs::set_permissions(&dst, fs::Permissions::from_mode(*mode)).expect("chmod staged");
+        }
+        gen_dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workflow_assets_home_projection_copies_readonly_regular_files_and_persists_manifest() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_dir = tmp.path().join("home/dev");
+        let projects_dir = home_dir.join(".claude/projects");
+        fs::create_dir_all(&projects_dir).expect("mkdir projects");
+
+        let history_proj = projects_dir.join("existing.jsonl");
+        fs::write(&history_proj, b"{\"turn\":1}\n").expect("seed project history");
+        let history_root = home_dir.join(".claude/history.jsonl");
+        fs::write(&history_root, b"{\"prompt\":\"hi\"}\n").expect("seed root history");
+
+        // Pre-existing unmanaged 0444 file must NEVER be clobbered.
+        let unmanaged_ro = home_dir.join(".claude/unmanaged-ro.md");
+        fs::write(&unmanaged_ro, b"pre-existing readonly\n").expect("seed unmanaged");
+        fs::set_permissions(&unmanaged_ro, fs::Permissions::from_mode(0o444)).expect("chmod 0444");
+
+        // Pre-existing symlink collision pointing outside workflow dir must be refused.
+        let evil_link = home_dir.join(".claude/evil.md");
+        std::os::unix::fs::symlink("/etc/passwd", &evil_link).expect("plant evil symlink");
+
+        // Legacy v8.0.0 symlink pointing into `/run/sys-state/workflow/current/...` must migrate cleanly.
+        let legacy_link = home_dir.join(".claude/legacy.md");
+        std::os::unix::fs::symlink(
+            "/run/sys-state/workflow/current/.claude/legacy.md",
+            &legacy_link,
+        )
+        .expect("plant legacy symlink");
+
+        let gen1_dir = write_staged_gen(
+            tmp.path(),
+            1,
+            &[
+                (".claude/CLAUDE.md", b"# Rules v1\n", 0o444),
+                (
+                    ".claude/skills/review/run.sh",
+                    b"#!/bin/sh\necho review\n",
+                    0o555,
+                ),
+                (".claude/projects/should-skip.jsonl", b"skip\n", 0o444),
+                (".claude/history.jsonl", b"overwrite-attempt\n", 0o444),
+                (".claude/unmanaged-ro.md", b"clobber-attempt\n", 0o444),
+                (".claude/evil.md", b"should-not-replace-evil-link\n", 0o444),
+                (".claude/legacy.md", b"# Migrated Legacy\n", 0o444),
+                (".codex/config.toml", b"model = \"o3\"\n", 0o444),
+                ("agents/helper.md", b"# Helper v1\n", 0o444),
+            ],
+        );
+
+        let ops = MockGuestOsOps::new();
+        let gen1_paths = vec![
+            PathBuf::from(".claude/CLAUDE.md"),
+            PathBuf::from(".claude/skills/review/run.sh"),
+            PathBuf::from(".claude/projects/should-skip.jsonl"),
+            PathBuf::from(".claude/history.jsonl"),
+            PathBuf::from(".claude/unmanaged-ro.md"),
+            PathBuf::from(".claude/evil.md"),
+            PathBuf::from(".claude/legacy.md"),
+            PathBuf::from(".codex/config.toml"),
+            PathBuf::from("agents/helper.md"),
+        ];
+
+        let projected1 = project_workflow_assets_to_home_dir(
+            &home_dir,
+            &gen1_dir,
+            "claude",
+            1,
+            &gen1_paths,
+            NamespaceMode::LinuxKernel,
+            1000,
+            1000,
+            &ops,
+        );
+
+        // 1. Projected assets are regular read-only files (NEVER symlinks!) with exact bytes & modes.
+        for (rel, expected_bytes, expected_mode) in [
+            (".claude/CLAUDE.md", &b"# Rules v1\n"[..], 0o444),
+            (
+                ".claude/skills/review/run.sh",
+                &b"#!/bin/sh\necho review\n"[..],
+                0o555,
+            ),
+            (".claude/legacy.md", &b"# Migrated Legacy\n"[..], 0o444),
+            (".codex/config.toml", &b"model = \"o3\"\n"[..], 0o444),
+            (".claude/agents/helper.md", &b"# Helper v1\n"[..], 0o444),
+        ] {
+            let p = home_dir.join(rel);
+            assert!(projected1.contains(&p), "missing projected path {rel}");
+            let meta = fs::symlink_metadata(&p).expect("symlink_metadata");
+            assert!(
+                !meta.file_type().is_symlink() && meta.file_type().is_file(),
+                "{rel} must be a regular file, not a symlink"
+            );
+            assert_eq!(meta.permissions().mode() & 0o777, expected_mode);
+            assert_eq!(fs::read(&p).expect("read projected"), expected_bytes);
+        }
+
+        // 2. Neutral ownership manifest exists at `.local/state/.sync-manifest.json` (`0600`).
+        let manifest_path = home_dir.join(".local/state/.sync-manifest.json");
+        let manifest_meta = fs::symlink_metadata(&manifest_path).expect("manifest meta");
+        assert!(manifest_meta.file_type().is_file() && !manifest_meta.file_type().is_symlink());
+        assert_eq!(manifest_meta.permissions().mode() & 0o777, 0o600);
+        let manifest_raw = fs::read_to_string(&manifest_path).expect("read manifest");
+        assert!(!contains_forbidden_guest_brand(&manifest_raw));
+        let manifest: WorkflowSyncManifest =
+            serde_json::from_str(&manifest_raw).expect("parse manifest");
+        assert_eq!(manifest.entries.len(), 5);
+        assert_eq!(manifest.entries[".claude/CLAUDE.md"].generation, 1);
+        assert_eq!(
+            manifest.entries[".claude/CLAUDE.md"].sha256,
+            sha256_hex(b"# Rules v1\n")
+        );
+        assert_eq!(manifest.entries[".claude/skills/review/run.sh"].mode, 0o555);
+
+        // Verify chown calls in LinuxKernel mode: `.local`/`.local/state` -> 1000:1000, temp files -> 0:0.
+        let chowns: Vec<(PathBuf, u32, u32)> = ops
+            .records()
+            .into_iter()
+            .filter_map(|rec| match rec {
+                crate::init::OsOpRecord::Chown { path, uid, gid } => Some((path, uid, gid)),
+                _ => None,
+            })
+            .collect();
+        assert!(chowns.iter().any(|(p, u, g)| *p == home_dir.join(".local") && *u == 1000 && *g == 1000));
+        assert!(chowns.iter().any(|(p, u, g)| *p == home_dir.join(".local/state") && *u == 1000 && *g == 1000));
+        assert!(chowns.iter().any(|(_, u, g)| *u == 0 && *g == 0));
+
+        // 3. Conversation history, unmanaged 0444 file, and non-legacy symlink remain untouched!
+        assert!(!projects_dir.join("should-skip.jsonl").exists());
+        assert_eq!(fs::read(&history_proj).expect("read hist"), b"{\"turn\":1}\n");
+        assert_eq!(
+            fs::read(&history_root).expect("read root hist"),
+            b"{\"prompt\":\"hi\"}\n"
+        );
+        assert_eq!(
+            fs::read(&unmanaged_ro).expect("read unmanaged"),
+            b"pre-existing readonly\n"
+        );
+        assert_eq!(
+            fs::read_link(&evil_link).expect("evil link preserved"),
+            PathBuf::from("/etc/passwd")
+        );
+
+        // 4. Simulate persistent-home VM restart (fresh MockGuestOsOps, zero in-memory state)
+        //    + user modifying one managed file + gen 2 update + stale removal!
+        let user_modified_path = home_dir.join(".codex/config.toml");
+        fs::remove_file(&user_modified_path).expect("unlink managed file for user edit");
+        fs::write(&user_modified_path, b"# user customized\n").expect("write user edit");
+
+        let gen2_dir = write_staged_gen(
+            tmp.path(),
+            2,
+            &[
+                (".claude/CLAUDE.md", b"# Rules v2\n", 0o444),
+                (".codex/config.toml", b"model = \"o4\"\n", 0o444),
+                (".claude/new-skill.md", b"# New Skill v2\n", 0o444),
+            ],
+        );
+        let gen2_paths = vec![
+            PathBuf::from(".claude/CLAUDE.md"),
+            PathBuf::from(".codex/config.toml"),
+            PathBuf::from(".claude/new-skill.md"),
+        ];
+        let ops_after_restart = MockGuestOsOps::new();
+        let _projected2 = project_workflow_assets_to_home_dir(
+            &home_dir,
+            &gen2_dir,
+            "claude",
+            2,
+            &gen2_paths,
+            NamespaceMode::Simulated,
+            1000,
+            1000,
+            &ops_after_restart,
+        );
+        // Simulated mode skips chown so unprivileged tests never fail with EPERM.
+        assert!(
+            !ops_after_restart
+                .records()
+                .iter()
+                .any(|rec| matches!(rec, crate::init::OsOpRecord::Chown { .. }))
+        );
+
+        // Managed unmodified file updated to v2; new file created; stale managed files removed!
+        assert_eq!(
+            fs::read(home_dir.join(".claude/CLAUDE.md")).expect("read v2"),
+            b"# Rules v2\n"
+        );
+        assert_eq!(
+            fs::read(home_dir.join(".claude/new-skill.md")).expect("read new v2"),
+            b"# New Skill v2\n"
+        );
+        assert!(!home_dir.join(".claude/skills/review/run.sh").exists());
+        assert!(!home_dir.join(".claude/legacy.md").exists());
+        assert!(!home_dir.join(".claude/agents/helper.md").exists());
+
+        // User-modified managed file preserved untouched (SHA-256 mismatch)!
+        assert_eq!(
+            fs::read(&user_modified_path).expect("read user modified"),
+            b"# user customized\n"
+        );
+        // Unmanaged file, evil symlink, and conversation history still untouched!
+        assert_eq!(
+            fs::read(&unmanaged_ro).expect("unmanaged preserved"),
+            b"pre-existing readonly\n"
+        );
+        assert_eq!(
+            fs::read_link(&evil_link).expect("evil preserved"),
+            PathBuf::from("/etc/passwd")
+        );
+        assert_eq!(fs::read(&history_proj).expect("hist"), b"{\"turn\":1}\n");
+
+        // 5. Generation rollback (gen 2 -> gen 1): updates managed files back to v1 and
+        //    removes gen-2-only files cleanly while keeping user-modified & unmanaged files!
+        let _projected_rb = project_workflow_assets_to_home_dir(
+            &home_dir,
+            &gen1_dir,
+            "claude",
+            1,
+            &[
+                PathBuf::from(".claude/CLAUDE.md"),
+                PathBuf::from(".claude/skills/review/run.sh"),
+            ],
+            NamespaceMode::Simulated,
+            1000,
+            1000,
+            &ops_after_restart,
+        );
+        assert_eq!(
+            fs::read(home_dir.join(".claude/CLAUDE.md")).expect("rolled back to v1"),
+            b"# Rules v1\n"
+        );
+        assert_eq!(
+            fs::read(home_dir.join(".claude/skills/review/run.sh")).expect("restored run.sh"),
+            b"#!/bin/sh\necho review\n"
+        );
+        assert!(
+            !home_dir.join(".claude/new-skill.md").exists(),
+            "gen-2-only managed file must be removed on rollback"
+        );
+        assert_eq!(
+            fs::read(&user_modified_path).expect("user edit survives rollback"),
+            b"# user customized\n"
+        );
+        let rb_manifest: WorkflowSyncManifest =
+            serde_json::from_slice(&fs::read(&manifest_path).expect("read rb manifest"))
+                .expect("parse rb manifest");
+        assert_eq!(rb_manifest.entries[".claude/CLAUDE.md"].generation, 1);
+        assert_eq!(rb_manifest.entries.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workflow_assets_home_projection_refuses_symlink_parent_and_manifest_symlink() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_dir = tmp.path().join("home/dev");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(home_dir.join(".claude")).expect("mkdir .claude");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        std::os::unix::fs::symlink(&outside, home_dir.join(".claude/escape"))
+            .expect("symlink parent");
+
+        let gen1_dir = write_staged_gen(
+            tmp.path(),
+            1,
+            &[
+                (".claude/escape/pwn.md", b"nope\n", 0o444),
+                (".claude/safe.md", b"ok\n", 0o444),
+            ],
+        );
+        let ops = MockGuestOsOps::new();
+        let projected = project_workflow_assets_to_home_dir(
+            &home_dir,
+            &gen1_dir,
+            "claude",
+            1,
+            &[
+                PathBuf::from(".claude/escape/pwn.md"),
+                PathBuf::from(".claude/safe.md"),
+            ],
+            NamespaceMode::Simulated,
+            1000,
+            1000,
+            &ops,
+        );
+        assert!(!outside.join("pwn.md").exists());
+        assert!(projected.contains(&home_dir.join(".claude/safe.md")));
+        assert_eq!(projected.len(), 1);
+
+        // If `.local/state/.sync-manifest.json` is swapped to a symlink, refuse projection completely!
+        let home2 = tmp.path().join("home2/dev");
+        fs::create_dir_all(home2.join(".local/state")).expect("mkdir state");
+        let decoy = tmp.path().join("decoy.json");
+        fs::write(&decoy, b"untouched").expect("seed decoy");
+        std::os::unix::fs::symlink(&decoy, home2.join(".local/state/.sync-manifest.json"))
+            .expect("symlink manifest");
+        let projected2 = project_workflow_assets_to_home_dir(
+            &home2,
+            &gen1_dir,
+            "claude",
+            1,
+            &[PathBuf::from(".claude/safe.md")],
+            NamespaceMode::Simulated,
+            1000,
+            1000,
+            &ops,
+        );
+        assert!(projected2.is_empty());
+        assert_eq!(fs::read(&decoy).expect("decoy untouched"), b"untouched");
+        assert!(!home2.join(".claude/safe.md").exists());
     }
 }

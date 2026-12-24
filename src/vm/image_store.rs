@@ -30,6 +30,26 @@ use crate::vm::backend::{
 /// Current generation manifest schema version (matches `images/manifest/generation.py`).
 pub const GENERATION_SCHEMA_VERSION: u32 = 1;
 
+/// Default official release base URL hosting signed Micro-VM image generations
+/// (`<release_base_url>/<arch>/manifest.json` and declared artifacts).
+pub const DEFAULT_VM_IMAGE_RELEASE_URL: &str = "https://berth.itachi.fans/vm-images";
+
+/// Compiled-in official Ed25519 signing public key (SPKI PEM) used to verify
+/// downloaded Micro-VM `GenerationManifest` files.
+///
+/// Overriding the download URL (`--release-url` / `BERTH_VM_IMAGE_URL`) MUST
+/// NEVER implicitly disable or replace verification against this key.
+pub const DEFAULT_VM_IMAGE_SIGNING_PUBKEY_PEM: &str = "\
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAaXu3pPu6WgH7rMQb5i1202gxKr8rxlFfelvJ5J7tqqs=
+-----END PUBLIC KEY-----
+";
+
+/// Parses the compiled-in [`DEFAULT_VM_IMAGE_SIGNING_PUBKEY_PEM`] into an [`Ed25519PublicKey`].
+pub fn default_vm_image_signing_pubkey() -> Result<Ed25519PublicKey, VmError> {
+    Ed25519PublicKey::from_spki_pem(DEFAULT_VM_IMAGE_SIGNING_PUBKEY_PEM)
+}
+
 /// Exact RFC 8410 ASN.1 SubjectPublicKeyInfo header preceding a 32-byte Ed25519 key.
 const ED25519_SPKI_PREFIX: [u8; 12] = [
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,

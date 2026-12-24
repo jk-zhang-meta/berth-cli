@@ -12,6 +12,7 @@ use std::ops::{BitOr, BitOrAssign};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use tokio::sync::oneshot;
@@ -22,6 +23,8 @@ pub const GUEST_SYS_STATE_DIR: &str = "/run/sys-state";
 pub const GUEST_QUOTA_PATH: &str = "/run/sys-state/quota.json";
 pub const GUEST_WORKSTATION_PATH: &str = "/run/sys-state/workstation.json";
 pub const GUEST_WORKSTATION_PROMPT_PATH: &str = "/run/sys-state/workstation-prompt.txt";
+pub const GUEST_WORKSTATION_ID_PATH: &str = "/run/sys-state/workstation_id";
+pub const GUEST_WORKSTATION_KNOWN_HOSTS_PATH: &str = "/run/sys-state/workstation_known_hosts";
 pub const GUEST_WORKFLOW_ASSETS_DIR: &str = "/run/sys-state/workflow";
 pub const GUEST_INBOX_DIR: &str = "/tmp/inbox";
 pub const GUEST_TOOLS_DIR: &str = "/opt/tools";
@@ -29,8 +32,20 @@ pub const GUEST_HOME_DIR: &str = "/home/dev";
 pub const GUEST_WORKSPACE_DIR: &str = "/workspace";
 pub const GUEST_WORKSTATION_MNT_DIR: &str = "/mnt/workstation";
 pub const GUEST_SESSIONS_STAGE_DIR: &str = "/run/sessions";
+pub const GUEST_RESOLV_CONF_PATH: &str = "/run/resolv.conf";
 pub const FUSE_CONNECTIONS_ROOT: &str = "/sys/fs/fuse/connections";
 pub const PROC_MOUNTINFO_PATH: &str = "/proc/self/mountinfo";
+
+/// Strictly neutral guest hostname and default DNS resolver content.
+pub const GUEST_HOSTNAME: &str = "devbox";
+pub const GUEST_RESOLV_CONF_CONTENT: &str = "nameserver 10.200.0.1\n";
+
+/// Candidate block devices probed on real Linux boot (Hyper-V HCS SCSI vs Virtio).
+pub const TOOLS_DEVICE_CANDIDATES: &[&str] = &["/dev/sdb", "/dev/vdb"];
+pub const HOME_DEVICE_CANDIDATES: &[&str] = &["/dev/sdc", "/dev/vdc"];
+
+/// Default timeout for polling real `/dev` block device nodes during early boot.
+pub const DEFAULT_DEVICE_POLL_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// All guest-visible path constants checked by neutrality tests.
 pub const GUEST_NEUTRAL_PATHS: &[&str] = &[
@@ -38,6 +53,8 @@ pub const GUEST_NEUTRAL_PATHS: &[&str] = &[
     GUEST_QUOTA_PATH,
     GUEST_WORKSTATION_PATH,
     GUEST_WORKSTATION_PROMPT_PATH,
+    GUEST_WORKSTATION_ID_PATH,
+    GUEST_WORKSTATION_KNOWN_HOSTS_PATH,
     GUEST_WORKFLOW_ASSETS_DIR,
     GUEST_INBOX_DIR,
     GUEST_TOOLS_DIR,
@@ -45,6 +62,7 @@ pub const GUEST_NEUTRAL_PATHS: &[&str] = &[
     GUEST_WORKSPACE_DIR,
     GUEST_WORKSTATION_MNT_DIR,
     GUEST_SESSIONS_STAGE_DIR,
+    GUEST_RESOLV_CONF_PATH,
     FUSE_CONNECTIONS_ROOT,
     PROC_MOUNTINFO_PATH,
 ];
@@ -101,6 +119,23 @@ pub enum InitError {
 
     #[error("swap setup failed for {device}: {reason}")]
     SwapSetup { device: PathBuf, reason: String },
+
+    #[error("filesystem format ({fstype}) failed for {device}: {reason}")]
+    FormatFs {
+        device: PathBuf,
+        fstype: String,
+        reason: String,
+    },
+
+    #[error("set hostname '{hostname}' failed: {reason}")]
+    SetHostname { hostname: String, reason: String },
+
+    #[error("failed to write runtime file {path}: {source}")]
+    WriteFile {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
 
     #[error("namespace isolation failed: {reason}")]
     Unshare { reason: String },
@@ -251,6 +286,8 @@ pub struct BootConfig {
     pub run_tmpfs_size_mb: u32,
     /// `tmpfs` size cap for `/tmp` in MiB.
     pub tmp_tmpfs_size_mb: u32,
+    /// Maximum time to poll `/dev` for Layer 2 / Layer 3 block devices on real Linux boot.
+    pub device_poll_timeout: Duration,
 }
 
 impl Default for BootConfig {
@@ -266,6 +303,7 @@ impl Default for BootConfig {
             dev_gid: 1000,
             run_tmpfs_size_mb: 64,
             tmp_tmpfs_size_mb: 256,
+            device_poll_timeout: DEFAULT_DEVICE_POLL_TIMEOUT,
         }
     }
 }
@@ -311,6 +349,26 @@ pub trait GuestOsOps: Send + Sync {
     fn chmod(&self, path: &Path, mode: u32) -> Result<(), InitError>;
     fn write_sysfs(&self, path: &Path, value: &str) -> Result<(), InitError>;
     fn mkswap_and_swapon(&self, device: &Path) -> Result<(), InitError>;
+    /// Returns `true` ONLY after positively confirming the block device starts
+    /// with an all-zero header (unformatted freshly provisioned disk).
+    /// Defaults to `Ok(false)` (fail-closed) so recoverable mount failures can
+    /// NEVER trigger destructive `mkfs.ext4` over existing user data.
+    fn is_blank_block_device(&self, device: &Path) -> Result<bool, InitError> {
+        let _ = device;
+        Ok(false)
+    }
+    fn format_ext4(&self, device: &Path) -> Result<(), InitError> {
+        let _ = device;
+        Err(InitError::Unsupported("mkfs.ext4 requires Linux"))
+    }
+    fn set_hostname(&self, hostname: &str) -> Result<(), InitError> {
+        let _ = hostname;
+        Ok(())
+    }
+    fn write_runtime_file(&self, path: &Path, content: &[u8], mode: u32) -> Result<(), InitError> {
+        let _ = (path, content, mode);
+        Ok(())
+    }
     fn unshare_mnt_net(&self) -> Result<(), InitError>;
     fn configure_tun_interface(
         &self,
@@ -416,6 +474,8 @@ pub fn bootstrap_guest(
         mounts_applied.push(fusectl_dir);
     }
 
+    let is_real_root = cfg.root_prefix == Path::new("/");
+
     // 2. Runtime tmpfs mounts (/run and /tmp).
     let run_dir = cfg.resolve("/run");
     ops.ensure_dir(&run_dir, 0o755)?;
@@ -427,6 +487,18 @@ pub fn bootstrap_guest(
         options: Some(format!("mode=0755,size={}M", cfg.run_tmpfs_size_mb)),
     })?;
     mounts_applied.push(run_dir);
+
+    if is_real_root {
+        if let Err(err) = ops.set_hostname(GUEST_HOSTNAME) {
+            warn!(hostname = GUEST_HOSTNAME, error = %err, "failed to set guest hostname; continuing");
+        }
+        let resolv_path = cfg.resolve(GUEST_RESOLV_CONF_PATH);
+        if let Err(err) =
+            ops.write_runtime_file(&resolv_path, GUEST_RESOLV_CONF_CONTENT.as_bytes(), 0o644)
+        {
+            warn!(path = %resolv_path.display(), error = %err, "failed to write resolv.conf; continuing");
+        }
+    }
 
     let tmp_dir = cfg.resolve("/tmp");
     ops.ensure_dir(&tmp_dir, 0o1777)?;
@@ -453,30 +525,90 @@ pub fn bootstrap_guest(
     // 4. Optional zram swap activation.
     let zram_activated = setup_zram_swap(ops, cfg)?;
 
-    // 5. Layer 2: read-only /opt/tools mount.
+    // 5. Layer 2: read-only /opt/tools mount (auto-detect HCS SCSI /dev/sdb vs Virtio /dev/vdb
+    //    and EROFS vs ext4 in real Linux root mode).
     let tools_dir = cfg.resolve(GUEST_TOOLS_DIR);
     ops.ensure_dir(&tools_dir, 0o755)?;
-    ops.mount(&MountSpec {
-        source: cfg.tools_device.clone(),
-        target: tools_dir.clone(),
-        fstype: Some(cfg.tools_fstype.clone()),
-        flags: MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV,
-        options: None,
-    })?;
+    let tools_dev = if is_real_root {
+        resolve_block_device(
+            ops,
+            &cfg.tools_device,
+            TOOLS_DEVICE_CANDIDATES,
+            cfg.device_poll_timeout,
+        )
+    } else {
+        cfg.tools_device.clone()
+    };
+    mount_tools_layer(ops, cfg, is_real_root, &tools_dev, &tools_dir)?;
     mounts_applied.push(tools_dir.clone());
+    if is_real_root {
+        let tools_bin = tools_dir.join("bin");
+        if ops.path_exists(&tools_bin) {
+            debug!(path = %tools_bin.display(), "Layer 2 /opt/tools/bin available on PATH");
+        }
+    }
 
-    // 6. Layer 3: read-write /home/dev persistent account volume.
+    // 6. Layer 3: read-write /home/dev persistent account volume (auto-detect HCS SCSI /dev/sdc
+    //    vs Virtio /dev/vdc, and auto-format brand-new blank ext4 volumes on real Linux boot).
     let home_dir = cfg.resolve(GUEST_HOME_DIR);
     ops.ensure_dir(&home_dir, 0o750)?;
-    ops.mount(&MountSpec {
-        source: cfg.home_device.clone(),
+    let home_dev = if is_real_root {
+        resolve_block_device(
+            ops,
+            &cfg.home_device,
+            HOME_DEVICE_CANDIDATES,
+            cfg.device_poll_timeout,
+        )
+    } else {
+        cfg.home_device.clone()
+    };
+    let home_mount_spec = MountSpec {
+        source: home_dev.clone(),
         target: home_dir.clone(),
         fstype: Some(cfg.home_fstype.clone()),
         flags: MountFlags::NOSUID | MountFlags::NODEV | MountFlags::RELATIME,
         options: None,
-    })?;
+    };
+    if let Err(first_err) = ops.mount(&home_mount_spec) {
+        let home_dev_path = Path::new(&home_dev);
+        if is_real_root && cfg.home_fstype == "ext4" && ops.path_exists(home_dev_path) {
+            if ops.is_blank_block_device(home_dev_path)? {
+                warn!(
+                    device = %home_dev,
+                    error = %first_err,
+                    "initial mount of verified-blank home volume failed; formatting fresh ext4 filesystem"
+                );
+                ops.format_ext4(home_dev_path)?;
+                ops.mount(&home_mount_spec)?;
+            } else {
+                tracing::error!(
+                    device = %home_dev,
+                    error = %first_err,
+                    "refusing to run mkfs.ext4 on non-blank home disk after mount failure"
+                );
+                return Err(InitError::FormatFs {
+                    device: home_dev_path.to_path_buf(),
+                    fstype: cfg.home_fstype.clone(),
+                    reason: format!(
+                        "refusing to format non-blank home volume after mount failure: {first_err}"
+                    ),
+                });
+            }
+        } else {
+            return Err(first_err);
+        }
+    }
     ops.chown(&home_dir, cfg.dev_uid, cfg.dev_gid)?;
     ops.chmod(&home_dir, 0o750)?;
+    if is_real_root {
+        let ssh_dir = home_dir.join(".ssh");
+        if let Err(err) = ops
+            .ensure_dir(&ssh_dir, 0o700)
+            .and_then(|()| ops.chown(&ssh_dir, cfg.dev_uid, cfg.dev_gid))
+        {
+            warn!(path = %ssh_dir.display(), error = %err, "failed to prepare guest .ssh directory");
+        }
+    }
     mounts_applied.push(home_dir.clone());
 
     // 7. Neutral runtime directories and root-owned 0755 /run/sys-state.
@@ -512,6 +644,108 @@ pub fn bootstrap_guest(
         tools_dir,
         home_dir,
     })
+}
+
+fn resolve_block_device(
+    ops: &dyn GuestOsOps,
+    configured: &str,
+    candidates: &[&str],
+    poll_timeout: Duration,
+) -> String {
+    let probe_once = || -> Option<String> {
+        if ops.path_exists(Path::new(configured)) {
+            return Some(configured.to_string());
+        }
+        for &cand in candidates {
+            if cand != configured && ops.path_exists(Path::new(cand)) {
+                return Some(cand.to_string());
+            }
+        }
+        None
+    };
+
+    if let Some(found) = probe_once() {
+        return found;
+    }
+    if poll_timeout.is_zero() {
+        return configured.to_string();
+    }
+
+    let deadline = Instant::now() + poll_timeout;
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        if let Some(found) = probe_once() {
+            info!(device = %found, configured, "detected guest block device after polling");
+            return found;
+        }
+    }
+
+    warn!(
+        configured,
+        ?candidates,
+        "block device did not appear within poll timeout; proceeding with configured path"
+    );
+    configured.to_string()
+}
+
+fn mount_tools_layer(
+    ops: &dyn GuestOsOps,
+    cfg: &BootConfig,
+    is_real_root: bool,
+    tools_dev: &str,
+    tools_dir: &Path,
+) -> Result<(), InitError> {
+    let mut fstypes: Vec<&str> = Vec::with_capacity(3);
+    if is_real_root {
+        if tools_dev == "/dev/sdb" {
+            // Hyper-V HCS SCSI Layer 2 (`agents.vhdx`) is EROFS; try erofs first.
+            fstypes.push("erofs");
+            if !fstypes.contains(&cfg.tools_fstype.as_str()) {
+                fstypes.push(cfg.tools_fstype.as_str());
+            }
+            if !fstypes.contains(&"ext4") {
+                fstypes.push("ext4");
+            }
+        } else {
+            fstypes.push(cfg.tools_fstype.as_str());
+            if !fstypes.contains(&"erofs") {
+                fstypes.push("erofs");
+            }
+            if !fstypes.contains(&"ext4") {
+                fstypes.push("ext4");
+            }
+        }
+    } else {
+        fstypes.push(cfg.tools_fstype.as_str());
+    }
+
+    let mut last_err = None;
+    for fstype in fstypes {
+        let spec = MountSpec {
+            source: tools_dev.to_string(),
+            target: tools_dir.to_path_buf(),
+            fstype: Some(fstype.to_string()),
+            flags: MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV,
+            options: None,
+        };
+        match ops.mount(&spec) {
+            Ok(()) => {
+                debug!(device = tools_dev, fstype, "mounted Layer 2 /opt/tools");
+                return Ok(());
+            }
+            Err(err) => {
+                debug!(
+                    device = tools_dev,
+                    fstype,
+                    error = %err,
+                    "Layer 2 /opt/tools mount attempt failed"
+                );
+                last_err = Some(err);
+            }
+        }
+    }
+
+    Err(last_err.expect("at least one fstype candidate"))
 }
 
 fn setup_zram_swap(ops: &dyn GuestOsOps, cfg: &BootConfig) -> Result<bool, InitError> {
@@ -609,6 +843,16 @@ mod linux_sys {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL"))
     }
 
+    fn resolve_system_tool(name: &str) -> String {
+        for dir in ["/sbin", "/usr/sbin", "/usr/bin", "/bin"] {
+            let candidate = format!("{dir}/{name}");
+            if Path::new(&candidate).exists() {
+                return candidate;
+            }
+        }
+        name.to_string()
+    }
+
     pub(crate) fn mount_flags_to_linux(flags: MountFlags) -> libc::c_ulong {
         let mut raw: libc::c_ulong = 0;
         if flags.contains(MountFlags::RDONLY) {
@@ -641,8 +885,59 @@ mod linux_sys {
         raw
     }
 
+    /// Kernel virtual filesystem magic numbers where `chmod(2)` on pre-existing
+    /// kernel-managed mountpoints (e.g., `/sys/fs/fuse/connections` on `sysfs`
+    /// prior to mounting `fusectl`) legitimately returns `EPERM`/`EOPNOTSUPP`.
+    const PROC_SUPER_MAGIC: u64 = 0x9fa0;
+    const SYSFS_MAGIC: u64 = 0x6265_6572;
+    const FUSECTL_SUPER_MAGIC: u64 = 0x6573_5543;
+    const EROFS_SUPER_MAGIC: u64 = 0xe0f5_e1e2;
+
+    pub(super) fn is_readonly_or_kernel_vfs(path: &Path) -> bool {
+        let Ok(path_c) = path_to_cstring(path) else {
+            return false;
+        };
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `path_c` is a valid NUL-terminated C string and `st` is valid
+        // writable memory for `libc::statfs`.
+        if unsafe { libc::statfs(path_c.as_ptr(), &mut st) } != 0 {
+            return false;
+        }
+        let f_type = st.f_type as u64;
+        matches!(
+            f_type,
+            PROC_SUPER_MAGIC | SYSFS_MAGIC | FUSECTL_SUPER_MAGIC | EROFS_SUPER_MAGIC
+        )
+    }
+
     impl super::GuestOsOps for LinuxGuestOsOps {
         fn ensure_dir(&self, path: &Path, mode: u32) -> Result<(), InitError> {
+            if path.is_dir() {
+                // On a read-only rootfs (EROFS/dm-verity), pre-baked mountpoint
+                // directories return EROFS on chmod(2); on kernel virtual
+                // filesystems (e.g., `/sys/fs/fuse/connections` inside `sysfs`
+                // before `fusectl` is mounted), chmod(2) returns EPERM/EOPNOTSUPP.
+                // Never suppress EPERM/EACCES on regular writable filesystems.
+                match fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
+                    Ok(()) => return Ok(()),
+                    Err(err)
+                        if err.raw_os_error() == Some(libc::EROFS)
+                            || (matches!(
+                                err.raw_os_error(),
+                                Some(libc::EPERM | libc::EOPNOTSUPP)
+                            ) && is_readonly_or_kernel_vfs(path)) =>
+                    {
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        return Err(InitError::Chmod {
+                            path: path.to_path_buf(),
+                            mode,
+                            reason: err.to_string(),
+                        });
+                    }
+                }
+            }
             fs::create_dir_all(path).map_err(|source| InitError::CreateDir {
                 path: path.to_path_buf(),
                 source,
@@ -826,12 +1121,14 @@ mod linux_sys {
         }
 
         fn mkswap_and_swapon(&self, device: &Path) -> Result<(), InitError> {
-            let status = Command::new("mkswap").arg(device).status().map_err(|err| {
-                InitError::SwapSetup {
+            let mkswap_bin = resolve_system_tool("mkswap");
+            let status = Command::new(&mkswap_bin)
+                .arg(device)
+                .status()
+                .map_err(|err| InitError::SwapSetup {
                     device: device.to_path_buf(),
                     reason: format!("failed to spawn mkswap: {err}"),
-                }
-            })?;
+                })?;
             if !status.success() {
                 return Err(InitError::SwapSetup {
                     device: device.to_path_buf(),
@@ -852,6 +1149,96 @@ mod linux_sys {
                     reason: io::Error::last_os_error().to_string(),
                 })
             }
+        }
+
+        fn is_blank_block_device(&self, device: &Path) -> Result<bool, InitError> {
+            use std::io::{Read as _, Seek as _, SeekFrom};
+            // Verify a freshly provisioned disk by confirming:
+            // 1. The entire first 1 MiB (MBR, GPT, primary ext4 superblock at
+            //    offset 1024..2048, and early block-group descriptors) reads
+            //    full-length with zero short-read tolerance and is 100% zeros.
+            // 2. If the device is >= 129 MiB, ext4 backup superblock #1
+            //    (block 32768 * 4096 = 128 MiB, 8 KiB window) is also 100% zeros.
+            const HEADER_LEN: usize = 1024 * 1024;
+            const BACKUP_SB_OFFSET: u64 = 32_768 * 4_096;
+            const BACKUP_SB_LEN: usize = 8_192;
+            let mut file = std::fs::File::open(device).map_err(|err| InitError::FormatFs {
+                device: device.to_path_buf(),
+                fstype: "ext4".to_string(),
+                reason: format!("failed to open device to verify blank state: {err}"),
+            })?;
+            let mut buf = vec![0u8; HEADER_LEN];
+            if file.read_exact(&mut buf).is_err() {
+                return Ok(false);
+            }
+            if !buf.iter().all(|&b| b == 0) {
+                return Ok(false);
+            }
+            if let Ok(dev_len) = file.seek(SeekFrom::End(0))
+                && dev_len >= BACKUP_SB_OFFSET + BACKUP_SB_LEN as u64
+            {
+                if file.seek(SeekFrom::Start(BACKUP_SB_OFFSET)).is_err() {
+                    return Ok(false);
+                }
+                let mut sb_buf = [0u8; BACKUP_SB_LEN];
+                if file.read_exact(&mut sb_buf).is_err() || !sb_buf.iter().all(|&b| b == 0) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+
+        fn format_ext4(&self, device: &Path) -> Result<(), InitError> {
+            let mkfs_bin = resolve_system_tool("mkfs.ext4");
+            let output = Command::new(&mkfs_bin)
+                .args(["-F", "-q"])
+                .arg(device)
+                .output()
+                .map_err(|err| InitError::FormatFs {
+                    device: device.to_path_buf(),
+                    fstype: "ext4".to_string(),
+                    reason: format!("failed to spawn {mkfs_bin}: {err}"),
+                })?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(InitError::FormatFs {
+                    device: device.to_path_buf(),
+                    fstype: "ext4".to_string(),
+                    reason: format!("mkfs.ext4 exited with {}: {}", output.status, stderr.trim()),
+                });
+            }
+            Ok(())
+        }
+
+        fn set_hostname(&self, hostname: &str) -> Result<(), InitError> {
+            if super::contains_forbidden_guest_brand(hostname) {
+                return Err(InitError::NeutralityViolation(format!(
+                    "guest hostname contains forbidden identifier: {hostname}"
+                )));
+            }
+            // SAFETY: `hostname.as_ptr()` is valid for `hostname.len()` readable bytes.
+            let rc = unsafe { libc::sethostname(hostname.as_ptr().cast(), hostname.len()) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(InitError::SetHostname {
+                    hostname: hostname.to_string(),
+                    reason: io::Error::last_os_error().to_string(),
+                })
+            }
+        }
+
+        fn write_runtime_file(
+            &self,
+            path: &Path,
+            content: &[u8],
+            mode: u32,
+        ) -> Result<(), InitError> {
+            fs::write(path, content).map_err(|source| InitError::WriteFile {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            self.chmod(path, mode)
         }
 
         fn unshare_mnt_net(&self) -> Result<(), InitError> {
@@ -1013,6 +1400,16 @@ mod linux_sys {
     pub fn reap_zombies() -> usize {
         reap_zombies_with_registry(global_pid_registry()).orphaned_reaped
     }
+
+    /// Cleanly syncs filesystems and powers off the Micro-VM when PID 1 finishes
+    /// graceful shutdown (avoiding kernel `Attempted to kill init!` panic).
+    pub fn power_off_vm() {
+        // SAFETY: Valid Linux sync(2) + reboot(LINUX_REBOOT_CMD_POWER_OFF) syscalls for PID 1.
+        unsafe {
+            libc::sync();
+            libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF);
+        }
+    }
 }
 
 /// Exit status captured for a managed child process by the coordinated reaper.
@@ -1161,7 +1558,10 @@ pub fn global_pid_registry() -> &'static Arc<ManagedPidRegistry> {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux_sys::{reap_zombies, reap_zombies_with_registry};
+pub use linux_sys::{power_off_vm, reap_zombies, reap_zombies_with_registry};
+
+#[cfg(not(target_os = "linux"))]
+pub fn power_off_vm() {}
 
 #[cfg(not(target_os = "linux"))]
 pub fn reap_zombies_with_registry(_registry: &ManagedPidRegistry) -> ReapSummary {
@@ -1274,6 +1674,17 @@ pub enum OsOpRecord {
     MkswapSwapon {
         device: PathBuf,
     },
+    FormatExt4 {
+        device: PathBuf,
+    },
+    SetHostname {
+        hostname: String,
+    },
+    WriteRuntimeFile {
+        path: PathBuf,
+        content: Vec<u8>,
+        mode: u32,
+    },
     UnshareMntNet,
     ConfigureTun {
         ifname: String,
@@ -1293,11 +1704,15 @@ pub enum OsOpRecord {
 struct MockState {
     ops: Vec<OsOpRecord>,
     existing_paths: BTreeSet<PathBuf>,
+    strict_virtual_paths: bool,
     sysfs_values: BTreeMap<PathBuf, String>,
     create_real_dirs: bool,
     fstrim_bytes: u64,
     fail_mount_targets: BTreeSet<PathBuf>,
+    fail_mount_once_targets: BTreeSet<PathBuf>,
+    fail_mount_fstypes: BTreeSet<(PathBuf, String)>,
     fail_umount_targets: BTreeSet<PathBuf>,
+    blank_devices: BTreeSet<PathBuf>,
     fail_tun_reason: Option<String>,
 }
 
@@ -1327,6 +1742,14 @@ impl MockGuestOsOps {
         self
     }
 
+    /// Restricts `path_exists` strictly to virtual paths added via
+    /// [`Self::add_existing_path`] (never falling back to the host filesystem).
+    #[must_use]
+    pub fn with_strict_virtual_paths(self) -> Self {
+        self.state.lock().expect("mock lock").strict_virtual_paths = true;
+        self
+    }
+
     /// Configures simulated trimmed bytes returned by `fstrim`.
     #[must_use]
     pub fn with_fstrim_bytes(self, bytes: u64) -> Self {
@@ -1343,6 +1766,15 @@ impl MockGuestOsOps {
             .insert(path.into());
     }
 
+    /// Marks a virtual block device as verified all-zero (eligible for first-boot format).
+    pub fn add_blank_device(&self, path: impl Into<PathBuf>) {
+        self.state
+            .lock()
+            .expect("mock lock")
+            .blank_devices
+            .insert(path.into());
+    }
+
     /// Injects a mount failure for a specific target path.
     pub fn fail_mount_at(&self, target: impl Into<PathBuf>) {
         self.state
@@ -1350,6 +1782,24 @@ impl MockGuestOsOps {
             .expect("mock lock")
             .fail_mount_targets
             .insert(target.into());
+    }
+
+    /// Injects a one-shot mount failure for `target` (succeeds on the retry).
+    pub fn fail_mount_once_at(&self, target: impl Into<PathBuf>) {
+        self.state
+            .lock()
+            .expect("mock lock")
+            .fail_mount_once_targets
+            .insert(target.into());
+    }
+
+    /// Injects a mount failure only for a specific `(target, fstype)` pair.
+    pub fn fail_mount_fstype(&self, target: impl Into<PathBuf>, fstype: impl Into<String>) {
+        self.state
+            .lock()
+            .expect("mock lock")
+            .fail_mount_fstypes
+            .insert((target.into(), fstype.into()));
     }
 
     /// Injects an unmount failure for a specific target path.
@@ -1501,6 +1951,26 @@ impl GuestOsOps for MockGuestOsOps {
                 reason: "injected mount failure".to_string(),
             });
         }
+        if let Some(ft) = &spec.fstype
+            && st
+                .fail_mount_fstypes
+                .contains(&(spec.target.clone(), ft.clone()))
+        {
+            return Err(InitError::Mount {
+                source_dev: spec.source.clone(),
+                target: spec.target.clone(),
+                fstype: spec.fstype.clone(),
+                reason: format!("injected invalid fstype {ft}"),
+            });
+        }
+        if st.fail_mount_once_targets.remove(&spec.target) {
+            return Err(InitError::Mount {
+                source_dev: spec.source.clone(),
+                target: spec.target.clone(),
+                fstype: spec.fstype.clone(),
+                reason: "injected one-shot mount failure (unformatted volume)".to_string(),
+            });
+        }
         st.ops.push(OsOpRecord::Mount(spec.clone()));
         Ok(())
     }
@@ -1608,6 +2078,51 @@ impl GuestOsOps for MockGuestOsOps {
         Ok(())
     }
 
+    fn is_blank_block_device(&self, device: &Path) -> Result<bool, InitError> {
+        let st = self.state.lock().expect("mock lock");
+        Ok(st.blank_devices.contains(device))
+    }
+
+    fn format_ext4(&self, device: &Path) -> Result<(), InitError> {
+        let mut st = self.state.lock().expect("mock lock");
+        st.ops.push(OsOpRecord::FormatExt4 {
+            device: device.to_path_buf(),
+        });
+        Ok(())
+    }
+
+    fn set_hostname(&self, hostname: &str) -> Result<(), InitError> {
+        let mut st = self.state.lock().expect("mock lock");
+        st.ops.push(OsOpRecord::SetHostname {
+            hostname: hostname.to_string(),
+        });
+        Ok(())
+    }
+
+    fn write_runtime_file(&self, path: &Path, content: &[u8], mode: u32) -> Result<(), InitError> {
+        let create_real = {
+            let mut st = self.state.lock().expect("mock lock");
+            st.existing_paths.insert(path.to_path_buf());
+            st.ops.push(OsOpRecord::WriteRuntimeFile {
+                path: path.to_path_buf(),
+                content: content.to_vec(),
+                mode,
+            });
+            st.create_real_dirs
+        };
+        if create_real {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(path, content).map_err(|source| InitError::WriteFile {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            self.chmod(path, mode)?;
+        }
+        Ok(())
+    }
+
     fn unshare_mnt_net(&self) -> Result<(), InitError> {
         let mut st = self.state.lock().expect("mock lock");
         st.ops.push(OsOpRecord::UnshareMntNet);
@@ -1651,7 +2166,11 @@ impl GuestOsOps for MockGuestOsOps {
 
     fn path_exists(&self, path: &Path) -> bool {
         let st = self.state.lock().expect("mock lock");
-        st.existing_paths.contains(path) || path.exists()
+        if st.strict_virtual_paths {
+            st.existing_paths.contains(path)
+        } else {
+            st.existing_paths.contains(path) || path.exists()
+        }
     }
 }
 
@@ -1667,9 +2186,140 @@ mod tests {
                 "guest path leaked brand identifier: {p}"
             );
         }
+        assert!(!contains_forbidden_guest_brand(GUEST_HOSTNAME));
+        assert!(!contains_forbidden_guest_brand(GUEST_RESOLV_CONF_CONTENT));
         assert!(contains_forbidden_guest_brand("/run/berth/quota.json"));
         assert!(contains_forbidden_guest_brand("BERTH_SESSION_TOKEN"));
         assert!(!contains_forbidden_guest_brand("/run/sys-state/quota.json"));
+    }
+
+    #[test]
+    fn bootstrap_real_root_autodetects_hcs_scsi_erofs_formats_blank_ext4_home_and_writes_resolv() {
+        let ops = MockGuestOsOps::new().with_strict_virtual_paths();
+        // Hyper-V HCS SCSI disks appear as /dev/sdb (Layer 2 EROFS) and /dev/sdc (blank home).
+        ops.add_existing_path("/dev/sdb");
+        ops.add_existing_path("/dev/sdc");
+        ops.add_blank_device("/dev/sdc");
+        ops.fail_mount_once_at("/home/dev");
+
+        let cfg = BootConfig {
+            root_prefix: PathBuf::from("/"),
+            device_poll_timeout: Duration::from_millis(50),
+            ..BootConfig::default()
+        };
+        let report = bootstrap_guest(&ops, &cfg).expect("HCS bootstrap succeeds");
+        assert_eq!(report.tools_dir, PathBuf::from("/opt/tools"));
+        assert_eq!(report.home_dir, PathBuf::from("/home/dev"));
+
+        let records = ops.records();
+        assert!(records.contains(&OsOpRecord::SetHostname {
+            hostname: "devbox".to_string(),
+        }));
+        assert!(records.contains(&OsOpRecord::WriteRuntimeFile {
+            path: PathBuf::from("/run/resolv.conf"),
+            content: b"nameserver 10.200.0.1\n".to_vec(),
+            mode: 0o644,
+        }));
+
+        // Layer 2 /opt/tools mounted /dev/sdb as read-only EROFS.
+        let tools_mount = records
+            .iter()
+            .find_map(|r| match r {
+                OsOpRecord::Mount(spec) if spec.target == Path::new("/opt/tools") => Some(spec),
+                _ => None,
+            })
+            .expect("tools mount");
+        assert_eq!(tools_mount.source, "/dev/sdb");
+        assert_eq!(tools_mount.fstype.as_deref(), Some("erofs"));
+        assert!(tools_mount.flags.contains(MountFlags::RDONLY));
+
+        // Layer 3 /home/dev formatted blank /dev/sdc via mkfs.ext4 and then mounted RW ext4.
+        let fmt_pos = records
+            .iter()
+            .position(|r| {
+                *r == OsOpRecord::FormatExt4 {
+                    device: PathBuf::from("/dev/sdc"),
+                }
+            })
+            .expect("format_ext4 invoked on blank /dev/sdc");
+        let home_mount_pos = records
+            .iter()
+            .position(|r| {
+                matches!(
+                    r,
+                    OsOpRecord::Mount(spec)
+                        if spec.target == Path::new("/home/dev")
+                            && spec.source == "/dev/sdc"
+                            && spec.fstype.as_deref() == Some("ext4")
+                            && !spec.flags.contains(MountFlags::RDONLY)
+                )
+            })
+            .expect("home mount succeeded after format");
+        assert!(
+            fmt_pos < home_mount_pos,
+            "mkfs.ext4 must run before retrying /home/dev mount"
+        );
+        assert!(records.contains(&OsOpRecord::Chown {
+            path: PathBuf::from("/home/dev"),
+            uid: 1000,
+            gid: 1000,
+        }));
+        assert!(records.contains(&OsOpRecord::Chmod {
+            path: PathBuf::from("/home/dev"),
+            mode: 0o750,
+        }));
+    }
+
+    #[test]
+    fn bootstrap_real_root_refuses_to_format_non_blank_home_device() {
+        let ops = MockGuestOsOps::new().with_strict_virtual_paths();
+        ops.add_existing_path("/dev/sdb");
+        ops.add_existing_path("/dev/sdc");
+        // /dev/sdc is NOT marked blank — simulate a transient/recoverable mount failure.
+        ops.fail_mount_at("/home/dev");
+
+        let cfg = BootConfig {
+            root_prefix: PathBuf::from("/"),
+            device_poll_timeout: Duration::from_millis(50),
+            ..BootConfig::default()
+        };
+        let err = bootstrap_guest(&ops, &cfg).expect_err("must fail closed without formatting");
+        assert!(
+            matches!(err, InitError::FormatFs { ref reason, .. } if reason.contains("non-blank")),
+            "expected non-blank refusal error, got: {err}"
+        );
+        let records = ops.records();
+        assert!(
+            !records.iter().any(|r| matches!(r, OsOpRecord::FormatExt4 { .. })),
+            "mkfs.ext4 must NEVER be invoked on a non-blank home disk"
+        );
+    }
+
+    #[test]
+    fn bootstrap_real_root_falls_back_from_ext4_to_erofs_on_virtio_tools_device() {
+        let ops = MockGuestOsOps::new().with_strict_virtual_paths();
+        ops.add_existing_path("/dev/vdb");
+        ops.add_existing_path("/dev/vdc");
+        ops.fail_mount_fstype("/opt/tools", "ext4");
+
+        let cfg = BootConfig {
+            root_prefix: PathBuf::from("/"),
+            device_poll_timeout: Duration::from_millis(50),
+            ..BootConfig::default()
+        };
+        bootstrap_guest(&ops, &cfg).expect("virtio erofs fallback succeeds");
+
+        let records = ops.records();
+        let tools_mount = records
+            .iter()
+            .find_map(|r| match r {
+                OsOpRecord::Mount(spec) if spec.target == Path::new("/opt/tools") => Some(spec),
+                _ => None,
+            })
+            .expect("tools mount");
+        assert_eq!(tools_mount.source, "/dev/vdb");
+        assert_eq!(tools_mount.fstype.as_deref(), Some("erofs"));
+        assert!(tools_mount.flags.contains(MountFlags::RDONLY));
     }
 
     #[test]
@@ -1841,5 +2491,23 @@ mod tests {
         );
         registry.unregister(managed_pid);
         assert!(!registry.is_managed(managed_pid));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn readonly_or_kernel_vfs_distinguishes_sysfs_proc_from_writable_tmp() {
+        assert!(
+            linux_sys::is_readonly_or_kernel_vfs(Path::new("/proc")),
+            "/proc must be recognized as a kernel virtual filesystem"
+        );
+        assert!(
+            linux_sys::is_readonly_or_kernel_vfs(Path::new("/sys")),
+            "/sys must be recognized as a kernel virtual filesystem"
+        );
+        let tmp = tempfile::tempdir().expect("tempdir");
+        assert!(
+            !linux_sys::is_readonly_or_kernel_vfs(tmp.path()),
+            "writable tempdir must NOT be treated as a read-only or kernel VFS"
+        );
     }
 }

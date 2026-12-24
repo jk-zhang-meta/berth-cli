@@ -269,14 +269,32 @@ install -d -m 0755 \
   "${STAGE_DIR}/workspace" \
   "${STAGE_DIR}/mnt/workstation" \
   "${STAGE_DIR}/run/sys-state"
+install -d -m 0700 "${STAGE_DIR}/home/dev/.ssh"
 install -d -m 1777 "${STAGE_DIR}/tmp/inbox"
 
-# Neutral hostname, hosts, PATH profile, and unprivileged 'dev' user entry.
-printf 'workstation\n' > "${STAGE_DIR}/etc/hostname"
+# Neutral hostname, hosts, DNS symlink, workstation SSH client config, PATH profile, and unprivileged 'dev' user entry.
+printf 'devbox\n' > "${STAGE_DIR}/etc/hostname"
 cat > "${STAGE_DIR}/etc/hosts" <<'EOF'
-127.0.0.1 localhost workstation
+127.0.0.1 localhost devbox
+10.200.0.10 workstation
 ::1       localhost ip6-localhost ip6-loopback
 EOF
+
+ln -sf /run/resolv.conf "${STAGE_DIR}/etc/resolv.conf"
+
+mkdir -p "${STAGE_DIR}/etc/ssh/ssh_config.d"
+cat > "${STAGE_DIR}/etc/ssh/ssh_config.d/workstation.conf" <<'EOF'
+Host workstation
+    HostName 10.200.0.10
+    Port 22
+    User workstation
+    IdentityFile /run/sys-state/workstation_id
+    UserKnownHostsFile /run/sys-state/workstation_known_hosts
+    StrictHostKeyChecking yes
+    IdentitiesOnly yes
+    BatchMode yes
+EOF
+chmod 0644 "${STAGE_DIR}/etc/ssh/ssh_config.d/workstation.conf"
 
 cat > "${STAGE_DIR}/etc/profile.d/tools-path.sh" <<'EOF'
 export PATH="/usr/local/bin:/opt/tools/bin:/usr/bin:/bin"

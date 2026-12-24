@@ -240,36 +240,51 @@ enum VmCommand {
         #[arg(long)]
         store_dir: Option<PathBuf>,
     },
-    /// Initialize the Micro-VM v2 image store, check host virtualization prerequisites, and optionally publish a verified generation.
+    /// Initialize the Micro-VM v2 image store, download & verify the latest signed generation by default, and check host virtualization prerequisites.
     Init {
-        /// Override the Micro-VM image store directory (default: `<state_dir>/vm/images`).
+        /// Override the Micro-VM image store directory (default: `<state_dir>/vm/images`, or Windows user profile on WSL2).
         #[arg(long)]
         store_dir: Option<PathBuf>,
-        /// Optional generation `manifest.json` to verify and publish immediately.
+        /// Optional local generation `manifest.json` to verify and publish offline instead of downloading.
         #[arg(long)]
         manifest: Option<PathBuf>,
         /// Optional directory containing artifacts referenced by `--manifest` (defaults to manifest parent directory).
         #[arg(long)]
         artifacts_dir: Option<PathBuf>,
-        /// Optional Ed25519 public key (PEM or 64-hex) to verify `--manifest`.
+        /// Optional Ed25519 public key (PEM or 64-hex) to verify the manifest (independent of `--release-url`; defaults to the compiled-in signing key for downloads).
         #[arg(long)]
         pubkey: Option<PathBuf>,
+        /// Override the signed Micro-VM image release base URL (independent of `--pubkey`; never disables Ed25519 verification).
+        #[arg(long, env = "BERTH_VM_IMAGE_URL")]
+        release_url: Option<String>,
+        /// Initialize an empty image store directory and probe host prerequisites without downloading images.
+        #[arg(long)]
+        offline: bool,
+        /// Allow downloading and activating an older generation than the currently active one.
+        #[arg(long)]
+        allow_downgrade: bool,
     },
     /// Probe Windows / WSL2 Hyper-V HCS (`berth-vmhost` / `berth-bridge.exe`) capabilities.
     #[command(name = "probe-hcs")]
     ProbeHcs,
-    /// Atomically verify and publish a signed immutable Micro-VM generation.
+    /// Atomically verify and publish a signed immutable Micro-VM generation (downloads latest by default, or publishes a local `--manifest`).
     Update {
-        /// Path to the signed generation `manifest.json`.
+        /// Optional path to a local signed generation `manifest.json` (omit to download the latest signed generation).
         #[arg(long)]
-        manifest: PathBuf,
-        /// Directory containing all declared generation artifacts.
+        manifest: Option<PathBuf>,
+        /// Directory containing all declared generation artifacts (used with `--manifest`; defaults to manifest parent directory).
         #[arg(long)]
-        artifacts_dir: PathBuf,
-        /// Ed25519 public key (PEM or 64-hex) used to verify `--manifest`.
+        artifacts_dir: Option<PathBuf>,
+        /// Ed25519 public key (PEM or 64-hex) used to verify the manifest (independent of `--release-url`; defaults to compiled-in signing key).
         #[arg(long)]
-        pubkey: PathBuf,
-        /// Override the Micro-VM image store directory (default: `<state_dir>/vm/images`).
+        pubkey: Option<PathBuf>,
+        /// Override the signed Micro-VM image release base URL (independent of `--pubkey`; never disables Ed25519 verification).
+        #[arg(long, env = "BERTH_VM_IMAGE_URL")]
+        release_url: Option<String>,
+        /// Allow downloading and activating an older generation than the currently active one.
+        #[arg(long)]
+        allow_downgrade: bool,
+        /// Override the Micro-VM image store directory (default: `<state_dir>/vm/images`, or Windows user profile on WSL2).
         #[arg(long)]
         store_dir: Option<PathBuf>,
     },
@@ -6771,24 +6786,66 @@ struct VmAgentRow {
 }
 
 fn resolve_vm_store_dir(state_dir: &Path, override_dir: Option<&Path>) -> PathBuf {
-    override_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| berth::berth::default_vm_image_store_dir(state_dir))
+    berth::berth::resolve_live_vm_store_dir(state_dir, override_dir)
 }
 
-fn probe_companion_binary(name: &str, state_dir: &Path) -> CompanionBinaryStatus {
+fn companion_extra_bin_dirs(state_dir: &Path, store_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs_to_search = Vec::new();
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
+        dirs_to_search.push(exe_dir);
+    }
+    dirs_to_search.push(state_dir.join("vm").join("bin"));
+    if let Some(store) = store_dir
+        && let Some(parent) = store.parent()
+    {
+        dirs_to_search.push(parent.join("bin"));
+    }
+    #[cfg(windows)]
+    if let Some(user_profile) = std::env::var_os("USERPROFILE") {
+        let profile = PathBuf::from(user_profile);
+        dirs_to_search.push(profile.join(".local").join("bin"));
+        dirs_to_search.push(
+            profile
+                .join(".local")
+                .join("state")
+                .join("berth")
+                .join("vm")
+                .join("bin"),
+        );
+    }
+    if berth::vm::detect_wsl2()
+        && let Some(win_profile) = berth::vm::resolve_wsl2_windows_profile_mnt()
+    {
+        dirs_to_search.push(win_profile.join(".local").join("bin"));
+        dirs_to_search.push(
+            win_profile
+                .join(".local")
+                .join("state")
+                .join("berth")
+                .join("vm")
+                .join("bin"),
+        );
+    }
+    dirs_to_search
+}
+
+fn probe_companion_binary_in(
+    name: &str,
+    state_dir: &Path,
+    store_dir: Option<&Path>,
+) -> CompanionBinaryStatus {
     let mut candidates: Vec<String> = vec![name.to_string()];
-    if cfg!(windows) || berth::vm::detect_wsl2() {
+    if (cfg!(windows) || berth::vm::detect_wsl2()) && !name.to_ascii_lowercase().ends_with(".exe") {
         candidates.push(format!("{name}.exe"));
     }
 
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-    let vm_bin_dir = state_dir.join("vm").join("bin");
+    let search_dirs = companion_extra_bin_dirs(state_dir, store_dir);
 
     for cand in &candidates {
-        if let Some(ref dir) = exe_dir {
+        for dir in &search_dirs {
             let p = dir.join(cand);
             if p.is_file() {
                 return CompanionBinaryStatus {
@@ -6797,14 +6854,6 @@ fn probe_companion_binary(name: &str, state_dir: &Path) -> CompanionBinaryStatus
                     path: Some(p.display().to_string()),
                 };
             }
-        }
-        let state_cand = vm_bin_dir.join(cand);
-        if state_cand.is_file() {
-            return CompanionBinaryStatus {
-                name: name.to_string(),
-                available: true,
-                path: Some(state_cand.display().to_string()),
-            };
         }
         if let Ok(found) = which::which(cand) {
             return CompanionBinaryStatus {
@@ -6822,10 +6871,17 @@ fn probe_companion_binary(name: &str, state_dir: &Path) -> CompanionBinaryStatus
     }
 }
 
-fn probe_companion_binaries(state_dir: &Path) -> Vec<CompanionBinaryStatus> {
+fn resolve_vmhost_exe(state_dir: &Path, store_dir: Option<&Path>) -> Option<PathBuf> {
+    probe_companion_binary_in("berth-vmhost.exe", state_dir, store_dir)
+        .path
+        .or_else(|| probe_companion_binary_in("berth-vmhost", state_dir, store_dir).path)
+        .map(PathBuf::from)
+}
+
+fn probe_companion_binaries(state_dir: &Path, store_dir: Option<&Path>) -> Vec<CompanionBinaryStatus> {
     VM_COMPANION_BINARIES
         .iter()
-        .map(|name| probe_companion_binary(name, state_dir))
+        .map(|name| probe_companion_binary_in(name, state_dir, store_dir))
         .collect()
 }
 
@@ -6882,7 +6938,7 @@ fn build_vm_status_report(state_dir: &Path, store_dir: &Path) -> anyhow::Result<
     } else {
         std::collections::BTreeMap::new()
     };
-    let companions = probe_companion_binaries(state_dir);
+    let companions = probe_companion_binaries(state_dir, Some(store_dir));
 
     Ok(VmStatusReport {
         backend: backend_caps,
@@ -6985,6 +7041,9 @@ fn cmd_vm(command: VmCommand, json_mode: bool) -> anyhow::Result<ExitCode> {
             manifest,
             artifacts_dir,
             pubkey,
+            release_url,
+            offline,
+            allow_downgrade,
         } => {
             let resolved_store = resolve_vm_store_dir(&paths.state_dir, store_dir.as_deref());
             let store = berth::vm::ImageStore::open(&resolved_store);
@@ -6992,6 +7051,9 @@ fn cmd_vm(command: VmCommand, json_mode: bool) -> anyhow::Result<ExitCode> {
             std::fs::create_dir_all(store.refs_dir())?;
 
             let mut published: Option<berth::vm::ActiveGenerationState> = None;
+            let mut published_manifest: Option<berth::vm::GenerationManifest> = None;
+            let mut already_up_to_date = false;
+
             if let Some(manifest_path) = manifest {
                 let parsed_manifest = berth::vm::GenerationManifest::load_file(&manifest_path)?;
                 let loaded_pk = pubkey
@@ -7009,10 +7071,60 @@ fn cmd_vm(command: VmCommand, json_mode: bool) -> anyhow::Result<ExitCode> {
                 let active_state =
                     store.publish(&parsed_manifest, Some(&art_dir), loaded_pk.as_ref())?;
                 published = Some(active_state);
+                published_manifest = Some(parsed_manifest);
+            } else if !offline {
+                if artifacts_dir.is_some() {
+                    anyhow::bail!("`--artifacts-dir` can only be used together with `--manifest`");
+                }
+                let expected_arch = berth::vm::current_host_vm_arch()?;
+                let effective_release_url =
+                    berth::vm::resolve_release_base_url(release_url.as_deref());
+                // `--release-url` and `--pubkey` are strictly independent: overriding the URL
+                // never disables Ed25519 verification against the compiled-in signing key.
+                let effective_pk = match pubkey.as_deref() {
+                    Some(pk_path) => berth::vm::Ed25519PublicKey::load_file(pk_path)?,
+                    None => berth::vm::default_vm_image_signing_pubkey()?,
+                };
+                let dl_opts = berth::vm::DownloadOptions {
+                    progress_to_stderr: !json_mode,
+                    ..berth::vm::DownloadOptions::default()
+                };
+                let dl_res = berth::vm::download_and_publish_generation_with_options(
+                    &store,
+                    &effective_release_url,
+                    &effective_pk,
+                    expected_arch,
+                    allow_downgrade,
+                    &dl_opts,
+                )?;
+                already_up_to_date = dl_res.already_up_to_date;
+                published = Some(dl_res.active_state);
+                published_manifest = Some(dl_res.manifest);
             }
 
+            let vhdx_acl_report = if let Some(ref pub_manifest) = published_manifest {
+                let gen_dir = store.generation_dir(&pub_manifest.generation_id)?;
+                let vmhost_bin = resolve_vmhost_exe(&paths.state_dir, Some(&resolved_store));
+                berth::vm::apply_hcs_vhdx_ro_acls(
+                    &gen_dir,
+                    pub_manifest,
+                    vmhost_bin.as_deref(),
+                    berth::vm::detect_hcs_mode(),
+                )?
+            } else {
+                berth::vm::VhdxAclReport {
+                    vhdx_acls_applied: false,
+                    files: Vec::new(),
+                    warning: None,
+                }
+            };
+
             let status = build_vm_status_report(&paths.state_dir, &resolved_store)?;
-            let remediation_steps = host_vm_remediation_steps(&status.backend);
+            let mut remediation_steps = host_vm_remediation_steps(&status.backend);
+            if let Some(ref warn_msg) = vhdx_acl_report.warning {
+                remediation_steps.push(warn_msg.clone());
+            }
+
             if json_mode {
                 println!(
                     "{}",
@@ -7020,6 +7132,10 @@ fn cmd_vm(command: VmCommand, json_mode: bool) -> anyhow::Result<ExitCode> {
                         "initialized": true,
                         "store_dir": status.store_dir,
                         "published": published,
+                        "already_up_to_date": already_up_to_date,
+                        "vhdx_acls_applied": vhdx_acl_report.vhdx_acls_applied,
+                        "vhdx_acl_files": vhdx_acl_report.files,
+                        "vhdx_acl_warning": vhdx_acl_report.warning,
                         "backend": status.backend,
                         "companions": status.companions,
                         "remediation_steps": remediation_steps,
@@ -7028,11 +7144,25 @@ fn cmd_vm(command: VmCommand, json_mode: bool) -> anyhow::Result<ExitCode> {
             } else {
                 println!("berth vm init: image store ready at {}", status.store_dir);
                 if let Some(ref pub_state) = published {
+                    let note = if already_up_to_date {
+                        " (already up to date)"
+                    } else {
+                        ""
+                    };
                     println!(
-                        "  published          {} (previous: {})",
+                        "  published          {}{} (previous: {})",
                         pub_state.active,
+                        note,
                         pub_state.previous.as_deref().unwrap_or("none")
                     );
+                }
+                if vhdx_acl_report.vhdx_acls_applied {
+                    println!(
+                        "  vhdx_ro_acls       applied & verified ({} file(s))",
+                        vhdx_acl_report.files.len()
+                    );
+                } else if let Some(ref warn_msg) = vhdx_acl_report.warning {
+                    eprintln!("warning: {warn_msg}");
                 }
                 println!(
                     "  backend            {} (available={})",
@@ -7078,21 +7208,104 @@ fn cmd_vm(command: VmCommand, json_mode: bool) -> anyhow::Result<ExitCode> {
             manifest,
             artifacts_dir,
             pubkey,
+            release_url,
+            allow_downgrade,
             store_dir,
         } => {
             let resolved_store = resolve_vm_store_dir(&paths.state_dir, store_dir.as_deref());
             let store = berth::vm::ImageStore::open(&resolved_store);
-            let parsed_manifest = berth::vm::GenerationManifest::load_file(&manifest)?;
-            let loaded_pk = berth::vm::Ed25519PublicKey::load_file(&pubkey)?;
-            let state = store.publish(&parsed_manifest, Some(&artifacts_dir), Some(&loaded_pk))?;
+
+            let (state, published_manifest, already_up_to_date) =
+                if let Some(manifest_path) = manifest {
+                    let art_dir = artifacts_dir
+                        .or_else(|| manifest_path.parent().map(Path::to_path_buf))
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "unable to determine --artifacts-dir for manifest {}",
+                                manifest_path.display()
+                            )
+                        })?;
+                    let loaded_pk = match pubkey.as_deref() {
+                        Some(pk_path) => berth::vm::Ed25519PublicKey::load_file(pk_path)?,
+                        None => berth::vm::default_vm_image_signing_pubkey()?,
+                    };
+                    let parsed_manifest =
+                        berth::vm::GenerationManifest::load_file(&manifest_path)?;
+                    let state =
+                        store.publish(&parsed_manifest, Some(&art_dir), Some(&loaded_pk))?;
+                    (state, parsed_manifest, false)
+                } else {
+                    if artifacts_dir.is_some() {
+                        anyhow::bail!(
+                            "`--artifacts-dir` can only be used together with `--manifest`"
+                        );
+                    }
+                    let expected_arch = berth::vm::current_host_vm_arch()?;
+                    let effective_release_url =
+                        berth::vm::resolve_release_base_url(release_url.as_deref());
+                    let effective_pk = match pubkey.as_deref() {
+                        Some(pk_path) => berth::vm::Ed25519PublicKey::load_file(pk_path)?,
+                        None => berth::vm::default_vm_image_signing_pubkey()?,
+                    };
+                    let dl_opts = berth::vm::DownloadOptions {
+                        progress_to_stderr: !json_mode,
+                        ..berth::vm::DownloadOptions::default()
+                    };
+                    let dl_res = berth::vm::download_and_publish_generation_with_options(
+                        &store,
+                        &effective_release_url,
+                        &effective_pk,
+                        expected_arch,
+                        allow_downgrade,
+                        &dl_opts,
+                    )?;
+                    (dl_res.active_state, dl_res.manifest, dl_res.already_up_to_date)
+                };
+
+            let gen_dir = store.generation_dir(&published_manifest.generation_id)?;
+            let vmhost_bin = resolve_vmhost_exe(&paths.state_dir, Some(&resolved_store));
+            let vhdx_acl_report = berth::vm::apply_hcs_vhdx_ro_acls(
+                &gen_dir,
+                &published_manifest,
+                vmhost_bin.as_deref(),
+                berth::vm::detect_hcs_mode(),
+            )?;
+
             if json_mode {
-                println!("{}", serde_json::to_string_pretty(&state)?);
-            } else {
                 println!(
-                    "published verified Micro-VM generation `{}` (previous: {})",
-                    state.active,
-                    state.previous.as_deref().unwrap_or("none")
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "active": state.active,
+                        "previous": state.previous,
+                        "updated_at": state.updated_at,
+                        "already_up_to_date": already_up_to_date,
+                        "vhdx_acls_applied": vhdx_acl_report.vhdx_acls_applied,
+                        "vhdx_acl_files": vhdx_acl_report.files,
+                        "vhdx_acl_warning": vhdx_acl_report.warning,
+                    }))?
                 );
+            } else {
+                if already_up_to_date {
+                    println!(
+                        "Micro-VM generation `{}` is already active and verified (previous: {})",
+                        state.active,
+                        state.previous.as_deref().unwrap_or("none")
+                    );
+                } else {
+                    println!(
+                        "published verified Micro-VM generation `{}` (previous: {})",
+                        state.active,
+                        state.previous.as_deref().unwrap_or("none")
+                    );
+                }
+                if vhdx_acl_report.vhdx_acls_applied {
+                    println!(
+                        "  vhdx_ro_acls       applied & verified ({} file(s))",
+                        vhdx_acl_report.files.len()
+                    );
+                } else if let Some(ref warn_msg) = vhdx_acl_report.warning {
+                    eprintln!("warning: {warn_msg}");
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -7483,11 +7696,14 @@ impl berth::vm::WorkstationConnector for EmbeddedWorkstationSshConnector {
     }
 }
 
-/// Public L4 TCP egress connector routing guest public flows through `CageShim`'s
-/// authenticated HTTP CONNECT ForwardProxy (ZERO TLS MITM, fail-closed on UDP).
+/// Public L4 TCP egress + RFC 8484 DNS-over-HTTPS connector routing guest public
+/// flows through `CageShim`'s authenticated HTTP CONNECT ForwardProxy (ZERO TLS
+/// MITM; non-DNS UDP strictly rejected fail-closed).
 struct CageShimUpstreamConnector {
     proxy_addr: std::net::SocketAddr,
     basic_auth_header: String,
+    doh_target: std::net::SocketAddrV4,
+    doh_sni: String,
 }
 
 impl CageShimUpstreamConnector {
@@ -7498,8 +7714,260 @@ impl CageShimUpstreamConnector {
         Self {
             proxy_addr,
             basic_auth_header: format!("Basic {encoded}"),
+            doh_target: std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(1, 1, 1, 1), 443),
+            doh_sni: "cloudflare-dns.com".to_string(),
         }
     }
+}
+
+fn doh_tls_client_config() -> Result<std::sync::Arc<rustls::ClientConfig>, berth::vm::VmError> {
+    static CONFIG: std::sync::OnceLock<Result<std::sync::Arc<rustls::ClientConfig>, String>> =
+        std::sync::OnceLock::new();
+    let res = CONFIG.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("DoH TLS protocol config error: {e}"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(std::sync::Arc::new(cfg))
+    });
+    match res {
+        Ok(cfg) => Ok(std::sync::Arc::clone(cfg)),
+        Err(msg) => Err(berth::vm::VmError::Network(msg.clone())),
+    }
+}
+
+fn read_http_headers_exact<R: std::io::Read>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<String, berth::vm::VmError> {
+    let mut head = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    loop {
+        let n = reader
+            .read(&mut byte)
+            .map_err(|e| berth::vm::VmError::Network(format!("HTTP header read failed: {e}")))?;
+        if n == 0 {
+            return Err(berth::vm::VmError::Network(
+                "unexpected EOF while reading HTTP response headers".into(),
+            ));
+        }
+        head.push(byte[0]);
+        if head.ends_with(b"\r\n\r\n") {
+            return Ok(String::from_utf8_lossy(&head).into_owned());
+        }
+        if head.len() > max_bytes {
+            return Err(berth::vm::VmError::Network(format!(
+                "HTTP response headers exceeded {max_bytes} bytes"
+            )));
+        }
+    }
+}
+
+fn read_crlf_line<R: std::io::Read>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<String, berth::vm::VmError> {
+    let mut line = Vec::with_capacity(32);
+    let mut byte = [0u8; 1];
+    loop {
+        let n = reader
+            .read(&mut byte)
+            .map_err(|e| berth::vm::VmError::Network(format!("chunked line read failed: {e}")))?;
+        if n == 0 {
+            return Err(berth::vm::VmError::Network(
+                "unexpected EOF inside chunked HTTP body".into(),
+            ));
+        }
+        line.push(byte[0]);
+        if line.ends_with(b"\r\n") {
+            line.truncate(line.len() - 2);
+            return Ok(String::from_utf8_lossy(&line).into_owned());
+        }
+        if line.len() > max_bytes {
+            return Err(berth::vm::VmError::Network(
+                "chunked HTTP line exceeded limit".into(),
+            ));
+        }
+    }
+}
+
+fn read_doh_http_response<R: std::io::Read>(
+    reader: &mut R,
+) -> Result<Vec<u8>, berth::vm::VmError> {
+    const MAX_DOH_BODY_BYTES: usize = 65_507;
+
+    let head = read_http_headers_exact(reader, 16 * 1024)?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status_code = status_line.split_whitespace().nth(1).unwrap_or("");
+    if status_code != "200" {
+        return Err(berth::vm::VmError::Network(format!(
+            "DoH HTTP response rejected: {status_line}"
+        )));
+    }
+
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = Some(value.trim().parse::<usize>().map_err(|_| {
+                    berth::vm::VmError::Network("invalid DoH Content-Length header".into())
+                })?);
+            } else if name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
+        }
+    }
+
+    let body = if is_chunked {
+        let mut out = Vec::new();
+        loop {
+            let size_line = read_crlf_line(reader, 256)?;
+            let hex_part = size_line.split(';').next().unwrap_or("").trim();
+            let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| {
+                berth::vm::VmError::Network(format!("invalid DoH chunk size '{hex_part}'"))
+            })?;
+            if chunk_len == 0 {
+                // Consume trailing headers until empty CRLF line.
+                loop {
+                    let trailer = read_crlf_line(reader, 1024)?;
+                    if trailer.is_empty() {
+                        break;
+                    }
+                }
+                break;
+            }
+            if out.len().saturating_add(chunk_len) > MAX_DOH_BODY_BYTES {
+                return Err(berth::vm::VmError::Network(
+                    "DoH chunked response exceeded UDP DNS size cap".into(),
+                ));
+            }
+            let start = out.len();
+            out.resize(start + chunk_len, 0);
+            reader.read_exact(&mut out[start..]).map_err(|e| {
+                berth::vm::VmError::Network(format!("DoH chunk payload read failed: {e}"))
+            })?;
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf).map_err(|e| {
+                berth::vm::VmError::Network(format!("DoH chunk CRLF read failed: {e}"))
+            })?;
+            if &crlf != b"\r\n" {
+                return Err(berth::vm::VmError::Network(
+                    "malformed DoH chunk terminator".into(),
+                ));
+            }
+        }
+        out
+    } else if let Some(len) = content_length {
+        if len > MAX_DOH_BODY_BYTES {
+            return Err(berth::vm::VmError::Network(format!(
+                "DoH response Content-Length {len} exceeds UDP DNS size cap"
+            )));
+        }
+        let mut out = vec![0u8; len];
+        reader.read_exact(&mut out).map_err(|e| {
+            berth::vm::VmError::Network(format!("DoH response body read failed: {e}"))
+        })?;
+        out
+    } else {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out.len().saturating_add(n) > MAX_DOH_BODY_BYTES {
+                        return Err(berth::vm::VmError::Network(
+                            "DoH response exceeded UDP DNS size cap".into(),
+                        ));
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => {
+                    return Err(berth::vm::VmError::Network(format!(
+                        "DoH response read failed: {e}"
+                    )));
+                }
+            }
+        }
+        out
+    };
+
+    if body.is_empty() {
+        return Err(berth::vm::VmError::Network(
+            "DoH server returned empty DNS payload".into(),
+        ));
+    }
+    Ok(body)
+}
+
+fn doh_exchange_via_connect_proxy(
+    proxy_addr: std::net::SocketAddr,
+    basic_auth_header: &str,
+    doh_target: std::net::SocketAddrV4,
+    doh_sni: &str,
+    query_payload: &[u8],
+) -> Result<Vec<u8>, berth::vm::VmError> {
+    let io_timeout = std::time::Duration::from_secs(5);
+    let mut tcp = std::net::TcpStream::connect_timeout(&proxy_addr, io_timeout)
+        .map_err(|e| berth::vm::VmError::Network(format!("DoH proxy connect failed: {e}")))?;
+    let _ = tcp.set_read_timeout(Some(io_timeout));
+    let _ = tcp.set_write_timeout(Some(io_timeout));
+    let _ = tcp.set_nodelay(true);
+
+    let connect_req = format!(
+        "CONNECT {doh_target} HTTP/1.1\r\nHost: {doh_target}\r\nProxy-Authorization: {basic_auth_header}\r\n\r\n"
+    );
+    tcp.write_all(connect_req.as_bytes())
+        .and_then(|()| tcp.flush())
+        .map_err(|e| berth::vm::VmError::Network(format!("DoH proxy CONNECT write: {e}")))?;
+
+    let connect_head = read_http_headers_exact(&mut tcp, 8192)?;
+    let status_line = connect_head.lines().next().unwrap_or("");
+    let status_ok = status_line
+        .split_whitespace()
+        .nth(1)
+        .is_some_and(|code| code == "200");
+    if !status_ok {
+        return Err(berth::vm::VmError::Network(format!(
+            "DoH proxy CONNECT rejected {doh_target}: {status_line}"
+        )));
+    }
+
+    let tls_cfg = doh_tls_client_config()?;
+    let server_name = rustls::pki_types::ServerName::try_from(doh_sni.to_string())
+        .map_err(|e| berth::vm::VmError::Network(format!("invalid DoH SNI '{doh_sni}': {e}")))?;
+    let conn = rustls::ClientConnection::new(tls_cfg, server_name)
+        .map_err(|e| berth::vm::VmError::Network(format!("DoH TLS init failed: {e}")))?;
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+
+    let doh_req_head = format!(
+        "POST /dns-query HTTP/1.1\r\n\
+         Host: {doh_sni}\r\n\
+         Content-Type: application/dns-message\r\n\
+         Accept: application/dns-message\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        query_payload.len()
+    );
+    tls.write_all(doh_req_head.as_bytes())
+        .and_then(|()| tls.write_all(query_payload))
+        .and_then(|()| tls.flush())
+        .map_err(|e| berth::vm::VmError::Network(format!("DoH POST write failed: {e}")))?;
+
+    read_doh_http_response(&mut tls)
 }
 
 impl berth::vm::UpstreamEgressConnector for CageShimUpstreamConnector {
@@ -7577,13 +8045,42 @@ impl berth::vm::UpstreamEgressConnector for CageShimUpstreamConnector {
     fn exchange_udp(
         &self,
         dst: std::net::SocketAddrV4,
-        _payload: bytes::Bytes,
+        payload: bytes::Bytes,
     ) -> berth::vm::net_router::BoxFuture<'static, Result<Option<bytes::Bytes>, berth::vm::VmError>>
     {
+        if dst.port() != 53 {
+            return Box::pin(async move {
+                Err(berth::vm::VmError::Network(format!(
+                    "public UDP egress to {dst} disabled over HTTP CONNECT forward proxy"
+                )))
+            });
+        }
+        if payload.is_empty() || payload.len() > 4096 {
+            return Box::pin(async move {
+                Err(berth::vm::VmError::Network(format!(
+                    "invalid DNS query payload length {} for {dst}",
+                    payload.len()
+                )))
+            });
+        }
+
+        let proxy_addr = self.proxy_addr;
+        let auth = self.basic_auth_header.clone();
+        let doh_target = self.doh_target;
+        let doh_sni = self.doh_sni.clone();
         Box::pin(async move {
-            Err(berth::vm::VmError::Network(format!(
-                "public UDP egress to {dst} disabled over HTTP CONNECT forward proxy"
-            )))
+            let reply = tokio::task::spawn_blocking(move || {
+                doh_exchange_via_connect_proxy(
+                    proxy_addr,
+                    &auth,
+                    doh_target,
+                    &doh_sni,
+                    &payload,
+                )
+            })
+            .await
+            .map_err(|e| berth::vm::VmError::Network(format!("DoH task join failed: {e}")))??;
+            Ok(Some(bytes::Bytes::from(reply)))
         })
     }
 }
@@ -7601,7 +8098,7 @@ fn preflight_vm_v2_readiness(
     state_dir: &Path,
     backend: std::sync::Arc<dyn berth::vm::VmBackend>,
 ) -> Result<VmV2PreflightReady, berth::berth::BerthError> {
-    let store_dir = berth::berth::default_vm_image_store_dir(state_dir);
+    let store_dir = berth::berth::resolve_live_vm_store_dir(state_dir, None);
     let store = berth::vm::ImageStore::open(&store_dir);
     let active = store.read_active().map_err(|e| {
         berth::berth::BerthError::StrictIsolationUnavailable(format!(
@@ -7805,21 +8302,35 @@ fn print_vm_v2_interactive_dry_run_plan(plan: &serde_json::Value) {
     );
 }
 
-/// RAII guard ensuring workspace watchers and background network tasks are ALWAYS
-/// cleaned up when a Micro-VM v2 session exits, errors, or times out.
+/// RAII guard ensuring workspace watchers, gateway reverse proxy routes, and
+/// background network tasks are ALWAYS cleaned up when a Micro-VM v2 session exits,
+/// errors, or times out.
 struct VmV2SessionCleanupGuard {
     sftp_hub: std::sync::Arc<berth::workstation::SftpCoherenceHub>,
     workspace_host_path: PathBuf,
     net_task: Option<tokio::task::JoinHandle<Result<berth::vm::RouterMetrics, berth::vm::VmError>>>,
+    gateway_guard: Option<berth::vm::GatewayRouteGuard>,
 }
 
 impl Drop for VmV2SessionCleanupGuard {
     fn drop(&mut self) {
+        self.gateway_guard.take();
         if let Some(task) = self.net_task.take() {
             task.abort();
         }
         self.sftp_hub.unwatch_path(&self.workspace_host_path);
     }
+}
+
+/// Registers host-side `ChannelKind::Gateway` reverse proxy routing for one
+/// Micro-VM v2 session onto the shared `GuestTransport` dispatcher, forwarding
+/// authenticated guest HTTP/1.1 + SSE streams to the host loopback `CageShim`.
+fn spawn_vm_v2_gateway_proxy(
+    transport: berth::vm::GuestTransport,
+    expected_session_id: String,
+    shim_addr: std::net::SocketAddr,
+) -> berth::vm::GatewayRouteGuard {
+    transport.register_gateway_route(expected_session_id, shim_addr)
 }
 
 /// Host-side live status publisher bridging `CageShim`'s `LiveStatusHandle`
@@ -7944,12 +8455,73 @@ impl VmV2StatusPublisher {
     }
 }
 
+fn fit_workflow_sync_to_control_cap(
+    msg: berth_protocol::ControlMessage,
+) -> (Option<berth_protocol::ControlMessage>, usize) {
+    let berth_protocol::ControlMessage::WorkflowAssetSync {
+        session_id,
+        generation,
+        mut files,
+    } = msg
+    else {
+        return (Some(msg), 0);
+    };
+    if files.is_empty() {
+        return (None, 0);
+    }
+    // Prioritize core prompt/skill entrypoints and smaller files so oversized
+    // host skill trees never exceed `berth_protocol::MAX_CONTROL_JSON_BYTES`.
+    files.sort_by_key(|f| {
+        let lower = f.rel_path.to_ascii_lowercase();
+        let tier = if lower.ends_with("claude.md") || lower.ends_with("agents.md") {
+            0u8
+        } else if lower.ends_with("skill.md") {
+            1u8
+        } else {
+            2u8
+        };
+        (tier, f.data_b64.len(), f.rel_path.clone())
+    });
+
+    let cap = berth_protocol::MAX_CONTROL_JSON_BYTES.saturating_sub(4096);
+    let mut kept = Vec::new();
+    let mut approx_bytes = 256usize;
+    let total_files = files.len();
+    for file in files {
+        let entry_bytes = file.rel_path.len() + file.sha256_hex.len() + file.data_b64.len() + 128;
+        if approx_bytes + entry_bytes > cap {
+            continue;
+        }
+        approx_bytes += entry_bytes;
+        kept.push(file);
+    }
+    let skipped = total_files.saturating_sub(kept.len());
+    if kept.is_empty() {
+        return (None, skipped);
+    }
+    // Final exact serialized-envelope guard against edge rounding.
+    while !kept.is_empty() {
+        let candidate = berth_protocol::ControlMessage::WorkflowAssetSync {
+            session_id: session_id.clone(),
+            generation,
+            files: kept.clone(),
+        };
+        let env = berth_protocol::ControlEnvelope::new(1, candidate.clone());
+        if env.encode_json_bytes().is_ok() {
+            return (Some(candidate), total_files.saturating_sub(kept.len()));
+        }
+        kept.pop();
+    }
+    (None, total_files)
+}
+
 /// Complete workspace-bound request passed into `execute_vm_v2_command` / `ExecOrchestrator`.
 struct ExecCommandRequest {
     workspace_host_path: PathBuf,
     mount_grant: berth::workstation::GrantEntry,
     workspace_binding: std::sync::Arc<VmV2WorkspaceBinding>,
     orchestrated_params: berth::vm::OrchestratedExecParams,
+    shim_addr: std::net::SocketAddr,
     upstream: std::sync::Arc<dyn berth::vm::UpstreamEgressConnector>,
     inbox_attachments: Vec<berth::workstation::InboxAttachment>,
     host_home: PathBuf,
@@ -7963,6 +8535,7 @@ struct WorkspaceBoundExecDriver {
     workspace_host_path: PathBuf,
     mount_grant: berth::workstation::GrantEntry,
     workspace_binding: std::sync::Arc<VmV2WorkspaceBinding>,
+    shim_addr: std::net::SocketAddr,
     upstream: std::sync::Arc<dyn berth::vm::UpstreamEgressConnector>,
     inbox_attachments: Vec<berth::workstation::InboxAttachment>,
     host_home: PathBuf,
@@ -7982,6 +8555,11 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                 sftp_hub: std::sync::Arc::clone(&self.workspace_binding.sftp_hub),
                 workspace_host_path: self.workspace_host_path.clone(),
                 net_task: None,
+                gateway_guard: Some(spawn_vm_v2_gateway_proxy(
+                    lease.transport.clone(),
+                    invocation.session_id.clone(),
+                    self.shim_addr,
+                )),
             };
 
             let fut = async {
@@ -8136,7 +8714,11 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                         2,
                     ) && !report.projected_files.is_empty()
                     {
-                        control_sub.send_control(report.sync_message).await?;
+                        let (bounded_sync, _skipped) =
+                            fit_workflow_sync_to_control_cap(report.sync_message);
+                        if let Some(sync_msg) = bounded_sync {
+                            control_sub.send_control(sync_msg).await?;
+                        }
                     }
                     for att in &self.inbox_attachments {
                         let item = berth::vm::InboxDeliver::from_bytes(
@@ -8152,6 +8734,13 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                     let exec_stream = lease
                         .transport
                         .open_channel(berth_protocol::ChannelKind::Exec)
+                        .await?;
+                    let exec_bind_bytes = serde_json::to_vec(&serde_json::json!({
+                        "session_id": invocation.session_id,
+                    }))
+                    .map_err(|e| berth::vm::VmError::InvalidConfig(e.to_string()))?;
+                    exec_stream
+                        .send_message(bytes::Bytes::from(exec_bind_bytes))
                         .await?;
                     if let Some(ref stdin_payload) = invocation.plan.stdin_payload {
                         exec_stream
@@ -8247,6 +8836,7 @@ async fn execute_vm_v2_command(
         workspace_host_path: cmd_req.workspace_host_path,
         mount_grant: cmd_req.mount_grant,
         workspace_binding: cmd_req.workspace_binding,
+        shim_addr: cmd_req.shim_addr,
         upstream: cmd_req.upstream,
         inbox_attachments: cmd_req.inbox_attachments,
         host_home: cmd_req.host_home,
@@ -8311,6 +8901,13 @@ fn launch_interactive_vm_v2_session(params: VmV2InteractiveLaunchParams<'_>) -> 
         params.account_key,
         params.ready.capabilities.backend_name,
     )?;
+    if params.ready.capabilities.backend_name == "hcs" && !vm_spec.layers.home_disk_path.exists() {
+        ensure_hcs_home_vhdx_exists(
+            &vm_spec.layers.home_disk_path,
+            params.state_dir,
+            params.account_key,
+        )?;
+    }
     let vm_manager = std::sync::Arc::new(
         berth::vm::VmManager::new(
             std::sync::Arc::clone(&params.ready.backend),
@@ -8342,7 +8939,7 @@ fn launch_interactive_vm_v2_session(params: VmV2InteractiveLaunchParams<'_>) -> 
             params.account_key,
             params.real_home,
             gateway_ctx,
-            params.shim.listen_addr().port(),
+            params.shim.listen_addr(),
             params.shim.status_handle(),
             upstream,
             params.agent_args,
@@ -8365,13 +8962,14 @@ async fn run_interactive_vm_v2_session_async(
     account_key: &str,
     real_home: &Path,
     gateway_ctx: berth::agent_adapter::GatewayContext,
-    gateway_loopback_port: u16,
+    gateway_shim_addr: std::net::SocketAddr,
     status_handle: berth::cage_shim::LiveStatusHandle,
     upstream: std::sync::Arc<dyn berth::vm::UpstreamEgressConnector>,
     agent_args: &[String],
     json_mode: bool,
     pty_io: InteractivePtyIo,
 ) -> anyhow::Result<i32> {
+    let gateway_loopback_port = gateway_shim_addr.port();
     let adapter = registry.resolve(agent).ok_or_else(|| {
         anyhow::anyhow!(
             "unknown agent `{agent}`; run `berth vm agents` to list registered agents"
@@ -8406,6 +9004,11 @@ async fn run_interactive_vm_v2_session_async(
         sftp_hub: std::sync::Arc::clone(&workspace.sftp_hub),
         workspace_host_path: workspace.workspace_host_path.clone(),
         net_task: None,
+        gateway_guard: Some(spawn_vm_v2_gateway_proxy(
+            vm_lease.transport.clone(),
+            session_id.clone(),
+            gateway_shim_addr,
+        )),
     };
 
     let run_res: anyhow::Result<i32> = async {
@@ -8598,7 +9201,16 @@ async fn run_interactive_vm_v2_session_async(
                     }
                 }
                 if !report.projected_files.is_empty() {
-                    control_sub.send_control(report.sync_message).await?;
+                    let (bounded_sync, skipped_cap) =
+                        fit_workflow_sync_to_control_cap(report.sync_message);
+                    if skipped_cap > 0 && !json_mode {
+                        eprintln!(
+                            "[berth-vm-v2] workflow asset sync capped to control frame budget ({skipped_cap} large files omitted)"
+                        );
+                    }
+                    if let Some(sync_msg) = bounded_sync {
+                        control_sub.send_control(sync_msg).await?;
+                    }
                 }
             }
             Err(err) => {
@@ -9018,7 +9630,16 @@ fn build_account_vm_spec_from_manifest(
         gen_dir.join(&manifest.agents_layer.filename)
     };
 
-    let vm_account_dir = state_dir.join("cages").join(account_key).join("vm");
+    let vm_account_dir = if use_vhdx {
+        store
+            .root()
+            .parent()
+            .unwrap_or(state_dir)
+            .join("accounts")
+            .join(account_key)
+    } else {
+        state_dir.join("cages").join(account_key).join("vm")
+    };
     let home_disk_path = vm_account_dir.join(if use_vhdx { "home.vhdx" } else { "home.img" });
     let runtime_dir = vm_account_dir.join("run");
 
@@ -9055,6 +9676,117 @@ fn build_account_vm_spec_from_manifest(
     };
     spec.validate()?;
     Ok(spec)
+}
+
+/// Ensures the per-account sparse `home.vhdx` exists with strict compliant Windows ACLs
+/// before launching an HCS Micro-VM. If a legacy `cages/<account>/vm/home.vhdx` disk
+/// exists from an earlier version, migrates it safely before falling back to
+/// `berth-vmhost.exe --create-vhdx`.
+fn ensure_hcs_home_vhdx_exists(
+    home_disk_path: &Path,
+    state_dir: &Path,
+    account_key: &str,
+) -> anyhow::Result<()> {
+    if home_disk_path.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = home_disk_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            anyhow::anyhow!(
+                "create HCS account disk directory {}: {e}",
+                parent.display()
+            )
+        })?;
+    }
+    let win_path = berth::vm::to_windows_path(home_disk_path)
+        .map_err(|e| anyhow::anyhow!("convert HCS home disk path to Windows path: {e}"))?;
+
+    let resolved_store = resolve_vm_store_dir(state_dir, None);
+    let vmhost_bin = resolve_vmhost_exe(state_dir, Some(&resolved_store))
+        .map(|p| p.display().to_string())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "berth-vmhost.exe not found in PATH, executable dir, {}/vm/bin, or Windows user profile `.local/bin`; cannot auto-create sparse VHDX '{}'",
+                state_dir.display(),
+                home_disk_path.display()
+            )
+        })?;
+
+    // Migrate legacy `<state_dir>/cages/<account>/vm/home.vhdx` if present so
+    // upgrading never silently leaves an existing user on an empty home disk.
+    let legacy_home_vhdx = state_dir
+        .join("cages")
+        .join(account_key)
+        .join("vm")
+        .join("home.vhdx");
+    if legacy_home_vhdx != home_disk_path && legacy_home_vhdx.is_file() {
+        let migrated = match std::fs::rename(&legacy_home_vhdx, home_disk_path) {
+            Ok(()) => true,
+            Err(_) => {
+                let tmp_path = home_disk_path.with_extension("vhdx.migrate.tmp");
+                let copy_res = (|| -> std::io::Result<()> {
+                    std::fs::copy(&legacy_home_vhdx, &tmp_path)?;
+                    if let Ok(f) = std::fs::File::open(&tmp_path) {
+                        let _ = f.sync_all();
+                    }
+                    std::fs::rename(&tmp_path, home_disk_path)?;
+                    Ok(())
+                })();
+                if let Err(err) = copy_res {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    anyhow::bail!(
+                        "failed to migrate legacy HCS home disk '{}' -> '{}': {err}",
+                        legacy_home_vhdx.display(),
+                        home_disk_path.display()
+                    );
+                }
+                true
+            }
+        };
+        if migrated {
+            let output = std::process::Command::new(&vmhost_bin)
+                .args(["--apply-disk-acl", "--path", &win_path])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "invoke `{vmhost_bin}` --apply-disk-acl for migrated `{win_path}`: {e}"
+                    )
+                })?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                anyhow::bail!(
+                    "`{vmhost_bin} --apply-disk-acl --path {win_path}` failed ({}): {} {}",
+                    output.status,
+                    stderr.trim(),
+                    stdout.trim()
+                );
+            }
+            return Ok(());
+        }
+    }
+
+    let output = std::process::Command::new(&vmhost_bin)
+        .args(["--create-vhdx", "--path", &win_path, "--size-mb", "4096"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| {
+            anyhow::anyhow!("invoke `{vmhost_bin}` --create-vhdx for `{win_path}`: {e}")
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        anyhow::bail!(
+            "`{vmhost_bin} --create-vhdx --path {win_path} --size-mb 4096` failed ({}): {} {}",
+            output.status,
+            stderr.trim(),
+            stdout.trim()
+        );
+    }
+    Ok(())
 }
 
 fn cmd_exec(args: ExecCliArgs, json_mode: bool) -> anyhow::Result<ExitCode> {
@@ -9273,6 +10005,13 @@ fn cmd_exec(args: ExecCliArgs, json_mode: bool) -> anyhow::Result<ExitCode> {
         &account_key,
         caps.backend_name,
     )?;
+    if caps.backend_name == "hcs" && !vm_spec.layers.home_disk_path.exists() {
+        ensure_hcs_home_vhdx_exists(
+            &vm_spec.layers.home_disk_path,
+            &paths.state_dir,
+            &account_key,
+        )?;
+    }
     let gateway_loopback_port = shim.listen_addr().port();
     let gateway_ctx = berth::agent_adapter::GatewayContext::new(
         shim.listen_url(),
@@ -9311,6 +10050,7 @@ fn cmd_exec(args: ExecCliArgs, json_mode: bool) -> anyhow::Result<ExitCode> {
             timeout_override: None,
             host_call_depth_override: Some(current_depth),
         },
+        shim_addr: shim.listen_addr(),
         upstream,
         inbox_attachments,
         host_home: real_home,
@@ -12532,7 +13272,32 @@ mod vm_and_exec_cli_tests {
         assert!(Cli::try_parse_from(["berth", "vm", "status", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["berth", "vm", "agents", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["berth", "vm", "probe-hcs", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["berth", "vm", "init"]).is_ok());
         assert!(Cli::try_parse_from(["berth", "vm", "init", "--store-dir", "/tmp/s"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "berth",
+                "vm",
+                "init",
+                "--offline",
+                "--release-url",
+                "https://mirror.example/vm-images",
+                "--allow-downgrade",
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["berth", "vm", "update"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "berth",
+                "vm",
+                "update",
+                "--release-url",
+                "https://mirror.example/vm-images",
+                "--allow-downgrade",
+            ])
+            .is_ok()
+        );
         assert!(
             Cli::try_parse_from([
                 "berth",
@@ -12835,9 +13600,17 @@ mod vm_and_exec_cli_tests {
                                 panic!("expected MountGrant");
                             }
 
-                            // Accept Exec channel (may arrive alongside WorkflowAssetSync on Control).
+                            // Accept Exec channel (may arrive alongside WorkflowAssetSync on Control)
+                            // and verify StreamBind header arrives as frame 1 before stdin payload!
                             let exec_s = guest_tr.accept_channel().await.expect("accept exec");
                             assert_eq!(exec_s.channel(), berth_protocol::ChannelKind::Exec);
+                            let exec_bind_raw = exec_s.recv().await.unwrap().expect("exec bind frame");
+                            let exec_bind_val: serde_json::Value =
+                                serde_json::from_slice(&exec_bind_raw).unwrap();
+                            assert_eq!(
+                                exec_bind_val["session_id"].as_str(),
+                                Some(session_id.as_str())
+                            );
                             while let Ok(Some(_)) = exec_s.recv().await {}
                             exec_s
                                 .send(bytes::Bytes::from_static(b"ok-from-vm"))
@@ -12913,6 +13686,7 @@ mod vm_and_exec_cli_tests {
                             timeout_override: Some(std::time::Duration::from_secs(5)),
                             host_call_depth_override: Some(0),
                         },
+                        shim_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 18080)),
                         upstream: std::sync::Arc::new(berth::vm::DisabledEgressConnector),
                         inbox_attachments: Vec::new(),
                         host_home: real_home,
@@ -13311,7 +14085,7 @@ mod vm_and_exec_cli_tests {
                     "acct-7",
                     &real_home,
                     gateway_ctx,
-                    shim.listen_addr().port(),
+                    shim.listen_addr(),
                     shim.status_handle(),
                     upstream,
                     &[],
@@ -13335,5 +14109,75 @@ mod vm_and_exec_cli_tests {
         assert!(saw_mount.load(std::sync::atomic::Ordering::SeqCst));
         assert!(saw_workflow_asset.load(std::sync::atomic::Ordering::SeqCst));
         assert!(saw_status.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn doh_response_parser_and_non_dns_udp_fail_closed() {
+        let mut cl_resp = std::io::Cursor::new(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: 5\r\n\r\n\x12\x34\x81\x80\x00"
+                .as_slice(),
+        );
+        assert_eq!(
+            read_doh_http_response(&mut cl_resp).unwrap(),
+            vec![0x12, 0x34, 0x81, 0x80, 0x00]
+        );
+
+        let mut chunked_resp = std::io::Cursor::new(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n\xab\xcd\xef\r\n2\r\n\x01\x02\r\n0\r\n\r\n"
+                .as_slice(),
+        );
+        assert_eq!(
+            read_doh_http_response(&mut chunked_resp).unwrap(),
+            vec![0xab, 0xcd, 0xef, 0x01, 0x02]
+        );
+
+        let mut err_resp = std::io::Cursor::new(
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\n\r\nbad".as_slice(),
+        );
+        assert!(read_doh_http_response(&mut err_resp).is_err());
+
+        // Non-53 UDP must be rejected fail-closed immediately by CageShimUpstreamConnector.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let conn = CageShimUpstreamConnector::new(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+            "tok",
+        );
+        let non_dns = rt.block_on(berth::vm::UpstreamEgressConnector::exchange_udp(
+            &conn,
+            std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(1, 1, 1, 1), 443),
+            bytes::Bytes::from_static(b"quic-probe"),
+        ));
+        assert!(non_dns.is_err());
+    }
+
+    #[test]
+    fn hcs_account_spec_places_home_vhdx_under_store_parent_accounts_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_dir = tmp.path().join("win_state").join("vm").join("images");
+        let stage_dir = tmp.path().join("stage");
+        let manifest = publish_verified_test_generation(&store_dir, &stage_dir, "gen-hcs-layout");
+        let store = berth::vm::ImageStore::open(&store_dir);
+        let linux_state = tmp.path().join("linux_state");
+
+        let spec = build_account_vm_spec_from_manifest(
+            &store,
+            &manifest,
+            &linux_state,
+            "acct-42",
+            "hcs",
+        )
+        .unwrap();
+        assert_eq!(
+            spec.layers.home_disk_path,
+            tmp.path()
+                .join("win_state")
+                .join("vm")
+                .join("accounts")
+                .join("acct-42")
+                .join("home.vhdx")
+        );
     }
 }

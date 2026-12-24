@@ -200,12 +200,24 @@ impl LayerDiskSpec {
 }
 
 /// Builds a unified kernel command line shared across all Micro-VM backends
-/// (`FirecrackerBackend`, `HcsBackend`, `AppleVzBackend`), consistently
-/// propagating neutral `sys.base_verity=` and `sys.agents_verity=` root hashes.
+/// (`FirecrackerBackend`, `HcsBackend`, `AppleVzBackend`).
+///
+/// Emits neutral `sys.base_verity=<hash>` and `sys.agents_verity=<hash>`
+/// parameters ONLY when `layers.initrd_path.is_some()`, because only an early
+/// initrd dm-verity mapper consumes them. Direct-to-EROFS boot without an
+/// initrd omits both parameters so guest `/proc/cmdline` stays completely clean.
+///
+/// Security note: host pre-boot Ed25519 manifest signature + SHA-256 artifact
+/// verification establishes pre-boot authenticity of immutable image layers,
+/// while mounting EROFS directly without a dm-verity initrd provides no
+/// runtime block-integrity verification inside the guest.
 pub fn build_verity_kernel_cmdline(layers: &LayerDiskSpec, default_cmdline: &str) -> String {
     let mut cmdline = layers.kernel_cmdline.trim().to_string();
     if cmdline.is_empty() {
         cmdline = default_cmdline.trim().to_string();
+    }
+    if layers.initrd_path.is_none() {
+        return cmdline;
     }
     if let Some(ref hash) = layers.base_verity_root_hash {
         let hash = hash.trim();

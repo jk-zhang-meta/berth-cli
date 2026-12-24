@@ -41,6 +41,10 @@ use crate::vm::backend::{
     AccountVmSpec, DEFAULT_GUESTD_VSOCK_PORT, LayerDiskSpec, MemoryPolicy, VmBackend, VmError,
     VmHandle, build_verity_kernel_cmdline, detect_wsl2_from_signals, sha256_bytes_hex,
 };
+use crate::vm::downloader::{
+    DownloadOptions, MAX_MANIFEST_BYTES, download_and_publish_generation,
+    download_and_publish_generation_with_options, resolve_release_base_url,
+};
 use crate::vm::exec::{
     CompiledExecInvocation, DriverFuture, ExecOrchestrator, ExecSessionDriver,
     GuestTransportExecDriver, HOST_CALL_DEPTH_ENV, OrchestratedExecParams, RawExecOutput,
@@ -54,14 +58,16 @@ use crate::vm::firecracker::{
 use crate::vm::hcs_backend::{
     DEFAULT_HCS_HVSOCKET_SDDL, HcsBackend, HcsConfig, HcsControlRequest, HcsControlResponse,
     HcsExecutionMode, HcsProbeReport, HcsSchemaVersion, MAX_HCS_CONTROL_FRAME_BYTES,
-    build_hcs_vm_spec, hcs_client_handshake, hcs_client_handshake_async, hcs_server_handshake,
-    hcs_server_handshake_async, read_hcs_control_frame, read_hcs_control_frame_async,
-    to_windows_path, validate_local_pipe_path, write_hcs_control_frame,
+    apply_hcs_vhdx_ro_acls, build_hcs_vm_spec, collect_manifest_vhdx_paths, hcs_client_handshake,
+    hcs_client_handshake_async, hcs_server_handshake, hcs_server_handshake_async,
+    read_hcs_control_frame, read_hcs_control_frame_async, to_windows_path,
+    validate_local_pipe_path, windows_path_to_wsl_mnt, write_hcs_control_frame,
     write_hcs_control_frame_async,
 };
 use crate::vm::image_store::{
-    AgentManifestEntry, AgentsLayerArtifact, BaseLayerArtifact, Ed25519PublicKey,
-    GENERATION_SCHEMA_VERSION, GenerationManifest, ImageStore, KernelArtifact, VerityLayout,
+    AgentManifestEntry, AgentsLayerArtifact, BaseLayerArtifact, DEFAULT_VM_IMAGE_RELEASE_URL,
+    DEFAULT_VM_IMAGE_SIGNING_PUBKEY_PEM, Ed25519PublicKey, GENERATION_SCHEMA_VERSION,
+    GenerationManifest, ImageStore, KernelArtifact, VerityLayout, default_vm_image_signing_pubkey,
 };
 use crate::vm::manager::{VmManager, VmManagerConfig, VmSessionLease};
 use crate::vm::net_router::{
@@ -2831,6 +2837,31 @@ async fn hcs_backend_async_codec_verity_cmdline_and_bridge_timeout_guard() {
     let hcs_spec = build_hcs_vm_spec(&spec, "berth-vmhost", DEFAULT_HCS_HVSOCKET_SDDL).unwrap();
     assert!(hcs_spec.kernel_cmd_line.contains(&expected_base_arg));
     assert!(hcs_spec.kernel_cmd_line.contains(&expected_agents_arg));
+    assert!(
+        !hcs_spec.kernel_cmd_line.to_ascii_lowercase().contains("berth"),
+        "HCS default kernel cmdline must contain zero 'berth' branding: {}",
+        hcs_spec.kernel_cmd_line
+    );
+    assert!(
+        hcs_spec.kernel_cmd_line.contains("rootfstype=erofs"),
+        "HCS default kernel cmdline must specify rootfstype=erofs: {}",
+        hcs_spec.kernel_cmd_line
+    );
+    assert!(
+        hcs_spec.kernel_cmd_line.contains("init=/sbin/init"),
+        "HCS default kernel cmdline must use neutral init=/sbin/init: {}",
+        hcs_spec.kernel_cmd_line
+    );
+    assert!(
+        hcs_spec.kernel_cmd_line.contains("console=hvc0"),
+        "HCS default kernel cmdline must include hvc0 console (and avoid blocking ttyS0 when COM1 is unattached): {}",
+        hcs_spec.kernel_cmd_line
+    );
+    assert!(
+        !hcs_spec.kernel_cmd_line.contains("console=ttyS0"),
+        "HCS default kernel cmdline must not include ttyS0 when COM1 pipe is not configured: {}",
+        hcs_spec.kernel_cmd_line
+    );
 
     let vz_spec = build_apple_vz_spec(&spec).unwrap();
     assert!(vz_spec.kernel_cmdline.contains(&expected_base_arg));
@@ -3978,6 +4009,1147 @@ async fn exec_demux_concurrent_sessions_eof_error_cancel_guard_timeout_depth_and
         "full GatewayBinding unset_env must be preserved"
     );
     mgr_insp.shutdown_all(false).await.unwrap();
+}
+
+#[tokio::test]
+async fn net_router_allows_router_dns_udp_53_only_and_blocks_all_other_router_or_private_traffic() {
+    let policy = EgressPolicy::default();
+
+    // UDP 10.200.0.1:53 allowed via RouterDns when public egress is enabled.
+    assert_eq!(
+        policy.evaluate(TransportProto::Udp, ROUTER_IPV4, 53),
+        EgressDecision::RouterDns
+    );
+
+    // Disabled public egress drops even 10.200.0.1:53 UDP fail-closed.
+    let no_egress = EgressPolicy {
+        workstation_ssh_enabled: true,
+        public_egress_enabled: false,
+    };
+    assert_eq!(
+        no_egress.evaluate(TransportProto::Udp, ROUTER_IPV4, 53),
+        EgressDecision::Drop(DropReason::DisabledByPolicy)
+    );
+
+    // Strictly forbidden targets: TCP 10.200.0.1:53, TCP/UDP 10.200.0.1:80, 10.0.0.1:53, IMDS.
+    assert_eq!(
+        policy.evaluate(TransportProto::Tcp, ROUTER_IPV4, 53),
+        EgressDecision::Drop(DropReason::PrivateRfc1918)
+    );
+    assert_eq!(
+        policy.evaluate(TransportProto::Tcp, ROUTER_IPV4, 80),
+        EgressDecision::Drop(DropReason::PrivateRfc1918)
+    );
+    assert_eq!(
+        policy.evaluate(TransportProto::Udp, ROUTER_IPV4, 80),
+        EgressDecision::Drop(DropReason::PrivateRfc1918)
+    );
+    assert_eq!(
+        policy.evaluate(TransportProto::Udp, Ipv4Addr::new(10, 0, 0, 1), 53),
+        EgressDecision::Drop(DropReason::PrivateRfc1918)
+    );
+    assert_eq!(
+        policy.evaluate(TransportProto::Tcp, Ipv4Addr::new(10, 0, 0, 1), 53),
+        EgressDecision::Drop(DropReason::PrivateRfc1918)
+    );
+    assert_eq!(
+        policy.evaluate(TransportProto::Tcp, Ipv4Addr::new(169, 254, 169, 254), 80),
+        EgressDecision::Drop(DropReason::LinkLocalOrMetadata)
+    );
+    assert_eq!(
+        policy.evaluate(TransportProto::Udp, Ipv4Addr::new(169, 254, 169, 254), 53),
+        EgressDecision::Drop(DropReason::LinkLocalOrMetadata)
+    );
+
+    // End-to-end router check: UDP 10.200.0.1:53 dispatches to UpstreamEgressConnector::exchange_udp
+    // and replies back to guest with src=10.200.0.1:53, while TCP 10.200.0.1:53 and UDP 10.200.0.1:80 drop.
+    let udp_hits = Arc::new(AtomicUsize::new(0));
+    let tcp_hits = Arc::new(AtomicUsize::new(0));
+    let mut router = UserspaceNetRouter::new(
+        "sess-dns",
+        policy,
+        Arc::new(DisabledWorkstationConnector),
+        Arc::new(MockPublicUpstream {
+            tcp_calls: Arc::clone(&tcp_hits),
+            udp_calls: Arc::clone(&udp_hits),
+        }),
+    );
+
+    let blocked_tcp_53 = build_synthetic_tcp_syn(GUEST_IPV4, 51001, ROUTER_IPV4, 53);
+    assert!(router.inject_guest_packet(&blocked_tcp_53).unwrap().is_empty());
+    let blocked_udp_80 =
+        build_ipv4_udp_packet(GUEST_IPV4, 51002, ROUTER_IPV4, 80, b"http-udp").unwrap();
+    assert!(router.inject_guest_packet(&blocked_udp_80).unwrap().is_empty());
+    let blocked_other_10 =
+        build_ipv4_udp_packet(GUEST_IPV4, 51003, Ipv4Addr::new(10, 0, 0, 1), 53, b"lan-dns")
+            .unwrap();
+    assert!(router.inject_guest_packet(&blocked_other_10).unwrap().is_empty());
+    assert_eq!(router.metrics().dropped_packets, 3);
+    assert_eq!(udp_hits.load(Ordering::SeqCst), 0);
+
+    let dns_pkt = build_ipv4_udp_packet(GUEST_IPV4, 53053, ROUTER_IPV4, 53, b"dns-wire").unwrap();
+    let _ = router.inject_guest_packet(&dns_pkt).unwrap();
+    let mut reply_pkt = None;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        if let Some(pkt) = router.poll_once().into_iter().next() {
+            reply_pkt = Some(pkt);
+            break;
+        }
+    }
+    let raw = reply_pkt.expect("expected DNS reply from 10.200.0.1:53");
+    let ip = Ipv4Packet::new_checked(&raw).unwrap();
+    assert_eq!(ip.src_addr(), ROUTER_IPV4);
+    assert_eq!(ip.dst_addr(), GUEST_IPV4);
+    let udp = smoltcp::wire::UdpPacket::new_checked(ip.payload()).unwrap();
+    assert_eq!(udp.src_port(), 53);
+    assert_eq!(udp.dst_port(), 53053);
+    assert_eq!(udp.payload(), b"UDP(10.200.0.1:53):dns-wire");
+    assert_eq!(udp_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(tcp_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn guest_transport_gateway_reverse_proxy_roundtrip_and_isolation() {
+    let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    let srv_a = tokio::spawn(async move {
+        let (mut sock, _) = listener_a.accept().await.unwrap();
+        let mut req = vec![0u8; 4096];
+        let n = sock.read(&mut req).await.unwrap();
+        let text = String::from_utf8_lossy(&req[..n]);
+        assert!(text.starts_with("POST /v1/messages HTTP/1.1\r\n"));
+        // Simulate SSE chunked streaming response with multiple flushes.
+        sock.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        sock.write_all(b"data: {\"chunk\":1}\n\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        sock.write_all(b"data: {\"chunk\":2}\n\n").await.unwrap();
+        let _ = sock.shutdown().await;
+    });
+
+    let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = listener_b.local_addr().unwrap();
+    let srv_b = tokio::spawn(async move {
+        let (mut sock, _) = listener_b.accept().await.unwrap();
+        let mut req = vec![0u8; 4096];
+        let _ = sock.read(&mut req).await.unwrap();
+        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nfrom-b-ok")
+            .await
+            .unwrap();
+        let _ = sock.shutdown().await;
+    });
+
+    let (host_tr, guest_tr) = GuestTransport::duplex_pair(128 * 1024).unwrap();
+    let _guard_a = host_tr.register_gateway_route("sess-gw-a", addr_a);
+    let _guard_b = host_tr.register_gateway_route("sess-gw-b", addr_b);
+
+    // 1. Session A streams full HTTP + SSE response without truncation.
+    let gw_a = guest_tr.open_channel(ChannelKind::Gateway).await.unwrap();
+    gw_a.send_message(Bytes::from_static(br#"{"session_id":"sess-gw-a"}"#))
+        .await
+        .unwrap();
+    gw_a.send(Bytes::from_static(
+        b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}",
+    ))
+    .await
+    .unwrap();
+    gw_a.finish().await.unwrap();
+
+    let mut resp_a = Vec::new();
+    while let Some(chunk) = gw_a.recv().await.unwrap() {
+        resp_a.extend_from_slice(&chunk);
+    }
+    let resp_a_str = String::from_utf8(resp_a).unwrap();
+    assert!(resp_a_str.contains("data: {\"chunk\":1}\n\n"));
+    assert!(resp_a_str.contains("data: {\"chunk\":2}\n\n"));
+
+    // 2. Concurrent Session B routes exclusively to listener_b on the same shared transport!
+    let gw_b = guest_tr.open_channel(ChannelKind::Gateway).await.unwrap();
+    gw_b.send_message(Bytes::from_static(br#"{"session_id":"sess-gw-b"}"#))
+        .await
+        .unwrap();
+    gw_b.send(Bytes::from_static(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"))
+        .await
+        .unwrap();
+    gw_b.finish().await.unwrap();
+
+    let mut resp_b = Vec::new();
+    while let Some(chunk) = gw_b.recv().await.unwrap() {
+        resp_b.extend_from_slice(&chunk);
+    }
+    assert!(String::from_utf8(resp_b).unwrap().ends_with("from-b-ok"));
+
+    // 3. Unregistered session_id is cancelled fail-closed!
+    let gw_bad = guest_tr.open_channel(ChannelKind::Gateway).await.unwrap();
+    gw_bad
+        .send_message(Bytes::from_static(br#"{"session_id":"sess-unknown"}"#))
+        .await
+        .unwrap();
+    let bad_res = tokio::time::timeout(Duration::from_secs(2), gw_bad.recv())
+        .await
+        .unwrap();
+    assert!(
+        bad_res.is_err() || matches!(bad_res, Ok(None)),
+        "unregistered gateway session_id must be rejected fail-closed, got {bad_res:?}"
+    );
+
+    srv_a.await.unwrap();
+    srv_b.await.unwrap();
+    host_tr.close().await;
+    guest_tr.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hcs_open_transport_retries_transient_boot_error_and_fails_fast_on_non_transient() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let counter_file = tmp.path().join("attempts.txt");
+
+    // Mock bridge script: on attempt 1 returns transient AF_HYPERV connect error;
+    // on attempt 2 returns StreamReady and stays open briefly.
+    let retry_script = tmp.path().join("mock-bridge-retry.py");
+    fs::write(
+        &retry_script,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, os, struct, sys, time
+counter_path = {counter_path:?}
+try:
+    with open(counter_path, "r") as f:
+        n = int(f.read().strip())
+except FileNotFoundError:
+    n = 0
+n += 1
+with open(counter_path, "w") as f:
+    f.write(str(n))
+hdr = sys.stdin.buffer.read(4)
+if len(hdr) < 4:
+    sys.exit(1)
+length = struct.unpack(">I", hdr)[0]
+_req = sys.stdin.buffer.read(length)
+if n == 1:
+    resp = {{"status": "error", "message": "AF_HYPERV connect(1122, port=5000) failed: WSAECONNREFUSED"}}
+else:
+    resp = {{"status": "stream_ready", "vm_id": "vm-retry", "runtime_id": "1122", "port": 5000, "service_guid": "00001388-facb-11e6-bd58-64006a7986d3"}}
+payload = json.dumps(resp).encode("utf-8")
+sys.stdout.buffer.write(struct.pack(">I", len(payload)) + payload)
+sys.stdout.buffer.flush()
+if n >= 2:
+    time.sleep(0.5)
+"#,
+            counter_path = counter_file.display().to_string(),
+        ),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&retry_script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&retry_script, perms).unwrap();
+
+    let backend = HcsBackend::new(HcsConfig {
+        bridge_exe_path: Some(retry_script),
+        mode_override: Some(HcsExecutionMode::Wsl2Bridge),
+        connect_timeout_ms: 2_000,
+        boot_wait_timeout_ms: 3_000,
+        ..HcsConfig::default()
+    });
+    let handle = VmHandle {
+        vm_id: "vm-retry".into(),
+        account_key: "acct-retry".into(),
+        backend_name: "hcs".into(),
+        generation_id: "gen-1".into(),
+        runtime_id: "1122".into(),
+        control_endpoint: r"\\.\pipe\Berth\vmhost".into(),
+        vsock_cid: None,
+        vsock_port: 5000,
+        pid: None,
+        created_at_unix: 0,
+    };
+
+    let transport = backend
+        .open_transport(&handle)
+        .expect("transient AF_HYPERV connect error should retry and succeed on attempt 2");
+    assert_eq!(fs::read_to_string(&counter_file).unwrap().trim(), "2");
+    transport.close().await;
+
+    // Non-transient error ("unknown VM") MUST NOT retry!
+    let fatal_counter = tmp.path().join("fatal_attempts.txt");
+    let fatal_script = tmp.path().join("mock-bridge-fatal.py");
+    fs::write(
+        &fatal_script,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, struct, sys
+counter_path = {counter_path:?}
+try:
+    with open(counter_path, "r") as f:
+        n = int(f.read().strip())
+except FileNotFoundError:
+    n = 0
+n += 1
+with open(counter_path, "w") as f:
+    f.write(str(n))
+hdr = sys.stdin.buffer.read(4)
+length = struct.unpack(">I", hdr)[0]
+_req = sys.stdin.buffer.read(length)
+resp = {{"status": "error", "message": "unknown VM 'vm-missing'"}}
+payload = json.dumps(resp).encode("utf-8")
+sys.stdout.buffer.write(struct.pack(">I", len(payload)) + payload)
+sys.stdout.buffer.flush()
+"#,
+            counter_path = fatal_counter.display().to_string(),
+        ),
+    )
+    .unwrap();
+    let mut fperms = fs::metadata(&fatal_script).unwrap().permissions();
+    fperms.set_mode(0o755);
+    fs::set_permissions(&fatal_script, fperms).unwrap();
+
+    let fatal_backend = HcsBackend::new(HcsConfig {
+        bridge_exe_path: Some(fatal_script),
+        mode_override: Some(HcsExecutionMode::Wsl2Bridge),
+        connect_timeout_ms: 2_000,
+        boot_wait_timeout_ms: 3_000,
+        ..HcsConfig::default()
+    });
+    let err = fatal_backend.open_transport(&handle).unwrap_err();
+    assert!(matches!(err, VmError::Backend { backend: "hcs", .. }));
+    assert_eq!(
+        fs::read_to_string(&fatal_counter).unwrap().trim(),
+        "1",
+        "non-transient OpenHvSocket error must fail immediately without retrying"
+    );
+}
+
+// =========================================================================
+// 11. Wave 1.6 & Wave 3.1: Cmdline Neutrality, Signed Image Downloader,
+//     WSL2 Profile Resolution, and Windows VHDX RO ACL Auto-Apply
+// =========================================================================
+
+#[test]
+fn verity_kernel_cmdline_omitted_without_initrd_and_emitted_with_initrd() {
+    let mut spec = sample_spec(
+        Path::new("/mnt/c/Berth"),
+        "acct-cmdline",
+        "vm-cmdline",
+        Duration::from_secs(60),
+    );
+    spec.layers.kernel_cmdline = String::new();
+    spec.layers.base_layer_path = PathBuf::from("/mnt/c/Berth/base.vhdx");
+    spec.layers.agents_layer_path = PathBuf::from("/mnt/c/Berth/agents.vhdx");
+    spec.layers.home_disk_path = PathBuf::from("/mnt/c/Berth/home.vhdx");
+    spec.layers.base_verity_path = None;
+    spec.layers.agents_verity_path = None;
+
+    let expected_base = format!("sys.base_verity={}", "a".repeat(64));
+    let expected_agents = format!("sys.agents_verity={}", "b".repeat(64));
+
+    // Case 1: initrd_path == None -> direct-to-EROFS boot keeps /proc/cmdline completely clean!
+    spec.layers.initrd_path = None;
+    let direct_no_initrd = build_verity_kernel_cmdline(
+        &spec.layers,
+        "console=hvc0 quiet root=/dev/sda rootfstype=erofs ro init=/sbin/init",
+    );
+    assert!(
+        !direct_no_initrd.contains("sys.base_verity="),
+        "initrd_path: None must omit sys.base_verity=, got: {direct_no_initrd}"
+    );
+    assert!(
+        !direct_no_initrd.contains("sys.agents_verity="),
+        "initrd_path: None must omit sys.agents_verity=, got: {direct_no_initrd}"
+    );
+    assert_eq!(
+        direct_no_initrd,
+        "console=hvc0 quiet root=/dev/sda rootfstype=erofs ro init=/sbin/init"
+    );
+
+    let fc_no_initrd = build_firecracker_plan(&spec).unwrap();
+    assert!(!fc_no_initrd.boot_source.boot_args.contains("sys.base_verity="));
+    assert!(!fc_no_initrd.boot_source.boot_args.contains("sys.agents_verity="));
+
+    let hcs_no_initrd =
+        build_hcs_vm_spec(&spec, "berth-vmhost", DEFAULT_HCS_HVSOCKET_SDDL).unwrap();
+    assert!(!hcs_no_initrd.kernel_cmd_line.contains("sys.base_verity="));
+    assert!(!hcs_no_initrd.kernel_cmd_line.contains("sys.agents_verity="));
+
+    let vz_no_initrd = build_apple_vz_spec(&spec).unwrap();
+    assert!(!vz_no_initrd.kernel_cmdline.contains("sys.base_verity="));
+    assert!(!vz_no_initrd.kernel_cmdline.contains("sys.agents_verity="));
+
+    // Case 2: initrd_path == Some(...) -> both verity hashes are emitted across all 3 backends!
+    spec.layers.initrd_path = Some(PathBuf::from("/mnt/c/Berth/initrd.img"));
+    let direct_with_initrd = build_verity_kernel_cmdline(
+        &spec.layers,
+        "console=hvc0 quiet root=/dev/sda rootfstype=erofs ro init=/sbin/init",
+    );
+    assert!(direct_with_initrd.contains(&expected_base));
+    assert!(direct_with_initrd.contains(&expected_agents));
+
+    let fc_with_initrd = build_firecracker_plan(&spec).unwrap();
+    assert!(fc_with_initrd.boot_source.boot_args.contains(&expected_base));
+    assert!(fc_with_initrd.boot_source.boot_args.contains(&expected_agents));
+
+    let hcs_with_initrd =
+        build_hcs_vm_spec(&spec, "berth-vmhost", DEFAULT_HCS_HVSOCKET_SDDL).unwrap();
+    assert!(hcs_with_initrd.kernel_cmd_line.contains(&expected_base));
+    assert!(hcs_with_initrd.kernel_cmd_line.contains(&expected_agents));
+
+    let vz_with_initrd = build_apple_vz_spec(&spec).unwrap();
+    assert!(vz_with_initrd.kernel_cmdline.contains(&expected_base));
+    assert!(vz_with_initrd.kernel_cmdline.contains(&expected_agents));
+}
+
+#[derive(Clone)]
+struct MockHttpRoute {
+    status: u16,
+    content_length_override: Option<u64>,
+    chunked: bool,
+    body: Vec<u8>,
+}
+
+impl MockHttpRoute {
+    fn ok(body: Vec<u8>) -> Self {
+        Self {
+            status: 200,
+            content_length_override: None,
+            chunked: false,
+            body,
+        }
+    }
+
+    fn chunked_ok(body: Vec<u8>) -> Self {
+        Self {
+            status: 200,
+            content_length_override: None,
+            chunked: true,
+            body,
+        }
+    }
+}
+
+struct MockReleaseServer {
+    base_url: String,
+    routes: Arc<std::sync::Mutex<std::collections::HashMap<String, MockHttpRoute>>>,
+    requests: Arc<std::sync::Mutex<Vec<String>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MockReleaseServer {
+    fn start() -> Self {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock server");
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let routes: Arc<std::sync::Mutex<std::collections::HashMap<String, MockHttpRoute>>> =
+            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let requests: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let routes_bg = Arc::clone(&routes);
+        let requests_bg = Arc::clone(&requests);
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let mut br = BufReader::new(stream.try_clone().unwrap());
+                        let mut req_line = String::new();
+                        if br.read_line(&mut req_line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        loop {
+                            let mut hdr = String::new();
+                            if br.read_line(&mut hdr).unwrap_or(0) == 0
+                                || hdr == "\r\n"
+                                || hdr == "\n"
+                            {
+                                break;
+                            }
+                        }
+                        let path = req_line
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/")
+                            .to_string();
+                        requests_bg.lock().unwrap().push(path.clone());
+                        let route = routes_bg.lock().unwrap().get(&path).cloned();
+                        match route {
+                            Some(r) => {
+                                if r.chunked {
+                                    let hdr = format!(
+                                        "HTTP/1.1 {} OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                                        r.status
+                                    );
+                                    let _ = stream.write_all(hdr.as_bytes());
+                                    for chunk in r.body.chunks(8192) {
+                                        let prefix = format!("{:x}\r\n", chunk.len());
+                                        if stream.write_all(prefix.as_bytes()).is_err()
+                                            || stream.write_all(chunk).is_err()
+                                            || stream.write_all(b"\r\n").is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    let _ = stream.write_all(b"0\r\n\r\n");
+                                } else {
+                                    let cl = r
+                                        .content_length_override
+                                        .unwrap_or(r.body.len() as u64);
+                                    let hdr = format!(
+                                        "HTTP/1.1 {} OK\r\nContent-Length: {cl}\r\nConnection: close\r\n\r\n",
+                                        r.status
+                                    );
+                                    if stream.write_all(hdr.as_bytes()).is_ok() {
+                                        let _ = stream.write_all(&r.body);
+                                    }
+                                }
+                                let _ = stream.flush();
+                            }
+                            None => {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+                                );
+                                let _ = stream.flush();
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            base_url: format!("http://127.0.0.1:{}", addr.port()),
+            routes,
+            requests,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn set_route(&self, path: impl Into<String>, route: MockHttpRoute) {
+        self.routes.lock().unwrap().insert(path.into(), route);
+    }
+
+    fn take_requests(&self) -> Vec<String> {
+        std::mem::take(&mut *self.requests.lock().unwrap())
+    }
+}
+
+impl Drop for MockReleaseServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct OpenSslTestKeypair {
+    priv_pem: PathBuf,
+    pubkey: Ed25519PublicKey,
+}
+
+impl OpenSslTestKeypair {
+    fn generate(dir: &Path, label: &str) -> Self {
+        let priv_pem = dir.join(format!("{label}-priv.pem"));
+        let pub_pem = dir.join(format!("{label}-pub.pem"));
+        assert!(
+            std::process::Command::new("openssl")
+                .args(["genpkey", "-algorithm", "ED25519", "-out"])
+                .arg(&priv_pem)
+                .status()
+                .expect("openssl must be available for Ed25519 signing tests")
+                .success()
+        );
+        assert!(
+            std::process::Command::new("openssl")
+                .args(["pkey", "-in"])
+                .arg(&priv_pem)
+                .args(["-pubout", "-out"])
+                .arg(&pub_pem)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let pubkey = Ed25519PublicKey::load_file(&pub_pem).unwrap();
+        Self { priv_pem, pubkey }
+    }
+
+    fn sign(&self, dir: &Path, manifest: &mut GenerationManifest) {
+        let msg_file = dir.join(format!("msg-{}.bin", uuid::Uuid::new_v4()));
+        let sig_file = dir.join(format!("sig-{}.bin", uuid::Uuid::new_v4()));
+        fs::write(&msg_file, manifest.canonical_payload_bytes().unwrap()).unwrap();
+        assert!(
+            std::process::Command::new("openssl")
+                .args(["pkeyutl", "-sign", "-inkey"])
+                .arg(&self.priv_pem)
+                .args(["-rawin", "-in"])
+                .arg(&msg_file)
+                .args(["-out"])
+                .arg(&sig_file)
+                .status()
+                .unwrap()
+                .success()
+        );
+        manifest.signature_ed25519_b64 = BASE64.encode(fs::read(&sig_file).unwrap());
+    }
+}
+
+fn serve_signed_generation(
+    server: &MockReleaseServer,
+    arch: &str,
+    stage_dir: &Path,
+    manifest: &GenerationManifest,
+) {
+    let manifest_json = serde_json::to_vec_pretty(manifest).unwrap();
+    server.set_route(
+        format!("/{arch}/manifest.json"),
+        MockHttpRoute::ok(manifest_json),
+    );
+    for art in manifest.declared_artifacts() {
+        let bytes = fs::read(stage_dir.join(&art.filename)).unwrap();
+        server.set_route(
+            format!("/{arch}/{}", art.filename),
+            MockHttpRoute::ok(bytes),
+        );
+    }
+}
+
+#[test]
+fn downloader_default_pubkey_and_independent_release_url_enforcement() {
+    assert_eq!(
+        DEFAULT_VM_IMAGE_RELEASE_URL,
+        "https://berth.itachi.fans/vm-images"
+    );
+    let compiled_pk = default_vm_image_signing_pubkey()
+        .expect("compiled-in DEFAULT_VM_IMAGE_SIGNING_PUBKEY_PEM must parse cleanly");
+    assert_eq!(
+        Ed25519PublicKey::from_spki_pem(DEFAULT_VM_IMAGE_SIGNING_PUBKEY_PEM).unwrap(),
+        compiled_pk
+    );
+    assert_eq!(
+        resolve_release_base_url(None),
+        DEFAULT_VM_IMAGE_RELEASE_URL
+    );
+    assert_eq!(
+        resolve_release_base_url(Some("   ")),
+        DEFAULT_VM_IMAGE_RELEASE_URL
+    );
+    assert_eq!(
+        resolve_release_base_url(Some("https://mirror.example.com/vm-images/")),
+        "https://mirror.example.com/vm-images"
+    );
+
+    // Custom release URL signed with a DIFFERENT key MUST fail closed when verified
+    // against the compiled-in DEFAULT_VM_IMAGE_SIGNING_PUBKEY_PEM (zero artifacts downloaded!).
+    let tmp = TempDir::new().unwrap();
+    let other_kp = OpenSslTestKeypair::generate(tmp.path(), "untrusted-mirror");
+    let stage = tmp.path().join("stage");
+    let mut manifest = create_test_generation(&stage, "gen-mirror-1", true);
+    other_kp.sign(tmp.path(), &mut manifest);
+
+    let server = MockReleaseServer::start();
+    serve_signed_generation(&server, "x86_64", &stage, &manifest);
+
+    let store = ImageStore::open(tmp.path().join("store"));
+    let err = download_and_publish_generation(
+        &store,
+        &server.base_url,
+        &compiled_pk,
+        "x86_64",
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, VmError::VerificationFailed(_)),
+        "expected VerificationFailed when mirror is signed with wrong key, got: {err:?}"
+    );
+    assert_eq!(
+        server.take_requests(),
+        vec!["/x86_64/manifest.json".to_string()],
+        "must reject invalid signature BEFORE downloading any artifact"
+    );
+    assert!(store.read_active().unwrap().is_none());
+}
+
+#[test]
+fn downloader_signed_publish_idempotent_and_incremental_artifact_reuse() {
+    let tmp = TempDir::new().unwrap();
+    let kp = OpenSslTestKeypair::generate(tmp.path(), "release");
+    let store = ImageStore::open(tmp.path().join("store"));
+    let server = MockReleaseServer::start();
+
+    // 1. Download & publish gen-100 with separate verity + VHDX artifacts.
+    let stage1 = tmp.path().join("stage-100");
+    let mut m1 = create_test_generation(&stage1, "gen-100", true);
+    m1.created_at = "2026-12-24T01:00:00Z".to_string();
+    kp.sign(tmp.path(), &mut m1);
+    serve_signed_generation(&server, "x86_64", &stage1, &m1);
+
+    let res1 = download_and_publish_generation(&store, &server.base_url, &kp.pubkey, "x86_64", false)
+        .expect("signed generation download & publish must succeed");
+    assert!(!res1.already_up_to_date);
+    assert!(res1.reused_artifacts.is_empty());
+    assert_eq!(res1.downloaded_artifacts.len(), 7);
+    assert_eq!(res1.active_state.active, "gen-100");
+    assert_eq!(res1.active_state.previous, None);
+    assert!(store.verify_generation("gen-100", Some(&kp.pubkey)).is_ok());
+
+    // Staging directory must be cleaned up after publish.
+    let leftover_stages: Vec<_> = fs::read_dir(store.root())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".download-stage-")
+        })
+        .collect();
+    assert!(
+        leftover_stages.is_empty(),
+        "staging dirs must be cleaned up after publish: {leftover_stages:?}"
+    );
+    let _ = server.take_requests();
+
+    // 2. Re-running against the exact same already-active generation short-circuits cleanly
+    //    with ZERO artifact downloads.
+    let res1_again =
+        download_and_publish_generation(&store, &server.base_url, &kp.pubkey, "x86_64", false)
+            .unwrap();
+    assert!(res1_again.already_up_to_date);
+    assert_eq!(res1_again.active_state.active, "gen-100");
+    assert_eq!(
+        server.take_requests(),
+        vec!["/x86_64/manifest.json".to_string()],
+        "already-up-to-date generation must not re-download any artifacts"
+    );
+
+    // 3. Publish gen-200 where `agents.erofs`, `agents.verity`, and `agents.vhdx` are IDENTICAL
+    //    to gen-100 while `vmlinux` and `base.*` changed -> proves incremental local reuse!
+    let stage2 = tmp.path().join("stage-200");
+    let mut m2 = create_test_generation(&stage2, "gen-200", true);
+    m2.created_at = "2026-12-24T02:00:00Z".to_string();
+    // Copy exact agents artifacts from stage1 into stage2 and mirror their metadata into m2.
+    for fname in ["agents.erofs", "agents.verity", "agents.vhdx"] {
+        fs::copy(stage1.join(fname), stage2.join(fname)).unwrap();
+    }
+    m2.agents_layer = m1.agents_layer.clone();
+    kp.sign(tmp.path(), &mut m2);
+    serve_signed_generation(&server, "x86_64", &stage2, &m2);
+
+    let res2 = download_and_publish_generation(&store, &server.base_url, &kp.pubkey, "x86_64", false)
+        .expect("incremental update must succeed");
+    assert!(!res2.already_up_to_date);
+    assert_eq!(res2.active_state.active, "gen-200");
+    assert_eq!(res2.active_state.previous.as_deref(), Some("gen-100"));
+    assert_eq!(
+        res2.reused_artifacts,
+        vec![
+            "agents.erofs".to_string(),
+            "agents.verity".to_string(),
+            "agents.vhdx".to_string()
+        ]
+    );
+    assert!(!res2.downloaded_artifacts.contains(&"agents.erofs".to_string()));
+    assert!(!res2.downloaded_artifacts.contains(&"agents.verity".to_string()));
+    assert!(!res2.downloaded_artifacts.contains(&"agents.vhdx".to_string()));
+
+    let reqs = server.take_requests();
+    for reused in [
+        "/x86_64/agents.erofs",
+        "/x86_64/agents.verity",
+        "/x86_64/agents.vhdx",
+    ] {
+        assert!(
+            !reqs.iter().any(|r| r == reused),
+            "unchanged artifact {reused} must be reused locally with ZERO HTTP GETs, got: {reqs:?}"
+        );
+    }
+    assert!(reqs.iter().any(|r| r == "/x86_64/vmlinux"));
+    assert!(reqs.iter().any(|r| r == "/x86_64/base.erofs"));
+    assert!(store.verify_generation("gen-200", Some(&kp.pubkey)).is_ok());
+}
+
+#[test]
+fn downloader_rejects_tampered_manifest_tampered_artifact_oversized_and_rollback() {
+    let tmp = TempDir::new().unwrap();
+    let kp = OpenSslTestKeypair::generate(tmp.path(), "sec");
+    let store = ImageStore::open(tmp.path().join("store"));
+    let server = MockReleaseServer::start();
+
+    let stage_good = tmp.path().join("stage-good");
+    let mut m_good = create_test_generation(&stage_good, "gen-good", false);
+    m_good.created_at = "2026-12-24T12:00:00Z".to_string();
+    kp.sign(tmp.path(), &mut m_good);
+
+    // 1. Tampered manifest signature MUST fail closed BEFORE downloading any artifact!
+    let mut m_tampered = m_good.clone();
+    m_tampered.generation_id = "gen-tampered".to_string(); // modified after signing
+    serve_signed_generation(&server, "x86_64", &stage_good, &m_tampered);
+    let err =
+        download_and_publish_generation(&store, &server.base_url, &kp.pubkey, "x86_64", false)
+            .unwrap_err();
+    assert!(matches!(err, VmError::VerificationFailed(_)));
+    assert_eq!(
+        server.take_requests(),
+        vec!["/x86_64/manifest.json".to_string()],
+        "tampered manifest must fail before any artifact GET"
+    );
+
+    // 2. Oversized manifest (> 1 MiB) rejected fail-closed (both Content-Length and chunked).
+    server.set_route(
+        "/x86_64/manifest.json",
+        MockHttpRoute {
+            status: 200,
+            content_length_override: Some((MAX_MANIFEST_BYTES + 1) as u64),
+            chunked: false,
+            body: Vec::new(),
+        },
+    );
+    let err_cl =
+        download_and_publish_generation(&store, &server.base_url, &kp.pubkey, "x86_64", false)
+            .unwrap_err();
+    assert!(matches!(err_cl, VmError::VerificationFailed(_)));
+    let _ = server.take_requests();
+
+    server.set_route(
+        "/x86_64/manifest.json",
+        MockHttpRoute::chunked_ok(vec![b' '; MAX_MANIFEST_BYTES + 4096]),
+    );
+    let err_chunked =
+        download_and_publish_generation(&store, &server.base_url, &kp.pubkey, "x86_64", false)
+            .unwrap_err();
+    assert!(matches!(err_chunked, VmError::VerificationFailed(_)));
+    let _ = server.take_requests();
+
+    // 3. Tampered artifact SHA-256 rejected fail-closed and staging cleaned up.
+    serve_signed_generation(&server, "x86_64", &stage_good, &m_good);
+    let mut bad_base = fs::read(stage_good.join("base.erofs")).unwrap();
+    bad_base[0] ^= 0xff;
+    server.set_route("/x86_64/base.erofs", MockHttpRoute::ok(bad_base));
+    let err_sha =
+        download_and_publish_generation(&store, &server.base_url, &kp.pubkey, "x86_64", false)
+            .unwrap_err();
+    assert!(
+        matches!(err_sha, VmError::VerificationFailed(ref msg) if msg.contains("sha256 mismatch")),
+        "expected sha256 mismatch error, got: {err_sha:?}"
+    );
+    assert!(store.read_active().unwrap().is_none());
+    let _ = server.take_requests();
+
+    // 4. Oversized artifact (> declared size_bytes) rejected fail-closed (chunked stream).
+    serve_signed_generation(&server, "x86_64", &stage_good, &m_good);
+    let mut huge_kernel = fs::read(stage_good.join("vmlinux")).unwrap();
+    huge_kernel.extend_from_slice(&[0xAB; 128]);
+    server.set_route("/x86_64/vmlinux", MockHttpRoute::chunked_ok(huge_kernel));
+    let err_art_big =
+        download_and_publish_generation(&store, &server.base_url, &kp.pubkey, "x86_64", false)
+            .unwrap_err();
+    assert!(matches!(err_art_big, VmError::VerificationFailed(_)));
+    let _ = server.take_requests();
+
+    // 5. Publish valid newer generation `gen-good` (12:00Z).
+    serve_signed_generation(&server, "x86_64", &stage_good, &m_good);
+    let opts = DownloadOptions {
+        progress_to_stderr: false,
+        use_env_proxy: false,
+        ..DownloadOptions::default()
+    };
+    let res_good = download_and_publish_generation_with_options(
+        &store,
+        &server.base_url,
+        &kp.pubkey,
+        "x86_64",
+        false,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(res_good.active_state.active, "gen-good");
+    let _ = server.take_requests();
+
+    // 6. Rollback protection: older signed generation (08:00Z) rejected unless allow_downgrade = true!
+    let stage_old = tmp.path().join("stage-old");
+    let mut m_old = create_test_generation(&stage_old, "gen-old", false);
+    m_old.created_at = "2026-12-24T08:00:00Z".to_string();
+    kp.sign(tmp.path(), &mut m_old);
+    serve_signed_generation(&server, "x86_64", &stage_old, &m_old);
+
+    let err_rb =
+        download_and_publish_generation(&store, &server.base_url, &kp.pubkey, "x86_64", false)
+            .unwrap_err();
+    assert!(
+        matches!(err_rb, VmError::VerificationFailed(ref msg) if msg.contains("rollback protection")),
+        "expected rollback protection error, got: {err_rb:?}"
+    );
+    assert_eq!(
+        server.take_requests(),
+        vec!["/x86_64/manifest.json".to_string()],
+        "rollback-rejected manifest must not download any artifacts"
+    );
+    assert_eq!(store.read_active().unwrap().unwrap().active, "gen-good");
+
+    // With allow_downgrade = true, older signed generation is explicitly permitted.
+    let res_down =
+        download_and_publish_generation(&store, &server.base_url, &kp.pubkey, "x86_64", true)
+            .expect("allow_downgrade = true must allow signed older generation");
+    assert_eq!(res_down.active_state.active, "gen-old");
+    assert_eq!(res_down.active_state.previous.as_deref(), Some("gen-good"));
+}
+
+#[test]
+fn wsl2_profile_path_conversion_live_store_resolution_and_vhdx_ro_acls() {
+    // 1. Windows UserProfile -> WSL2 /mnt/<drive>/... conversion.
+    assert_eq!(
+        windows_path_to_wsl_mnt(r"C:\Users\Alice"),
+        Some(PathBuf::from("/mnt/c/Users/Alice"))
+    );
+    assert_eq!(
+        windows_path_to_wsl_mnt("D:\\Profiles\\Alice Smith\r\n"),
+        Some(PathBuf::from("/mnt/d/Profiles/Alice Smith"))
+    );
+    assert_eq!(
+        windows_path_to_wsl_mnt("\u{feff}E:/Users/Dev/"),
+        Some(PathBuf::from("/mnt/e/Users/Dev"))
+    );
+    assert_eq!(windows_path_to_wsl_mnt(""), None);
+    assert_eq!(windows_path_to_wsl_mnt(r"\\server\share\Users\Alice"), None);
+    assert_eq!(windows_path_to_wsl_mnt(r"Users\Alice"), None);
+    assert_eq!(windows_path_to_wsl_mnt(r"C:\Users\..\Windows"), None);
+
+    // 2. Live VM store dir resolution keeps unit-test temp dirs isolated while auto-resolving
+    //    WSL2 Windows user profiles for real default CLI invocations.
+    let home = PathBuf::from("/home/alice");
+    let default_state = home.join(".local/state/berth");
+    let win_profile = PathBuf::from("/mnt/d/Users/AliceWin");
+    let empty_env = |_: &str| None;
+
+    // WSL2 default home -> Windows profile store
+    assert_eq!(
+        crate::berth::resolve_live_vm_store_dir_with(
+            &default_state,
+            None,
+            true,
+            Some(&home),
+            empty_env,
+            || Some(win_profile.clone()),
+        ),
+        PathBuf::from("/mnt/d/Users/AliceWin/.local/state/berth/vm/images")
+    );
+    // Explicit --store-dir wins
+    assert_eq!(
+        crate::berth::resolve_live_vm_store_dir_with(
+            &default_state,
+            Some(Path::new("/mnt/e/custom")),
+            true,
+            Some(&home),
+            empty_env,
+            || panic!("must not query WSL profile when --store-dir is explicit"),
+        ),
+        PathBuf::from("/mnt/e/custom")
+    );
+    // BERTH_VM_STORE_DIR wins
+    assert_eq!(
+        crate::berth::resolve_live_vm_store_dir_with(
+            &default_state,
+            None,
+            true,
+            Some(&home),
+            |k| (k == "BERTH_VM_STORE_DIR").then(|| "/mnt/c/override".to_string()),
+            || panic!("must not query WSL profile when BERTH_VM_STORE_DIR is set"),
+        ),
+        PathBuf::from("/mnt/c/override")
+    );
+    // Test temp dir under /tmp stays isolated
+    let tmp = TempDir::new().unwrap();
+    assert_eq!(
+        crate::berth::resolve_live_vm_store_dir_with(
+            tmp.path(),
+            None,
+            true,
+            Some(&home),
+            empty_env,
+            || panic!("must not query WSL profile for temp state_dir"),
+        ),
+        tmp.path().join("vm/images")
+    );
+    // XDG_STATE_HOME override stays isolated
+    assert_eq!(
+        crate::berth::resolve_live_vm_store_dir_with(
+            &default_state,
+            None,
+            true,
+            Some(&home),
+            |k| (k == "XDG_STATE_HOME").then(|| "/home/alice/.local/state".to_string()),
+            || panic!("must not query WSL profile when XDG_STATE_HOME is explicitly set"),
+        ),
+        default_state.join("vm/images")
+    );
+    // Native Linux (non-WSL2) uses state_dir/vm/images
+    assert_eq!(
+        crate::berth::resolve_live_vm_store_dir_with(
+            &default_state,
+            None,
+            false,
+            Some(&home),
+            empty_env,
+            || Some(win_profile.clone()),
+        ),
+        default_state.join("vm/images")
+    );
+
+    // 3. VHDX RO ACL auto-apply & fail-closed verification.
+    let stage_vhdx = tmp.path().join("stage-vhdx");
+    let manifest_vhdx = create_test_generation(&stage_vhdx, "gen-vhdx", true);
+    assert_eq!(collect_manifest_vhdx_paths(&stage_vhdx, &manifest_vhdx).len(), 2);
+
+    // Unsupported host (native Linux/macOS): clean no-op
+    let noop = apply_hcs_vhdx_ro_acls(
+        &stage_vhdx,
+        &manifest_vhdx,
+        None,
+        HcsExecutionMode::Unsupported,
+    )
+    .unwrap();
+    assert!(!noop.vhdx_acls_applied);
+    assert!(noop.warning.is_none());
+
+    // Missing berth-vmhost.exe on WSL2: returns vhdx_acls_applied=false + clear warning
+    let missing_bin = apply_hcs_vhdx_ro_acls(
+        &stage_vhdx,
+        &manifest_vhdx,
+        None,
+        HcsExecutionMode::Wsl2Bridge,
+    )
+    .unwrap();
+    assert!(!missing_bin.vhdx_acls_applied);
+    assert!(
+        missing_bin
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("berth-vmhost.exe"))
+    );
+
+    // Mock berth-vmhost.exe on Unix verifying exact flags, compliance audit, and fail-closed errors
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Non-Windows Linux path fails closed when vmhost_bin IS present
+        let ok_script = tmp.path().join("mock-vmhost-ok.sh");
+        let log_file = tmp.path().join("vmhost-calls.log");
+        fs::write(
+            &ok_script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '%s\\n' '{{\"ok\":true,\"acl_compliant\":true}}'\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&ok_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let non_win_err = apply_hcs_vhdx_ro_acls(
+            &stage_vhdx,
+            &manifest_vhdx,
+            Some(&ok_script),
+            HcsExecutionMode::Wsl2Bridge,
+        )
+        .unwrap_err();
+        assert!(matches!(non_win_err, VmError::InvalidConfig(_)));
+
+        // Simulated /mnt/c/... Windows path succeeds and passes exact --apply-disk-acl --path <WIN> --read-only
+        let fake_win_gen = PathBuf::from("/mnt/c/Users/Test/.local/state/berth/vm/images/generations/gen-vhdx");
+        let applied = apply_hcs_vhdx_ro_acls(
+            &fake_win_gen,
+            &manifest_vhdx,
+            Some(&ok_script),
+            HcsExecutionMode::Wsl2Bridge,
+        )
+        .unwrap();
+        assert!(applied.vhdx_acls_applied);
+        assert_eq!(applied.files.len(), 2);
+        assert!(applied.warning.is_none());
+        let logged = fs::read_to_string(&log_file).unwrap();
+        assert!(logged.contains(
+            r"--apply-disk-acl --path C:\Users\Test\.local\state\berth\vm\images\generations\gen-vhdx\base.vhdx --read-only"
+        ));
+        assert!(logged.contains(
+            r"--apply-disk-acl --path C:\Users\Test\.local\state\berth\vm\images\generations\gen-vhdx\agents.vhdx --read-only"
+        ));
+
+        // Failing exit code fails closed
+        let fail_script = tmp.path().join("mock-vmhost-fail.sh");
+        fs::write(&fail_script, "#!/bin/sh\necho 'access denied' >&2\nexit 1\n").unwrap();
+        fs::set_permissions(&fail_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let err_exit = apply_hcs_vhdx_ro_acls(
+            &fake_win_gen,
+            &manifest_vhdx,
+            Some(&fail_script),
+            HcsExecutionMode::Wsl2Bridge,
+        )
+        .unwrap_err();
+        assert!(matches!(err_exit, VmError::Backend { backend: "hcs", .. }));
+
+        // Non-compliant JSON audit fails closed
+        let non_compliant_script = tmp.path().join("mock-vmhost-noncompliant.sh");
+        fs::write(
+            &non_compliant_script,
+            "#!/bin/sh\necho '{\"ok\":true,\"acl_compliant\":false}'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&non_compliant_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let err_nc = apply_hcs_vhdx_ro_acls(
+            &fake_win_gen,
+            &manifest_vhdx,
+            Some(&non_compliant_script),
+            HcsExecutionMode::Wsl2Bridge,
+        )
+        .unwrap_err();
+        assert!(matches!(err_nc, VmError::VerificationFailed(_)));
+
+        // Malformed / non-JSON stdout fails closed
+        let malformed_script = tmp.path().join("mock-vmhost-malformed.sh");
+        fs::write(&malformed_script, "#!/bin/sh\necho 'not valid json'\n").unwrap();
+        fs::set_permissions(&malformed_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let err_bad_json = apply_hcs_vhdx_ro_acls(
+            &fake_win_gen,
+            &manifest_vhdx,
+            Some(&malformed_script),
+            HcsExecutionMode::Wsl2Bridge,
+        )
+        .unwrap_err();
+        assert!(matches!(err_bad_json, VmError::VerificationFailed(_)));
+
+        // Missing acl_compliant field fails closed
+        let missing_field_script = tmp.path().join("mock-vmhost-missing.sh");
+        fs::write(&missing_field_script, "#!/bin/sh\necho '{\"ok\":true}'\n").unwrap();
+        fs::set_permissions(&missing_field_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let err_missing = apply_hcs_vhdx_ro_acls(
+            &fake_win_gen,
+            &manifest_vhdx,
+            Some(&missing_field_script),
+            HcsExecutionMode::Wsl2Bridge,
+        )
+        .unwrap_err();
+        assert!(matches!(err_missing, VmError::VerificationFailed(_)));
+    }
 }
 
 // =========================================================================

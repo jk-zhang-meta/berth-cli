@@ -211,6 +211,17 @@ impl LinuxMountOptions {
         }
         opts
     }
+
+    /// Computes kernel `mount(2)` flags (`MS_NOSUID | MS_NODEV`, plus `MS_RDONLY` if read-only).
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn mount_flags(&self) -> libc::c_ulong {
+        let mut flags: libc::c_ulong = (libc::MS_NOSUID | libc::MS_NODEV) as libc::c_ulong;
+        if self.read_only {
+            flags |= libc::MS_RDONLY as libc::c_ulong;
+        }
+        flags
+    }
 }
 
 /// Real Linux `/dev/fuse` device handle backed by direct `mount(2)` (zero `libfuse3`).
@@ -247,10 +258,7 @@ impl LinuxFuseDevice {
         let data = CString::new(opts.format_mount_data(owned_fd.as_raw_fd()))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
-        let mut flags: libc::c_ulong = (libc::MS_NOSUID | libc::MS_NODEV) as libc::c_ulong;
-        if opts.read_only {
-            flags |= libc::MS_RDONLY as libc::c_ulong;
-        }
+        let flags = opts.mount_flags();
 
         // SAFETY: All pointers are valid NUL-terminated C strings for the duration of `mount`.
         let rc = unsafe {
@@ -709,6 +717,45 @@ impl FuseFilesystem {
             return Err(libc::EROFS);
         }
         let req = FuseSetattrIn::decode(&mut body).map_err(|_| libc::EINVAL)?;
+        let cache_cfg = self.cache.config();
+        let want_uid = (req.valid & FATTR_UID) != 0;
+        let want_gid = (req.valid & FATTR_GID) != 0;
+
+        let forward_uid = if want_uid {
+            if let Some(fuid) = cache_cfg.force_uid {
+                if req.uid != fuid {
+                    return Err(libc::EPERM);
+                }
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+
+        let forward_gid = if want_gid {
+            if let Some(fgid) = cache_cfg.force_gid {
+                if req.gid != fgid {
+                    return Err(libc::EPERM);
+                }
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+
+        let handle = if (req.valid & FATTR_FH) != 0 {
+            self.open_files
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&req.fh).map(|f| f.handle.clone()))
+        } else {
+            None
+        };
+
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -721,17 +768,40 @@ impl FuseFilesystem {
         if (req.valid & FATTR_MODE) != 0 {
             attrs.permissions = Some(req.mode);
         }
-        if (req.valid & (FATTR_UID | FATTR_GID)) != 0 {
-            let existing = self.cache.get_cached_attr(ino);
-            attrs.uid = Some(if (req.valid & FATTR_UID) != 0 {
+        if forward_uid || forward_gid {
+            // SFTP v3 sends uid and gid together under SSH_FILEXFER_ATTR_UIDGID.
+            // When one side is forced and the other is forwarded, read the true remote
+            // attributes so we do not write the squashed id back to the server.
+            let need_remote_for_forced_peer = (forward_uid && cache_cfg.force_gid.is_some())
+                || (forward_gid && cache_cfg.force_uid.is_some());
+            let remote_for_peer = if need_remote_for_forced_peer {
+                Some(if let Some(ref h) = handle {
+                    self.sftp.fstat(h).await.map_err(|e| e.to_errno())?
+                } else {
+                    let path = self.cache.remote_path(ino).ok_or(libc::ENOENT)?;
+                    self.sftp.lstat(&path).await.map_err(|e| e.to_errno())?
+                })
+            } else {
+                None
+            };
+            let existing = if remote_for_peer.is_none() {
+                self.cache.get_cached_attr(ino)
+            } else {
+                None
+            };
+            attrs.uid = Some(if forward_uid {
                 req.uid
+            } else if let Some(ref remote) = remote_for_peer {
+                remote.uid.ok_or(libc::EOPNOTSUPP)?
             } else {
-                existing.map_or(self.cache.config().default_uid, |a| a.uid)
+                existing.map_or(cache_cfg.default_uid, |a| a.uid)
             });
-            attrs.gid = Some(if (req.valid & FATTR_GID) != 0 {
+            attrs.gid = Some(if forward_gid {
                 req.gid
+            } else if let Some(ref remote) = remote_for_peer {
+                remote.gid.ok_or(libc::EOPNOTSUPP)?
             } else {
-                existing.map_or(self.cache.config().default_gid, |a| a.gid)
+                existing.map_or(cache_cfg.default_gid, |a| a.gid)
             });
         }
         if (req.valid & (FATTR_ATIME | FATTR_MTIME | FATTR_ATIME_NOW | FATTR_MTIME_NOW)) != 0 {
@@ -754,17 +824,8 @@ impl FuseFilesystem {
             attrs.mtime = Some(mtime);
         }
 
-        let mut guard = self.write_barrier.begin_write();
-        let handle = if (req.valid & FATTR_FH) != 0 {
-            self.open_files
-                .lock()
-                .ok()
-                .and_then(|m| m.get(&req.fh).map(|f| f.handle.clone()))
-        } else {
-            None
-        };
-
         if attrs.flags() != 0 {
+            let mut guard = self.write_barrier.begin_write();
             if let Some(ref h) = handle {
                 self.sftp
                     .fsetstat(h, attrs)
@@ -777,9 +838,8 @@ impl FuseFilesystem {
                     .await
                     .map_err(|e| e.to_errno())?;
             }
+            guard.mark_committed();
         }
-        guard.mark_committed();
-        drop(guard);
 
         let fresh = if let Some(ref h) = handle {
             self.sftp.fstat(h).await.map_err(|e| e.to_errno())?

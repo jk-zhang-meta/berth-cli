@@ -2,14 +2,17 @@
 //! Micro-VM communication, with a session-aware control event demultiplexer.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 
 use berth_protocol::{
     ChannelKind, ControlEnvelope, ControlMessage, MuxConfig, MuxMetrics, MuxStream, StreamMux,
@@ -122,6 +125,124 @@ struct ControlDemuxState {
     terminal_error: Option<String>,
     reader_started: bool,
     reader_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+struct GatewayRouteEntry {
+    target: SocketAddr,
+    cancel_rx: watch::Receiver<bool>,
+}
+
+struct GatewayDispatcherState {
+    routes: HashMap<String, GatewayRouteEntry>,
+    acceptor_started: bool,
+    acceptor_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// RAII guard unregistering a session's host-side [`ChannelKind::Gateway`] reverse
+/// proxy route and cancelling any in-flight proxy streams for that session on drop.
+pub struct GatewayRouteGuard {
+    session_id: String,
+    transport: GuestTransport,
+    cancel_tx: Option<watch::Sender<bool>>,
+}
+
+impl Drop for GatewayRouteGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Ok(mut state) = self.transport.gateway_dispatcher.lock() {
+            state.routes.remove(&self.session_id);
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct GatewayStreamBind {
+    session_id: String,
+}
+
+const MAX_GATEWAY_STREAM_BIND_BYTES: usize = 4096;
+const GATEWAY_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Bidirectionally relays one already-bound [`ChannelKind::Gateway`] [`MuxStream`]
+/// to a host loopback TCP server (`CageShim`), preserving HTTP/1.1 keep-alive and
+/// SSE half-close semantics without truncation.
+pub async fn pump_gateway_mux_stream_to_tcp(
+    stream: MuxStream,
+    target: SocketAddr,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
+    let connect_fut = tokio::time::timeout(
+        GATEWAY_TCP_CONNECT_TIMEOUT,
+        tokio::net::TcpStream::connect(target),
+    );
+    let tcp = tokio::select! {
+        res = connect_fut => match res {
+            Ok(Ok(tcp)) => tcp,
+            _ => {
+                let _ = stream.cancel().await;
+                return;
+            }
+        },
+        _ = wait_cancelled(&mut cancel_rx) => {
+            let _ = stream.cancel().await;
+            return;
+        }
+    };
+    let _ = tcp.set_nodelay(true);
+
+    let (mux_rd, mux_wr) = stream.split();
+    let (mut tcp_rd, mut tcp_wr) = tcp.into_split();
+
+    let mux_to_tcp = async move {
+        while let Ok(Some(chunk)) = mux_rd.recv().await {
+            if chunk.is_empty() {
+                continue;
+            }
+            if tcp_wr.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+        let _ = tcp_wr.shutdown().await;
+    };
+
+    let tcp_to_mux = async move {
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            match tcp_rd.read(&mut buf).await {
+                Ok(0) => {
+                    let _ = mux_wr.finish().await;
+                    break;
+                }
+                Ok(n) => {
+                    if mux_wr.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    let _ = mux_wr.cancel().await;
+                    break;
+                }
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = async { tokio::join!(mux_to_tcp, tcp_to_mux) } => {}
+        _ = wait_cancelled(&mut cancel_rx) => {}
+    }
+}
+
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    loop {
+        if rx.changed().await.is_err() || *rx.borrow() {
+            return;
+        }
+    }
 }
 
 /// Extracts the target `session_id` from any session-scoped [`ControlMessage`].
@@ -242,6 +363,7 @@ pub struct GuestTransport {
     status_stream: Arc<AsyncMutex<Option<Arc<MuxStream>>>>,
     inbox_stream: Arc<AsyncMutex<Option<Arc<MuxStream>>>>,
     demux: Arc<StdMutex<ControlDemuxState>>,
+    gateway_dispatcher: Arc<StdMutex<GatewayDispatcherState>>,
     unscoped_rx: Arc<AsyncMutex<mpsc::UnboundedReceiver<ControlEventResult>>>,
     control_sent: Arc<AtomicU64>,
     control_received: Arc<AtomicU64>,
@@ -267,6 +389,11 @@ impl GuestTransport {
                 terminal_error: None,
                 reader_started: false,
                 reader_task: None,
+            })),
+            gateway_dispatcher: Arc::new(StdMutex::new(GatewayDispatcherState {
+                routes: HashMap::new(),
+                acceptor_started: false,
+                acceptor_task: None,
             })),
             unscoped_rx: Arc::new(AsyncMutex::new(unscoped_rx)),
             control_sent: Arc::new(AtomicU64::new(0)),
@@ -492,6 +619,83 @@ impl GuestTransport {
         self.mux.accept_stream().await
     }
 
+    /// Registers a host-side [`ChannelKind::Gateway`] reverse proxy target for
+    /// `session_id` on this shared transport.
+    ///
+    /// Lazily spawns a single per-transport acceptor loop so concurrent sessions
+    /// sharing one Micro-VM never contend on [`accept_channel`](Self::accept_channel).
+    /// Inbound `ChannelKind::Gateway` streams must send a `{"session_id":"..."}`
+    /// frame first; unknown or malformed bindings are cancelled fail-closed.
+    pub fn register_gateway_route(
+        &self,
+        session_id: impl Into<String>,
+        target: SocketAddr,
+    ) -> GatewayRouteGuard {
+        let session_id = session_id.into();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        let mut state = self
+            .gateway_dispatcher
+            .lock()
+            .expect("gateway dispatcher lock poisoned");
+        state
+            .routes
+            .insert(session_id.clone(), GatewayRouteEntry { target, cancel_rx });
+
+        if !state.acceptor_started && !self.is_closed() {
+            state.acceptor_started = true;
+            let mux = Arc::clone(&self.mux);
+            let dispatcher = Arc::clone(&self.gateway_dispatcher);
+            let task = tokio::spawn(async move {
+                while let Some(stream) = mux.accept_stream().await {
+                    if stream.channel() != ChannelKind::Gateway {
+                        let _ = stream.cancel().await;
+                        continue;
+                    }
+                    let dispatcher_for_stream = Arc::clone(&dispatcher);
+                    tokio::spawn(async move {
+                        let Ok(Some(first)) =
+                            tokio::time::timeout(Duration::from_secs(5), stream.recv())
+                                .await
+                                .unwrap_or(Ok(None))
+                        else {
+                            let _ = stream.cancel().await;
+                            return;
+                        };
+                        if first.len() > MAX_GATEWAY_STREAM_BIND_BYTES {
+                            let _ = stream.cancel().await;
+                            return;
+                        }
+                        let Ok(bind) = serde_json::from_slice::<GatewayStreamBind>(&first) else {
+                            let _ = stream.cancel().await;
+                            return;
+                        };
+                        let route = {
+                            let st = dispatcher_for_stream
+                                .lock()
+                                .expect("gateway dispatcher lock poisoned");
+                            st.routes
+                                .get(&bind.session_id)
+                                .map(|entry| (entry.target, entry.cancel_rx.clone()))
+                        };
+                        let Some((target, cancel_rx)) = route else {
+                            let _ = stream.cancel().await;
+                            return;
+                        };
+                        pump_gateway_mux_stream_to_tcp(stream, target, cancel_rx).await;
+                    });
+                }
+            });
+            state.acceptor_task = Some(task);
+        }
+
+        GatewayRouteGuard {
+            session_id,
+            transport: self.clone(),
+            cancel_tx: Some(cancel_tx),
+        }
+    }
+
     /// Pushes a [`StatusSnapshot`] over the high-priority [`ChannelKind::StatusPush`] channel.
     pub async fn push_status(&self, snapshot: StatusSnapshot) -> Result<u64, VmError> {
         let id = self.next_correlation_id();
@@ -535,6 +739,17 @@ impl GuestTransport {
             state.session_subscribers.clear();
             state.correlation_to_session.clear();
             state.unscoped_tx = None;
+        }
+        {
+            let mut gw = self
+                .gateway_dispatcher
+                .lock()
+                .expect("gateway dispatcher lock poisoned");
+            if let Some(task) = gw.acceptor_task.take() {
+                task.abort();
+            }
+            gw.acceptor_started = false;
+            gw.routes.clear();
         }
         {
             let mut guard = self.control_stream.lock().await;

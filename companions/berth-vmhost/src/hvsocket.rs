@@ -129,6 +129,8 @@ mod imp {
     const INVALID_SOCKET: Socket = usize::MAX;
     const SOCKET_ERROR: i32 = -1;
     const SD_BOTH: i32 = 2;
+    /// `HVSOCKET_CONNECT_TIMEOUT` (`hvsocket.h`): DWORD connect timeout in milliseconds.
+    const HVSOCKET_CONNECT_TIMEOUT: i32 = 1;
 
     #[repr(C)]
     struct WsaData {
@@ -146,6 +148,7 @@ mod imp {
         fn WSAStartup(w_version_requested: u16, lp_wsa_data: *mut WsaData) -> i32;
         fn WSAGetLastError() -> i32;
         fn socket(af: i32, sock_type: i32, protocol: i32) -> Socket;
+        fn setsockopt(s: Socket, level: i32, optname: i32, optval: *const c_void, optlen: i32) -> i32;
         fn connect(s: Socket, name: *const c_void, namelen: i32) -> i32;
         fn recv(s: Socket, buf: *mut u8, len: i32, flags: i32) -> i32;
         fn send(s: Socket, buf: *const u8, len: i32, flags: i32) -> i32;
@@ -184,8 +187,12 @@ mod imp {
     unsafe impl Sync for HvSocketStream {}
 
     impl HvSocketStream {
-        /// Connect to `(vm_runtime_id, service_id)` over `AF_HYPERV`.
-        pub fn connect(vm_runtime_id: WinGuid, service_id: WinGuid) -> io::Result<Self> {
+        /// Connect to `(vm_runtime_id, service_id)` over `AF_HYPERV` with bounded per-attempt timeout.
+        pub fn connect_with_timeout(
+            vm_runtime_id: WinGuid,
+            service_id: WinGuid,
+            timeout_ms: u32,
+        ) -> io::Result<Self> {
             ensure_winsock()?;
 
             // SAFETY: Valid Winsock2 AF_HYPERV/SOCK_STREAM/HV_PROTOCOL_RAW parameters.
@@ -196,6 +203,18 @@ mod imp {
             }
 
             let stream = Self { sock };
+            let clamped_ms: u32 = timeout_ms.clamp(100, 30_000);
+            // SAFETY: `clamped_ms` is a valid 4-byte DWORD for HVSOCKET_CONNECT_TIMEOUT.
+            let _ = unsafe {
+                setsockopt(
+                    stream.sock,
+                    HV_PROTOCOL_RAW,
+                    HVSOCKET_CONNECT_TIMEOUT,
+                    (&clamped_ms as *const u32).cast::<c_void>(),
+                    size_of::<u32>() as i32,
+                )
+            };
+
             let addr = SockAddrHv::new(vm_runtime_id, service_id);
 
             // SAFETY: `addr` is a properly aligned repr(C) SOCKADDR_HV valid for the call.
@@ -214,12 +233,36 @@ mod imp {
             Ok(stream)
         }
 
-        /// Connect to a guest Linux `AF_VSOCK` port inside `vm_runtime_id`.
+        /// Connect to `(vm_runtime_id, service_id)` over `AF_HYPERV`.
+        pub fn connect(vm_runtime_id: WinGuid, service_id: WinGuid) -> io::Result<Self> {
+            Self::connect_with_timeout(vm_runtime_id, service_id, 1_000)
+        }
+
+        /// Connect to a guest Linux `AF_VSOCK` port inside `vm_runtime_id`, retrying
+        /// briefly while the freshly booted Linux kernel brings up its AF_VSOCK listener.
         pub fn connect_vsock_port(vm_runtime_id: Uuid, port: u32) -> io::Result<Self> {
-            Self::connect(
-                WinGuid::from_uuid(vm_runtime_id),
-                WinGuid::from_bytes_le(super::hv_service_guid_for_port(port)),
-            )
+            let vm_guid = WinGuid::from_uuid(vm_runtime_id);
+            let svc_guid = WinGuid::from_bytes_le(super::hv_service_guid_for_port(port));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+            loop {
+                match Self::connect_with_timeout(vm_guid, svc_guid, 500) {
+                    Ok(stream) => return Ok(stream),
+                    Err(err) => {
+                        let code = err.raw_os_error();
+                        // Retry transient boot-race Winsock errors (WSAETIMEDOUT=10060,
+                        // WSAECONNREFUSED=10061, WSAEHOSTUNREACH=10065, WSAENETUNREACH=10051,
+                        // WSAEADDRNOTAVAIL=10049, WSAECONNRESET=10054).
+                        let retryable = matches!(
+                            code,
+                            Some(10060 | 10061 | 10065 | 10051 | 10049 | 10054)
+                        );
+                        if !retryable || std::time::Instant::now() >= deadline {
+                            return Err(err);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                    }
+                }
+            }
         }
 
         /// Read up to `buf.len()` bytes from the Hyper-V socket. Returns `Ok(0)` on EOF.

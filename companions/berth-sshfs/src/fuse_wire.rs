@@ -230,12 +230,18 @@ pub struct FuseAttr {
 
 impl FuseAttr {
     /// Converts SFTP v3 [`SftpAttrs`] to a Linux [`FuseAttr`].
+    ///
+    /// When `force_uid` or `force_gid` is `Some(id)` (including `Some(0)`), it
+    /// overrides the remote ownership verbatim (standard `sshfs -o uid=N,gid=N`
+    /// squashing). Remote permission bits are preserved verbatim.
     #[must_use]
     pub fn from_sftp(
         ino: u64,
         attrs: &SftpAttrs,
         default_uid: u32,
         default_gid: u32,
+        force_uid: Option<u32>,
+        force_gid: Option<u32>,
         nlink_fallback: u32,
     ) -> Self {
         let size = attrs.size.unwrap_or(0);
@@ -263,8 +269,8 @@ impl FuseAttr {
             ctimensec: mtimensec,
             mode,
             nlink,
-            uid: attrs.uid.unwrap_or(default_uid),
-            gid: attrs.gid.unwrap_or(default_gid),
+            uid: force_uid.unwrap_or_else(|| attrs.uid.unwrap_or(default_uid)),
+            gid: force_gid.unwrap_or_else(|| attrs.gid.unwrap_or(default_gid)),
             rdev: 0,
             blksize: 4096,
             flags: 0,

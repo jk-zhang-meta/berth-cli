@@ -130,6 +130,8 @@ async fn run_mount(args: MountArgs) -> Result<()> {
             dir_ttl: args.entry_timeout,
             default_uid: uid,
             default_gid: gid,
+            force_uid: args.uid,
+            force_gid: args.gid,
         },
     ));
     let write_barrier = InFlightWriteBarrier::new();

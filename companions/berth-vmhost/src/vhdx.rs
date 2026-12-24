@@ -313,13 +313,15 @@ pub fn inspect_vhdx_file(path: &Path) -> Result<VhdxInfo, VhdxError> {
 /// Build a strict SDDL string for a VM VHDX image owned by `owner_sid`.
 ///
 /// Grants Full Access to SYSTEM (`SY`) and Builtin Administrators (`BA`), and either
-/// Read-Only (`FR`) or Full Access (`FA`) to `owner_sid` with inheritance blocked (`D:P`).
+/// Read-Only (`FR`) or Full Access (`FA`) to both `owner_sid` and
+/// `NT VIRTUAL MACHINE\Virtual Machines` (`S-1-5-83-0`) with inheritance blocked (`D:P`)
+/// so `vmcompute.exe` can mount the VHDX cleanly while passing [`audit_disk_sddl`].
 pub fn build_disk_sddl(owner_sid: &str, read_only: bool) -> Result<String, VhdxError> {
     crate::pipe_acl::validate_sid_string(owner_sid)
         .map_err(|e| VhdxError::InsecureAcl(format!("invalid owner SID: {e}")))?;
-    let owner_rights = if read_only { "FR" } else { "FA" };
+    let access_rights = if read_only { "FR" } else { "FA" };
     Ok(format!(
-        "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;{owner_rights};;;{owner_sid})"
+        "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;{access_rights};;;{owner_sid})(A;;{access_rights};;;S-1-5-83-0)"
     ))
 }
 
@@ -414,7 +416,7 @@ pub fn audit_disk_sddl(sddl: &str, allowed_owner_sid: &str) -> Result<DiskAclAud
 mod win_imp {
     use super::{
         DiskAclAudit, MAX_VHDX_SIZE_MB, MIN_VHDX_SIZE_MB, VhdxError, audit_disk_sddl,
-        validate_vhdx_path,
+        build_disk_sddl, validate_vhdx_path,
     };
     use crate::hvsocket::WinGuid;
     use std::ffi::c_void;
@@ -431,6 +433,7 @@ mod win_imp {
     const CREATE_VIRTUAL_DISK_FLAG_NONE: u32 = 0; // dynamic (sparse) VHDX
     const SE_FILE_OBJECT: u32 = 1;
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
     const SDDL_REVISION_1: u32 = 1;
     const ERROR_SUCCESS: u32 = 0;
 
@@ -510,6 +513,40 @@ mod win_imp {
             string_security_descriptor: *mut *mut u16,
             string_security_descriptor_len: *mut u32,
         ) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            security_descriptor: *const c_void,
+            lpb_dacl_present: *mut i32,
+            p_dacl: *mut *mut c_void,
+            lpb_dacl_defaulted: *mut i32,
+        ) -> i32;
+        fn SetNamedSecurityInfoW(
+            object_name: *const u16,
+            object_type: u32,
+            security_info: u32,
+            psid_owner: *mut c_void,
+            psid_group: *mut c_void,
+            p_dacl: *mut c_void,
+            p_sacl: *mut c_void,
+        ) -> u32;
+    }
+
+    struct LocalMemGuard(*mut c_void);
+
+    impl Drop for LocalMemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Allocated by advapi32 via LocalAlloc; freed once via LocalFree.
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
     }
 
     fn to_wide_nul(s: &std::ffi::OsStr) -> Vec<u16> {
@@ -666,10 +703,76 @@ mod win_imp {
 
         audit_disk_sddl(&sddl, allowed_owner_sid)
     }
+
+    /// Stamp a strict Protected DACL (`D:P(...)`) onto `path` granting access to
+    /// `SY`, `BA`, `owner_sid`, and `NT VIRTUAL MACHINE\Virtual Machines` (`S-1-5-83-0`).
+    pub fn apply_disk_acl(
+        path: &Path,
+        owner_sid: &str,
+        read_only: bool,
+    ) -> Result<String, VhdxError> {
+        let path_str = path.to_string_lossy();
+        validate_vhdx_path(&path_str)?;
+        let sddl = build_disk_sddl(owner_sid, read_only)?;
+
+        let wide_sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut sd: *mut c_void = null_mut();
+        // SAFETY: Output security descriptor is owned by `LocalMemGuard` and freed via LocalFree.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide_sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                null_mut(),
+            )
+        };
+        if ok == 0 || sd.is_null() {
+            return Err(VhdxError::Win32 {
+                api: "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+                code: unsafe { GetLastError() },
+            });
+        }
+        let _sd_guard = LocalMemGuard(sd);
+
+        let mut dacl_present: i32 = 0;
+        let mut dacl_defaulted: i32 = 0;
+        let mut p_dacl: *mut c_void = null_mut();
+        // SAFETY: `sd` stays alive via `_sd_guard` for the duration of SetNamedSecurityInfoW.
+        let got_dacl = unsafe {
+            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut p_dacl, &mut dacl_defaulted)
+        };
+        if got_dacl == 0 || dacl_present == 0 || p_dacl.is_null() {
+            return Err(VhdxError::Win32 {
+                api: "GetSecurityDescriptorDacl",
+                code: unsafe { GetLastError() },
+            });
+        }
+
+        let wide_path = to_wide_nul(path.as_os_str());
+        // SAFETY: Sets a protected DACL (blocking inheritance) on the validated local VHDX file.
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                wide_path.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                p_dacl,
+                null_mut(),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(VhdxError::Win32 {
+                api: "SetNamedSecurityInfoW",
+                code: status,
+            });
+        }
+        Ok(sddl)
+    }
 }
 
 #[cfg(windows)]
-pub use win_imp::{create_sparse_vhdx, validate_disk_path_acl};
+pub use win_imp::{apply_disk_acl, create_sparse_vhdx, validate_disk_path_acl};
 
 #[cfg(test)]
 mod tests {
@@ -849,11 +952,21 @@ mod tests {
     #[test]
     fn disk_sddl_builder_and_audit_enforce_strict_acls() {
         let sid = "S-1-5-21-3623811015-3361044348-30300820-1001";
-        let sddl = build_disk_sddl(sid, true).unwrap();
-        assert_eq!(sddl, format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{sid})"));
+        let sddl_ro = build_disk_sddl(sid, true).unwrap();
+        assert_eq!(
+            sddl_ro,
+            format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{sid})(A;;FR;;;S-1-5-83-0)")
+        );
+        let audit_ro = audit_disk_sddl(&sddl_ro, sid).unwrap();
+        assert!(audit_ro.compliant, "violations: {:?}", audit_ro.violations);
 
-        let audit = audit_disk_sddl(&sddl, sid).unwrap();
-        assert!(audit.compliant, "violations: {:?}", audit.violations);
+        let sddl_rw = build_disk_sddl(sid, false).unwrap();
+        assert_eq!(
+            sddl_rw,
+            format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid})(A;;FA;;;S-1-5-83-0)")
+        );
+        let audit_rw = audit_disk_sddl(&sddl_rw, sid).unwrap();
+        assert!(audit_rw.compliant, "violations: {:?}", audit_rw.violations);
 
         let permissive = format!("D:P(A;;FA;;;SY)(A;;FA;;;WD)(A;;FA;;;{sid})");
         let bad = audit_disk_sddl(&permissive, sid).unwrap();

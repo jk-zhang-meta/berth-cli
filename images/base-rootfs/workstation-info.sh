@@ -63,10 +63,10 @@ if command -v jq >/dev/null 2>&1; then
     summary)
       jq -r '
         "shell: " + (.shell // "unknown"),
-        "workspace: " + (.workspace // "unknown"),
+        "workspace: " + (.workspace // .workspace_path // "unknown"),
         "mounts: " + (
-          if (.mounts | type) == "array" then
-            (.mounts | map(if type == "string" then . else (.target // .path // tojson) end) | join(", "))
+          if (.mounts | type) == "array" and (.mounts | length) > 0 then
+            (.mounts | map(if type == "string" then . else (.mount_point // .target // .path // tojson) end) | join(", "))
           else
             "none"
           end
@@ -95,7 +95,7 @@ elif mode == "field":
     print(val if isinstance(val, str) else json.dumps(val, separators=(",", ":")))
 else:
     shell = data.get("shell") or "unknown"
-    workspace = data.get("workspace") or "unknown"
+    workspace = data.get("workspace") or data.get("workspace_path") or "unknown"
     mounts = data.get("mounts")
     if isinstance(mounts, list) and mounts:
         rendered = []
@@ -103,7 +103,7 @@ else:
             if isinstance(item, str):
                 rendered.append(item)
             elif isinstance(item, dict):
-                rendered.append(str(item.get("target") or item.get("path") or json.dumps(item, separators=(",", ":"))))
+                rendered.append(str(item.get("mount_point") or item.get("target") or item.get("path") or json.dumps(item, separators=(",", ":"))))
             else:
                 rendered.append(json.dumps(item, separators=(",", ":")))
         mounts_str = ", ".join(rendered)

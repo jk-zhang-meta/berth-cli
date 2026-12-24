@@ -61,10 +61,10 @@ impl AgentAdapter for ClaudeAdapter {
             "ANTHROPIC_AUTH_TOKEN".to_string(),
             ctx.session_token.clone(),
         );
-        set_env.insert(
-            "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB".to_string(),
-            "1".to_string(),
-        );
+        // Do NOT set CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 inside the hardware Micro-VM:
+        // Claude Code 2.1.355 forces its own inner bubblewrap+socat sandbox and overrides
+        // --dangerously-skip-permissions back to default interactive prompts when set,
+        // while the VM already isolates the session and never holds real upstream credentials.
         for &(key, value) in CLAUDE_PRIVACY_ENV_VARS {
             set_env.insert(key.to_string(), value.to_string());
         }

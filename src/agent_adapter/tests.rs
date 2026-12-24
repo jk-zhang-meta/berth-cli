@@ -211,12 +211,9 @@ fn claude_gateway_prompt_and_assets_contracts() {
             .map(String::as_str),
         Some("ephemeral-session-token-0123456789abcdef")
     );
-    assert_eq!(
-        binding
-            .set_env
-            .get("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB")
-            .map(String::as_str),
-        Some("1")
+    assert!(
+        !binding.set_env.contains_key("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"),
+        "hardware Micro-VM must not force Claude's nested bwrap sandbox via CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"
     );
     assert_eq!(
         binding
@@ -1195,4 +1192,150 @@ fn registry_rejects_collisions_and_allows_valid_same_id_replacement() {
         "Claude Custom"
     );
     assert!(registry.resolve("claude-code").is_none());
+}
+
+#[test]
+fn claude_adapter_microvm_gateway_binding_and_exec_modes_regression() {
+    let adapter = ClaudeAdapter;
+    let ctx = sample_ctx();
+    let binding = adapter.gateway_binding(&ctx);
+
+    // 1. Hardware Micro-VM must NEVER set CLAUDE_CODE_SUBPROCESS_ENV_SCRUB and MUST
+    //    explicitly clear it via unset_env so a caller's environment cannot smuggle it in.
+    assert!(
+        !binding
+            .set_env
+            .contains_key("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"),
+        "ClaudeAdapter must not set CLAUDE_CODE_SUBPROCESS_ENV_SCRUB inside Micro-VM"
+    );
+    assert!(
+        binding
+            .unset_env
+            .iter()
+            .any(|k| k == "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"),
+        "ClaudeAdapter must explicitly unset CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"
+    );
+
+    // 2. Ephemeral loopback gateway binding (normalized base URL + session token).
+    assert_eq!(
+        binding
+            .set_env
+            .get("ANTHROPIC_BASE_URL")
+            .map(String::as_str),
+        Some("http://127.0.0.1:43120")
+    );
+    assert_eq!(
+        binding
+            .set_env
+            .get("ANTHROPIC_AUTH_TOKEN")
+            .map(String::as_str),
+        Some(ctx.session_token.as_str())
+    );
+
+    // 3. Zero HTTP_PROXY / HTTPS_PROXY or upstream OAuth/API credentials set, and all
+    //    explicitly cleared via unset_env.
+    for forbidden in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "CODEX_ACCESS_TOKEN",
+        "GEMINI_API_KEY",
+        "XAI_API_KEY",
+    ] {
+        assert!(
+            !binding.set_env.contains_key(forbidden),
+            "ClaudeAdapter must not set `{forbidden}` in set_env"
+        );
+        assert!(
+            binding.unset_env.iter().any(|k| k == forbidden),
+            "ClaudeAdapter must explicitly unset `{forbidden}`"
+        );
+    }
+
+    // 4. All 3 ExecModes emit exact expected flags and workspace/workstation privileges.
+    let mut ro_req = ExecRequest::new("inspect repo");
+    ro_req.mode = ExecMode::ReadOnly;
+    ro_req.json_output = false;
+    let ro_plan = adapter.build_exec_plan(&ro_req);
+    assert!(ro_plan.read_only_workspace);
+    assert!(!ro_plan.workstation_enabled);
+    assert_eq!(
+        ro_plan.argv,
+        vec![
+            "claude",
+            "-p",
+            "--output-format",
+            "text",
+            "--permission-mode",
+            "plan",
+        ]
+    );
+    assert!(
+        !ro_plan
+            .argv
+            .iter()
+            .any(|a| a == "--dangerously-skip-permissions")
+    );
+
+    let mut ww_req = ExecRequest::new("patch file");
+    ww_req.mode = ExecMode::WorkspaceWrite;
+    ww_req.json_output = true;
+    let ww_plan = adapter.build_exec_plan(&ww_req);
+    assert!(!ww_plan.read_only_workspace);
+    assert!(!ww_plan.workstation_enabled);
+    assert_eq!(
+        ww_plan.argv,
+        vec![
+            "claude",
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--permission-mode",
+            "acceptEdits",
+        ]
+    );
+    assert!(
+        !ww_plan
+            .argv
+            .iter()
+            .any(|a| a == "--dangerously-skip-permissions")
+    );
+
+    let mut full_req = ExecRequest::new("run full workflow");
+    full_req.mode = ExecMode::Full;
+    full_req.json_output = true;
+    full_req.resume_session_id = Some("sess-99".to_string());
+    full_req.attach_paths = vec!["/mnt/ext/inputs".to_string()];
+    full_req.raw_args = vec!["--model".to_string(), "claude-sonnet-4-5".to_string()];
+    let full_plan = adapter.build_exec_plan(&full_req);
+    assert!(!full_plan.read_only_workspace);
+    assert!(full_plan.workstation_enabled);
+    assert_eq!(
+        full_plan.argv,
+        vec![
+            "claude",
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--dangerously-skip-permissions",
+            "--resume",
+            "sess-99",
+            "--add-dir",
+            "/mnt/ext/inputs",
+            "--model",
+            "claude-sonnet-4-5",
+        ]
+    );
+    assert!(!full_plan.argv.iter().any(|a| a == "--permission-mode"));
+    assert_eq!(full_plan.stdin_payload.as_deref(), Some("run full workflow"));
 }

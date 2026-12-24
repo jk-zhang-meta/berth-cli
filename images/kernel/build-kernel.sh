@@ -9,6 +9,7 @@ KERNEL_SRC=""
 OUT_DIR=""
 KERNEL_VERSION="6.12"
 BASE_CONFIG="defconfig"
+HYPERVISOR="kvm"
 JOBS="$(nproc 2>/dev/null || echo 4)"
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1735689600}"
 CHECK_TOOLS_ONLY=0
@@ -23,6 +24,7 @@ Options:
   --out-dir <dir>               Output directory for kernel binary + receipt (required unless --check-tools)
   --kernel-version <ver>        Kernel version label recorded in receipt (default: 6.12)
   --base-config <target>        Base Kconfig target before fragment merge (default: defconfig; e.g. allnoconfig)
+  --hypervisor <kvm|hcs>        Target hypervisor profile (default: kvm; hcs disables virtio-vsock for Hyper-V hv_sock)
   --jobs <n>                    Parallel make jobs (default: nproc)
   --source-date-epoch <epoch>   Reproducible build timestamp (default: $SOURCE_DATE_EPOCH or 1735689600)
   --check-tools                 Validate host build prerequisites and exit
@@ -60,6 +62,11 @@ while [[ $# -gt 0 ]]; do
     --base-config)
       [[ $# -ge 2 ]] || die "--base-config requires a value"
       BASE_CONFIG="$2"
+      shift 2
+      ;;
+    --hypervisor)
+      [[ $# -ge 2 ]] || die "--hypervisor requires a value"
+      HYPERVISOR="$2"
       shift 2
       ;;
     --jobs)
@@ -106,6 +113,13 @@ case "$ARCH" in
     ;;
   *)
     die "unsupported --arch '${ARCH}' (expected x86_64 or aarch64)"
+    ;;
+esac
+
+case "$HYPERVISOR" in
+  kvm|hcs) ;;
+  *)
+    die "unsupported --hypervisor '${HYPERVISOR}' (expected kvm or hcs)"
     ;;
 esac
 
@@ -185,11 +199,26 @@ if [[ -n "$CROSS_COMPILE" ]]; then
   MAKE_ARGS+=("CROSS_COMPILE=${CROSS_COMPILE}")
 fi
 
-# Start from base Kconfig target (defconfig by default) and layer common + arch fragments.
+# Start from base Kconfig target (defconfig by default) and layer common + arch (+ optional hypervisor) fragments.
+MERGE_FRAGS=("$COMMON_FRAG" "$ARCH_FRAG")
+HCS_OVERRIDE_FRAG=""
+if [[ "$HYPERVISOR" == "hcs" ]]; then
+  HCS_OVERRIDE_FRAG="${BUILD_DIR}/hcs-override.config"
+  cat > "$HCS_OVERRIDE_FRAG" <<'EOF'
+# Windows Hyper-V HCS override: disable virtio-vsock so Hyper-V hv_sock does not hit -EBUSY.
+# CONFIG_VIRTIO_VSOCKETS is not set
+CONFIG_HYPERV_VSOCKETS=y
+CONFIG_ZRAM_BACKEND_ZSTD=y
+CONFIG_HVC_DRIVER=y
+CONFIG_PCI_HYPERV=y
+EOF
+  MERGE_FRAGS+=("$HCS_OVERRIDE_FRAG")
+fi
+
 make "${MAKE_ARGS[@]}" "$BASE_CONFIG"
 ARCH="${KARCH}" CROSS_COMPILE="${CROSS_COMPILE}" \
   bash "${KERNEL_SRC}/scripts/kconfig/merge_config.sh" -m -O "${BUILD_DIR}" \
-  "${BUILD_DIR}/.config" "$COMMON_FRAG" "$ARCH_FRAG"
+  "${BUILD_DIR}/.config" "${MERGE_FRAGS[@]}"
 make "${MAKE_ARGS[@]}" olddefconfig
 
 # Fail closed if any required Kconfig setting was dropped by olddefconfig.
@@ -199,6 +228,9 @@ verify_kconfig_fragment() {
   local line key missing=()
   while IFS= read -r line; do
     if [[ "$line" =~ ^(CONFIG_[A-Za-z0-9_]+=y)$ ]]; then
+      if [[ "$HYPERVISOR" == "hcs" && "$frag" != "$HCS_OVERRIDE_FRAG" && "$line" == "CONFIG_VIRTIO_VSOCKETS=y" ]]; then
+        continue
+      fi
       if ! grep -qxF "$line" "$cfg"; then
         missing+=("$line")
       fi
@@ -219,6 +251,9 @@ verify_kconfig_fragment() {
 
 verify_kconfig_fragment "$COMMON_FRAG"
 verify_kconfig_fragment "$ARCH_FRAG"
+if [[ -n "$HCS_OVERRIDE_FRAG" ]]; then
+  verify_kconfig_fragment "$HCS_OVERRIDE_FRAG"
+fi
 
 make "${MAKE_ARGS[@]}" "$TARGET_IMAGE"
 

@@ -18,7 +18,7 @@ pub const NEUTRAL_WORKSTATION_PROMPT_PATH: &str = "/run/sys-state/workstation-pr
 /// - 100% static (no dynamic timestamps, hostnames, or host-specific paths).
 /// - Zero occurrences of internal implementation or isolation terminology.
 pub const NEUTRAL_WORKSTATION_PROMPT: &str = "\
-Your local /workspace directory stays synchronized with the remote host `workstation`.\n\
+Your /workspace directory is mounted from the remote host `workstation`.\n\
 Run local file edits, searches, and builds directly inside /workspace.\n\
 For host-specific tools, GPUs, services, or cross-machine commands, run them via `ssh workstation`.\n\
 Run the read-only `workstation-info` command whenever you need the remote OS, architecture, or shell details.\n\

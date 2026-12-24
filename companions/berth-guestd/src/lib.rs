@@ -164,17 +164,20 @@ impl GuestDaemon {
             Arc::clone(&os_ops),
         ));
         let (exit_tx, exit_rx) = mpsc::channel(64);
-        let session_manager = Arc::new(SessionManager::with_mount_runner(
-            config.sessions_base_dir.clone(),
-            config.namespace_mode,
-            config.dev_uid,
-            config.dev_gid,
-            Arc::clone(&os_ops),
-            Arc::clone(&status_registry),
-            Arc::clone(&fuse_watchdog),
-            mount_runner,
-            exit_tx,
-        ));
+        let session_manager = Arc::new(
+            SessionManager::with_mount_runner(
+                config.sessions_base_dir.clone(),
+                config.namespace_mode,
+                config.dev_uid,
+                config.dev_gid,
+                Arc::clone(&os_ops),
+                Arc::clone(&status_registry),
+                Arc::clone(&fuse_watchdog),
+                mount_runner,
+                exit_tx,
+            )
+            .with_home_dir(config.home_dir.clone()),
+        );
 
         let staging_root = config.sessions_base_dir.join(".sync-staging");
         let mut sync_coordinator = SessionSyncCoordinator::new(staging_root);
@@ -249,6 +252,8 @@ impl GuestDaemon {
         self: &Arc<Self>,
         mux: Arc<StreamMux>,
     ) -> Result<ShutdownReport, GuestDaemonError> {
+        self.session_manager.attach_mux(&mux);
+
         // Forward background `SessionExitEvent`s as `ControlMessage::SessionExited`.
         let exit_forwarder = self.spawn_exit_forwarder();
 
@@ -375,6 +380,7 @@ impl GuestDaemon {
         if let Some(h) = exit_forwarder {
             h.abort();
         }
+        self.session_manager.detach_mux();
         *self.control_writer.lock().expect("control writer lock") = None;
 
         Ok(report)
@@ -412,6 +418,7 @@ impl GuestDaemon {
             ChannelKind::StatusPush => self.handle_status_stream(stream).await,
             ChannelKind::InboxPush => self.handle_inbox_stream(stream).await,
             ChannelKind::Pty => self.handle_pty_stream(stream).await,
+            ChannelKind::Exec => self.handle_exec_stream(stream).await,
             ChannelKind::NetFrame => self.handle_net_stream(stream).await,
             ChannelKind::SessionSync => self.handle_session_sync_stream(stream).await,
             other => {
@@ -495,6 +502,8 @@ impl GuestDaemon {
                         "mntns".to_string(),
                         "netns".to_string(),
                         "pty".to_string(),
+                        "exec".to_string(),
+                        "gateway-proxy".to_string(),
                         "fuse-watchdog".to_string(),
                         "status-atomic".to_string(),
                         "workflow-assets".to_string(),
@@ -968,6 +977,23 @@ impl GuestDaemon {
         if let Some(ctx) = self.session_manager.get(&bind.session_id) {
             if let Err(err) = ctx.attach_pty_stream(stream) {
                 warn!(session_id = %bind.session_id, error = %err, "failed to attach PTY stream");
+            }
+        } else {
+            let _ = stream.cancel().await;
+        }
+    }
+
+    async fn handle_exec_stream(self: &Arc<Self>, stream: MuxStream) {
+        let Ok(Some(first)) = stream.recv().await else {
+            return;
+        };
+        let Ok(bind) = StreamBind::decode_bytes(&first) else {
+            let _ = stream.cancel().await;
+            return;
+        };
+        if let Some(ctx) = self.session_manager.get(&bind.session_id) {
+            if let Err(err) = ctx.attach_exec_stream(stream) {
+                warn!(session_id = %bind.session_id, error = %err, "failed to attach Exec stream");
             }
         } else {
             let _ = stream.cancel().await;

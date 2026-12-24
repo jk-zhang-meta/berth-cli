@@ -16,7 +16,7 @@ use tokio::sync::Notify;
 use crate::fuse_wire::{FUSE_ROOT_ID, FuseAttr};
 use crate::sftp_wire::{ReaddirPlusEntry, SftpAttrs};
 
-/// Cache TTL and default ownership settings.
+/// Cache TTL and default/forced ownership settings.
 #[derive(Debug, Clone)]
 pub struct CacheConfig {
     pub attr_ttl: Duration,
@@ -24,6 +24,8 @@ pub struct CacheConfig {
     pub dir_ttl: Duration,
     pub default_uid: u32,
     pub default_gid: u32,
+    pub force_uid: Option<u32>,
+    pub force_gid: Option<u32>,
 }
 
 impl Default for CacheConfig {
@@ -34,6 +36,8 @@ impl Default for CacheConfig {
             dir_ttl: Duration::from_secs(1),
             default_uid: 0,
             default_gid: 0,
+            force_uid: None,
+            force_gid: None,
         }
     }
 }
@@ -227,18 +231,26 @@ impl InodeTable {
         }
     }
 
+    /// Converts remote SFTP attributes into [`FuseAttr`] using configured default/forced ownership.
+    #[must_use]
+    pub fn map_sftp_attr(&self, ino: u64, attrs: &SftpAttrs, link_count: u32) -> FuseAttr {
+        FuseAttr::from_sftp(
+            ino,
+            attrs,
+            self.config.default_uid,
+            self.config.default_gid,
+            self.config.force_uid,
+            self.config.force_gid,
+            link_count,
+        )
+    }
+
     /// Updates cached attributes for an existing `ino` after a remote RPC succeeds.
     pub fn update_attr(&self, ino: u64, attrs: &SftpAttrs) -> Option<FuseAttr> {
         let mut state = self.state.lock().ok()?;
         let entry = state.entries.get_mut(&ino)?;
         let link_count = entry.paths.len().max(1) as u32;
-        let fuse_attr = FuseAttr::from_sftp(
-            ino,
-            attrs,
-            self.config.default_uid,
-            self.config.default_gid,
-            link_count,
-        );
+        let fuse_attr = self.map_sftp_attr(ino, attrs, link_count);
         entry.cached_attr = Some(CachedAttr {
             attr: fuse_attr,
             fetched_at: Instant::now(),
@@ -298,13 +310,7 @@ impl InodeTable {
             entry.nlookup = entry.nlookup.saturating_add(1);
         }
         let link_count = entry.paths.len().max(1) as u32;
-        let attr = FuseAttr::from_sftp(
-            ino,
-            attrs,
-            self.config.default_uid,
-            self.config.default_gid,
-            link_count,
-        );
+        let attr = self.map_sftp_attr(ino, attrs, link_count);
         entry.cached_attr = Some(CachedAttr {
             attr,
             fetched_at: Instant::now(),
@@ -355,13 +361,7 @@ impl InodeTable {
         entry.unlinked = false;
         entry.nlookup = entry.nlookup.saturating_add(1);
         let link_count = entry.paths.len().max(1) as u32;
-        let attr = FuseAttr::from_sftp(
-            existing_ino,
-            attrs,
-            self.config.default_uid,
-            self.config.default_gid,
-            link_count,
-        );
+        let attr = self.map_sftp_attr(existing_ino, attrs, link_count);
         entry.cached_attr = Some(CachedAttr {
             attr,
             fetched_at: Instant::now(),

@@ -87,6 +87,7 @@ pub enum DropReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EgressDecision {
     WorkstationSsh,
+    RouterDns,
     AllowPublic,
     Drop(DropReason),
 }
@@ -127,6 +128,17 @@ impl EgressPolicy {
                 };
             }
             return EgressDecision::Drop(DropReason::WorkstationNonSshPort);
+        }
+
+        // Explicit router DNS-over-HTTPS intercept check: UDP 10.200.0.1:53 ONLY.
+        // All TCP traffic to 10.200.0.1, all other ports on 10.200.0.1, and all
+        // other 10.0.0.0/8 addresses remain strictly dropped fail-closed.
+        if dst_ip == ROUTER_IPV4 && proto == TransportProto::Udp && dst_port == 53 {
+            return if self.public_egress_enabled {
+                EgressDecision::RouterDns
+            } else {
+                EgressDecision::Drop(DropReason::DisabledByPolicy)
+            };
         }
 
         if let Some(reason) = classify_forbidden_ipv4(dst_ip) {
@@ -505,6 +517,11 @@ impl UserspaceNetRouter {
                         self.record_drop(reason);
                         return Ok(Vec::new());
                     }
+                    EgressDecision::RouterDns => {
+                        // Never possible for TCP, fail closed defensively.
+                        self.record_drop(DropReason::PrivateRfc1918);
+                        return Ok(Vec::new());
+                    }
                     EgressDecision::WorkstationSsh | EgressDecision::AllowPublic => {
                         let tuple = TcpFourTuple {
                             src_ip,
@@ -541,7 +558,7 @@ impl UserspaceNetRouter {
                         self.record_drop(DropReason::WorkstationNonSshPort);
                         return Ok(Vec::new());
                     }
-                    EgressDecision::AllowPublic => {
+                    EgressDecision::RouterDns | EgressDecision::AllowPublic => {
                         let payload = Bytes::copy_from_slice(udp.payload());
                         self.dispatch_udp(src_ip, src_port, dst_ip, dst_port, payload);
                     }
@@ -584,7 +601,9 @@ impl UserspaceNetRouter {
                 self.upstream
                     .connect_tcp(SocketAddrV4::new(tuple.dst_ip, tuple.dst_port))
             }
-            EgressDecision::Drop(_) => unreachable!("dropped packets never open flows"),
+            EgressDecision::RouterDns | EgressDecision::Drop(_) => {
+                unreachable!("dropped or UDP-only packets never open TCP flows")
+            }
         };
 
         let pump_task = tokio::spawn(async move {

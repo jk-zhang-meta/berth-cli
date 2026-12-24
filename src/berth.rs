@@ -208,8 +208,89 @@ impl IsolationMode {
 }
 
 /// Default on-disk directory holding immutable Micro-VM v2 [`crate::vm::ImageStore`] generations.
+///
+/// Honors `BERTH_VM_STORE_DIR` when set and non-empty so WSL2 hosts can point at
+/// a Windows-accessible store (for example `/mnt/c/Users/<user>/.local/state/berth/vm/images`).
 pub fn default_vm_image_store_dir(state_dir: &Path) -> PathBuf {
+    if let Ok(override_dir) = std::env::var("BERTH_VM_STORE_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
     state_dir.join("vm").join("images")
+}
+
+/// Pure, testable live Micro-VM v2 image store directory resolver.
+///
+/// Precedence:
+/// 1. Explicit CLI `--store-dir` override (`override_dir`).
+/// 2. Explicit `BERTH_VM_STORE_DIR` environment variable.
+/// 3. On WSL2, when `state_dir` is the implicit default user state directory
+///    (no `BERTH_STATE_DIR` / `AGENT_SESSION_STATE_DIR` / `XDG_STATE_HOME` override,
+///    `state_dir == <home>/.local/state/berth`, and outside `/tmp` & `/var/tmp`),
+///    resolves `<win_profile>/.local/state/berth/vm/images` via Windows
+///    `Environment.GetFolderPath('UserProfile')`.
+/// 4. Fallback: `<state_dir>/vm/images`.
+pub fn resolve_live_vm_store_dir_with<FEnv, FWslProfile>(
+    state_dir: &Path,
+    override_dir: Option<&Path>,
+    is_wsl2: bool,
+    home_dir: Option<&Path>,
+    get_env: FEnv,
+    wsl_profile: FWslProfile,
+) -> PathBuf
+where
+    FEnv: Fn(&str) -> Option<String>,
+    FWslProfile: FnOnce() -> Option<PathBuf>,
+{
+    if let Some(dir) = override_dir {
+        return dir.to_path_buf();
+    }
+    if let Some(env_dir) = get_env("BERTH_VM_STORE_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let has_explicit_state_env = ["BERTH_STATE_DIR", "AGENT_SESSION_STATE_DIR", "XDG_STATE_HOME"]
+        .iter()
+        .any(|key| get_env(key).is_some_and(|v| !v.trim().is_empty()));
+    let is_temp_dir = state_dir.starts_with("/tmp") || state_dir.starts_with("/var/tmp");
+    let matches_default_home_state = home_dir
+        .map(|h| h.join(".local").join("state").join("berth"))
+        .is_some_and(|expected| expected == state_dir);
+
+    if is_wsl2
+        && !has_explicit_state_env
+        && !is_temp_dir
+        && matches_default_home_state
+        && let Some(win_profile) = wsl_profile()
+    {
+        return win_profile
+            .join(".local")
+            .join("state")
+            .join("berth")
+            .join("vm")
+            .join("images");
+    }
+
+    state_dir.join("vm").join("images")
+}
+
+/// Resolves the live CLI Micro-VM v2 image store directory, automatically using
+/// the Windows user profile on WSL2 when neither `--store-dir` nor
+/// `BERTH_VM_STORE_DIR` nor an explicit state-dir override is set.
+pub fn resolve_live_vm_store_dir(state_dir: &Path, override_dir: Option<&Path>) -> PathBuf {
+    let home = dirs::home_dir();
+    resolve_live_vm_store_dir_with(
+        state_dir,
+        override_dir,
+        crate::vm::detect_wsl2(),
+        home.as_deref(),
+        |key| std::env::var(key).ok(),
+        crate::vm::resolve_wsl2_windows_profile_mnt,
+    )
 }
 
 /// Returns true when the current host is Apple Silicon macOS — including when running an
@@ -340,7 +421,7 @@ pub fn resolve_effective_isolation(
                 }
             }
             IsolationMode::VmV2 => {
-                let store_dir = default_vm_image_store_dir(state_dir);
+                let store_dir = resolve_live_vm_store_dir(state_dir, None);
                 let store = crate::vm::ImageStore::open(&store_dir);
                 let active = store.read_active().map_err(|e| {
                     BerthError::StrictIsolationUnavailable(format!(

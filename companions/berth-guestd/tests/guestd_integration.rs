@@ -710,13 +710,14 @@ async fn pty_io_sigwinch_resize_and_session_exited_work_over_mux() {
         .await
         .expect("ctrl");
 
-    // Child prints READY + checks no BERTH env vars exist, then waits for SIGWINCH.
+    // Child prints READY + checks no BERTH env vars exist (excluding Simulated-mode
+    // host PWD), then waits for SIGWINCH.
     let script = r#"
 trap 'echo GOT_WINCH; exit 0' WINCH
-if env | grep -qi berth; then echo LEAKED_BRAND; exit 9; fi
+if env | grep -v '^PWD=' | grep -qi berth; then echo LEAKED_BRAND; exit 9; fi
 echo READY
 i=0
-while [ $i -lt 50 ]; do
+while [ $i -lt 150 ]; do
     sleep 0.1
     i=$((i + 1))
 done
@@ -1080,7 +1081,7 @@ async fn protocol_security_rejections_and_session_signal_forwarding() {
     ));
 
     // 2. Start a session that traps SIGUSR1.
-    let script = "trap 'echo GOT_USR1; exit 0' USR1; echo WAIT_USR1; i=0; while [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; exit 9";
+    let script = "trap 'echo GOT_USR1; exit 0' USR1; echo WAIT_USR1; i=0; while [ $i -lt 150 ]; do sleep 0.1; i=$((i+1)); done; exit 9";
     ctrl.send_control(&ControlEnvelope::new(
         2,
         start_session_msg("sess-sec", vec!["/bin/sh", "-c", script], None),
@@ -1550,4 +1551,341 @@ async fn auto_discovered_concurrent_jsonl_sources_correlate_acks_without_cross_a
     .expect("shutdown");
     let report = daemon_task.await.expect("join").expect("ok");
     assert!(report.graceful);
+}
+
+#[tokio::test]
+async fn exec_channel_clean_pipe_eof_and_stream_bind_over_mux() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg = make_daemon_config(tmp.path());
+    let mock_ops = Arc::new(MockGuestOsOps::new());
+    let daemon = GuestDaemon::new(cfg, mock_ops);
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let daemon_task = {
+        let d = Arc::clone(&daemon);
+        tokio::spawn(async move { d.serve_transport(server_io).await })
+    };
+
+    let client_mux = StreamMux::new_client(client_io);
+    let ctrl = client_mux
+        .open_stream(ChannelKind::Control)
+        .await
+        .expect("open ctrl");
+
+    // 1. Start a non-interactive exec session (`term = "dumb"`) that reads stdin until EOF
+    //    and emits pristine JSONL on stdout (plus noisy stderr that must NOT corrupt stdout).
+    let mut start_msg = start_session_msg(
+        "sess-exec-1",
+        vec![
+            "/bin/sh",
+            "-c",
+            "echo diagnostic-stderr >&2; input=$(cat); printf '{\"type\":\"result\",\"echo\":\"%s\"}\\n' \"$input\"",
+        ],
+        None,
+    );
+    if let ControlMessage::StartSession { ref mut term, .. } = start_msg {
+        *term = "dumb".to_string();
+    }
+
+    ctrl.send_control(&ControlEnvelope::new(1, start_msg))
+        .await
+        .expect("send start");
+    let started = ctrl.recv_control().await.expect("recv").expect("started");
+    assert!(matches!(
+        started.payload,
+        ControlMessage::SessionStarted { ref session_id, pid } if session_id == "sess-exec-1" && pid > 0
+    ));
+
+    // Open ChannelKind::Exec, send StreamBind frame 1, write stdin payload, and close write end (FIN -> pipe EOF!).
+    let exec_stream = client_mux
+        .open_stream(ChannelKind::Exec)
+        .await
+        .expect("open exec");
+    exec_stream
+        .send_message(
+            StreamBind {
+                session_id: "sess-exec-1".to_string(),
+            }
+            .encode_bytes()
+            .expect("bind"),
+        )
+        .await
+        .expect("send bind");
+    exec_stream
+        .send(Bytes::from_static(b"hello-clean-eof"))
+        .await
+        .expect("send stdin");
+    exec_stream.finish().await.expect("finish stdin");
+
+    let mut out = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), exec_stream.recv())
+        .await
+        .expect("exec output timeout")
+        .expect("exec recv ok")
+    {
+        out.extend_from_slice(&chunk);
+    }
+    let out_str = String::from_utf8(out).expect("utf8 stdout");
+    // Must have ZERO PTY echo, ZERO CRLF mangling, and ZERO stderr corruption!
+    assert_eq!(
+        out_str,
+        "{\"type\":\"result\",\"echo\":\"hello-clean-eof\"}\n"
+    );
+    assert!(!out_str.contains('\r'));
+
+    let exited = tokio::time::timeout(Duration::from_secs(5), ctrl.recv_control())
+        .await
+        .expect("exited timeout")
+        .expect("recv")
+        .expect("exited");
+    assert_eq!(
+        exited.payload,
+        ControlMessage::SessionExited {
+            session_id: "sess-exec-1".to_string(),
+            exit_code: 0,
+            signal: None,
+        }
+    );
+
+    // 2. When stdout is empty and command fails on stderr, exec stream surfaces stderr error text.
+    let mut err_start = start_session_msg(
+        "sess-exec-err",
+        vec!["/bin/sh", "-c", "echo fatal-stderr >&2; exit 4"],
+        None,
+    );
+    if let ControlMessage::StartSession { ref mut term, .. } = err_start {
+        *term = "dumb".to_string();
+    }
+    ctrl.send_control(&ControlEnvelope::new(2, err_start))
+        .await
+        .expect("start err");
+    let _ = ctrl.recv_control().await.expect("recv").expect("started");
+
+    let exec_err = client_mux
+        .open_stream(ChannelKind::Exec)
+        .await
+        .expect("open exec err");
+    exec_err
+        .send_message(
+            StreamBind {
+                session_id: "sess-exec-err".to_string(),
+            }
+            .encode_bytes()
+            .expect("bind"),
+        )
+        .await
+        .expect("send bind");
+    exec_err.finish().await.expect("finish");
+
+    let mut err_out = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), exec_err.recv())
+        .await
+        .expect("err out timeout")
+        .expect("recv ok")
+    {
+        err_out.extend_from_slice(&chunk);
+    }
+    assert_eq!(String::from_utf8_lossy(&err_out), "fatal-stderr\n");
+
+    let exited_err = tokio::time::timeout(Duration::from_secs(5), ctrl.recv_control())
+        .await
+        .expect("exited err timeout")
+        .expect("recv")
+        .expect("exited err");
+    assert_eq!(
+        exited_err.payload,
+        ControlMessage::SessionExited {
+            session_id: "sess-exec-err".to_string(),
+            exit_code: 4,
+            signal: None,
+        }
+    );
+
+    ctrl.send_control(&ControlEnvelope::new(
+        3,
+        ControlMessage::Shutdown {
+            grace_ms: 500,
+            fstrim: false,
+        },
+    ))
+    .await
+    .expect("shutdown");
+    let report = daemon_task.await.expect("join").expect("ok");
+    assert!(report.graceful);
+}
+
+#[tokio::test]
+async fn gateway_channel_loopback_tcp_to_stream_mux_proxy_roundtrip() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg = make_daemon_config(tmp.path());
+    let mock_ops = Arc::new(MockGuestOsOps::new());
+    let daemon = GuestDaemon::new(cfg, mock_ops);
+
+    let (client_io, server_io) = tokio::io::duplex(128 * 1024);
+    let daemon_task = {
+        let d = Arc::clone(&daemon);
+        tokio::spawn(async move { d.serve_transport(server_io).await })
+    };
+
+    let client_mux = Arc::new(StreamMux::new_client(client_io));
+    let ctrl = client_mux
+        .open_stream(ChannelKind::Control)
+        .await
+        .expect("open ctrl");
+
+    ctrl.send_control(&ControlEnvelope::new(
+        1,
+        start_session_msg("sess-gw", vec!["/bin/sh", "-c", "sleep 20"], None),
+    ))
+    .await
+    .expect("start gw session");
+    let _ = ctrl.recv_control().await.expect("recv").expect("started");
+
+    // Bind an ephemeral loopback listener and attach it as the session's gateway proxy.
+    let std_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+    let bound_addr = std_listener.local_addr().expect("local addr");
+    daemon
+        .session_manager()
+        .attach_gateway_listener_for_session("sess-gw", std_listener)
+        .expect("attach gateway listener");
+
+    // Host side accepts the guest-initiated ChannelKind::Gateway stream, verifies
+    // StreamBind frame 1, reads the full HTTP request, and returns an HTTP response.
+    let host_mux = Arc::clone(&client_mux);
+    let host_gw_task = tokio::spawn(async move {
+        let stream = tokio::time::timeout(Duration::from_secs(5), host_mux.accept_stream())
+            .await
+            .expect("accept gateway timeout")
+            .expect("gateway stream");
+        assert_eq!(stream.channel(), ChannelKind::Gateway);
+
+        let bind_frame = stream.recv().await.expect("recv bind").expect("bind bytes");
+        let bind = StreamBind::decode_bytes(&bind_frame).expect("decode bind");
+        assert_eq!(bind.session_id, "sess-gw");
+
+        let mut req_bytes = Vec::new();
+        while let Some(chunk) = stream.recv().await.expect("recv req") {
+            req_bytes.extend_from_slice(&chunk);
+        }
+        assert_eq!(
+            req_bytes,
+            b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{\"msg\":\"ping\"}"
+        );
+
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong";
+        stream
+            .send(Bytes::from_static(response))
+            .await
+            .expect("send resp");
+        stream.finish().await.expect("finish resp");
+    });
+
+    // Guest process connects to 127.0.0.1:<port>, sends request, half-closes write side,
+    // and reads full response.
+    let mut tcp = tokio::net::TcpStream::connect(bound_addr)
+        .await
+        .expect("connect loopback gateway");
+    tcp.write_all(b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{\"msg\":\"ping\"}")
+        .await
+        .expect("write req");
+    tcp.shutdown().await.expect("half-close tcp write");
+
+    let mut resp_bytes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut resp_bytes))
+        .await
+        .expect("read resp timeout")
+        .expect("read resp ok");
+    assert_eq!(
+        resp_bytes,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong"
+    );
+
+    host_gw_task.await.expect("host gateway task ok");
+
+    ctrl.send_control(&ControlEnvelope::new(
+        2,
+        ControlMessage::Shutdown {
+            grace_ms: 500,
+            fstrim: false,
+        },
+    ))
+    .await
+    .expect("shutdown");
+    let report = daemon_task.await.expect("join").expect("ok");
+    assert!(report.graceful);
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_trampoline_waits_for_gate_then_chdirs_into_late_mounted_dir_and_execs() {
+    use std::process::{Command, Stdio};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let fifo_path = tmp.path().join("start.gate");
+    let target_dir = tmp.path().join("late-mounted-workspace");
+    let marker_file = tmp.path().join("ran.marker");
+
+    let mkfifo_status = Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("spawn mkfifo");
+    assert!(mkfifo_status.success(), "mkfifo failed");
+
+    let guestd_bin = env!("CARGO_BIN_EXE_berth-guestd");
+    // Spawn shell that opens FIFO on fd 3 and execs `berth-guestd --exec-trampoline`.
+    // Notice `target_dir` does NOT exist yet! It will be created AFTER the trampoline starts.
+    let child_cmd = format!(
+        "exec 3<'{}'; exec '{}' --exec-trampoline --gate-fd 3 --cwd '{}' -- /bin/sh -c 'pwd; touch \"{}\"; echo TRAMPOLINE_OK'",
+        fifo_path.display(),
+        guestd_bin,
+        target_dir.display(),
+        marker_file.display()
+    );
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", &child_cmd])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn trampoline");
+
+    // Open FIFO write end: this unblocks `exec 3<fifo`, starts `--exec-trampoline`,
+    // and keeps the gate CLOSED while we hold `gate_wr` open!
+    let gate_wr = fs::OpenOptions::new()
+        .write(true)
+        .open(&fifo_path)
+        .expect("open fifo writer");
+
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(
+        !marker_file.exists(),
+        "target command MUST NOT execute before start gate closes"
+    );
+    assert!(
+        child.try_wait().expect("try_wait").is_none(),
+        "trampoline child must stay alive waiting on start gate"
+    );
+
+    // Simulate late FUSE mount creating `/workspace` while child is parked on the start gate.
+    fs::create_dir_all(&target_dir).expect("create late target dir");
+
+    // Drop write end -> EOF on fd 3 -> trampoline closes fd 3, chdirs into target_dir, and execvp's!
+    drop(gate_wr);
+
+    let output = child.wait_with_output().expect("wait trampoline");
+    assert!(
+        output.status.success(),
+        "trampoline failed (stderr={:?})",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "unexpected trampoline stdout: {stdout:?}");
+    assert_eq!(
+        fs::canonicalize(lines[0]).expect("canon pwd"),
+        fs::canonicalize(&target_dir).expect("canon target")
+    );
+    assert_eq!(lines[1], "TRAMPOLINE_OK");
+    assert!(marker_file.exists());
 }

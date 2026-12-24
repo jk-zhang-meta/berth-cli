@@ -6,6 +6,7 @@
 pub mod apple_vz;
 pub mod assets;
 pub mod backend;
+pub mod downloader;
 pub mod exec;
 pub mod fake_backend;
 pub mod firecracker;
@@ -32,6 +33,11 @@ pub use backend::{
     VmHandle, build_verity_kernel_cmdline, detect_hcs_mode, detect_wsl2, detect_wsl2_from_signals,
     select_host_backend, validate_safe_filename, validate_safe_id,
 };
+pub use downloader::{
+    DownloadOptions, DownloadPublishResult, MAX_MANIFEST_BYTES, current_host_vm_arch,
+    download_and_publish_generation, download_and_publish_generation_with_options,
+    resolve_release_base_url,
+};
 pub use exec::{
     CompiledExecInvocation, DEFAULT_EXEC_TIMEOUT, ExecOrchestrator, ExecSessionDriver,
     GuestTransportExecDriver, HOST_CALL_DEPTH_ENV, MAX_HOST_CALL_DEPTH, OrchestratedExecParams,
@@ -46,18 +52,22 @@ pub use firecracker::{
     parse_firecracker_http_response, read_firecracker_http_response,
 };
 pub use hcs_backend::{
-    DEFAULT_HCS_HVSOCKET_SDDL, HCS_AUTH_MAGIC, HCS_MIN_SCHEMA_VERSION, HcsBackend,
-    HcsComputeSystemInfo, HcsConfig, HcsControlRequest, HcsControlResponse, HcsExecutionMode,
-    HcsLinuxKernelDirectVmSpec, HcsManagedVmMetadata, HcsProbeReport, HcsSchemaVersion,
-    HcsScsiVhdxAttachment, MAX_HCS_CONTROL_FRAME_BYTES, build_hcs_vm_spec, hcs_client_handshake,
-    hcs_client_handshake_async, hcs_server_handshake, hcs_server_handshake_async,
-    load_hcs_auth_key, read_hcs_control_frame, read_hcs_control_frame_async, to_windows_path,
-    validate_local_pipe_path, write_hcs_control_frame, write_hcs_control_frame_async,
+    DEFAULT_HCS_BOOT_WAIT_TIMEOUT_MS, DEFAULT_HCS_HVSOCKET_SDDL, HCS_AUTH_MAGIC,
+    HCS_MIN_SCHEMA_VERSION, HcsBackend, HcsComputeSystemInfo, HcsConfig, HcsControlRequest,
+    HcsControlResponse, HcsExecutionMode, HcsLinuxKernelDirectVmSpec, HcsManagedVmMetadata,
+    HcsProbeReport, HcsSchemaVersion, HcsScsiVhdxAttachment, MAX_HCS_CONTROL_FRAME_BYTES,
+    VhdxAclReport, apply_hcs_vhdx_ro_acls, build_hcs_vm_spec, collect_manifest_vhdx_paths,
+    hcs_client_handshake, hcs_client_handshake_async, hcs_server_handshake,
+    hcs_server_handshake_async, load_hcs_auth_key, read_hcs_control_frame,
+    read_hcs_control_frame_async, resolve_wsl2_windows_profile_mnt, to_windows_path,
+    validate_local_pipe_path, windows_path_to_wsl_mnt, write_hcs_control_frame,
+    write_hcs_control_frame_async,
 };
 pub use image_store::{
     ActiveGenerationState, AgentManifestEntry, AgentsLayerArtifact, BaseLayerArtifact,
-    DeclaredArtifact, Ed25519PublicKey, GENERATION_SCHEMA_VERSION, GcReport, GenerationManifest,
-    ImageStore, KernelArtifact, VerityLayout,
+    DEFAULT_VM_IMAGE_RELEASE_URL, DEFAULT_VM_IMAGE_SIGNING_PUBKEY_PEM, DeclaredArtifact,
+    Ed25519PublicKey, GENERATION_SCHEMA_VERSION, GcReport, GenerationManifest, ImageStore,
+    KernelArtifact, VerityLayout, default_vm_image_signing_pubkey,
 };
 pub use manager::{
     ActiveSessionInfo, ManagedVmSnapshot, VmManager, VmManagerConfig, VmSessionLease,
@@ -73,6 +83,7 @@ pub use session_sync::{
     import_host_session_safe,
 };
 pub use transport::{
-    GuestTransport, GuestTransportMetrics, InboxDeliver, SessionControlSubscription,
-    StatusSnapshot, control_message_session_id,
+    GatewayRouteGuard, GuestTransport, GuestTransportMetrics, InboxDeliver,
+    SessionControlSubscription, StatusSnapshot, control_message_session_id,
+    pump_gateway_mux_stream_to_tcp,
 };

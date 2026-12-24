@@ -127,8 +127,31 @@ fn parse_args() -> Result<CliArgs> {
     })
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // Fast-path synchronous exec trampoline for race-free LinuxKernel session startup:
+    //   /sbin/init --exec-trampoline --gate-fd <FD> --cwd <PATH> -- <prog> [args...]
+    // Must execute BEFORE initializing Tokio or tracing so the child remains
+    // single-threaded and execvp replaces this process in-place with zero overhead.
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if raw_args.get(1).and_then(|a| a.to_str()) == Some("--exec-trampoline") {
+        #[cfg(unix)]
+        {
+            berth_guestd::session::run_exec_trampoline(&raw_args[2..]);
+        }
+        #[cfg(not(unix))]
+        {
+            bail!("--exec-trampoline is only supported on Unix platforms");
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("failed to initialize Tokio runtime")?;
+    runtime.block_on(run_daemon())
+}
+
+async fn run_daemon() -> Result<()> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
@@ -234,6 +257,9 @@ async fn main() -> Result<()> {
                         Ok(report) => {
                             info!(?report, "vsock connection completed");
                             if report.graceful || args.once {
+                                if is_pid1 && report.graceful {
+                                    berth_guestd::init::power_off_vm();
+                                }
                                 break;
                             }
                         }

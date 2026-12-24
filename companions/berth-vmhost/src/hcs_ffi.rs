@@ -126,7 +126,15 @@ pub struct HcsProcessor {
 pub struct HcsDevices {
     #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
     pub scsi: BTreeMap<String, HcsScsiController>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
+    pub com_ports: BTreeMap<String, HcsComPort>,
     pub hv_socket: HcsHvSocket,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+pub struct HcsComPort {
+    pub named_pipe: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -206,6 +214,10 @@ pub struct LinuxKernelDirectVmSpec {
     pub vsock_ports: Vec<u32>,
     /// SDDL applied to HvSocket bind/connect descriptors.
     pub hv_socket_sddl: String,
+    /// Optional local Windows Named Pipe (`\\.\pipe\...`) wired to COM1 (`ComPorts["0"]`)
+    /// for capturing live Linux kernel serial diagnostics (`console=ttyS0,115200n8`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub com1_named_pipe: Option<String>,
 }
 
 impl LinuxKernelDirectVmSpec {
@@ -337,6 +349,13 @@ impl LinuxKernelDirectVmSpec {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        let mut com_ports = BTreeMap::new();
+        if let Some(com1_pipe) = self.resolve_com1_named_pipe()? {
+            com_ports.insert("0".to_string(), HcsComPort {
+                named_pipe: com1_pipe,
+            });
+        }
+
         Ok(HcsComputeSystemSpec {
             schema_version: self.schema_version,
             owner: self.owner.clone(),
@@ -361,6 +380,7 @@ impl LinuxKernelDirectVmSpec {
                 },
                 devices: HcsDevices {
                     scsi,
+                    com_ports,
                     hv_socket: HcsHvSocket {
                         system_id: self.hv_socket_system_id.clone(),
                         hv_socket_config: HcsHvSocketConfig {
@@ -372,6 +392,26 @@ impl LinuxKernelDirectVmSpec {
                 },
             },
         })
+    }
+
+    fn resolve_com1_named_pipe(&self) -> Result<Option<String>, HcsError> {
+        let candidate = self
+            .com1_named_pipe
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                std::env::var("BERTH_VMHOST_COM1_PIPE")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            });
+        if let Some(ref pipe) = candidate {
+            crate::pipe_acl::validate_local_pipe_path(pipe)
+                .map_err(|e| HcsError::InvalidConfig(format!("invalid com1_named_pipe: {e}")))?;
+        }
+        Ok(candidate)
     }
 
     /// Build and serialize the HCS Schema v2 compute system spec to JSON.
@@ -410,6 +450,7 @@ impl LinuxKernelDirectVmSpec {
             hv_socket_system_id: Option<String>,
             vsock_ports: Vec<u32>,
             hv_socket_sddl: String,
+            com1_named_pipe: Option<String>,
         }
 
         let mut scsi_attachments: Vec<NormalizedDisk> = self
@@ -449,6 +490,8 @@ impl LinuxKernelDirectVmSpec {
             .filter(|s| !s.is_empty())
             .map(normalize_windows_path);
 
+        let com1_named_pipe = self.resolve_com1_named_pipe()?;
+
         let normalized = NormalizedVmSpec {
             generation: "LinuxKernelDirect",
             schema_major: self.schema_version.major,
@@ -464,6 +507,7 @@ impl LinuxKernelDirectVmSpec {
             hv_socket_system_id,
             vsock_ports,
             hv_socket_sddl: self.hv_socket_sddl.trim().to_string(),
+            com1_named_pipe,
         };
 
         let bytes =
@@ -1307,6 +1351,7 @@ mod tests {
             hv_socket_system_id: Some("11223344-5566-7788-99aa-bbccddeeff00".to_string()),
             vsock_ports: vec![5000, 5001],
             hv_socket_sddl: DEFAULT_HVSOCKET_SDDL.to_string(),
+            com1_named_pipe: None,
         }
     }
 
@@ -1488,5 +1533,38 @@ mod tests {
         let mut diff_port = sample_spec();
         diff_port.vsock_ports.push(5002);
         assert_ne!(diff_port.normalized_spec_digest().unwrap(), d_base);
+    }
+
+    #[test]
+    fn com1_named_pipe_serializes_com_ports_and_rejects_remote_smb_pipes() {
+        // Default None omits ComPorts from VirtualMachine.Devices.
+        let base_json: serde_json::Value =
+            serde_json::from_str(&sample_spec().to_hcs_json().unwrap()).unwrap();
+        assert!(base_json["VirtualMachine"]["Devices"].get("ComPorts").is_none());
+
+        // Local Named Pipe populates VirtualMachine.Devices.ComPorts["0"].NamedPipe.
+        let mut with_com1 = sample_spec();
+        with_com1.com1_named_pipe = Some(r"\\.\pipe\Berth-COM1-Diag".to_string());
+        let com1_json: serde_json::Value =
+            serde_json::from_str(&with_com1.to_hcs_json().unwrap()).unwrap();
+        assert_eq!(
+            com1_json["VirtualMachine"]["Devices"]["ComPorts"]["0"]["NamedPipe"],
+            r"\\.\pipe\Berth-COM1-Diag"
+        );
+        assert_ne!(
+            with_com1.normalized_spec_digest().unwrap(),
+            sample_spec().normalized_spec_digest().unwrap()
+        );
+
+        // Remote SMB pipe path must fail closed!
+        let mut bad_com1 = sample_spec();
+        bad_com1.com1_named_pipe = Some(r"\\attacker\pipe\stolen".to_string());
+        assert!(bad_com1.build_hcs_spec().is_err());
+
+        // Wire JSON backward compatibility: JSON missing com1_named_pipe deserializes cleanly.
+        let legacy_json = serde_json::to_string(&sample_spec()).unwrap();
+        assert!(!legacy_json.contains("com1_named_pipe"));
+        let decoded: LinuxKernelDirectVmSpec = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(decoded.com1_named_pipe, None);
     }
 }
