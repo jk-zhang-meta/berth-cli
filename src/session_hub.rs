@@ -23,18 +23,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::berth::{BerthConfig, BerthPaths, load_config, write_private_file_atomic};
 use crate::bundle::{BundleDecryption, UnpackedBundle};
+use crate::cage_fs::AccountCageHome;
 use crate::discovery::ProviderRegistry;
 use crate::model::{CanonicalMessage, CanonicalSession, MessageRole, truncate_title};
 use crate::providers::claude_code::{ClaudeCode, project_dir_key};
 use crate::providers::codex::Codex;
 use crate::providers::grok::Grok;
 use crate::providers::{Provider, WriteOptions};
-use crate::cage_fs::AccountCageHome;
 use crate::vault_sync::{
     BerthQuotaInfo, StoreBackendConfig, VaultRecordSummary, berth_vault_download,
-    berth_vault_patch, default_age_identity_path,
-    format_bytes_human, load_store_registry, local_dir_delete,
-    local_dir_get_bundle, local_dir_load_index, render_quota_bar,
+    berth_vault_patch, default_age_identity_path, format_bytes_human, load_store_registry,
+    local_dir_delete, local_dir_get_bundle, local_dir_load_index, render_quota_bar,
     save_session_file_to_store_anchored,
 };
 
@@ -115,7 +114,12 @@ impl UnifiedSessionRow {
     }
 
     pub fn label_key(&self) -> String {
-        format!("{}:{}:{}", self.origin.short_tag(), self.provider, self.session_id)
+        format!(
+            "{}:{}:{}",
+            self.origin.short_tag(),
+            self.provider,
+            self.session_id
+        )
     }
 }
 
@@ -182,7 +186,10 @@ pub fn normalize_workspace_key(raw: &str) -> String {
     }
     let p = Path::new(trimmed);
     let resolved = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    resolved.to_string_lossy().replace('\\', "/").to_ascii_lowercase()
+    resolved
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase()
 }
 
 #[derive(Debug, Clone)]
@@ -223,7 +230,10 @@ pub fn discover_unified_sessions(
                             item.vault_id.clone(),
                         );
                     }
-                    rows.push(row_from_vault_summary(&item, SessionOrigin::CloudVault(item.vault_id.clone())));
+                    rows.push(row_from_vault_summary(
+                        &item,
+                        SessionOrigin::CloudVault(item.vault_id.clone()),
+                    ));
                 }
             }
             Err(e) => {
@@ -315,10 +325,8 @@ pub fn discover_unified_sessions(
     }
 
     // 4. Include local vault cache records across all registered store caches.
-    let mut existing_vids: std::collections::HashSet<String> = rows
-        .iter()
-        .filter_map(|r| r.vault_id.clone())
-        .collect();
+    let mut existing_vids: std::collections::HashSet<String> =
+        rows.iter().filter_map(|r| r.vault_id.clone()).collect();
     for (store_label, cache_dir) in crate::vault_sync::all_local_cache_roots_with_berth_override(
         paths,
         resolved_berth_cache.as_deref(),
@@ -332,10 +340,8 @@ pub fn discover_unified_sessions(
                         }
                     }
                     existing_vids.insert(rec.vault_id.clone());
-                    let mut row = row_from_vault_summary(
-                        rec,
-                        SessionOrigin::LocalStore(store_label.clone()),
-                    );
+                    let mut row =
+                        row_from_vault_summary(rec, SessionOrigin::LocalStore(store_label.clone()));
                     row.local_store_cache_dir = Some(cache_dir.clone());
                     rows.push(row);
                 }
@@ -379,7 +385,10 @@ fn map_guest_workspace_to_host(guest_ws: &str, host_ws_root: Option<&str>) -> St
         return host_root.to_string();
     }
     if let Some(rel) = trimmed.strip_prefix("/workspace/") {
-        return Path::new(host_root).join(rel).to_string_lossy().into_owned();
+        return Path::new(host_root)
+            .join(rel)
+            .to_string_lossy()
+            .into_owned();
     }
     trimmed.to_string()
 }
@@ -515,7 +524,15 @@ fn collect_mirrored_cage_sessions(
         for sub in ["claude", "claude-code"] {
             let dir = mirror_root.join(sub);
             if is_real_dir_no_symlink(&dir) {
-                collect_mirrored_claude_dir(&dir, mirror_root, origin, cloud_ids, labels, &mut seen, out);
+                collect_mirrored_claude_dir(
+                    &dir,
+                    mirror_root,
+                    origin,
+                    cloud_ids,
+                    labels,
+                    &mut seen,
+                    out,
+                );
             }
         }
     }
@@ -524,7 +541,15 @@ fn collect_mirrored_cage_sessions(
     if provider_filter.is_none_or(|f| matches_provider_filter("codex", f)) {
         let dir = mirror_root.join("codex");
         if is_real_dir_no_symlink(&dir) {
-            collect_mirrored_codex_dir(&dir, mirror_root, origin, cloud_ids, labels, &mut seen, out);
+            collect_mirrored_codex_dir(
+                &dir,
+                mirror_root,
+                origin,
+                cloud_ids,
+                labels,
+                &mut seen,
+                out,
+            );
         }
     }
 
@@ -533,16 +558,17 @@ fn collect_mirrored_cage_sessions(
         let dir = mirror_root.join("grok");
         if is_real_dir_no_symlink(&dir) {
             let mut grok_rows = Vec::new();
-            let nested_sessions = dir.join("sessions");
-            if is_real_dir_no_symlink(&nested_sessions) {
-                collect_grok_sessions(
-                    &nested_sessions,
-                    origin,
-                    Some(mirror_root),
-                    cloud_ids,
-                    labels,
-                    &mut grok_rows,
-                );
+            for nested_sessions in [dir.join(".grok").join("sessions"), dir.join("sessions")] {
+                if is_real_dir_no_symlink(&nested_sessions) {
+                    collect_grok_sessions(
+                        &nested_sessions,
+                        origin,
+                        Some(mirror_root),
+                        cloud_ids,
+                        labels,
+                        &mut grok_rows,
+                    );
+                }
             }
             // Direct `<group>/<session-id>/updates.jsonl` mirrored from `.grok/sessions`.
             collect_grok_sessions(
@@ -575,16 +601,20 @@ fn collect_mirrored_cage_sessions(
                     labels,
                     &mut agy_rows,
                 );
-                let nested = dir.join("antigravity-cli");
-                if is_real_dir_no_symlink(&nested) {
-                    collect_agy_sessions(
-                        &nested,
-                        origin,
-                        Some(mirror_root),
-                        cloud_ids,
-                        labels,
-                        &mut agy_rows,
-                    );
+                for nested in [
+                    dir.join(".gemini").join("antigravity-cli"),
+                    dir.join("antigravity-cli"),
+                ] {
+                    if is_real_dir_no_symlink(&nested) {
+                        collect_agy_sessions(
+                            &nested,
+                            origin,
+                            Some(mirror_root),
+                            cloud_ids,
+                            labels,
+                            &mut agy_rows,
+                        );
+                    }
                 }
                 for row in agy_rows {
                     if seen.insert((row.provider.clone(), row.session_id.clone())) {
@@ -610,12 +640,17 @@ fn collect_mirrored_claude_dir(
     seen: &mut std::collections::HashSet<(String, String)>,
     out: &mut Vec<UnifiedSessionRow>,
 ) {
-    // Support both `<claude_dir>/projects/<proj>/<sid>.jsonl` AND `<claude_dir>/<proj>/<sid>.jsonl`
-    // (as written by `SessionMirror` mirroring `.claude/projects`).
+    // Support `<claude_dir>/.claude/projects/<proj>/<sid>.jsonl` (emitted by
+    // `berth-guestd` SessionSync), `<claude_dir>/projects/<proj>/<sid>.jsonl`,
+    // AND `<claude_dir>/<proj>/<sid>.jsonl`.
     let mut scan_roots = Vec::new();
-    let nested_projects = claude_mirror_dir.join("projects");
-    if is_real_dir_no_symlink(&nested_projects) {
-        scan_roots.push(nested_projects);
+    for nested in [
+        claude_mirror_dir.join(".claude").join("projects"),
+        claude_mirror_dir.join("projects"),
+    ] {
+        if is_real_dir_no_symlink(&nested) {
+            scan_roots.push(nested);
+        }
     }
     scan_roots.push(claude_mirror_dir.to_path_buf());
 
@@ -743,12 +778,13 @@ fn collect_mirrored_codex_dir(
     seen: &mut std::collections::HashSet<(String, String)>,
     out: &mut Vec<UnifiedSessionRow>,
 ) {
-    // Support both `<codex_dir>/sessions/YYYY/MM/DD/rollout-*.jsonl` AND
-    // `<codex_dir>/YYYY/MM/DD/rollout-*.jsonl` (mirrored from `.codex/sessions`).
+    // Support `<codex_dir>/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (emitted by
+    // `berth-guestd` SessionSync), `<codex_dir>/sessions/YYYY/MM/DD/rollout-*.jsonl`,
+    // AND `<codex_dir>/YYYY/MM/DD/rollout-*.jsonl`.
     for entry in walkdir::WalkDir::new(codex_mirror_dir)
         .follow_links(false)
         .sort_by_file_name()
-        .max_depth(5)
+        .max_depth(7)
         .into_iter()
         .flatten()
     {
@@ -765,10 +801,7 @@ fn collect_mirrored_codex_dir(
         let Ok(file) = crate::cage_fs::open_regular_file_under_anchor(mirror_anchor, path) else {
             continue;
         };
-        let fallback_sid = fname
-            .strip_suffix(".jsonl")
-            .unwrap_or(fname)
-            .to_string();
+        let fallback_sid = fname.strip_suffix(".jsonl").unwrap_or(fname).to_string();
         let mut session_id = String::new();
         let mut is_subagent = false;
         let mut saw_valid_json_obj = false;
@@ -937,9 +970,7 @@ fn quick_inspect_claude_jsonl(
                     ai_title = Some(t.to_string());
                 }
             }
-            Some("system")
-                if v.get("subtype").and_then(|x| x.as_str()) == Some("away_summary") =>
-            {
+            Some("system") if v.get("subtype").and_then(|x| x.as_str()) == Some("away_summary") => {
                 if let Some(t) = v
                     .get("content")
                     .and_then(|x| x.as_str())
@@ -976,9 +1007,7 @@ fn quick_inspect_claude_jsonl(
         .or(summary_title)
         .or(first_user)
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            format!("claude/{}", session_id.chars().take(12).collect::<String>())
-        });
+        .unwrap_or_else(|| format!("claude/{}", session_id.chars().take(12).collect::<String>()));
 
     Some(UnifiedSessionRow {
         session_id: session_id.to_string(),
@@ -1074,8 +1103,7 @@ fn quick_inspect_codex_rollout(
                         if v.pointer("/payload/role").and_then(|x| x.as_str()) == Some("user") {
                             msg_count += 1;
                             if title.is_empty() {
-                                if let Some(txt) =
-                                    extract_quick_text(v.pointer("/payload/content"))
+                                if let Some(txt) = extract_quick_text(v.pointer("/payload/content"))
                                 {
                                     title = truncate_title(&txt, 90);
                                 }
@@ -1400,7 +1428,11 @@ fn collect_agy_sessions(
                         _ => continue,
                     }
                 };
-                let Some(sid) = db_path.file_stem().and_then(|s| s.to_str()).map(ToOwned::to_owned) else {
+                let Some(sid) = db_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(ToOwned::to_owned)
+                else {
                     continue;
                 };
                 if sid.is_empty() || seen_ids.contains(&sid) {
@@ -1520,7 +1552,9 @@ pub fn canonical_agent_name(target: &str) -> Result<&'static str> {
         "cod" | "codex" => Ok("codex"),
         "agy" | "antigravity" => Ok("agy"),
         "grok" => Ok("grok"),
-        other => bail!("unsupported launch target `{other}` (expected claude, codex, agy, or grok)"),
+        other => {
+            bail!("unsupported launch target `{other}` (expected claude, codex, agy, or grok)")
+        }
     }
 }
 
@@ -1566,11 +1600,9 @@ fn write_canonical_into_cage(
 ) -> Result<PreparedResume> {
     let opts = WriteOptions { force: false };
     let written = match target_agent {
-        "claude" => ClaudeCode.write_session_to_cage_home(
-            &target_cage_home.home_dir,
-            canonical,
-            &opts,
-        )?,
+        "claude" => {
+            ClaudeCode.write_session_to_cage_home(&target_cage_home.home_dir, canonical, &opts)?
+        }
         "codex" => Codex.write_session_to_cage_home_with_provider(
             &target_cage_home.home_dir,
             canonical,
@@ -1581,11 +1613,7 @@ fn write_canonical_into_cage(
             canonical,
             &opts,
         )?,
-        "grok" => Grok.write_session_to_cage_home(
-            &target_cage_home.home_dir,
-            canonical,
-            &opts,
-        )?,
+        "grok" => Grok.write_session_to_cage_home(&target_cage_home.home_dir, canonical, &opts)?,
         other => {
             bail!(
                 "isolated cage materialization is not yet supported for target agent `{other}` (refusing to write into host home)"
@@ -2084,8 +2112,8 @@ pub fn discover_host_workspace_sessions(
                 let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                let sid = quick_extract_claude_session_id_hint(&path)
-                    .unwrap_or_else(|| stem.to_string());
+                let sid =
+                    quick_extract_claude_session_id_hint(&path).unwrap_or_else(|| stem.to_string());
                 if sid.trim().is_empty() || seen_ids.contains(&sid) {
                     continue;
                 }
@@ -2424,9 +2452,7 @@ fn delete_cage_rel_files(home_dir: &Path, rel_paths: &[String], target_agent: &s
             for suffix in ["-wal", "-shm"] {
                 let sidecar = format!("{filename}{suffix}");
                 let _ = crate::cage_fs::remove_optional_file_under_cage_dir(
-                    home_dir,
-                    dir_segs,
-                    &sidecar,
+                    home_dir, dir_segs, &sidecar,
                 );
             }
         }
@@ -2439,7 +2465,8 @@ fn delete_cage_rel_files(home_dir: &Path, rel_paths: &[String], target_agent: &s
     for dir_segs in parent_dirs {
         if target_agent == "grok" && dir_segs.len() == 4 && dir_segs[0] == ".grok" {
             let parent: Vec<&str> = dir_segs[..3].iter().map(String::as_str).collect();
-            let _ = crate::cage_fs::remove_empty_dir_under_cage_dir(home_dir, &parent, &dir_segs[3]);
+            let _ =
+                crate::cage_fs::remove_empty_dir_under_cage_dir(home_dir, &parent, &dir_segs[3]);
         } else if target_agent == "agy" && dir_segs.len() >= 5 && dir_segs[0] == ".gemini" {
             // Walk up `logs` -> `.system_generated` -> `<sid>` under `brain/`.
             for depth in (3..dir_segs.len()).rev() {
@@ -2478,9 +2505,8 @@ fn load_host_session_sync_ledger(cage_root: &Path) -> Result<HostSessionSyncLedg
             return Ok(HostSessionSyncLedger::default());
         }
         Err(e) => {
-            return Err(e).with_context(|| {
-                format!("stat host-session sync ledger {}", path.display())
-            });
+            return Err(e)
+                .with_context(|| format!("stat host-session sync ledger {}", path.display()));
         }
     }
     let raw = fs::read_to_string(&path)
@@ -2498,10 +2524,7 @@ fn load_host_session_sync_ledger(cage_root: &Path) -> Result<HostSessionSyncLedg
     Ok(ledger)
 }
 
-fn save_host_session_sync_ledger(
-    cage_root: &Path,
-    ledger: &HostSessionSyncLedger,
-) -> Result<()> {
+fn save_host_session_sync_ledger(cage_root: &Path, ledger: &HostSessionSyncLedger) -> Result<()> {
     let path = cage_root.join(HOST_SESSION_SYNC_LEDGER_FILE);
     if let Ok(m) = fs::symlink_metadata(&path)
         && (m.file_type().is_symlink() || !m.is_file())
@@ -2520,11 +2543,7 @@ fn save_host_session_sync_ledger(
 /// `cage_home` matches a tracked file in the cage's host-session sync ledger AND its
 /// current `(mtime_secs, mtime_nanos, size)` on disk is still identical to what sync wrote
 /// (meaning no live launch turn has modified or appended to this synced file).
-pub fn is_untouched_synced_host_file(
-    cage_root: &Path,
-    cage_home: &Path,
-    abs_path: &Path,
-) -> bool {
+pub fn is_untouched_synced_host_file(cage_root: &Path, cage_home: &Path, abs_path: &Path) -> bool {
     let Ok(rel_path) = cage_rel_string_from_path(cage_home, abs_path) else {
         return false;
     };
@@ -2545,7 +2564,9 @@ pub fn is_untouched_synced_host_file(
     let Ok(Some(actual)) = stat_cage_rel_file(cage_home, &rel_path) else {
         return false;
     };
-    matching_stats.into_iter().any(|expected| *expected == actual)
+    matching_stats
+        .into_iter()
+        .any(|expected| *expected == actual)
 }
 
 fn clamp_written_cage_files(
@@ -2580,7 +2601,10 @@ fn host_file_stat(path: &Path) -> Result<(SystemTime, i64, u32, u64)> {
     let meta = fs::symlink_metadata(path)
         .with_context(|| format!("stat host session file {}", path.display()))?;
     if meta.file_type().is_symlink() || !meta.is_file() {
-        bail!("refusing symlinked or non-regular host session file {}", path.display());
+        bail!(
+            "refusing symlinked or non-regular host session file {}",
+            path.display()
+        );
     }
     let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
     let (secs, nanos) = system_time_to_secs_nanos(mtime);
@@ -2954,7 +2978,14 @@ pub fn extract_explicit_resume_arg(
             args,
         ),
         "agy" => parse_flag_with_value(
-            &["-p", "--prompt", "--model", "--effort", "--cwd", "--workspace"],
+            &[
+                "-p",
+                "--prompt",
+                "--model",
+                "--effort",
+                "--cwd",
+                "--workspace",
+            ],
             &["--conversation"],
             args,
         ),
@@ -3085,7 +3116,11 @@ fn resolve_cage_session_id_in_rows(
         return match unique_matches.len() {
             0 => CageSessionLookup::NotFound,
             1 => CageSessionLookup::UniquePrefix(
-                unique_matches.into_iter().next().unwrap_or_default().to_string(),
+                unique_matches
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
             ),
             n => CageSessionLookup::Ambiguous(n),
         };
@@ -3513,16 +3548,14 @@ pub fn auto_import_host_resume_if_needed(
         CageSessionLookup::NotFound => {}
     }
     if let Ok(target_agent) = canonical_agent_name(canonical_agent)
-        && let Some((host_session_id, cage_session_id)) =
-            lookup_exact_synced_host_session_in_ledger(
-                account_home,
-                target_agent,
-                guest_cwd,
-                &found.session_id,
-            )
+        && let Some((host_session_id, cage_session_id)) = lookup_exact_synced_host_session_in_ledger(
+            account_home,
+            target_agent,
+            guest_cwd,
+            &found.session_id,
+        )
     {
-        let rewritten_args =
-            rewrite_explicit_resume_arg(current_args, &found, &cage_session_id);
+        let rewritten_args = rewrite_explicit_resume_arg(current_args, &found, &cage_session_id);
         return AutoHostResumeOutcome::MappedSyncedHostSession {
             source_session_id: host_session_id,
             target_session_id: cage_session_id,
@@ -3633,7 +3666,10 @@ fn read_local_row_canonical(row: &UnifiedSessionRow) -> Result<Option<CanonicalS
                 && (row.provider == "antigravity"
                     || sess.session_id.is_empty()
                     || sess.session_id.starts_with("berth-")
-                    || matches!(sess.session_id.as_str(), "transcript" | "unknown" | "session"))
+                    || matches!(
+                        sess.session_id.as_str(),
+                        "transcript" | "unknown" | "session"
+                    ))
             {
                 sess.session_id = row.session_id.clone();
             }
@@ -3659,10 +3695,7 @@ pub fn load_canonical_session(
         return Ok(sess);
     }
     // Download from Berth Cloud Vault or read strictly from the matching local store partition.
-    let vid = row
-        .vault_id
-        .as_deref()
-        .unwrap_or(&row.session_id);
+    let vid = row.vault_id.as_deref().unwrap_or(&row.session_id);
     let unpacked: UnpackedBundle = match &row.origin {
         SessionOrigin::CloudVault(_) => berth_vault_download(paths, vid, decryption)?.1,
         SessionOrigin::LocalStore(store_label) => {
@@ -3704,7 +3737,10 @@ pub fn load_canonical_session(
         && (unpacked.manifest.provider == "antigravity"
             || sess.session_id.is_empty()
             || sess.session_id.starts_with("berth-")
-            || matches!(sess.session_id.as_str(), "transcript" | "unknown" | "session"))
+            || matches!(
+                sess.session_id.as_str(),
+                "transcript" | "unknown" | "session"
+            ))
     {
         sess.session_id = unpacked.manifest.source_session_id.clone();
     }
@@ -3755,7 +3791,11 @@ pub fn preview_session_tail(row: &UnifiedSessionRow, max_turns: usize) -> Vec<St
         format!("ID:        {}", row.session_id),
         format!(
             "Workspace: {}",
-            if row.workspace.is_empty() { "-" } else { &row.workspace }
+            if row.workspace.is_empty() {
+                "-"
+            } else {
+                &row.workspace
+            }
         ),
     ];
     if !row.git_branch.is_empty() {
@@ -3765,7 +3805,11 @@ pub fn preview_session_tail(row: &UnifiedSessionRow, max_turns: usize) -> Vec<St
         out.push(format!(
             "Cloud:     {} {}",
             vid,
-            if row.encrypted { "(E2EE)" } else { "(redacted)" }
+            if row.encrypted {
+                "(E2EE)"
+            } else {
+                "(redacted)"
+            }
         ));
     }
     out.push(String::new());
@@ -3827,12 +3871,8 @@ fn compute_workspace_id_for_cwd(paths: &BerthPaths, cwd: &Path) -> Option<String
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
-    let guard = crate::host_mounts::SensitivePathGuard::new(
-        &real_home,
-        &paths.state_dir,
-        &config_dir,
-        &[],
-    );
+    let guard =
+        crate::host_mounts::SensitivePathGuard::new(&real_home, &paths.state_dir, &config_dir, &[]);
     crate::host_mounts::resolve_workspace_plan(cwd, &guard)
         .ok()
         .map(|p| p.workspace_id)
@@ -3906,7 +3946,12 @@ pub fn run_ls_command(
     }
 
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        print_plain_table(&initial_rows, discovery.quota.as_ref(), all_workspaces, &cwd);
+        print_plain_table(
+            &initial_rows,
+            discovery.quota.as_ref(),
+            all_workspaces,
+            &cwd,
+        );
         return Ok(TuiAction::Quit);
     }
 
@@ -4043,7 +4088,10 @@ fn run_interactive_tui(
         .cloud_error
         .clone()
         .map(|e| format!("Cloud offline: {e}"))
-        .unwrap_or_else(|| "Ready — / search · f agent · a scope · u upload · c convert · i preview · Enter resume".into());
+        .unwrap_or_else(|| {
+            "Ready — / search · f agent · a scope · u upload · c convert · i preview · Enter resume"
+                .into()
+        });
 
     let berth_cfg: Option<BerthConfig> = load_config(paths).ok().flatten();
     let result: Result<TuiAction> = loop {
@@ -4052,7 +4100,9 @@ fn run_interactive_tui(
             .rows
             .iter()
             .filter(|r| {
-                if active_provider != "all" && !matches_provider_filter(&r.provider, active_provider) {
+                if active_provider != "all"
+                    && !matches_provider_filter(&r.provider, active_provider)
+                {
                     return false;
                 }
                 if cloud_only && !r.in_cloud && !r.origin.is_cloud() {
@@ -4094,7 +4144,10 @@ fn run_interactive_tui(
         let Ok(ev) = event::read() else {
             continue;
         };
-        let Event::Key(KeyEvent { code, modifiers, .. }) = ev else {
+        let Event::Key(KeyEvent {
+            code, modifiers, ..
+        }) = ev
+        else {
             continue;
         };
         if modifiers.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c') {
@@ -4128,7 +4181,11 @@ fn run_interactive_tui(
                         let new_name = input_buf.trim().to_string();
                         let mut lbls = load_session_labels(paths);
                         let entry = lbls.labels.entry(row.label_key()).or_default();
-                        entry.name = if new_name.is_empty() { None } else { Some(new_name.clone()) };
+                        entry.name = if new_name.is_empty() {
+                            None
+                        } else {
+                            Some(new_name.clone())
+                        };
                         let _ = save_session_labels(paths, &lbls);
                         if let Some(ref vid) = row.vault_id {
                             if !row.encrypted && !new_name.is_empty() {
@@ -4147,22 +4204,34 @@ fn run_interactive_tui(
                 KeyCode::Esc => mode = TuiInputMode::Normal,
                 KeyCode::Char('1') | KeyCode::Char('c') => {
                     if let Some(row) = filtered.get(selected).cloned() {
-                        break Ok(TuiAction::Resume { row, target_agent: "claude" });
+                        break Ok(TuiAction::Resume {
+                            row,
+                            target_agent: "claude",
+                        });
                     }
                 }
                 KeyCode::Char('2') | KeyCode::Char('x') => {
                     if let Some(row) = filtered.get(selected).cloned() {
-                        break Ok(TuiAction::Resume { row, target_agent: "codex" });
+                        break Ok(TuiAction::Resume {
+                            row,
+                            target_agent: "codex",
+                        });
                     }
                 }
                 KeyCode::Char('3') | KeyCode::Char('a') => {
                     if let Some(row) = filtered.get(selected).cloned() {
-                        break Ok(TuiAction::Resume { row, target_agent: "agy" });
+                        break Ok(TuiAction::Resume {
+                            row,
+                            target_agent: "agy",
+                        });
                     }
                 }
                 KeyCode::Char('4') | KeyCode::Char('g') => {
                     if let Some(row) = filtered.get(selected).cloned() {
-                        break Ok(TuiAction::Resume { row, target_agent: "grok" });
+                        break Ok(TuiAction::Resume {
+                            row,
+                            target_agent: "grok",
+                        });
                     }
                 }
                 _ => {}
@@ -4194,7 +4263,8 @@ fn run_interactive_tui(
                                 Err(e) => status_msg = format!("Delete failed: {e}"),
                             }
                         } else {
-                            status_msg = "Selected session is local-only (not in cloud vault)".into();
+                            status_msg =
+                                "Selected session is local-only (not in cloud vault)".into();
                         }
                     }
                     mode = TuiInputMode::Normal;
@@ -4250,7 +4320,11 @@ fn run_interactive_tui(
                             let _ = berth_vault_patch(paths, vid, None, None, Some(new_pin));
                         }
                         discovery = discover_unified_sessions(paths, true, None);
-                        status_msg = if new_pin { "Pinned session".into() } else { "Unpinned session".into() };
+                        status_msg = if new_pin {
+                            "Pinned session".into()
+                        } else {
+                            "Unpinned session".into()
+                        };
                     }
                 }
                 KeyCode::Char('u') => {
@@ -4309,7 +4383,8 @@ fn run_interactive_tui(
                         if row.vault_id.is_some() {
                             mode = TuiInputMode::ConfirmDelete;
                         } else {
-                            status_msg = "Only cloud/store snapshots can be deleted with `d`".into();
+                            status_msg =
+                                "Only cloud/store snapshots can be deleted with `d`".into();
                         }
                     }
                 }
@@ -4347,7 +4422,11 @@ fn render_tui_frame(
     let (cols, term_rows) = terminal::size().unwrap_or((110, 30));
     let width = cols as usize;
     let height = term_rows as usize;
-    execute!(stdout, terminal::Clear(terminal::ClearType::All), cursor::MoveTo(0, 0))?;
+    execute!(
+        stdout,
+        terminal::Clear(terminal::ClearType::All),
+        cursor::MoveTo(0, 0)
+    )?;
 
     let scope = if all_workspaces {
         "ALL".to_string()
@@ -4378,7 +4457,10 @@ fn render_tui_frame(
     };
 
     if rows.is_empty() {
-        write!(stdout, "  (No sessions match current filter — press `a` for all workspaces or `/` to clear search)\r\n")?;
+        write!(
+            stdout,
+            "  (No sessions match current filter — press `a` for all workspaces or `/` to clear search)\r\n"
+        )?;
     } else {
         for (idx, r) in rows.iter().enumerate().skip(scroll).take(list_height) {
             let marker = if idx == selected { ">" } else { " " };
@@ -4401,7 +4483,11 @@ fn render_tui_frame(
                 format_bytes_human(r.size_bytes as i64),
                 truncate_title(&r.display_title(), title_max),
             );
-            write!(stdout, "{}\r\n", truncate_title(&line, width.saturating_sub(1)))?;
+            write!(
+                stdout,
+                "{}\r\n",
+                truncate_title(&line, width.saturating_sub(1))
+            )?;
         }
     }
 
@@ -4409,7 +4495,11 @@ fn render_tui_frame(
         write!(stdout, "{}\r\n", "-".repeat(width.min(140)))?;
         if let Some(row) = rows.get(selected) {
             for pline in preview_session_tail(row, 4).into_iter().take(9) {
-                write!(stdout, " {}\r\n", truncate_title(&pline, width.saturating_sub(2)))?;
+                write!(
+                    stdout,
+                    " {}\r\n",
+                    truncate_title(&pline, width.saturating_sub(2))
+                )?;
             }
         }
     }
@@ -4420,7 +4510,10 @@ fn render_tui_frame(
             write!(stdout, " Search: {search_query}_\r\n")?;
         }
         TuiInputMode::Rename => {
-            write!(stdout, " Rename title (Enter save, Esc cancel): {input_buf}_\r\n")?;
+            write!(
+                stdout,
+                " Rename title (Enter save, Esc cancel): {input_buf}_\r\n"
+            )?;
         }
         TuiInputMode::ConvertTarget => {
             write!(
@@ -4429,7 +4522,10 @@ fn render_tui_frame(
             )?;
         }
         TuiInputMode::ConfirmDelete => {
-            write!(stdout, " Tombstone delete from Cloud Vault? [y] Yes / [n] Cancel\r\n")?;
+            write!(
+                stdout,
+                " Tombstone delete from Cloud Vault? [y] Yes / [n] Cancel\r\n"
+            )?;
         }
         TuiInputMode::Normal => {
             let search_hint = if search_query.is_empty() {
@@ -4437,7 +4533,12 @@ fn render_tui_frame(
             } else {
                 format!(" [filter: \"{search_query}\"]")
             };
-            write!(stdout, " {}{}\r\n", truncate_title(status_msg, width.saturating_sub(2)), search_hint)?;
+            write!(
+                stdout,
+                " {}{}\r\n",
+                truncate_title(status_msg, width.saturating_sub(2)),
+                search_hint
+            )?;
         }
     }
     stdout.flush()?;
@@ -4551,7 +4652,10 @@ mod tests {
         };
 
         let row_a = make_row(&repo_a.display().to_string(), Some(ws_a.clone()));
-        let row_a_sub = make_row(&repo_a.join("sub").display().to_string(), Some(ws_a.clone()));
+        let row_a_sub = make_row(
+            &repo_a.join("sub").display().to_string(),
+            Some(ws_a.clone()),
+        );
         let row_b = make_row(&repo_b.display().to_string(), Some(ws_b));
         let row_unknown = make_row("", None);
         let row_raw_cage = make_row("/workspace", None);
@@ -4567,7 +4671,11 @@ mod tests {
         assert_eq!(sub_ws_id.as_deref(), Some(ws_a.as_str()));
         assert!(row_matches_workspace(&row_a, &key_a, Some(&ws_a)));
         assert!(row_matches_workspace(&row_a_sub, &key_a, Some(&ws_a)));
-        assert!(row_matches_workspace(&row_a, &key_a_sub, sub_ws_id.as_deref()));
+        assert!(row_matches_workspace(
+            &row_a,
+            &key_a_sub,
+            sub_ws_id.as_deref()
+        ));
         assert!(!row_matches_workspace(&row_b, &key_a, Some(&ws_a)));
         assert!(!row_matches_workspace(&row_unknown, &key_a, Some(&ws_a)));
         assert!(!row_matches_workspace(&row_raw_cage, &key_a, Some(&ws_a)));
@@ -4626,9 +4734,9 @@ mod tests {
 
         // Staged direct Antigravity `transcript.jsonl` MUST retain its authoritative session ID
         // (NEVER adopting the random `berth-cage-src-*` TempDir name!).
-        let agy_log_dir = tmp
-            .path()
-            .join("cage-home-2/.gemini/antigravity-cli/brain/agy-real-id-42/.system_generated/logs");
+        let agy_log_dir = tmp.path().join(
+            "cage-home-2/.gemini/antigravity-cli/brain/agy-real-id-42/.system_generated/logs",
+        );
         fs::create_dir_all(&agy_log_dir).unwrap();
         let agy_tr = agy_log_dir.join("transcript.jsonl");
         fs::write(
@@ -4717,7 +4825,10 @@ mod tests {
             "continue".into(),
         ];
         let found_print = extract_explicit_resume_arg("claude", &cc_print).unwrap();
-        assert_eq!(found_print.session_id, "deadbeef-1111-2222-3333-444455556666");
+        assert_eq!(
+            found_print.session_id,
+            "deadbeef-1111-2222-3333-444455556666"
+        );
         assert_eq!(
             rewrite_explicit_resume_arg(&cc_print, &found_print, "fresh-id"),
             vec!["-p", "--resume", "fresh-id", "continue"]
@@ -4726,7 +4837,11 @@ mod tests {
         assert!(
             extract_explicit_resume_arg(
                 "claude",
-                &["--system-prompt".into(), "--resume".into(), "not-a-flag".into()]
+                &[
+                    "--system-prompt".into(),
+                    "--resume".into(),
+                    "not-a-flag".into()
+                ]
             )
             .is_none()
         );
@@ -4765,7 +4880,10 @@ mod tests {
             "continue".into(),
         ];
         let found_cod_all = extract_explicit_resume_arg("codex", &cod_exec_all).unwrap();
-        assert_eq!(found_cod_all.session_id, "019c3eae-94c3-7d73-9b2a-9edb18f1563b");
+        assert_eq!(
+            found_cod_all.session_id,
+            "019c3eae-94c3-7d73-9b2a-9edb18f1563b"
+        );
         assert_eq!(
             rewrite_explicit_resume_arg(&cod_exec_all, &found_cod_all, "new-all-id"),
             vec!["exec", "resume", "--all", "new-all-id", "continue"]
@@ -4781,13 +4899,22 @@ mod tests {
         assert!(
             extract_explicit_resume_arg(
                 "codex",
-                &["exec".into(), "resume".into(), "--all".into(), "--last".into()]
+                &[
+                    "exec".into(),
+                    "resume".into(),
+                    "--all".into(),
+                    "--last".into()
+                ]
             )
             .is_none()
         );
 
         // Antigravity: `--conversation <id>` and `--conversation=<id>`
-        let agy_args = vec!["--model".into(), "pro".into(), "--conversation=conv-12345678".into()];
+        let agy_args = vec![
+            "--model".into(),
+            "pro".into(),
+            "--conversation=conv-12345678".into(),
+        ];
         let found_agy = extract_explicit_resume_arg("agy", &agy_args).unwrap();
         assert_eq!(
             rewrite_explicit_resume_arg(&agy_args, &found_agy, "fresh-conv"),
@@ -4795,7 +4922,12 @@ mod tests {
         );
 
         // Grok: `--resume <id>` / `-r <id>`
-        let grok_args = vec!["-r".into(), "grok-12345678".into(), "--model".into(), "grok-4".into()];
+        let grok_args = vec![
+            "-r".into(),
+            "grok-12345678".into(),
+            "--model".into(),
+            "grok-4".into(),
+        ];
         let found_grok = extract_explicit_resume_arg("grok", &grok_args).unwrap();
         assert_eq!(
             rewrite_explicit_resume_arg(&grok_args, &found_grok, "fresh-grok"),
@@ -4884,14 +5016,7 @@ mod tests {
         );
 
         let outcome = auto_import_host_resume_with_rows(
-            &paths,
-            "claude",
-            &args,
-            &found,
-            &host_rows,
-            &guest_ws,
-            &acct,
-            &host_home,
+            &paths, "claude", &args, &found, &host_rows, &guest_ws, &acct, &host_home,
         );
         let AutoHostResumeOutcome::Imported {
             source_session_id,
@@ -4903,10 +5028,17 @@ mod tests {
             panic!("expected Imported outcome, got {outcome:?}");
         };
         assert_eq!(source_session_id, host_cc_id);
-        assert_ne!(target_session_id, host_cc_id, "must mint a fresh session ID");
+        assert_ne!(
+            target_session_id, host_cc_id,
+            "must mint a fresh session ID"
+        );
         assert_eq!(
             rewritten_args,
-            vec!["--dangerously-skip-permissions", "--resume", &target_session_id]
+            vec![
+                "--dangerously-skip-permissions",
+                "--resume",
+                &target_session_id
+            ]
         );
         // Host original MUST remain byte-for-byte untouched!
         assert_eq!(fs::read_to_string(&host_cc_file).unwrap(), host_cc_content);
@@ -4922,12 +5054,13 @@ mod tests {
         );
 
         // Inspect cage transcript: fresh ID, rewritten cwd, zero host signature or msg_host_orig_999!
-        let cage_files: Vec<PathBuf> = walkdir::WalkDir::new(acct.home_dir.join(".claude/projects"))
-            .into_iter()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_file())
-            .map(|e| e.into_path())
-            .collect();
+        let cage_files: Vec<PathBuf> =
+            walkdir::WalkDir::new(acct.home_dir.join(".claude/projects"))
+                .into_iter()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_type().is_file())
+                .map(|e| e.into_path())
+                .collect();
         assert_eq!(cage_files.len(), 1);
         let cage_raw = fs::read_to_string(&cage_files[0]).unwrap();
         assert!(cage_raw.contains(&target_session_id));
@@ -4940,7 +5073,8 @@ mod tests {
         let host_cod_id = "019c3eae-94c3-7d73-9b2a-9edb18f1563b";
         let host_cod_dir = host_home.join(".codex/sessions/2026/12/20");
         fs::create_dir_all(&host_cod_dir).unwrap();
-        let host_cod_file = host_cod_dir.join(format!("rollout-2026-12-20T01-00-00-{host_cod_id}.jsonl"));
+        let host_cod_file =
+            host_cod_dir.join(format!("rollout-2026-12-20T01-00-00-{host_cod_id}.jsonl"));
         let host_cod_content = format!(
             "{}\n{}\n{}\n",
             serde_json::json!({
@@ -4979,14 +5113,7 @@ mod tests {
         let cod_args = vec!["resume".into(), host_cod_id.into(), "--full-auto".into()];
         let cod_found = extract_explicit_resume_arg("codex", &cod_args).unwrap();
         let cod_outcome = auto_import_host_resume_with_rows(
-            &paths,
-            "codex",
-            &cod_args,
-            &cod_found,
-            &cod_rows,
-            &guest_ws,
-            &acct,
-            &host_home,
+            &paths, "codex", &cod_args, &cod_found, &cod_rows, &guest_ws, &acct, &host_home,
         );
         let AutoHostResumeOutcome::Imported {
             target_session_id: new_cod_id,
@@ -4998,13 +5125,17 @@ mod tests {
         };
         assert_ne!(new_cod_id, host_cod_id);
         assert_eq!(new_cod_args, vec!["resume", &new_cod_id, "--full-auto"]);
-        assert_eq!(fs::read_to_string(&host_cod_file).unwrap(), host_cod_content);
-        let cage_cod_files: Vec<PathBuf> = walkdir::WalkDir::new(acct.home_dir.join(".codex/sessions"))
-            .into_iter()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_file())
-            .map(|e| e.into_path())
-            .collect();
+        assert_eq!(
+            fs::read_to_string(&host_cod_file).unwrap(),
+            host_cod_content
+        );
+        let cage_cod_files: Vec<PathBuf> =
+            walkdir::WalkDir::new(acct.home_dir.join(".codex/sessions"))
+                .into_iter()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_type().is_file())
+                .map(|e| e.into_path())
+                .collect();
         assert_eq!(cage_cod_files.len(), 1);
         let cage_cod_raw = fs::read_to_string(&cage_cod_files[0]).unwrap();
         assert!(cage_cod_raw.contains(&new_cod_id));
@@ -5015,7 +5146,7 @@ mod tests {
 
     #[test]
     fn cage_prefix_resolution_expands_unique_prefix_and_stops_on_ambiguous_without_host_fallthrough()
-    {
+     {
         let tmp = tempfile::tempdir().unwrap();
         let host_home = tmp.path().join("host-home");
         let state_dir = tmp.path().join("state");
@@ -5068,7 +5199,12 @@ mod tests {
         );
 
         // 2. Unique >=8-char cage prefix -> ExpandedCagePrefix with rewritten full UUID!
-        let unique_prefix_args = vec!["-p".into(), "--resume".into(), "aaaaaaaa-1111".into(), "go".into()];
+        let unique_prefix_args = vec![
+            "-p".into(),
+            "--resume".into(),
+            "aaaaaaaa-1111".into(),
+            "go".into(),
+        ];
         assert_eq!(
             auto_import_host_resume_if_needed(
                 &paths,
@@ -5251,7 +5387,11 @@ mod tests {
         let sdir = group_dir.join(session_id);
         fs::create_dir_all(&sdir).unwrap();
         if shortened {
-            fs::write(group_dir.join(".cwd"), workspace.to_string_lossy().as_bytes()).unwrap();
+            fs::write(
+                group_dir.join(".cwd"),
+                workspace.to_string_lossy().as_bytes(),
+            )
+            .unwrap();
         }
         let summary = serde_json::json!({
             "info": {"id": session_id, "cwd": workspace.to_string_lossy()},
@@ -5299,7 +5439,10 @@ mod tests {
             })
         );
         fs::write(&updates_path, lines).unwrap();
-        let f = fs::OpenOptions::new().write(true).open(&updates_path).unwrap();
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(&updates_path)
+            .unwrap();
         f.set_modified(mtime).unwrap();
         updates_path
     }
@@ -5318,8 +5461,22 @@ mod tests {
         let t_new = SystemTime::now() - Duration::from_secs(3600);
 
         // Claude: 2 matching sessions + 1 sidechain `agent-*.jsonl` + 1 other workspace session
-        write_host_claude_session(&host_home, &ws_target, "cc-old-1111", "old task", "ok", t_old);
-        write_host_claude_session(&host_home, &ws_target, "cc-new-2222", "new task", "ok", t_new);
+        write_host_claude_session(
+            &host_home,
+            &ws_target,
+            "cc-old-1111",
+            "old task",
+            "ok",
+            t_old,
+        );
+        write_host_claude_session(
+            &host_home,
+            &ws_target,
+            "cc-new-2222",
+            "new task",
+            "ok",
+            t_new,
+        );
         write_host_claude_session(
             &host_home,
             &ws_target,
@@ -5328,7 +5485,14 @@ mod tests {
             "ok",
             SystemTime::now(),
         );
-        write_host_claude_session(&host_home, &ws_other, "cc-other-3333", "other ws", "ok", t_new);
+        write_host_claude_session(
+            &host_home,
+            &ws_other,
+            "cc-other-3333",
+            "other ws",
+            "ok",
+            t_new,
+        );
 
         let cc_found = discover_host_workspace_sessions(&host_home, "claude", &ws_target, 10);
         let cc_ids: Vec<&str> = cc_found.iter().map(|r| r.session_id.as_str()).collect();
@@ -5503,7 +5667,8 @@ mod tests {
         let ledger1 = load_host_session_sync_ledger(&acct.root_dir).unwrap();
         let cc_entry1 = ledger1.entries.get(&cc_ledger_key).unwrap();
         assert_ne!(cc_entry1.cage_session_id, host_cc_id);
-        let cage_cc_path1 = join_cage_rel_path(&acct.home_dir, &cc_entry1.cage_rel_paths[0]).unwrap();
+        let cage_cc_path1 =
+            join_cage_rel_path(&acct.home_dir, &cc_entry1.cage_rel_paths[0]).unwrap();
         let cage_cc_raw1 = fs::read_to_string(&cage_cc_path1).unwrap();
         assert!(!cage_cc_raw1.contains(host_cc_id));
         assert!(!cage_cc_raw1.contains("HOST_SIG_DO_NOT_LEAK"));
@@ -5582,14 +5747,8 @@ mod tests {
         // --- 4. H1 `--resume <host_id>` (exact & 8+ char prefix) reuses already-synced cage session
         //        with ZERO duplication! ---
         let h1_args = vec!["--resume".into(), host_cc_id.into()];
-        let h1_out = auto_import_host_resume_if_needed(
-            &paths,
-            "claude",
-            &h1_args,
-            &ws,
-            &acct,
-            &host_home,
-        );
+        let h1_out =
+            auto_import_host_resume_if_needed(&paths, "claude", &h1_args, &ws, &acct, &host_home);
         assert_eq!(
             h1_out,
             AutoHostResumeOutcome::MappedSyncedHostSession {
@@ -5639,13 +5798,21 @@ mod tests {
         assert_eq!(r_cc3.imported, 0);
         assert_eq!(r_cc3.refreshed, 1);
         assert_eq!(r_cc3.skipped_diverged, 0);
-        assert!(!cage_cc_path1.exists(), "old unmodified cage file must be removed on refresh");
+        assert!(
+            !cage_cc_path1.exists(),
+            "old unmodified cage file must be removed on refresh"
+        );
 
         let ledger2 = load_host_session_sync_ledger(&acct.root_dir).unwrap();
         let cc_entry2 = ledger2.entries.get(&cc_ledger_key).unwrap();
         assert_ne!(cc_entry2.cage_session_id, cc_entry1.cage_session_id);
-        let cage_cc_path2 = join_cage_rel_path(&acct.home_dir, &cc_entry2.cage_rel_paths[0]).unwrap();
-        assert!(fs::read_to_string(&cage_cc_path2).unwrap().contains("Updated host answer v2"));
+        let cage_cc_path2 =
+            join_cage_rel_path(&acct.home_dir, &cc_entry2.cage_rel_paths[0]).unwrap();
+        assert!(
+            fs::read_to_string(&cage_cc_path2)
+                .unwrap()
+                .contains("Updated host answer v2")
+        );
         assert_eq!(
             ClaudeCode::list_sessions_in_home(&acct.home_dir.join(".claude"))
                 .sessions
@@ -5699,7 +5866,10 @@ mod tests {
             &paths, "claude", &ws, &ws, &acct, &host_home, 30, None,
         );
         assert_eq!(r_cc5.imported, 0);
-        assert!(cage_cc_path2.is_file(), "cage copy must survive host deletion");
+        assert!(
+            cage_cc_path2.is_file(),
+            "cage copy must survive host deletion"
+        );
     }
 
     #[cfg(unix)]
@@ -5741,8 +5911,14 @@ mod tests {
             total_imported += r.imported;
             total_skipped_unchanged += r.skipped_unchanged;
         }
-        assert_eq!(total_imported, 2, "exactly 2 sessions imported across 4 concurrent threads");
-        assert_eq!(total_skipped_unchanged, 6, "remaining 3 threads x 2 sessions skipped unchanged");
+        assert_eq!(
+            total_imported, 2,
+            "exactly 2 sessions imported across 4 concurrent threads"
+        );
+        assert_eq!(
+            total_skipped_unchanged, 6,
+            "remaining 3 threads x 2 sessions skipped unchanged"
+        );
         assert_eq!(
             ClaudeCode::list_sessions_in_home(&acct.home_dir.join(".claude"))
                 .sessions
@@ -5832,10 +6008,42 @@ mod tests {
 
         // End-to-end discovery check via Codex rollouts.
         let t = SystemTime::now() - Duration::from_secs(120);
-        write_host_codex_session(&host_home, "2026/12/20", &client_upper, "cod-exact", "exact", false, t);
-        write_host_codex_session(&host_home, "2026/12/20", &client_lower, "cod-lower", "lower", false, t);
-        write_host_codex_session(&host_home, "2026/12/20", &child_sub, "cod-child", "child", false, t);
-        write_host_codex_session(&host_home, "2026/12/20", &link_out, "cod-link", "link", false, t);
+        write_host_codex_session(
+            &host_home,
+            "2026/12/20",
+            &client_upper,
+            "cod-exact",
+            "exact",
+            false,
+            t,
+        );
+        write_host_codex_session(
+            &host_home,
+            "2026/12/20",
+            &client_lower,
+            "cod-lower",
+            "lower",
+            false,
+            t,
+        );
+        write_host_codex_session(
+            &host_home,
+            "2026/12/20",
+            &child_sub,
+            "cod-child",
+            "child",
+            false,
+            t,
+        );
+        write_host_codex_session(
+            &host_home,
+            "2026/12/20",
+            &link_out,
+            "cod-link",
+            "link",
+            false,
+            t,
+        );
         let found = discover_host_workspace_sessions(&host_home, "codex", &client_upper, 10);
         let ids: Vec<&str> = found.iter().map(|r| r.session_id.as_str()).collect();
         assert_eq!(ids, vec!["cod-exact"]);
@@ -6103,7 +6311,11 @@ mod tests {
         assert_eq!(r2.refreshed, 0);
         assert_eq!(r2.skipped_diverged, 1);
         assert!(updates_path.is_file());
-        assert!(fs::read_to_string(&updates_path).unwrap().contains("surviving"));
+        assert!(
+            fs::read_to_string(&updates_path)
+                .unwrap()
+                .contains("surviving")
+        );
 
         // Removing the remaining tracked file puts state into AllMissing -> clean re-import allowed.
         fs::remove_file(&updates_path).unwrap();
@@ -6157,7 +6369,9 @@ mod tests {
         let sibling_guard =
             crate::rebind_continue::CageActiveLaunchGuard::acquire(&acct.root_dir, "claude")
                 .unwrap();
-        assert!(crate::rebind_continue::has_any_active_launch(&acct.root_dir));
+        assert!(crate::rebind_continue::has_any_active_launch(
+            &acct.root_dir
+        ));
 
         // Update H1 on host AND create brand-new H2 on host.
         write_host_claude_session(
@@ -6180,15 +6394,30 @@ mod tests {
         let r2 = sync_workspace_host_sessions_into_cage(
             &paths, "claude", &ws, &ws, &acct, &host_home, 30, None,
         );
-        assert_eq!(r2.imported, 1, "brand-new host session H2 should still import");
-        assert_eq!(r2.refreshed, 0, "existing H1 must NOT be destructively refreshed while sibling active");
+        assert_eq!(
+            r2.imported, 1,
+            "brand-new host session H2 should still import"
+        );
+        assert_eq!(
+            r2.refreshed, 0,
+            "existing H1 must NOT be destructively refreshed while sibling active"
+        );
         assert_eq!(r2.skipped_diverged, 1);
-        assert!(c1_path.is_file(), "old C1 file must remain intact while sibling active");
-        assert!(fs::read_to_string(&c1_path).unwrap().contains("Answer 1 v1"));
+        assert!(
+            c1_path.is_file(),
+            "old C1 file must remain intact while sibling active"
+        );
+        assert!(
+            fs::read_to_string(&c1_path)
+                .unwrap()
+                .contains("Answer 1 v1")
+        );
 
         // Once sibling exits, refresh succeeds cleanly!
         drop(sibling_guard);
-        assert!(!crate::rebind_continue::has_any_active_launch(&acct.root_dir));
+        assert!(!crate::rebind_continue::has_any_active_launch(
+            &acct.root_dir
+        ));
         let r3 = sync_workspace_host_sessions_into_cage(
             &paths, "claude", &ws, &ws, &acct, &host_home, 30, None,
         );
@@ -6276,7 +6505,10 @@ mod tests {
         );
         assert_eq!(r2.refreshed, 0);
         assert_eq!(r2.skipped_diverged, 1);
-        assert!(c1_path.is_file(), "modified old cage file must NOT be unlinked");
+        assert!(
+            c1_path.is_file(),
+            "modified old cage file must NOT be unlinked"
+        );
         assert!(
             fs::read_to_string(&c1_path)
                 .unwrap()
@@ -6415,9 +6647,19 @@ mod tests {
                 other => panic!("unexpected concurrent H1 outcome: {other:?}"),
             }
         }
-        assert_eq!(imported_count, 1, "exactly 1 thread should materialize the session");
-        assert_eq!(mapped_count, 3, "other 3 threads should reuse the synced cage session");
-        assert_eq!(resolved_ids.len(), 1, "all threads must resolve to the exact same cage_session_id");
+        assert_eq!(
+            imported_count, 1,
+            "exactly 1 thread should materialize the session"
+        );
+        assert_eq!(
+            mapped_count, 3,
+            "other 3 threads should reuse the synced cage session"
+        );
+        assert_eq!(
+            resolved_ids.len(),
+            1,
+            "all threads must resolve to the exact same cage_session_id"
+        );
         assert_eq!(
             ClaudeCode::list_sessions_in_home(&acct.home_dir.join(".claude"))
                 .sessions
@@ -6446,7 +6688,15 @@ mod tests {
         // Launch B arrives 60s later and syncs brand-new host sessions (mtime clamped to ~now - 5s = T0 + 55s!).
         let now = SystemTime::now();
         write_host_claude_session(&host_home, &ws, "ovl-cc-1111", "q", "a", now);
-        write_host_codex_session(&host_home, "2026/12/22", &ws, "ovl-cod-1111", "q", false, now);
+        write_host_codex_session(
+            &host_home,
+            "2026/12/22",
+            &ws,
+            "ovl-cod-1111",
+            "q",
+            false,
+            now,
+        );
         write_host_grok_session(&host_home, &ws, "ovl-grk-1111", "Title", "q", now);
 
         assert_eq!(
@@ -6516,7 +6766,11 @@ mod tests {
         let cc_entry = ledger.entries.get(&cc_key).unwrap();
         let cc_abs = join_cage_rel_path(&acct.home_dir, &cc_entry.cage_rel_paths[0]).unwrap();
         assert!(fs::metadata(&cc_abs).unwrap().modified().unwrap() > launch_a_started_at);
-        assert!(is_untouched_synced_host_file(&acct.root_dir, &acct.home_dir, &cc_abs));
+        assert!(is_untouched_synced_host_file(
+            &acct.root_dir,
+            &acct.home_dir,
+            &cc_abs
+        ));
 
         // Launch A's 409 rebind inspection MUST ignore ALL untouched synced files across all 4 agents!
         let empty_codex_goals = crate::rebind_continue::PreLaunchCodexGoals::known_empty();
@@ -6552,7 +6806,11 @@ mod tests {
             })
         ));
         fs::write(&cc_abs, touched).unwrap();
-        assert!(!is_untouched_synced_host_file(&acct.root_dir, &acct.home_dir, &cc_abs));
+        assert!(!is_untouched_synced_host_file(
+            &acct.root_dir,
+            &acct.home_dir,
+            &cc_abs
+        ));
         let detected_live = crate::rebind_continue::inspect_cage_session(
             "claude",
             &acct.home_dir,
@@ -6640,7 +6898,10 @@ mod tests {
         let r2 = sync_workspace_host_sessions_into_cage(
             &paths, "grok", &ws, &ws, &acct, &host_home, 30, None,
         );
-        assert_eq!(r2.refreshed, 1, "summary.json update must trigger clean Grok refresh");
+        assert_eq!(
+            r2.refreshed, 1,
+            "summary.json update must trigger clean Grok refresh"
+        );
         assert_eq!(r2.skipped_unchanged, 0);
 
         let mut cage_rows = Vec::new();
@@ -6659,11 +6920,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn delete_cage_rel_files_best_effort_removes_all_and_agy_sidecars_and_empty_dir_rejects_symlink()
-    {
+     {
         let tmp = tempfile::tempdir().unwrap();
         let cage_home = tmp.path().join("cage-home");
         let conv_dir = cage_home.join(".gemini/antigravity-cli/conversations");
-        let logs_dir = cage_home.join(".gemini/antigravity-cli/brain/agy-clean-1/.system_generated/logs");
+        let logs_dir =
+            cage_home.join(".gemini/antigravity-cli/brain/agy-clean-1/.system_generated/logs");
         fs::create_dir_all(&conv_dir).unwrap();
         fs::create_dir_all(&logs_dir).unwrap();
 
@@ -6684,7 +6946,10 @@ mod tests {
                 .to_string(),
         ];
         let res = delete_cage_rel_files(&cage_home, &rels, "agy");
-        assert!(res.is_err(), "error from invalid rel path must still be reported");
+        assert!(
+            res.is_err(),
+            "error from invalid rel path must still be reported"
+        );
         assert!(!db.exists());
         assert!(!wal.exists(), "Antigravity .db-wal sidecar must be removed");
         assert!(!shm.exists(), "Antigravity .db-shm sidecar must be removed");
@@ -6776,8 +7041,16 @@ mod tests {
             &mut agy_rows,
         );
         assert_eq!(agy_rows.len(), 2);
-        assert!(agy_rows.iter().any(|r| r.title == format!("agy/{unicode_sid}")));
-        assert!(agy_rows.iter().any(|r| r.title == format!("agy/{unicode_db_sid}")));
+        assert!(
+            agy_rows
+                .iter()
+                .any(|r| r.title == format!("agy/{unicode_sid}"))
+        );
+        assert!(
+            agy_rows
+                .iter()
+                .any(|r| r.title == format!("agy/{unicode_db_sid}"))
+        );
     }
 
     #[cfg(unix)]
@@ -7001,7 +7274,10 @@ mod tests {
         );
         let ledger_after = load_host_session_sync_ledger(&acct.root_dir).unwrap();
         let refreshed_entry = &ledger_after.entries[&key_unmod];
-        assert_eq!(refreshed_entry.sanitizer_rev, HOST_SESSION_SYNC_SANITIZER_REV);
+        assert_eq!(
+            refreshed_entry.sanitizer_rev,
+            HOST_SESSION_SYNC_SANITIZER_REV
+        );
         assert_ne!(refreshed_entry.cage_session_id, old_unmod_cage_id);
         let new_unmod_path =
             join_cage_rel_path(&acct.home_dir, &refreshed_entry.cage_rel_paths[0]).unwrap();
@@ -7204,7 +7480,9 @@ mod tests {
             "all 4 mirrored providers must be discovered (got {mirror_rows:?})"
         );
         assert!(
-            !mirror_rows.iter().any(|r| r.session_id == "symlink-escape-sess"),
+            !mirror_rows
+                .iter()
+                .any(|r| r.session_id == "symlink-escape-sess"),
             "symlinked files inside sessions-mirror must be refused"
         );
 
@@ -7214,11 +7492,14 @@ mod tests {
             .expect("mirrored claude session");
         assert_eq!(cc.provider, "claude-code");
         assert_eq!(cc.title, "Review Micro-VM v2 architecture");
-        assert_eq!(cc.cage_home_root.as_deref(), Some(mirror.mirror_root().as_path()));
+        assert_eq!(
+            cc.cage_home_root.as_deref(),
+            Some(mirror.mirror_root().as_path())
+        );
 
         // Verify load_canonical_session reads mirrored session safely through pinned cage_home_root.
-        let canonical =
-            load_canonical_session(&paths, cc, &BundleDecryption::None).expect("load mirrored claude");
+        let canonical = load_canonical_session(&paths, cc, &BundleDecryption::None)
+            .expect("load mirrored claude");
         assert_eq!(canonical.session_id, claude_sid);
         assert_eq!(canonical.messages.len(), 2);
 
@@ -7268,7 +7549,10 @@ mod tests {
 
         // Claude duplicate 1: empty (0-byte) first copy in `claude/projects/` (scanned BEFORE `claude/`).
         let cc_empty_sid = "dup-claude-empty-001";
-        let cc_projects_dir = mirror_root.join("claude").join("projects").join("-workspace");
+        let cc_projects_dir = mirror_root
+            .join("claude")
+            .join("projects")
+            .join("-workspace");
         let cc_top_dir = mirror_root.join("claude").join("-workspace");
         fs::create_dir_all(&cc_projects_dir).unwrap();
         fs::create_dir_all(&cc_top_dir).unwrap();
@@ -7323,7 +7607,11 @@ mod tests {
             .join("23");
         fs::create_dir_all(&codex_first_dir).unwrap();
         fs::create_dir_all(&codex_valid_dir).unwrap();
-        fs::write(codex_first_dir.join(format!("{codex_empty_sid}.jsonl")), b"").unwrap();
+        fs::write(
+            codex_first_dir.join(format!("{codex_empty_sid}.jsonl")),
+            b"",
+        )
+        .unwrap();
         let valid_codex_empty_path = codex_valid_dir.join(format!("{codex_empty_sid}.jsonl"));
         fs::write(
             &valid_codex_empty_path,
@@ -7382,7 +7670,10 @@ mod tests {
             .find(|r| r.session_id == cc_empty_sid)
             .expect("valid Claude session after 0-byte copy");
         assert_eq!(r_cc1.title, "Valid Claude after 0-byte copy");
-        assert_eq!(r_cc1.source_path.as_deref(), Some(valid_cc_empty_path.as_path()));
+        assert_eq!(
+            r_cc1.source_path.as_deref(),
+            Some(valid_cc_empty_path.as_path())
+        );
 
         let r_cc2 = mirror_rows
             .iter()

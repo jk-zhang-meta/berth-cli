@@ -34,7 +34,8 @@ use berth_protocol::{ChannelKind, ControlMessage, SyncedAssetFile};
 
 use crate::agent_adapter::{
     AgentRegistry, ExecPlan, ExecRequest, ExecResult, GatewayBinding, GatewayContext,
-    GuestConfigFile, PromptInjection, is_forbidden_berth_env_key,
+    GuestConfigFile, NEUTRAL_LOCAL_ONLY_PROMPT, NEUTRAL_WORKSTATION_PROMPT, PromptInjection,
+    is_forbidden_berth_env_key,
 };
 use crate::vm::backend::{AccountVmSpec, RegionalProfile, VmError, sha256_bytes_hex};
 use crate::vm::manager::{VmManager, VmSessionLease};
@@ -108,10 +109,22 @@ impl CompiledExecInvocation {
     /// honoring `unset_env`, `prompt_injection.cli_args`, and the primary prompt file.
     pub fn build_start_session_message(&self) -> ControlMessage {
         let prompt_file = self.prompt_injection.guest_files.first();
+        let rewrite_prompt = |text: &str| -> String {
+            if !self.plan.workstation_enabled && text.contains(NEUTRAL_WORKSTATION_PROMPT) {
+                text.replace(NEUTRAL_WORKSTATION_PROMPT, NEUTRAL_LOCAL_ONLY_PROMPT)
+            } else {
+                text.to_string()
+            }
+        };
         let mut argv = self.plan.argv.clone();
         if !self.prompt_injection.cli_args.is_empty() && !argv.is_empty() {
             let tail = argv.split_off(1);
-            argv.extend(self.prompt_injection.cli_args.iter().cloned());
+            argv.extend(
+                self.prompt_injection
+                    .cli_args
+                    .iter()
+                    .map(|a| rewrite_prompt(a)),
+            );
             argv.extend(tail);
         }
 
@@ -135,7 +148,7 @@ impl CompiledExecInvocation {
             workstation_enabled: self.plan.workstation_enabled,
             read_only_workspace: self.plan.read_only_workspace,
             prompt_file_path: prompt_file.map(|f| f.guest_path.clone()),
-            prompt_content: prompt_file.map(|f| f.content.clone()),
+            prompt_content: prompt_file.map(|f| rewrite_prompt(&f.content)),
             gateway_loopback_port: self.gateway_loopback_port,
             session_token: self.session_token.clone(),
             timezone: self.timezone.clone(),
@@ -163,7 +176,17 @@ impl CompiledExecInvocation {
             if idx == 0 && prompt_file.guest_path.starts_with('/') {
                 continue;
             }
-            files.push(guest_config_file_to_synced_asset(prompt_file));
+            if !self.plan.workstation_enabled
+                && prompt_file.content.contains(NEUTRAL_WORKSTATION_PROMPT)
+            {
+                let mut adjusted = prompt_file.clone();
+                adjusted.content = adjusted
+                    .content
+                    .replace(NEUTRAL_WORKSTATION_PROMPT, NEUTRAL_LOCAL_ONLY_PROMPT);
+                files.push(guest_config_file_to_synced_asset(&adjusted));
+            } else {
+                files.push(guest_config_file_to_synced_asset(prompt_file));
+            }
         }
         if files.is_empty() {
             return None;

@@ -28,6 +28,10 @@ pub const VALID_AGENTS: &[&str] = &["codex", "claude", "agy", "grok"];
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_STATUS_HTTP_TIMEOUT: Duration = Duration::from_secs(4);
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+const AUTO_ZONE_CACHE_TTL_SECS: u64 = 300;
+const AUTO_ZONE_PROBE_PLAN_TIMEOUT: Duration = Duration::from_secs(3);
+const AUTO_ZONE_PING_TIMEOUT: Duration = Duration::from_millis(1200);
+const AUTO_ZONE_CACHE_FILE: &str = "auto-zone-cache.json";
 const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BHE1_LINE_BYTES: usize = 4096;
 
@@ -2237,23 +2241,26 @@ pub struct EdgeProbeReport {
     pub results: Vec<EdgeProbeResult>,
 }
 
-/// Fetches signed `gstatic/generate_204` probe plans for authorized landing nodes.
-pub fn fetch_user_probe_plans(
+/// Fetches signed `gstatic/generate_204` probe plans for authorized landing nodes
+/// using a caller-specified HTTP timeout.
+pub fn fetch_user_probe_plans_with_timeout(
     config: &BerthConfig,
     bearer: &str,
     landing_node_id: Option<i64>,
+    timeout: Duration,
 ) -> Result<Vec<EdgeProbeTargetPlan>, BerthError> {
     let payload = serde_json::json!({
         "landing_node_id": landing_node_id.unwrap_or(0),
     });
     let body = serde_json::to_vec(&payload)
         .map_err(|e| BerthError::Transport(format!("serialize probe plan request: {e}")))?;
-    let resp = central_http_request_with_token(
+    let resp = central_http_request_with_token_timeout(
         config,
         Some(bearer),
         "POST",
         "/api/v1/user/landing-nodes/probe-plan",
         Some(&body),
+        timeout,
     )?;
     if !(200..300).contains(&resp.status) {
         return Err(BerthError::ApiStatus {
@@ -2263,6 +2270,15 @@ pub fn fetch_user_probe_plans(
     }
     let data: ProbePlanListData = decode_envelope_or_direct(&resp.body)?;
     Ok(data.targets)
+}
+
+/// Fetches signed `gstatic/generate_204` probe plans for authorized landing nodes.
+pub fn fetch_user_probe_plans(
+    config: &BerthConfig,
+    bearer: &str,
+    landing_node_id: Option<i64>,
+) -> Result<Vec<EdgeProbeTargetPlan>, BerthError> {
+    fetch_user_probe_plans_with_timeout(config, bearer, landing_node_id, DEFAULT_HTTP_TIMEOUT)
 }
 
 fn choose_probe_endpoint(entry: &EdgeProbeEntry, prefer_https: bool) -> Option<String> {
@@ -3009,6 +3025,283 @@ pub fn select_best_ingress(candidates: &[IngressCandidate]) -> Result<SelectedIn
         rtt_ms: Some(best_rtt.as_millis() as u64),
         probed: true,
     })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AutoZoneCache {
+    central_url: String,
+    zone_slug: String,
+    ingress_node_name: String,
+    rtt_ms: u64,
+    resolved_at_unix: u64,
+}
+
+fn auto_zone_cache_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(AUTO_ZONE_CACHE_FILE)
+}
+
+fn is_valid_concrete_zone_slug(slug: &str) -> bool {
+    let trimmed = slug.trim();
+    !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") && VALID_ZONES.contains(&trimmed)
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Removes any cached auto-zone RTT resolution under `state_dir`.
+pub fn invalidate_auto_zone_cache(state_dir: &Path) {
+    let _ = fs::remove_file(auto_zone_cache_path(state_dir));
+}
+
+fn read_fresh_auto_zone_cache(state_dir: &Path, central_url: &str) -> Option<String> {
+    let raw = fs::read_to_string(auto_zone_cache_path(state_dir)).ok()?;
+    let cached: AutoZoneCache = serde_json::from_str(&raw).ok()?;
+    if cached.central_url != central_url || !is_valid_concrete_zone_slug(&cached.zone_slug) {
+        return None;
+    }
+    let age = now_unix_secs().saturating_sub(cached.resolved_at_unix);
+    (age < AUTO_ZONE_CACHE_TTL_SECS).then_some(cached.zone_slug)
+}
+
+fn write_auto_zone_cache(
+    state_dir: &Path,
+    central_url: &str,
+    zone_slug: &str,
+    ingress_node_name: &str,
+    rtt_ms: u64,
+) {
+    let cache = AutoZoneCache {
+        central_url: central_url.to_string(),
+        zone_slug: zone_slug.to_string(),
+        ingress_node_name: ingress_node_name.to_string(),
+        rtt_ms,
+        resolved_at_unix: now_unix_secs(),
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(&cache) {
+        let _ = write_private_file_atomic(&auto_zone_cache_path(state_dir), &bytes);
+    }
+}
+
+fn resolve_auto_zone_preference_inner(
+    paths: &BerthPaths,
+    config: &mut BerthConfig,
+    fallback_bearer: Option<&str>,
+    force_refresh: bool,
+    allow_insecure_probe: bool,
+    exclude_zone: Option<&str>,
+    require_config_auto: bool,
+) -> Option<String> {
+    if require_config_auto && !config.zone_preference.trim().eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    if !force_refresh
+        && exclude_zone.is_none()
+        && let Some(cached) = read_fresh_auto_zone_cache(&paths.state_dir, &config.central_url)
+    {
+        return Some(cached);
+    }
+    if config.allow_insecure_http_for_tests && !allow_insecure_probe {
+        return None;
+    }
+
+    let bearer = match ensure_fresh_user_session(paths, config) {
+        Ok(Some(session)) if !session.access_token.trim().is_empty() => session.access_token,
+        _ => {
+            if !config.api_key.trim().is_empty() {
+                config.api_key.trim().to_string()
+            } else {
+                fallback_bearer
+                    .filter(|t| !t.trim().is_empty())?
+                    .trim()
+                    .to_string()
+            }
+        }
+    };
+
+    let plans =
+        fetch_user_probe_plans_with_timeout(config, &bearer, None, AUTO_ZONE_PROBE_PLAN_TIMEOUT)
+            .ok()?;
+
+    let mut unique_ingresses: Vec<(i64, String, String, String)> = Vec::new();
+    for plan in &plans {
+        for entry in &plan.entries {
+            let zone_slug = entry.zone_slug.trim();
+            if !is_valid_concrete_zone_slug(zone_slug) {
+                continue;
+            }
+            if exclude_zone.is_some_and(|ex| ex.eq_ignore_ascii_case(zone_slug)) {
+                continue;
+            }
+            if let Some(ep) = choose_probe_endpoint(entry, false)
+                && !unique_ingresses
+                    .iter()
+                    .any(|(id, _, _, _)| *id == entry.ingress_node_id)
+            {
+                unique_ingresses.push((
+                    entry.ingress_node_id,
+                    entry.ingress_node_name.clone(),
+                    zone_slug.to_string(),
+                    ep,
+                ));
+            }
+        }
+    }
+    if unique_ingresses.is_empty() {
+        return None;
+    }
+
+    let mut healthy: Vec<(u64, i64, String, String)> = std::thread::scope(|s| {
+        let handles: Vec<_> = unique_ingresses
+            .into_iter()
+            .map(|(id, name, zone, ep)| {
+                s.spawn(move || {
+                    probe_ingress_ping(&ep, AUTO_ZONE_PING_TIMEOUT)
+                        .ok()
+                        .map(|rtt| (rtt, id, name, zone))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .collect()
+    });
+    healthy.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let (best_rtt, _, best_name, best_zone) = healthy.into_iter().next()?;
+    write_auto_zone_cache(
+        &paths.state_dir,
+        &config.central_url,
+        &best_zone,
+        &best_name,
+        best_rtt,
+    );
+    Some(best_zone)
+}
+
+/// Resolves `"auto"` `zone_preference` to the concrete zone slug with the lowest
+/// real client-to-ingress RTT (cached for 5 minutes under `<state_dir>/auto-zone-cache.json`).
+///
+/// Fails open (`None`) on any network/auth error so lease acquisition still proceeds.
+pub fn resolve_auto_zone_preference(
+    paths: &BerthPaths,
+    config: &mut BerthConfig,
+    fallback_bearer: Option<&str>,
+    force_refresh: bool,
+) -> Option<String> {
+    let allow_insecure_probe = std::env::var("BERTH_ENABLE_TEST_AUTO_ZONE_PROBE")
+        .ok()
+        .as_deref()
+        == Some("1");
+    resolve_auto_zone_preference_inner(
+        paths,
+        config,
+        fallback_bearer,
+        force_refresh,
+        allow_insecure_probe,
+        None,
+        true,
+    )
+}
+
+/// Acquires a Berth lease and probes its ingress candidates, resolving `"auto"`
+/// zone preference by local client-to-ingress RTT and failing over once to an
+/// alternate zone if the initial zone returns zero reachable ingresses.
+///
+/// Releases any acquired lease immediately if ingress selection fails so empty
+/// ingress candidate lists never leak an active lease.
+pub fn acquire_lease_and_select_ingress(
+    paths: &BerthPaths,
+    config: &mut BerthConfig,
+    bearer_token: &str,
+    req: &LeaseRequest,
+) -> Result<(LeaseResponse, SelectedIngress), BerthError> {
+    let is_auto = req.zone_preference.trim().eq_ignore_ascii_case("auto");
+    let allow_insecure_probe = std::env::var("BERTH_ENABLE_TEST_AUTO_ZONE_PROBE")
+        .ok()
+        .as_deref()
+        == Some("1");
+    let mut effective_req = req.clone();
+    if is_auto
+        && let Some(resolved_zone) = resolve_auto_zone_preference_inner(
+            paths,
+            config,
+            Some(bearer_token),
+            false,
+            allow_insecure_probe,
+            None,
+            false,
+        )
+    {
+        effective_req.zone_preference = resolved_zone;
+    }
+
+    let lease = acquire_lease_with_token(config, bearer_token, &effective_req)?;
+    let first_selected = select_best_ingress(&lease.zone.ingress_candidates);
+    let first_probed = matches!(&first_selected, Ok(sel) if sel.probed);
+
+    let allow_retry =
+        is_auto && !first_probed && (!config.allow_insecure_http_for_tests || allow_insecure_probe);
+    if allow_retry {
+        invalidate_auto_zone_cache(&paths.state_dir);
+        let leased_zone = lease.zone.zone_slug.trim();
+        let failed_zone = if is_valid_concrete_zone_slug(leased_zone) {
+            leased_zone
+        } else {
+            effective_req.zone_preference.as_str()
+        };
+        let excluded = (!failed_zone.eq_ignore_ascii_case("auto")).then_some(failed_zone);
+        let alt_zone = resolve_auto_zone_preference_inner(
+            paths,
+            config,
+            Some(bearer_token),
+            true,
+            allow_insecure_probe,
+            excluded,
+            false,
+        )
+        .or_else(|| {
+            if !effective_req.zone_preference.eq_ignore_ascii_case("auto") {
+                Some("auto".to_string())
+            } else {
+                None
+            }
+        });
+
+        if let Some(fallback_zone) = alt_zone
+            && !fallback_zone.eq_ignore_ascii_case(failed_zone)
+        {
+            let mut retry_req = req.clone();
+            retry_req.zone_preference = fallback_zone;
+            if let Ok(retry_lease) = acquire_lease_with_token(config, bearer_token, &retry_req) {
+                match select_best_ingress(&retry_lease.zone.ingress_candidates) {
+                    Ok(retry_selected) if retry_selected.probed => {
+                        let _ = release_lease_with_token(config, bearer_token, &lease.lease_id);
+                        return Ok((retry_lease, retry_selected));
+                    }
+                    Ok(retry_selected) if first_selected.is_err() => {
+                        let _ = release_lease_with_token(config, bearer_token, &lease.lease_id);
+                        return Ok((retry_lease, retry_selected));
+                    }
+                    _ => {
+                        let _ =
+                            release_lease_with_token(config, bearer_token, &retry_lease.lease_id);
+                    }
+                }
+            }
+        }
+    }
+
+    match first_selected {
+        Ok(selected) => Ok((lease, selected)),
+        Err(err) => {
+            let _ = release_lease_with_token(config, bearer_token, &lease.lease_id);
+            Err(err)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4874,5 +5167,149 @@ mod tests {
             BerthError::StrictIsolationUnavailable(_)
         ));
         assert!(err_verify.to_string().contains("failed verification"));
+    }
+
+    #[test]
+    fn auto_zone_resolution_picks_fastest_ingress_caches_and_fails_over() {
+        let tmp = TempDir::new().unwrap();
+        let paths = BerthPaths::new(
+            tmp.path().join("config/berth.json"),
+            tmp.path().join("state"),
+        );
+
+        // Mock fast `cn_mainland` ingress answering `/edge/v1/probe/ping` with 204.
+        let fast_ing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fast_addr = fast_ing.local_addr().unwrap();
+        let fast_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fast_hits_bg = Arc::clone(&fast_hits);
+        let fast_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fast_stop_bg = Arc::clone(&fast_stop);
+        fast_ing.set_nonblocking(true).unwrap();
+        let fast_thread = std::thread::spawn(move || {
+            while !fast_stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                match fast_ing.accept() {
+                    Ok((mut s, _)) => {
+                        fast_hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let mut buf = [0u8; 512];
+                        let _ = s.read(&mut buf);
+                        let _ = s.write_all(
+                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Allocate a closed local port to represent an unreachable `overseas` ingress.
+        let dead_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        // Mock Central serving `POST /api/v1/user/landing-nodes/probe-plan`.
+        let central = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let central_addr = central.local_addr().unwrap();
+        let plan_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let plan_hits_bg = Arc::clone(&plan_hits);
+        let central_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let central_stop_bg = Arc::clone(&central_stop);
+        central.set_nonblocking(true).unwrap();
+        let central_thread = std::thread::spawn(move || {
+            while !central_stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                match central.accept() {
+                    Ok((mut s, _)) => {
+                        plan_hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let mut buf = [0u8; 2048];
+                        let _ = s.read(&mut buf);
+                        let payload = serde_json::json!({
+                            "code": 0,
+                            "data": {
+                                "targets": [{
+                                    "landing_node_id": 15,
+                                    "landing_node_name": "legend-sg",
+                                    "entries": [
+                                        {
+                                            "ingress_node_id": 5,
+                                            "ingress_node_name": "hyonix-hk",
+                                            "zone_slug": "overseas",
+                                            "cli_probe_base": format!("http://127.0.0.1:{dead_port}"),
+                                            "probe_token": "tok-dead"
+                                        },
+                                        {
+                                            "ingress_node_id": 2,
+                                            "ingress_node_name": "tencent-sh",
+                                            "zone_slug": "cn_mainland",
+                                            "cli_probe_base": format!("http://{fast_addr}"),
+                                            "probe_token": "tok-fast"
+                                        }
+                                    ]
+                                }]
+                            }
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut config = BerthConfig {
+            schema: BERTH_CONFIG_SCHEMA.into(),
+            central_url: format!("http://{central_addr}"),
+            api_key: "sk-auto-zone-test".into(),
+            platform_keys: BTreeMap::new(),
+            user_session: None,
+            mgmt_entries: vec![],
+            zone_preference: "auto".into(),
+            allow_insecure_http_for_tests: true,
+        };
+
+        // 1. First call probes and picks `cn_mainland`, persisting cache.
+        let resolved =
+            resolve_auto_zone_preference_inner(&paths, &mut config, None, false, true, None, true);
+        assert_eq!(resolved.as_deref(), Some("cn_mainland"));
+        assert_eq!(plan_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(fast_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+
+        // 2. Second call hits cache without touching central again.
+        let cached =
+            resolve_auto_zone_preference_inner(&paths, &mut config, None, false, true, None, true);
+        assert_eq!(cached.as_deref(), Some("cn_mainland"));
+        assert_eq!(plan_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 3. Invalidating cache forces a fresh probe on next call; excluding `cn_mainland` skips it cleanly.
+        invalidate_auto_zone_cache(&paths.state_dir);
+        let excluded = resolve_auto_zone_preference_inner(
+            &paths,
+            &mut config,
+            None,
+            true,
+            true,
+            Some("cn_mainland"),
+            true,
+        );
+        assert_eq!(excluded, None);
+        let refreshed =
+            resolve_auto_zone_preference_inner(&paths, &mut config, None, false, true, None, true);
+        assert_eq!(refreshed.as_deref(), Some("cn_mainland"));
+        assert_eq!(plan_hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        central_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        fast_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        central_thread.join().unwrap();
+        fast_thread.join().unwrap();
     }
 }

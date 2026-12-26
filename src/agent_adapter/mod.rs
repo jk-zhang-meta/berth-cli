@@ -31,8 +31,8 @@ pub use claude::ClaudeAdapter;
 pub use codex::CodexAdapter;
 pub use grok::GrokAdapter;
 pub use prompt::{
-    BANNED_NEUTRAL_PROMPT_TERMS, NEUTRAL_STATUS_FILE_PATH, NEUTRAL_WORKSTATION_PROMPT,
-    NEUTRAL_WORKSTATION_PROMPT_PATH, assert_prompt_is_neutral,
+    BANNED_NEUTRAL_PROMPT_TERMS, NEUTRAL_LOCAL_ONLY_PROMPT, NEUTRAL_STATUS_FILE_PATH,
+    NEUTRAL_WORKSTATION_PROMPT, NEUTRAL_WORKSTATION_PROMPT_PATH, assert_prompt_is_neutral,
 };
 
 /// Credential and secret filenames that must NEVER be exposed via shared

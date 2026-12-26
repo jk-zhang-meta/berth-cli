@@ -12,7 +12,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
 
 use berth_protocol::{
     ChannelKind, ControlEnvelope, ControlMessage, MuxConfig, MuxMetrics, MuxStream, StreamMux,
@@ -369,6 +369,7 @@ pub struct GuestTransport {
     status_stream: Arc<AsyncMutex<Option<Arc<MuxStream>>>>,
     inbox_stream: Arc<AsyncMutex<Option<Arc<MuxStream>>>>,
     demux: Arc<StdMutex<ControlDemuxState>>,
+    eof_notify: Arc<Notify>,
     guest_capabilities: Arc<StdMutex<Option<Vec<String>>>>,
     gateway_dispatcher: Arc<StdMutex<GatewayDispatcherState>>,
     unscoped_rx: Arc<AsyncMutex<mpsc::UnboundedReceiver<ControlEventResult>>>,
@@ -397,6 +398,7 @@ impl GuestTransport {
                 reader_started: false,
                 reader_task: None,
             })),
+            eof_notify: Arc::new(Notify::new()),
             guest_capabilities: Arc::new(StdMutex::new(None)),
             gateway_dispatcher: Arc::new(StdMutex::new(GatewayDispatcherState {
                 routes: HashMap::new(),
@@ -530,6 +532,7 @@ impl GuestTransport {
         state.reader_started = true;
 
         let demux = Arc::clone(&self.demux);
+        let eof_notify = Arc::clone(&self.eof_notify);
         let guest_capabilities = Arc::clone(&self.guest_capabilities);
         let control_received = Arc::clone(&self.control_received);
         let task = tokio::spawn(async move {
@@ -569,6 +572,7 @@ impl GuestTransport {
                         st.session_subscribers.clear();
                         st.correlation_to_session.clear();
                         st.unscoped_tx = None;
+                        eof_notify.notify_waiters();
                         break;
                     }
                     Err(err) => {
@@ -584,6 +588,7 @@ impl GuestTransport {
                         st.session_subscribers.clear();
                         st.correlation_to_session.clear();
                         st.unscoped_tx = None;
+                        eof_notify.notify_waiters();
                         break;
                     }
                 }
@@ -774,6 +779,57 @@ impl GuestTransport {
         Ok(id)
     }
 
+    /// Delivers a verified file payload over [`ChannelKind::InboxPush`] and awaits
+    /// the guest's correlated [`ControlMessage::InboxDeliverAck`] before returning
+    /// so subsequent `Exec` startup never races attachment materialization.
+    pub async fn deliver_inbox_confirmed(&self, item: InboxDeliver) -> Result<String, VmError> {
+        let filename = item.filename.clone();
+        let id = self.next_correlation_id();
+        let envelope = ControlEnvelope::new(id, ControlMessage::from(item));
+        let stream = self
+            .ensure_cached_stream(&self.inbox_stream, ChannelKind::InboxPush)
+            .await?;
+        stream.send_control(&envelope).await?;
+        self.inbox_delivered.fetch_add(1, Ordering::Relaxed);
+
+        let ack_env = tokio::time::timeout(Duration::from_secs(5), stream.recv_control())
+            .await
+            .map_err(|_| {
+                VmError::Timeout(format!(
+                    "timed out waiting for guest InboxDeliverAck for '{filename}'"
+                ))
+            })?
+            .map_err(|e| VmError::Backend {
+                backend: "transport",
+                message: format!("failed reading InboxDeliverAck for '{filename}': {e}"),
+            })?
+            .ok_or_else(|| VmError::Backend {
+                backend: "transport",
+                message: format!("InboxPush stream closed before InboxDeliverAck for '{filename}'"),
+            })?;
+
+        match ack_env.payload {
+            ControlMessage::InboxDeliverAck {
+                ok: true,
+                guest_path,
+                ..
+            } => Ok(guest_path),
+            ControlMessage::InboxDeliverAck {
+                ok: false, error, ..
+            } => Err(VmError::Exec(format!(
+                "guest rejected inbox attachment '{filename}': {}",
+                error.unwrap_or_else(|| "unknown error".to_string())
+            ))),
+            ControlMessage::Error { code, message } => Err(VmError::Exec(format!(
+                "guest inbox delivery error for '{filename}' ({code}): {message}"
+            ))),
+            other => Err(VmError::Backend {
+                backend: "transport",
+                message: format!("unexpected reply on InboxPush for '{filename}': {other:?}"),
+            }),
+        }
+    }
+
     /// Sends a multiplexer heartbeat frame and awaits the remote echo payload.
     pub async fn heartbeat(&self, payload: impl Into<Bytes>) -> Result<Bytes, VmError> {
         Ok(self.mux.send_heartbeat(payload).await?)
@@ -816,6 +872,44 @@ impl GuestTransport {
         {
             let mut guard = self.inbox_stream.lock().await;
             *guard = None;
+        }
+    }
+
+    /// Waits up to `timeout` for the guest peer to close the multiplexer or
+    /// reach control-stream EOF (used after sending `ControlMessage::Shutdown`
+    /// so the guest can finish draining, syncing, and unmounting `/home/dev`).
+    pub async fn wait_for_closed(&self, timeout: Duration) -> bool {
+        let is_done = || {
+            if self.mux.is_closed() {
+                return true;
+            }
+            let st = self.demux.lock().expect("control demux lock poisoned");
+            st.eof || st.terminal_error.is_some()
+        };
+        if is_done() {
+            return true;
+        }
+        if timeout.is_zero() {
+            return false;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.eof_notify.notified();
+            if is_done() {
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let step = (deadline - now).min(Duration::from_millis(20));
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(step) => {}
+            }
+            if is_done() {
+                return true;
+            }
         }
     }
 

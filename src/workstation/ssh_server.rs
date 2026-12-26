@@ -401,6 +401,10 @@ fn is_always_stripped_host_env_key(upper: &str) -> bool {
         || matches!(
             upper,
             HOST_CALL_DEPTH_ENV
+                | "_"
+                | "OLDPWD"
+                | "SHLVL"
+                | "PWD"
                 | "HTTP_PROXY"
                 | "HTTPS_PROXY"
                 | "ALL_PROXY"

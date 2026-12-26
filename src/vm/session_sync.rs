@@ -182,6 +182,14 @@ pub struct SessionMirror {
     staged_uploads: HashMap<PathBuf, StagedUpload>,
 }
 
+impl Drop for SessionMirror {
+    fn drop(&mut self) {
+        for (_, stage) in self.staged_uploads.drain() {
+            let _ = fs::remove_file(&stage.temp_path);
+        }
+    }
+}
+
 impl SessionMirror {
     /// Opens a mirror receiver scoped strictly to one `account_key`.
     pub fn new(
@@ -204,6 +212,47 @@ impl SessionMirror {
             .join("cages")
             .join(&self.account_key)
             .join("sessions-mirror")
+    }
+
+    /// Returns the highest persisted JSONL cursor generation recorded under
+    /// `<mirror_root>/.cursors/<provider>/` (or `0` when none exist yet).
+    ///
+    /// Host mirror callers add this offset to ephemeral guest-side generations
+    /// after a cold Micro-VM restart so monotonic generation enforcement stays
+    /// intact across VM lifecycles.
+    pub fn max_persisted_generation(&self, provider: &str) -> u64 {
+        if validate_safe_id(provider, "provider").is_err() {
+            return 0;
+        }
+        let cursor_root = self.mirror_root().join(".cursors").join(provider);
+        if !cursor_root.is_dir() {
+            return 0;
+        }
+        let mut max_gen = 0u64;
+        for entry in walkdir::WalkDir::new(&cursor_root)
+            .follow_links(false)
+            .max_depth(10)
+            .into_iter()
+            .flatten()
+        {
+            if entry.path_is_symlink() || !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_none_or(|n| !n.ends_with(".cursor.json"))
+            {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(path)
+                && let Ok(parsed) = serde_json::from_str::<JsonlCursor>(&raw)
+            {
+                max_gen = max_gen.max(parsed.generation);
+            }
+        }
+        max_gen
     }
 
     /// Convenience entrypoint accepting a wire [`ControlMessage::SessionSyncChunk`].
@@ -344,6 +393,79 @@ impl SessionMirror {
             fs::create_dir_all(parent)?;
         }
 
+        // If a multi-chunk atomic replacement of an existing transcript is in
+        // flight, keep appending into its staged temp file until `eof == true`
+        // so an interrupted cold-restart mirror NEVER truncates the existing
+        // complete host transcript.
+        if let Some(stage) = self.staged_uploads.get_mut(target_path) {
+            if chunk.offset == 0 && chunk.generation > stage.generation {
+                // Newer replacement generation supersedes the abandoned staged upload.
+                if let Some(old) = self.staged_uploads.remove(target_path) {
+                    let _ = fs::remove_file(&old.temp_path);
+                }
+            } else {
+                if chunk.generation != stage.generation || chunk.offset != stage.written_bytes {
+                    return Err(VmError::SessionSync(format!(
+                        "non-monotonic staged JSONL replacement for '{}': got (gen={}, offset={}), expected (gen={}, offset={})",
+                        chunk.rel_path,
+                        chunk.generation,
+                        chunk.offset,
+                        stage.generation,
+                        stage.written_bytes
+                    )));
+                }
+                let next_written = stage.written_bytes + raw.len() as u64;
+                if let Some(expected_total) = stage.expected_total_bytes.or(chunk.total_bytes)
+                    && next_written > expected_total
+                {
+                    let bad = self.staged_uploads.remove(target_path).unwrap();
+                    let _ = fs::remove_file(&bad.temp_path);
+                    return Err(VmError::VerificationFailed(format!(
+                        "staged JSONL replacement exceeded total_bytes for '{}': expected {expected_total}, got {next_written}",
+                        chunk.rel_path
+                    )));
+                }
+                let mut f = OpenOptions::new().append(true).open(&stage.temp_path)?;
+                f.write_all(raw)?;
+                f.sync_all()?;
+                stage.written_bytes = next_written;
+
+                if chunk.eof {
+                    let stage = self.staged_uploads.remove(target_path).unwrap();
+                    if let Some(expected_total) = stage.expected_total_bytes.or(chunk.total_bytes)
+                        && stage.written_bytes != expected_total
+                    {
+                        let _ = fs::remove_file(&stage.temp_path);
+                        return Err(VmError::VerificationFailed(format!(
+                            "staged JSONL replacement size mismatch for '{}': expected {expected_total}, got {}",
+                            chunk.rel_path, stage.written_bytes
+                        )));
+                    }
+                    fs::rename(&stage.temp_path, target_path)?;
+                    let next_cursor = JsonlCursor {
+                        generation: chunk.generation,
+                        offset: stage.written_bytes,
+                    };
+                    Self::persist_jsonl_cursor(cursor_meta_path, &next_cursor)?;
+                    self.jsonl_cursors
+                        .insert(target_path.to_path_buf(), next_cursor);
+                    return Ok(MirrorAck {
+                        generation: chunk.generation,
+                        offset: stage.written_bytes,
+                        durable: true,
+                        target_path: target_path.to_path_buf(),
+                    });
+                }
+
+                return Ok(MirrorAck {
+                    generation: chunk.generation,
+                    offset: stage.written_bytes,
+                    durable: false,
+                    target_path: target_path.to_path_buf(),
+                });
+            }
+        }
+
         let existing_cursor = match self.jsonl_cursors.get(target_path).cloned() {
             Some(cur) => Some(cur),
             None => self.load_persisted_jsonl_cursor(target_path, cursor_meta_path)?,
@@ -372,6 +494,50 @@ impl SessionMirror {
                 }
             }
         };
+
+        // Multi-chunk replacement of an already-populated host transcript MUST
+        // stage privately until `eof == true` so interruption preserves the old file!
+        if is_truncation_reset
+            && !chunk.eof
+            && existing_cursor.as_ref().is_some_and(|c| c.offset > 0)
+        {
+            if let Some(expected_total) = chunk.total_bytes
+                && (raw.len() as u64) > expected_total
+            {
+                return Err(VmError::VerificationFailed(format!(
+                    "staged JSONL replacement exceeded total_bytes for '{}': expected <= {expected_total}, got {}",
+                    chunk.rel_path,
+                    raw.len()
+                )));
+            }
+            let temp_path = sibling_temp_path(target_path, "jsonl-stage");
+            let write_res = (|| -> Result<(), VmError> {
+                let mut f = File::create(&temp_path)?;
+                f.write_all(raw)?;
+                f.sync_all()?;
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                let _ = fs::remove_file(&temp_path);
+                return Err(err);
+            }
+            let written_bytes = raw.len() as u64;
+            self.staged_uploads.insert(
+                target_path.to_path_buf(),
+                StagedUpload {
+                    generation: chunk.generation,
+                    temp_path,
+                    written_bytes,
+                    expected_total_bytes: chunk.total_bytes,
+                },
+            );
+            return Ok(MirrorAck {
+                generation: chunk.generation,
+                offset: written_bytes,
+                durable: false,
+                target_path: target_path.to_path_buf(),
+            });
+        }
 
         let new_offset = if is_truncation_reset {
             // Atomic replacement via same-directory temp file so readers never see partial truncation.

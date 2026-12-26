@@ -288,17 +288,28 @@ impl WorkflowAssetProjector {
             return Ok(());
         }
 
-        if let Some(name) = rel_path.file_name().and_then(|n| n.to_str())
-            && is_forbidden_secret_filename(name, spec.forbidden_secret_names)
-        {
-            diagnostics.push(AssetDiagnostic {
-                kind: AssetDiagnosticKind::ForbiddenSecretFile,
-                rel_path: rel_posix,
-                message: format!(
-                    "blocked forbidden credential filename '{name}' from read-only workflow asset sync"
-                ),
-            });
-            return Ok(());
+        if let Some(name) = rel_path.file_name().and_then(|n| n.to_str()) {
+            if is_forbidden_secret_filename(name, spec.forbidden_secret_names) {
+                diagnostics.push(AssetDiagnostic {
+                    kind: AssetDiagnosticKind::ForbiddenSecretFile,
+                    rel_path: rel_posix,
+                    message: format!(
+                        "blocked forbidden credential filename '{name}' from read-only workflow asset sync"
+                    ),
+                });
+                return Ok(());
+            }
+            // Skip nested hidden metadata/trash/VCS directories and junk files (e.g.
+            // `.claude/skills/.trash/*`, `.git`, `.DS_Store`, `node_modules`,
+            // `__pycache__`) so deleted trash never pollutes `/home/dev` or
+            // consumes the control frame budget. Checked AFTER secret diagnostics
+            // so forbidden credential files are always audited and reported.
+            if rel_path.components().count() > 1
+                && (name.starts_with('.')
+                    || matches!(name, "node_modules" | "__pycache__" | "target"))
+            {
+                return Ok(());
+            }
         }
 
         if meta.is_dir() {

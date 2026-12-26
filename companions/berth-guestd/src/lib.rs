@@ -339,6 +339,29 @@ impl GuestDaemon {
                 (false, 0)
             };
 
+            // 5. Flush dirty ext4 buffers and cleanly unmount (or remount RO)
+            // `/home/dev` BEFORE closing `StreamMux`, so host observing EOF
+            // guarantees all session transcripts are durably committed on disk.
+            if self.config.namespace_mode == NamespaceMode::LinuxKernel {
+                let clean =
+                    crate::init::sync_and_unmount_home(self.os_ops.as_ref(), &self.config.home_dir);
+                if clean {
+                    crate::init::mark_home_unmounted();
+                    info!(
+                        home = %self.config.home_dir.display(),
+                        "synced and cleanly unmounted/quiesced guest home before shutdown"
+                    );
+                } else {
+                    warn!(
+                        home = %self.config.home_dir.display(),
+                        "failed to cleanly unmount or remount-ro guest home; synced buffers best-effort"
+                    );
+                    self.os_ops.sync_fs();
+                }
+            } else {
+                self.os_ops.sync_fs();
+            }
+
             mux.close().await;
 
             ShutdownReport {
@@ -361,6 +384,7 @@ impl GuestDaemon {
             let disconnect_stale_sessions = stale_results.iter().filter(|(_, r)| r.is_ok()).count();
 
             let sessions_drained = self.session_manager.drain_all_sessions(500).await;
+            self.os_ops.sync_fs();
             mux.close().await;
 
             ShutdownReport {
@@ -1107,6 +1131,7 @@ impl GuestDaemon {
                 _ => {}
             }
         }
+        let _ = writer.finish().await;
     }
 
     fn collect_sync_chunks(

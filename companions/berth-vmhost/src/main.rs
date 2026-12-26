@@ -938,29 +938,87 @@ mod server_win {
         }
     }
 
+    fn is_vm_explicitly_terminated(sys: &berth_vmhost::hcs_ffi::HcsComputeSystem) -> bool {
+        // Explicit Microsoft Windows SDK (`winerror.h`) terminal/not-found HRESULTs:
+        // - 0x80370107: HCS_E_TERMINATED
+        // - 0x8037010E: HCS_E_SYSTEM_NOT_FOUND
+        // - 0x80070490: HRESULT_FROM_WIN32(ERROR_NOT_FOUND)
+        const HCS_E_TERMINATED: u32 = 0x8037_0107;
+        const HCS_E_SYSTEM_NOT_FOUND: u32 = 0x8037_010E;
+        const ERROR_NOT_FOUND_HR: u32 = 0x8007_0490;
+
+        match sys.get_properties(3_000) {
+            Ok(props) => {
+                props.state.eq_ignore_ascii_case("Stopped")
+                    || props.state.eq_ignore_ascii_case("Off")
+                    || props.state.eq_ignore_ascii_case("Terminated")
+                    || props.state.eq_ignore_ascii_case("Exited")
+            }
+            Err(berth_vmhost::hcs_ffi::HcsError::HcsCallFailed { hr, .. }) => {
+                matches!(
+                    hr,
+                    HCS_E_TERMINATED | HCS_E_SYSTEM_NOT_FOUND | ERROR_NOT_FOUND_HR
+                )
+            }
+            Err(_) => false,
+        }
+    }
+
     fn handle_shutdown_vm(
         vm_id: &str,
         force: bool,
         registry: &Arc<Mutex<VmRegistry>>,
     ) -> ControlResponse {
-        let handle = registry
-            .lock()
-            .ok()
-            .and_then(|mut reg| reg.take_handle(vm_id));
-        let Some(sys) = handle else {
+        // Clone the handle without removing it from `VmRegistry` until
+        // termination is explicitly confirmed, so a failed shutdown leaves
+        // the handle available for forced escalation / retry.
+        let entry = registry.lock().ok().and_then(|reg| reg.get_entry(vm_id));
+        let Some((meta, sys)) = entry else {
             return ControlResponse::Error {
                 message: format!("VM '{vm_id}' is not managed by this daemon"),
             };
         };
+        let remove_confirmed = || {
+            if let Ok(mut reg) = registry.lock() {
+                reg.remove_if_runtime_matches(vm_id, &meta.runtime_id);
+            }
+        };
+        if !force {
+            // Give `berth-guestd`'s `LINUX_REBOOT_CMD_POWER_OFF` a short window
+            // to transition the HCS VM cleanly to an explicit terminal state
+            // before falling back to `HcsShutDownComputeSystem` / `HcsTerminateComputeSystem`.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                if is_vm_explicitly_terminated(&sys) {
+                    remove_confirmed();
+                    return ControlResponse::VmStopped {
+                        vm_id: vm_id.to_string(),
+                    };
+                }
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
         let res = if force {
             sys.terminate(15_000)
         } else {
-            sys.shutdown(30_000).or_else(|_| sys.terminate(15_000))
+            sys.shutdown(5_000).or_else(|_| sys.terminate(15_000))
         };
         match res {
-            Ok(()) => ControlResponse::VmStopped {
-                vm_id: vm_id.to_string(),
-            },
+            Ok(()) => {
+                remove_confirmed();
+                ControlResponse::VmStopped {
+                    vm_id: vm_id.to_string(),
+                }
+            }
+            Err(_) if is_vm_explicitly_terminated(&sys) => {
+                remove_confirmed();
+                ControlResponse::VmStopped {
+                    vm_id: vm_id.to_string(),
+                }
+            }
             Err(err) => ControlResponse::Error {
                 message: err.to_string(),
             },

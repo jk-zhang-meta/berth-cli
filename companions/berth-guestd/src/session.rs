@@ -2493,18 +2493,18 @@ impl SessionManager {
                 self.os_ops
                     .chown(&state.tmp_path, self.dev_uid, self.dev_gid)?;
             }
+            let f = OpenOptions::new()
+                .write(true)
+                .open(&state.tmp_path)
+                .map_err(|source| SessionError::Io {
+                    path: state.tmp_path.clone(),
+                    source,
+                })?;
             if let Some(secs) = mtime_secs {
                 let secs_u64 =
                     u64::try_from(secs).map_err(|_| SessionError::WorkflowAssetRejected {
                         rel_path: rel_path.to_string(),
                         reason: format!("invalid negative mtime_secs {secs}"),
-                    })?;
-                let f = OpenOptions::new()
-                    .write(true)
-                    .open(&state.tmp_path)
-                    .map_err(|source| SessionError::Io {
-                        path: state.tmp_path.clone(),
-                        source,
                     })?;
                 let target_time = std::time::UNIX_EPOCH
                     .checked_add(Duration::from_secs(secs_u64))
@@ -2518,6 +2518,13 @@ impl SessionManager {
                         source,
                     })?;
             }
+            // Durably commit data blocks and inode metadata before publishing
+            // via hard_link so a power cut cannot leave a 0-byte ext4 delalloc file.
+            f.sync_all().map_err(|source| SessionError::Io {
+                path: state.tmp_path.clone(),
+                source,
+            })?;
+            drop(f);
 
             if let Some(parent_rel) = clean_rel.parent()
                 && !parent_rel.as_os_str().is_empty()
@@ -2547,6 +2554,17 @@ impl SessionManager {
             match fs::hard_link(&state.tmp_path, &dest) {
                 Ok(()) => {
                     let _ = fs::remove_file(&state.tmp_path);
+                    if let Some(dest_parent) = dest.parent() {
+                        let dir_f =
+                            fs::File::open(dest_parent).map_err(|source| SessionError::Io {
+                                path: dest_parent.to_path_buf(),
+                                source,
+                            })?;
+                        dir_f.sync_all().map_err(|source| SessionError::Io {
+                            path: dest_parent.to_path_buf(),
+                            source,
+                        })?;
+                    }
                     Ok("written".to_string())
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -5368,11 +5386,12 @@ pub(crate) fn seed_guest_agent_home_defaults(
                 ) {
                     updated += 1;
                 }
-                // 3. Auto-prune stale 0-byte empty Claude `.jsonl` files older than
-                //    60 seconds ONLY when no sibling session is active/starting in
-                //    this VM so an open transcript can never be unlinked.
+                // 3. Auto-prune dead 0-byte empty Claude `.jsonl` files ONLY when
+                //    no sibling session is active/starting in this VM (before our own
+                //    child process is spawned), so any 0-byte crash leftover is healed
+                //    immediately while an open transcript can never be unlinked.
                 if allow_empty_prune {
-                    prune_stale_empty_claude_jsonl_files(home_dir, Duration::from_secs(60));
+                    prune_stale_empty_claude_jsonl_files(home_dir, Duration::ZERO);
                 }
             }
             "agy" => {
@@ -10022,5 +10041,50 @@ sleep 30
         }
 
         mgr.drain_all_sessions(500).await;
+    }
+
+    #[test]
+    fn seed_guest_agent_home_defaults_immediately_prunes_zero_byte_jsonl_when_alone() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_dir = tmp.path().join("home");
+        let tools_dir = tmp.path().join("tools");
+        let proj = home_dir.join(".claude/projects/-workspace");
+        fs::create_dir_all(&proj).expect("mkdir");
+        fs::create_dir_all(&tools_dir).expect("mkdir tools");
+        let empty_jsonl = proj.join("crashed-zero.jsonl");
+        let live_jsonl = proj.join("healthy.jsonl");
+        fs::write(&empty_jsonl, b"").expect("write 0-byte");
+        fs::write(&live_jsonl, b"{\"type\":\"user\"}\n").expect("write healthy");
+        let ops = MockGuestOsOps::new();
+
+        // When sibling sessions are active (`allow_empty_prune = false`), preserve fresh 0-byte files.
+        seed_guest_agent_home_defaults(
+            &home_dir,
+            &tools_dir,
+            "claude",
+            1000,
+            1000,
+            NamespaceMode::Simulated,
+            &ops,
+            false,
+        );
+        assert!(empty_jsonl.exists());
+
+        // When no sibling sessions exist (`allow_empty_prune = true`), immediately heal 0-byte crash debris!
+        seed_guest_agent_home_defaults(
+            &home_dir,
+            &tools_dir,
+            "claude",
+            1000,
+            1000,
+            NamespaceMode::Simulated,
+            &ops,
+            true,
+        );
+        assert!(
+            !empty_jsonl.exists(),
+            "fresh 0-byte crash debris must be pruned before seeding/launching when no siblings exist"
+        );
+        assert!(live_jsonl.exists(), "non-empty session must be preserved");
     }
 }

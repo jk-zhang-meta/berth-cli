@@ -2540,6 +2540,7 @@ async fn gate4_disk_lock_sqlite_backup_and_atomic_image_rollback() {
                 default_idle_timeout: Duration::from_millis(40),
                 shutdown_grace: Duration::from_millis(80),
                 fstrim_on_idle_shutdown: true,
+                ..VmManagerConfig::default()
             },
         )
         .with_image_store(Arc::clone(&store)),

@@ -694,6 +694,7 @@ async fn vm_manager_reuses_vm_across_concurrent_sessions_and_auto_shuts_down_wit
             default_idle_timeout: Duration::from_millis(50),
             shutdown_grace: Duration::from_millis(100),
             fstrim_on_idle_shutdown: true,
+            ..VmManagerConfig::default()
         },
     );
 
@@ -2311,6 +2312,7 @@ async fn vm_manager_pins_and_releases_image_store_refs_across_idle_lifecycle() {
             default_idle_timeout: Duration::from_millis(30),
             shutdown_grace: Duration::from_millis(100),
             fstrim_on_idle_shutdown: true,
+            ..VmManagerConfig::default()
         },
     )
     .with_image_store(Arc::clone(&store));
@@ -2716,6 +2718,7 @@ async fn vm_manager_cancelled_acquire_retains_lock_and_pin_until_termination_and
                 default_idle_timeout: Duration::from_secs(60),
                 shutdown_grace: Duration::from_millis(50),
                 fstrim_on_idle_shutdown: true,
+                ..VmManagerConfig::default()
             },
         )
         .with_image_store(Arc::clone(&store)),
@@ -6425,5 +6428,230 @@ async fn net_router_udp_dns_honors_client_edns_payload_limit() {
         udp2.payload(),
         medium_reply.as_slice(),
         "EDNS(1232) query must receive 850B reply intact without truncation"
+    );
+}
+
+#[test]
+fn workflow_asset_projector_skips_nested_trash_git_and_node_modules() {
+    let tmp = TempDir::new().unwrap();
+    let host_home = tmp.path().join("home");
+    let skill_dir = host_home.join(".claude/skills/my-skill");
+    fs::create_dir_all(skill_dir.join(".trash/old")).unwrap();
+    fs::create_dir_all(skill_dir.join(".git/objects")).unwrap();
+    fs::create_dir_all(skill_dir.join("node_modules/pkg")).unwrap();
+    fs::write(skill_dir.join("SKILL.md"), b"# Clean Skill\n").unwrap();
+    fs::write(skill_dir.join(".trash/old/junk.md"), b"junk").unwrap();
+    fs::write(skill_dir.join(".git/objects/pack"), b"git").unwrap();
+    fs::write(skill_dir.join("node_modules/pkg/index.js"), b"js").unwrap();
+
+    let reg = AgentRegistry::builtin();
+    let spec = reg.resolve("claude").unwrap().workflow_assets();
+    let report = WorkflowAssetProjector::default()
+        .project(&host_home, &spec, "sess-trash", 1)
+        .unwrap();
+    let rels: Vec<&str> = report
+        .projected_files
+        .iter()
+        .map(|f| f.rel_path.as_str())
+        .collect();
+    assert_eq!(rels, vec!["skills/my-skill/SKILL.md"]);
+}
+
+#[test]
+fn exec_compilation_uses_local_only_prompt_when_workstation_disabled() {
+    let reg = AgentRegistry::builtin();
+    let adapter = reg.resolve("claude").unwrap();
+    let gw = GatewayContext::new("http://127.0.0.1:8080", "tok-1", "UTC", "en_US.UTF-8", "US");
+    let binding = adapter.gateway_binding(&gw);
+    let prompt_injection = adapter.prompt_injection();
+
+    let build_inv = |mode: ExecMode, sid: &str| CompiledExecInvocation {
+        session_id: sid.to_string(),
+        agent_id: "claude".to_string(),
+        guest_cwd: "/workspace".to_string(),
+        plan: adapter.build_exec_plan(&ExecRequest {
+            prompt: "hi".into(),
+            mode,
+            ..Default::default()
+        }),
+        gateway_binding: binding.clone(),
+        prompt_injection: prompt_injection.clone(),
+        guest_env: binding.set_env.clone(),
+        unset_env: binding.unset_env.clone(),
+        config_patches: binding.config_patches.clone(),
+        subprocess_scrub_keys: binding.subprocess_scrub_keys.clone(),
+        next_host_call_depth: 1,
+        host_child_env: BTreeMap::new(),
+        gateway_loopback_port: 8080,
+        session_token: "tok-1".to_string(),
+        timezone: Some("UTC".to_string()),
+        locale: Some("en_US.UTF-8".to_string()),
+        strict_region: true,
+        workstation_host_os: None,
+        workstation_host_arch: None,
+        workstation_shell: None,
+        workstation_mode: None,
+    };
+
+    let ro = build_inv(ExecMode::ReadOnly, "sess-ro");
+    if let ControlMessage::StartSession {
+        workstation_enabled,
+        prompt_content,
+        ..
+    } = ro.build_start_session_message()
+    {
+        assert!(!workstation_enabled);
+        let text = prompt_content.expect("prompt content");
+        assert!(
+            !text.contains("ssh workstation"),
+            "read-only prompt must not instruct agent to run ssh workstation"
+        );
+    } else {
+        panic!("expected StartSession");
+    }
+
+    let full = build_inv(ExecMode::Full, "sess-full");
+    if let ControlMessage::StartSession {
+        workstation_enabled,
+        prompt_content,
+        ..
+    } = full.build_start_session_message()
+    {
+        assert!(workstation_enabled);
+        assert!(
+            prompt_content
+                .expect("prompt content")
+                .contains("ssh workstation")
+        );
+    } else {
+        panic!("expected StartSession");
+    }
+}
+
+#[tokio::test]
+async fn vm_manager_waits_for_home_lock_release_within_timeout() {
+    let tmp = TempDir::new().unwrap();
+    let fake = Arc::new(FakeVmBackend::new());
+    let spec = sample_spec(
+        tmp.path(),
+        "acct-wait-lock",
+        "vm-wait-lock",
+        Duration::from_secs(30),
+    );
+    let home_lock_path = spec.layers.home_disk_path.clone();
+    let held_lock = crate::vm::manager::HomeDiskLock::acquire(&home_lock_path).unwrap();
+
+    // Release the external HomeDiskLock after 250ms while VmManager waits up to 2s.
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        drop(held_lock);
+    });
+
+    let manager = VmManager::new(
+        Arc::clone(&fake) as Arc<dyn VmBackend>,
+        VmManagerConfig {
+            home_lock_wait_timeout: Duration::from_secs(2),
+            ..VmManagerConfig::default()
+        },
+    );
+    let lease = manager
+        .acquire_session(&spec, "exec-contender")
+        .await
+        .expect("VmManager must acquire session once concurrent HomeDiskLock releases");
+    manager
+        .release_session(&lease.account_key, &lease.session_id)
+        .await;
+    manager.shutdown_all(false).await.unwrap();
+}
+
+#[test]
+fn session_mirror_max_persisted_generation_enables_cold_restart_rebasing() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+
+    // Run 1: persist generation 2 chunk.
+    {
+        let mut m1 = SessionMirror::new(&state_dir, "acct-rebase").unwrap();
+        assert_eq!(m1.max_persisted_generation("claude"), 0);
+        let c1 = MirrorChunk::from_raw_bytes(
+            "acct-rebase",
+            "claude",
+            MirrorArtifactKind::JsonlRecord,
+            ".claude/projects/-workspace/s1.jsonl",
+            2,
+            0,
+            None,
+            b"{\"turn\":1}\n",
+            true,
+        );
+        m1.apply_chunk(&c1).unwrap();
+    }
+
+    // Run 2 (cold VM restart): guest emits gen=1, off=0; host rebases by +max_persisted_generation (2) -> gen=3!
+    {
+        let mut m2 = SessionMirror::new(&state_dir, "acct-rebase").unwrap();
+        let offset = m2.max_persisted_generation("claude");
+        assert_eq!(offset, 2);
+        let mut c2 = MirrorChunk::from_raw_bytes(
+            "acct-rebase",
+            "claude",
+            MirrorArtifactKind::JsonlRecord,
+            ".claude/projects/-workspace/s1.jsonl",
+            1 + offset,
+            0,
+            None,
+            b"{\"turn\":1}\n{\"turn\":2}\n",
+            true,
+        );
+        c2.generation = 1 + offset;
+        m2.apply_chunk(&c2).unwrap();
+        assert_eq!(m2.max_persisted_generation("claude"), 3);
+    }
+
+    // Run 3: interrupted multi-chunk cold-restart replacement MUST preserve the
+    // existing complete host transcript and clean up its staged temp file on drop!
+    let target = state_dir
+        .join("cages/acct-rebase/sessions-mirror/claude/.claude/projects/-workspace/s1.jsonl");
+    let before = fs::read(&target).unwrap();
+    {
+        let mut m3 = SessionMirror::new(&state_dir, "acct-rebase").unwrap();
+        let offset = m3.max_persisted_generation("claude");
+        assert_eq!(offset, 3);
+        let part1 = MirrorChunk::from_raw_bytes(
+            "acct-rebase",
+            "claude",
+            MirrorArtifactKind::JsonlRecord,
+            ".claude/projects/-workspace/s1.jsonl",
+            1 + offset,
+            0,
+            Some(22),
+            b"{\"turn\":1}\n",
+            false,
+        );
+        let ack1 = m3.apply_chunk(&part1).unwrap();
+        assert!(
+            !ack1.durable,
+            "incomplete replacement must not mark durable yet"
+        );
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            before,
+            "existing complete transcript must stay untouched until EOF"
+        );
+        // Drop `m3` without sending final EOF chunk (simulating disconnect/timeout).
+    }
+    assert_eq!(
+        fs::read(&target).unwrap(),
+        before,
+        "interrupted cold-restart replacement must preserve original transcript"
+    );
+    let left_tmps: Vec<_> = fs::read_dir(target.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+        .collect();
+    assert!(
+        left_tmps.is_empty(),
+        "dropping SessionMirror must clean up uncommitted staged temp files: {left_tmps:?}"
     );
 }

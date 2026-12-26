@@ -40,6 +40,10 @@ pub struct VmManagerConfig {
     pub default_idle_timeout: Duration,
     pub shutdown_grace: Duration,
     pub fstrim_on_idle_shutdown: bool,
+    /// Optional bounded duration to wait for an exclusive `home.img.lock` held
+    /// by another local process (e.g., concurrent `berth exec` or a previous
+    /// session finishing graceful shutdown). Zero fails immediately.
+    pub home_lock_wait_timeout: Duration,
 }
 
 impl Default for VmManagerConfig {
@@ -48,6 +52,7 @@ impl Default for VmManagerConfig {
             default_idle_timeout: DEFAULT_IDLE_SHUTDOWN_TIMEOUT,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             fstrim_on_idle_shutdown: true,
+            home_lock_wait_timeout: Duration::ZERO,
         }
     }
 }
@@ -94,13 +99,13 @@ pub struct ManagedVmSnapshot {
 }
 
 /// Single-writer exclusive lock guard for an account's `home.img` disk.
-struct HomeDiskLock {
+pub(crate) struct HomeDiskLock {
     lock_path: PathBuf,
     _file: File,
 }
 
 impl HomeDiskLock {
-    fn acquire(home_disk_path: &Path) -> Result<Self, VmError> {
+    pub(crate) fn acquire(home_disk_path: &Path) -> Result<Self, VmError> {
         let lock_path = lock_path_for_home_disk(home_disk_path);
         if let Some(parent) = lock_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -420,6 +425,9 @@ pub struct VmManager {
     account_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     vms: Arc<StdMutex<HashMap<String, ManagedAccountVm>>>,
     retained_unconfirmed: Arc<StdMutex<HashMap<String, RetainedUnconfirmedVm>>>,
+    in_flight_handles: Arc<StdMutex<HashMap<String, VmHandle>>>,
+    pending_acquires: Arc<StdMutex<HashMap<u64, tokio::sync::watch::Receiver<bool>>>>,
+    next_acquire_id: std::sync::atomic::AtomicU64,
 }
 
 impl VmManager {
@@ -431,6 +439,9 @@ impl VmManager {
             account_locks: StdMutex::new(HashMap::new()),
             vms: Arc::new(StdMutex::new(HashMap::new())),
             retained_unconfirmed: Arc::new(StdMutex::new(HashMap::new())),
+            in_flight_handles: Arc::new(StdMutex::new(HashMap::new())),
+            pending_acquires: Arc::new(StdMutex::new(HashMap::new())),
+            next_acquire_id: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
@@ -484,7 +495,7 @@ impl VmManager {
         let session_id = format!("sess-{}", Uuid::new_v4());
         let label = session_label.into();
 
-        let (reply_tx, reply_rx) =
+        let (mut reply_tx, reply_rx) =
             tokio::sync::oneshot::channel::<Result<VmSessionLease, VmError>>();
 
         let backend = Arc::clone(&self.backend);
@@ -494,7 +505,39 @@ impl VmManager {
         let config = self.config.clone();
         let spec_owned = spec.clone();
 
+        let acquire_id = self
+            .next_acquire_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+        let pending_acquires = Arc::clone(&self.pending_acquires);
+        {
+            pending_acquires
+                .lock()
+                .expect("pending_acquires lock poisoned")
+                .insert(acquire_id, done_rx);
+        }
+        struct PendingAcquireGuard {
+            id: u64,
+            map: Arc<StdMutex<HashMap<u64, tokio::sync::watch::Receiver<bool>>>>,
+            done_tx: tokio::sync::watch::Sender<bool>,
+        }
+        impl Drop for PendingAcquireGuard {
+            fn drop(&mut self) {
+                let _ = self.done_tx.send(true);
+                self.map
+                    .lock()
+                    .expect("pending_acquires lock poisoned")
+                    .remove(&self.id);
+            }
+        }
+        let pending_guard = PendingAcquireGuard {
+            id: acquire_id,
+            map: pending_acquires,
+            done_tx,
+        };
+
         tokio::spawn(async move {
+            let _pending_guard = pending_guard;
             let _acct_guard = acct_guard;
 
             if reply_tx.is_closed() {
@@ -581,12 +624,45 @@ impl VmManager {
                 return;
             }
 
-            // Cold path: lock home.img single-writer and pin image generation ref.
-            let home_lock = match HomeDiskLock::acquire(&spec_owned.layers.home_disk_path) {
-                Ok(lock) => lock,
-                Err(err) => {
-                    let _ = reply_tx.send(Err(err));
+            // Cold path: lock home.img single-writer (retrying up to
+            // `home_lock_wait_timeout` if another local Berth process holds it)
+            // and pin image generation ref.
+            let lock_deadline = Instant::now() + config.home_lock_wait_timeout;
+            let home_lock = loop {
+                if reply_tx.is_closed() {
                     return;
+                }
+                match HomeDiskLock::acquire(&spec_owned.layers.home_disk_path) {
+                    Ok(lock) => {
+                        if reply_tx.is_closed() {
+                            drop(lock);
+                            return;
+                        }
+                        break lock;
+                    }
+                    Err(VmError::LockConflict(_))
+                        if !config.home_lock_wait_timeout.is_zero()
+                            && Instant::now() < lock_deadline =>
+                    {
+                        let rem = lock_deadline.saturating_duration_since(Instant::now());
+                        tokio::select! {
+                            biased;
+                            _ = reply_tx.closed() => return,
+                            _ = tokio::time::sleep(rem.min(Duration::from_millis(150))) => {}
+                        }
+                    }
+                    Err(VmError::LockConflict(msg)) => {
+                        let actionable = format!(
+                            "{msg}. Another active Berth session is using account `{}` — wait for it to finish or select another account with `--account`.",
+                            spec_owned.account_key
+                        );
+                        let _ = reply_tx.send(Err(VmError::LockConflict(actionable)));
+                        return;
+                    }
+                    Err(err) => {
+                        let _ = reply_tx.send(Err(err));
+                        return;
+                    }
                 }
             };
             let image_pin = match image_store.as_ref() {
@@ -602,6 +678,11 @@ impl VmManager {
                 }
                 None => None,
             };
+            if reply_tx.is_closed() {
+                let resources = VmResourceLease::new(home_lock, image_pin, None);
+                resources.release_confirmed();
+                return;
+            }
             let mut ensure_spec = spec_owned.clone();
             let mut disposable_root_path: Option<PathBuf> = None;
 
@@ -949,8 +1030,28 @@ impl VmManager {
         }
     }
 
+    async fn drain_pending_acquires(&self) {
+        // Clone watch receivers without removing entries so an outer timeout
+        // cancelling `shutdown_all` leaves unfinished acquires visible to
+        // subsequent `force_shutdown_all`.
+        let receivers: Vec<tokio::sync::watch::Receiver<bool>> = {
+            self.pending_acquires
+                .lock()
+                .expect("pending_acquires lock poisoned")
+                .values()
+                .cloned()
+                .collect()
+        };
+        for mut rx in receivers {
+            if !*rx.borrow() {
+                let _ = rx.wait_for(|done| *done).await;
+            }
+        }
+    }
+
     /// Shuts down every running Micro-VM managed by this instance.
     pub async fn shutdown_all(&self, fstrim: bool) -> Result<usize, VmError> {
+        self.drain_pending_acquires().await;
         let mut accounts: Vec<String> = {
             self.vms
                 .lock()
@@ -979,6 +1080,118 @@ impl VmManager {
         Ok(count)
     }
 
+    /// Escalates forced termination (`force_kill`) across every registered,
+    /// retained, and in-flight-teardown Micro-VM so an outer graceful timeout
+    /// never strands a live VM or holds locks indefinitely.
+    pub async fn force_shutdown_all(&self) -> Result<usize, VmError> {
+        let mut count = 0usize;
+        let mut first_err: Option<VmError> = None;
+        let in_flight: Vec<VmHandle> = self
+            .in_flight_handles
+            .lock()
+            .expect("in_flight_handles lock poisoned")
+            .values()
+            .cloned()
+            .collect();
+        for handle in in_flight {
+            let b = Arc::clone(&self.backend);
+            match tokio::task::spawn_blocking(move || b.force_kill(&handle)).await {
+                Ok(Ok(())) => count += 1,
+                Ok(Err(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Err(join_err) => {
+                    if first_err.is_none() {
+                        first_err = Some(VmError::Backend {
+                            backend: self.backend.name(),
+                            message: format!("in-flight force_kill task failed: {join_err}"),
+                        });
+                    }
+                }
+            }
+        }
+        self.drain_pending_acquires().await;
+        let remaining_accounts: Vec<String> = {
+            let mut accounts: Vec<String> = self
+                .vms
+                .lock()
+                .expect("vms lock poisoned")
+                .keys()
+                .cloned()
+                .collect();
+            for item in self
+                .retained_unconfirmed
+                .lock()
+                .expect("retained_unconfirmed lock poisoned")
+                .values()
+            {
+                if !accounts.contains(&item.account_key) {
+                    accounts.push(item.account_key.clone());
+                }
+            }
+            accounts
+        };
+        for acct in remaining_accounts {
+            let acct_lock = self.account_lock(&acct);
+            let acct_guard = acct_lock.lock_owned().await;
+            let entry = {
+                let mut vms = self.vms.lock().expect("vms lock poisoned");
+                vms.remove(&acct)
+            };
+            if let Some(entry) = entry {
+                let vm_id = entry.handle.vm_id.clone();
+                self.in_flight_handles
+                    .lock()
+                    .expect("in_flight_handles lock poisoned")
+                    .insert(vm_id.clone(), entry.handle.clone());
+                let res = terminate_and_release_or_retain(
+                    &self.backend,
+                    &entry.handle,
+                    Some(&entry.transport),
+                    false,
+                    Duration::ZERO,
+                    true,
+                    entry.resources,
+                    &self.retained_unconfirmed,
+                )
+                .await;
+                self.in_flight_handles
+                    .lock()
+                    .expect("in_flight_handles lock poisoned")
+                    .remove(&vm_id);
+                drop(acct_guard);
+                match res {
+                    Ok(()) => count += 1,
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            } else {
+                let cleared =
+                    retry_retained_for_account(&self.backend, &self.retained_unconfirmed, &acct)
+                        .await;
+                drop(acct_guard);
+                match cleared {
+                    Ok(true) => count += 1,
+                    Ok(false) => {}
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(count)
+    }
+
     async fn teardown_vm_entry_supervised(
         &self,
         entry: ManagedAccountVm,
@@ -987,14 +1200,25 @@ impl VmManager {
     ) -> Result<(), VmError> {
         let backend = Arc::clone(&self.backend);
         let retained = Arc::clone(&self.retained_unconfirmed);
+        let in_flight = Arc::clone(&self.in_flight_handles);
         let grace = self.config.shutdown_grace;
+        let vm_id = entry.handle.vm_id.clone();
+        in_flight
+            .lock()
+            .expect("in_flight_handles lock poisoned")
+            .insert(vm_id.clone(), entry.handle.clone());
 
         // Cancellation-safe detached teardown supervisor: even if the caller drops
         // this future mid-shutdown, the supervisor holds `acct_guard`, `HomeDiskLock`,
         // and `ImagePin` until termination is confirmed (or retained on failure).
         let handle = tokio::spawn(async move {
             let _acct_guard = acct_guard;
-            teardown_entry_owned(backend, entry, fstrim, grace, retained).await
+            let res = teardown_entry_owned(backend, entry, fstrim, grace, retained).await;
+            in_flight
+                .lock()
+                .expect("in_flight_handles lock poisoned")
+                .remove(&vm_id);
+            res
         });
 
         handle.await.map_err(|e| VmError::Backend {
@@ -1032,13 +1256,31 @@ async fn terminate_vm_confirmed(
         && !tr.is_closed()
     {
         if !force_only {
-            let grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
-            let notify_timeout = grace.min(Duration::from_secs(2));
-            let _ = tokio::time::timeout(
+            // Coordinate deadlines so host wait_for_closed ALWAYS outlasts guest
+            // session draining + final sync + fstrim + /home/dev unmount + mux.close().
+            let guest_grace = grace.min(Duration::from_secs(6));
+            let grace_ms = u64::try_from(guest_grace.as_millis()).unwrap_or(u64::MAX);
+            let notify_timeout = guest_grace.min(Duration::from_secs(2));
+            let sent = tokio::time::timeout(
                 notify_timeout,
                 tr.send_control(ControlMessage::Shutdown { grace_ms, fstrim }),
             )
-            .await;
+            .await
+            .is_ok_and(|res| res.is_ok());
+            if sent {
+                let drain_wait = if backend.name() == "fake" {
+                    guest_grace.min(Duration::from_millis(150))
+                } else {
+                    guest_grace.saturating_add(Duration::from_secs(3))
+                };
+                if !tr.wait_for_closed(drain_wait).await {
+                    tracing::warn!(
+                        vm_id = %handle.vm_id,
+                        wait_ms = drain_wait.as_millis() as u64,
+                        "guest did not close control transport before shutdown drain deadline; closing transport"
+                    );
+                }
+            }
         }
         tr.close().await;
     }

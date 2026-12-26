@@ -377,6 +377,7 @@ pub trait GuestOsOps: Send + Sync {
         mtu: u32,
     ) -> Result<(), InitError>;
     fn fstrim(&self, mount_point: &Path) -> Result<u64, InitError>;
+    fn sync_fs(&self) {}
     fn send_signal(&self, pid: u32, signal: i32) -> Result<(), InitError>;
     fn path_exists(&self, path: &Path) -> bool;
 }
@@ -562,12 +563,14 @@ pub fn bootstrap_guest(
     } else {
         cfg.home_device.clone()
     };
+    let home_mount_options =
+        (is_real_root && cfg.home_fstype == "ext4").then(|| "nodelalloc,commit=2".to_string());
     let home_mount_spec = MountSpec {
         source: home_dev.clone(),
         target: home_dir.clone(),
         fstype: Some(cfg.home_fstype.clone()),
         flags: MountFlags::NOSUID | MountFlags::NODEV | MountFlags::RELATIME,
-        options: None,
+        options: home_mount_options,
     };
     if let Err(first_err) = ops.mount(&home_mount_spec) {
         let home_dev_path = Path::new(&home_dev);
@@ -579,20 +582,45 @@ pub fn bootstrap_guest(
                     "initial mount of verified-blank home volume failed; formatting fresh ext4 filesystem"
                 );
                 ops.format_ext4(home_dev_path)?;
-                ops.mount(&home_mount_spec)?;
+                if let Err(post_fmt_err) = ops.mount(&home_mount_spec) {
+                    let fallback_spec = MountSpec {
+                        options: None,
+                        ..home_mount_spec.clone()
+                    };
+                    ops.mount(&fallback_spec).map_err(|_| post_fmt_err)?;
+                }
             } else {
-                tracing::error!(
-                    device = %home_dev,
-                    error = %first_err,
-                    "refusing to run mkfs.ext4 on non-blank home disk after mount failure"
-                );
-                return Err(InitError::FormatFs {
-                    device: home_dev_path.to_path_buf(),
-                    fstype: cfg.home_fstype.clone(),
-                    reason: format!(
-                        "refusing to format non-blank home volume after mount failure: {first_err}"
-                    ),
-                });
+                // Non-blank disk: if the kernel rejected `nodelalloc,commit=2`, retry once
+                // with default mount options before failing closed.
+                let mut mounted_fallback = false;
+                if home_mount_spec.options.is_some() {
+                    let fallback_spec = MountSpec {
+                        options: None,
+                        ..home_mount_spec.clone()
+                    };
+                    if ops.mount(&fallback_spec).is_ok() {
+                        warn!(
+                            device = %home_dev,
+                            error = %first_err,
+                            "ext4 mount with nodelalloc,commit=2 failed; mounted with default options"
+                        );
+                        mounted_fallback = true;
+                    }
+                }
+                if !mounted_fallback {
+                    tracing::error!(
+                        device = %home_dev,
+                        error = %first_err,
+                        "refusing to run mkfs.ext4 on non-blank home disk after mount failure"
+                    );
+                    return Err(InitError::FormatFs {
+                        device: home_dev_path.to_path_buf(),
+                        fstype: cfg.home_fstype.clone(),
+                        reason: format!(
+                            "refusing to format non-blank home volume after mount failure: {first_err}"
+                        ),
+                    });
+                }
             }
         } else {
             return Err(first_err);
@@ -779,6 +807,43 @@ fn setup_zram_swap(ops: &dyn GuestOsOps, cfg: &BootConfig) -> Result<bool, InitE
     let dev_zram = cfg.resolve(&format!("/dev/{zram_name}"));
     ops.mkswap_and_swapon(&dev_zram)?;
     Ok(true)
+}
+
+/// Flushes all dirty filesystem buffers and cleanly unmounts (or remounts
+/// read-only if still busy) `home_dir` so the persistent `ext4` superblock is
+/// committed clean (`needs_recovery` cleared) BEFORE the VM powers off.
+pub fn sync_and_unmount_home(ops: &dyn GuestOsOps, home_dir: &Path) -> bool {
+    ops.sync_fs();
+    let clean_unmounted = match ops.umount(home_dir, false, false) {
+        Ok(()) => true,
+        Err(umount_err) => {
+            warn!(
+                home = %home_dir.display(),
+                error = %umount_err,
+                "clean umount of guest home failed; attempting read-only remount to flush ext4 journal"
+            );
+            let remount_ro = MountSpec {
+                source: String::new(),
+                target: home_dir.to_path_buf(),
+                fstype: None,
+                flags: MountFlags::REMOUNT | MountFlags::RDONLY,
+                options: None,
+            };
+            match ops.mount(&remount_ro) {
+                Ok(()) => true,
+                Err(remount_err) => {
+                    warn!(
+                        home = %home_dir.display(),
+                        error = %remount_err,
+                        "read-only remount of guest home failed; relying on sync(2)"
+                    );
+                    false
+                }
+            }
+        }
+    };
+    ops.sync_fs();
+    clean_unmounted
 }
 
 /// Real Linux syscall implementation of [`GuestOsOps`].
@@ -1320,6 +1385,13 @@ mod linux_sys {
             })
         }
 
+        fn sync_fs(&self) {
+            // SAFETY: sync(2) takes no arguments and flushes kernel dirty buffers.
+            unsafe {
+                libc::sync();
+            }
+        }
+
         fn send_signal(&self, pid: u32, signal: i32) -> Result<(), InitError> {
             let pid_t = libc::pid_t::try_from(pid).map_err(|_| InitError::Signal {
                 pid,
@@ -1404,9 +1476,24 @@ mod linux_sys {
         reap_zombies_with_registry(global_pid_registry()).orphaned_reaped
     }
 
-    /// Cleanly syncs filesystems and powers off the Micro-VM when PID 1 finishes
-    /// graceful shutdown (avoiding kernel `Attempted to kill init!` panic).
+    static HOME_UNMOUNTED_FOR_POWEROFF: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// Records that PID 1 has already cleanly unmounted (or remounted RO)
+    /// `/home/dev` during graceful `Shutdown`, avoiding a redundant second
+    /// `umount("/home/dev")` warning during `power_off_vm()`.
+    pub fn mark_home_unmounted() {
+        HOME_UNMOUNTED_FOR_POWEROFF.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Cleanly syncs filesystems, ensures `/home/dev` is unmounted or read-only,
+    /// and powers off the Micro-VM when PID 1 finishes graceful shutdown
+    /// (avoiding kernel `Attempted to kill init!` panic and dirty `ext4` journals).
     pub fn power_off_vm() {
+        if !HOME_UNMOUNTED_FOR_POWEROFF.load(std::sync::atomic::Ordering::Acquire) {
+            let _ =
+                super::sync_and_unmount_home(&LinuxGuestOsOps, Path::new(super::GUEST_HOME_DIR));
+        }
         // SAFETY: Valid Linux sync(2) + reboot(LINUX_REBOOT_CMD_POWER_OFF) syscalls for PID 1.
         unsafe {
             libc::sync();
@@ -1561,7 +1648,10 @@ pub fn global_pid_registry() -> &'static Arc<ManagedPidRegistry> {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux_sys::{power_off_vm, reap_zombies, reap_zombies_with_registry};
+pub use linux_sys::{mark_home_unmounted, power_off_vm, reap_zombies, reap_zombies_with_registry};
+
+#[cfg(not(target_os = "linux"))]
+pub fn mark_home_unmounted() {}
 
 #[cfg(not(target_os = "linux"))]
 pub fn power_off_vm() {}
@@ -1697,6 +1787,7 @@ pub enum OsOpRecord {
     Fstrim {
         mount_point: PathBuf,
     },
+    SyncFs,
     SendSignal {
         pid: u32,
         signal: i32,
@@ -1858,6 +1949,18 @@ impl MockGuestOsOps {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Returns how many times `sync_fs()` was invoked.
+    #[must_use]
+    pub fn sync_fs_count(&self) -> usize {
+        self.state
+            .lock()
+            .expect("mock lock")
+            .ops
+            .iter()
+            .filter(|op| matches!(op, OsOpRecord::SyncFs))
+            .count()
     }
 
     /// Returns all `umount` operations recorded so far (including namespace-targeted umounts).
@@ -2161,6 +2264,14 @@ impl GuestOsOps for MockGuestOsOps {
         Ok(st.fstrim_bytes)
     }
 
+    fn sync_fs(&self) {
+        self.state
+            .lock()
+            .expect("mock lock")
+            .ops
+            .push(OsOpRecord::SyncFs);
+    }
+
     fn send_signal(&self, pid: u32, signal: i32) -> Result<(), InitError> {
         let mut st = self.state.lock().expect("mock lock");
         st.ops.push(OsOpRecord::SendSignal { pid, signal });
@@ -2311,7 +2422,9 @@ mod tests {
         );
         let records = ops.records();
         assert!(
-            !records.iter().any(|r| matches!(r, OsOpRecord::FormatExt4 { .. })),
+            !records
+                .iter()
+                .any(|r| matches!(r, OsOpRecord::FormatExt4 { .. })),
             "mkfs.ext4 must NEVER be invoked on a non-blank home disk"
         );
     }
@@ -2512,6 +2625,62 @@ mod tests {
         );
         registry.unregister(managed_pid);
         assert!(!registry.is_managed(managed_pid));
+    }
+
+    #[test]
+    fn sync_and_unmount_home_unmounts_cleanly_and_falls_back_to_ro_remount() {
+        let ops = MockGuestOsOps::new().with_strict_virtual_paths();
+        let home = Path::new("/home/dev");
+
+        assert!(sync_and_unmount_home(&ops, home));
+        assert!(ops.sync_fs_count() >= 1);
+        assert_eq!(ops.umount_calls(), vec![(home.to_path_buf(), false, false)]);
+
+        // When umount returns EBUSY, fallback remounts read-only and calls sync_fs again.
+        let busy_ops = MockGuestOsOps::new().with_strict_virtual_paths();
+        busy_ops.fail_umount_at(home);
+        assert!(sync_and_unmount_home(&busy_ops, home));
+        assert!(busy_ops.sync_fs_count() >= 2);
+        let remounted_ro = busy_ops.records().iter().any(|r| {
+            matches!(
+                r,
+                OsOpRecord::Mount(spec)
+                    if spec.target == home
+                        && spec.flags.contains(MountFlags::REMOUNT | MountFlags::RDONLY)
+            )
+        });
+        assert!(
+            remounted_ro,
+            "EBUSY umount must fall back to MS_REMOUNT|MS_RDONLY"
+        );
+    }
+
+    #[test]
+    fn bootstrap_real_root_mounts_home_ext4_with_nodelalloc_commit_options() {
+        let ops = MockGuestOsOps::new().with_strict_virtual_paths();
+        ops.add_existing_path("/dev/sdb");
+        ops.add_existing_path("/dev/sdc");
+
+        let cfg = BootConfig {
+            root_prefix: PathBuf::from("/"),
+            device_poll_timeout: Duration::from_millis(50),
+            ..BootConfig::default()
+        };
+        bootstrap_guest(&ops, &cfg).expect("bootstrap succeeds");
+
+        let home_mount = ops
+            .records()
+            .into_iter()
+            .find_map(|r| match r {
+                OsOpRecord::Mount(spec) if spec.target == Path::new("/home/dev") => Some(spec),
+                _ => None,
+            })
+            .expect("home mount recorded");
+        assert_eq!(
+            home_mount.options.as_deref(),
+            Some("nodelalloc,commit=2"),
+            "real ext4 /home/dev mount must pass nodelalloc,commit=2"
+        );
     }
 
     #[cfg(target_os = "linux")]

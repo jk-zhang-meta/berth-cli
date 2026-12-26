@@ -137,6 +137,9 @@ enum BerthCommand {
         /// Optional work session ID.
         #[arg(long)]
         session_id: Option<String>,
+        /// Logical zone preference override (auto|cn_mainland|overseas|home_direct).
+        #[arg(long)]
+        zone: Option<String>,
         /// Output format (json|shell).
         #[arg(long, default_value = "json")]
         format: String,
@@ -614,7 +617,7 @@ enum Command {
         /// Host workspace directory to project at `/workspace` (defaults to current working directory).
         #[arg(long)]
         cwd: Option<PathBuf>,
-        /// Existing guest session ID to resume.
+        /// Existing guest or host session ID to resume.
         #[arg(long)]
         resume: Option<String>,
         /// Execution privilege tier (`read-only`, `workspace-write`, `full`; default: `read-only`).
@@ -641,6 +644,9 @@ enum Command {
         /// Optional comma-separated account preference queue.
         #[arg(long)]
         account: Option<String>,
+        /// Logical zone preference override (auto|cn_mainland|overseas|home_direct).
+        #[arg(long)]
+        zone: Option<String>,
         /// Print the compiled `ExecPlan` and redacted `GatewayBinding` without booting a VM.
         #[arg(long)]
         dry_run: bool,
@@ -843,6 +849,9 @@ enum Command {
         /// Optional work session ID.
         #[arg(long)]
         session_id: Option<String>,
+        /// Logical zone preference override (auto|cn_mainland|overseas|home_direct).
+        #[arg(long)]
+        zone: Option<String>,
         /// Output format (json|shell).
         #[arg(long, default_value = "json")]
         format: String,
@@ -903,7 +912,7 @@ enum Command {
         agent: String,
     },
 
-    /// Select the environment profile later `ags codex` / `ags claude` launches use.
+    /// Select the environment profile later `berth codex` / `berth claude` launches use.
     #[command(name = "env-use")]
     EnvUse {
         /// JSON path, `~/.config/ags/environments/NAME.json`, or bundled name
@@ -1040,7 +1049,7 @@ enum Command {
         /// a command to paste.
         ///
         /// On Unix this process is replaced by the agent, so it inherits the
-        /// terminal and there is no ags left waiting behind it.
+        /// terminal and there is no berth left waiting behind it.
         ///
         /// Aider and Cursor have no way to be pointed at a specific session.
         /// For those the agent is started plain, with a notice naming the file
@@ -1674,6 +1683,7 @@ fn main() -> ExitCode {
             output,
             key,
             account,
+            zone,
             dry_run,
             store_dir,
             prompt,
@@ -1693,6 +1703,7 @@ fn main() -> ExitCode {
                     output,
                     key,
                     account,
+                    zone,
                     dry_run,
                     store_dir,
                     prompt,
@@ -1821,6 +1832,7 @@ fn main() -> ExitCode {
             key,
             account,
             session_id,
+            zone,
             format,
         } => cmd_berth(
             BerthCommand::Lease {
@@ -1828,6 +1840,7 @@ fn main() -> ExitCode {
                 key,
                 account,
                 session_id,
+                zone,
                 format,
             },
             cli.json,
@@ -2101,7 +2114,7 @@ fn cmd_env_use(spec: &str, json_mode: bool) -> anyhow::Result<()> {
             selection.profile_id,
             selection.profile_path.display()
         );
-        println!("later `ags codex` / `ags claude` launches use this overlay");
+        println!("later `berth codex` / `berth claude` launches use this overlay");
     }
     Ok(())
 }
@@ -2112,7 +2125,7 @@ fn cmd_env_show(json_mode: bool) -> anyhow::Result<()> {
         if json_mode {
             println!("{{\"selected\":false}}");
         } else {
-            println!("no environment profile selected (ags env-use PATH|NAME)");
+            println!("no environment profile selected (berth env-use PATH|NAME)");
         }
         return Ok(());
     };
@@ -2194,7 +2207,9 @@ fn cmd_runtime(command: RuntimeCommand, json_mode: bool) -> anyhow::Result<()> {
             if json_mode {
                 println!("{}", serde_json::json!({ "selected": true, "name": name }));
             } else {
-                println!("runtime {name} selected for later ags launches, list, save, and restore");
+                println!(
+                    "runtime {name} selected for later berth launches, list, save, and restore"
+                );
                 println!("this does not hide server IP geolocation");
             }
         }
@@ -2218,7 +2233,7 @@ fn cmd_runtime(command: RuntimeCommand, json_mode: bool) -> anyhow::Result<()> {
                 return Ok(());
             }
             let Some(resolved) = resolved else {
-                println!("no runtime selected (ags runtime use NAME)");
+                println!("no runtime selected (berth runtime use NAME)");
                 return Ok(());
             };
             println!("selected {}", resolved.name);
@@ -2254,7 +2269,7 @@ fn cmd_runtime(command: RuntimeCommand, json_mode: bool) -> anyhow::Result<()> {
                 return Ok(());
             }
             if catalog.runtimes.is_empty() {
-                println!("no runtimes (ags runtime add NAME --provider codex --home PATH)");
+                println!("no runtimes (berth runtime add NAME --provider codex --home PATH)");
                 return Ok(());
             }
             for (name, runtime) in catalog.runtimes {
@@ -3276,6 +3291,7 @@ fn cmd_berth(command: BerthCommand, json_mode: bool) -> anyhow::Result<ExitCode>
             key,
             account,
             session_id,
+            zone,
             format,
         } => {
             if !matches!(format.as_str(), "json" | "shell") {
@@ -3283,6 +3299,7 @@ fn cmd_berth(command: BerthCommand, json_mode: bool) -> anyhow::Result<ExitCode>
             }
             let mut config = berth::berth::load_config(&paths)?
                 .ok_or(berth::berth::BerthError::NotConfigured)?;
+            let effective_zone = resolve_one_shot_zone_override(&config, zone.as_deref())?;
             let canonical_agent = berth::berth::validate_agent_name(&agent)?;
             let effective_iso = berth::berth::resolve_effective_isolation(&paths.state_dir, false)?;
             let resolved_auth = berth::berth::resolve_auth_for_agent(
@@ -3305,21 +3322,23 @@ fn cmd_berth(command: BerthCommand, json_mode: bool) -> anyhow::Result<ExitCode>
                 agent: canonical_agent.to_string(),
                 work_session_id: session_id,
                 account_preference: accounts,
-                zone_preference: config.zone_preference.clone(),
+                zone_preference: effective_zone,
                 isolation_mode: effective_iso.wire_lease_mode(),
                 cohort_hint: None,
                 rebind_ref: None,
                 ags_version: berth::berth::AGS_VERSION_HEADER_VALUE.to_string(),
             };
-            let lease =
-                berth::berth::acquire_lease_with_token(&config, &resolved_auth.bearer_token, &req)?;
+            let (lease, selected_ingress) = berth::berth::acquire_lease_and_select_ingress(
+                &paths,
+                &mut config,
+                &resolved_auth.bearer_token,
+                &req,
+            )?;
             let mut lease_guard = OwnedLeaseGuard::new(
                 config.clone(),
                 resolved_auth.bearer_token.clone(),
                 lease.lease_id.clone(),
             );
-            let selected_ingress =
-                berth::berth::select_best_ingress(&lease.zone.ingress_candidates)?;
             match format.as_str() {
                 "json" => {
                     println!(
@@ -5705,6 +5724,27 @@ fn cmd_berth_launch(
     )
 }
 
+/// Resolves an optional one-shot `--zone` override without mutating the saved
+/// `BerthConfig` so token refresh never persists a temporary flag into `berth.json`.
+fn resolve_one_shot_zone_override(
+    config: &berth::berth::BerthConfig,
+    zone_override: Option<&str>,
+) -> anyhow::Result<String> {
+    match zone_override {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if !berth::berth::VALID_ZONES.contains(&trimmed) {
+                anyhow::bail!(
+                    "zone_preference must be one of {}; got `{trimmed}`",
+                    berth::berth::VALID_ZONES.join("|")
+                );
+            }
+            Ok(trimmed.to_string())
+        }
+        None => Ok(config.zone_preference.clone()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_berth_launch_inner(
     paths: &berth::berth::BerthPaths,
@@ -5724,10 +5764,7 @@ fn cmd_berth_launch_inner(
 ) -> anyhow::Result<ExitCode> {
     let mut config =
         berth::berth::load_config(paths)?.ok_or(berth::berth::BerthError::NotConfigured)?;
-    if let Some(zone) = zone_override {
-        config.zone_preference = zone.trim().to_string();
-        config.validate()?;
-    }
+    let effective_zone = resolve_one_shot_zone_override(&config, zone_override)?;
     let canonical_agent = berth::berth::validate_agent_name(agent)?;
     // Verify host platform eligibility ONCE BEFORE auth/leasing (full ImageStore +
     // host backend readiness is verified below by `preflight_vm_readiness`).
@@ -5832,14 +5869,18 @@ fn cmd_berth_launch_inner(
             agent: canonical_agent.to_string(),
             work_session_id: current_session_id.clone(),
             account_preference: next_accounts.clone(),
-            zone_preference: config.zone_preference.clone(),
+            zone_preference: effective_zone.clone(),
             isolation_mode: isolation_mode.wire_lease_mode(),
             cohort_hint: next_cohort_hint.clone(),
             rebind_ref: next_rebind_ref.clone(),
             ags_version: berth::berth::AGS_VERSION_HEADER_VALUE.to_string(),
         };
-        let lease =
-            berth::berth::acquire_lease_with_token(&config, &resolved_auth.bearer_token, &req)?;
+        let (lease, selected) = berth::berth::acquire_lease_and_select_ingress(
+            paths,
+            &mut config,
+            &resolved_auth.bearer_token,
+            &req,
+        )?;
         vm_workspace.set_regional_env(&lease.cage.timezone, &lease.cage.locale);
         let mut lease_guard = OwnedLeaseGuard::new(
             config.clone(),
@@ -5853,7 +5894,6 @@ fn cmd_berth_launch_inner(
             .map(|id| format!("acct-{id}"))
             .unwrap_or_else(|| lease.cage.cage_id.clone());
 
-        let selected = berth::berth::select_best_ingress(&lease.zone.ingress_candidates)?;
         let rebind_dir = tempfile::Builder::new()
             .prefix("ags-berth-rebind-")
             .tempdir()?;
@@ -7005,6 +7045,7 @@ struct ExecCliArgs {
     output: Option<PathBuf>,
     key: Option<String>,
     account: Option<String>,
+    zone: Option<String>,
     dry_run: bool,
     store_dir: Option<PathBuf>,
     prompt: Option<String>,
@@ -8320,30 +8361,27 @@ fn format_workflow_diagnostics_summary(
     ))
 }
 
-/// Awaits OS termination signals (`SIGTERM` / `SIGHUP` on Unix, Ctrl-C on non-Unix)
+/// Awaits OS termination signals (`SIGINT` / `SIGTERM` / `SIGHUP` on Unix, Ctrl-C on non-Unix)
 /// so Micro-VM sessions tear down VMs and release `ImageStore` pins cleanly.
 async fn wait_for_termination_signal() -> i32 {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
+        async fn recv_opt(sig: &mut Option<tokio::signal::unix::Signal>) {
+            match sig.as_mut() {
+                Some(s) => {
+                    let _ = s.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        }
+        let mut sigint = signal(SignalKind::interrupt()).ok();
         let mut sigterm = signal(SignalKind::terminate()).ok();
         let mut sighup = signal(SignalKind::hangup()).ok();
-        match (sigterm.as_mut(), sighup.as_mut()) {
-            (Some(term), Some(hup)) => {
-                tokio::select! {
-                    _ = term.recv() => 143,
-                    _ = hup.recv() => 129,
-                }
-            }
-            (Some(term), None) => {
-                let _ = term.recv().await;
-                143
-            }
-            (None, Some(hup)) => {
-                let _ = hup.recv().await;
-                129
-            }
-            (None, None) => std::future::pending().await,
+        tokio::select! {
+            _ = recv_opt(&mut sigint) => 130,
+            _ = recv_opt(&mut sigterm) => 143,
+            _ = recv_opt(&mut sighup) => 129,
         }
     }
     #[cfg(not(unix))]
@@ -8358,7 +8396,7 @@ async fn wait_for_termination_signal() -> i32 {
 /// `ImageStore` pins are leaked.
 async fn shutdown_vm_manager_with_fallback(vm_manager: &berth::vm::VmManager, json_mode: bool) {
     let graceful = tokio::time::timeout(
-        std::time::Duration::from_secs(8),
+        std::time::Duration::from_secs(16),
         vm_manager.shutdown_all(true),
     )
     .await;
@@ -8380,14 +8418,22 @@ async fn shutdown_vm_manager_with_fallback(vm_manager: &berth::vm::VmManager, js
         }
     };
     if needs_force {
-        if let Err(err) = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            vm_manager.shutdown_all(false),
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            vm_manager.force_shutdown_all(),
         )
         .await
         {
-            if !json_mode {
-                eprintln!("[berth-vm] warning: forced VM teardown timed out: {err}");
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                if !json_mode {
+                    eprintln!("[berth-vm] warning: forced VM teardown failed: {err}");
+                }
+            }
+            Err(err) => {
+                if !json_mode {
+                    eprintln!("[berth-vm] warning: forced VM teardown timed out: {err}");
+                }
             }
         }
     }
@@ -8414,6 +8460,11 @@ struct ExecCommandRequest {
     inbox_attachments: Vec<berth::workstation::InboxAttachment>,
     host_home: PathBuf,
     workflow_assets: berth::agent_adapter::WorkflowAssetSpec,
+    account_key: String,
+    cage_home_dir: Option<PathBuf>,
+    priority_resume_id: Option<String>,
+    mirror_state_dir: Option<PathBuf>,
+    json_mode: bool,
 }
 
 /// `ExecSessionDriver` wiring `MountPolicyGuard` + `GrantEntry` + `SftpCoherenceHub` +
@@ -8428,6 +8479,11 @@ struct WorkspaceBoundExecDriver {
     inbox_attachments: Vec<berth::workstation::InboxAttachment>,
     host_home: PathBuf,
     workflow_assets: berth::agent_adapter::WorkflowAssetSpec,
+    account_key: String,
+    cage_home_dir: Option<PathBuf>,
+    priority_resume_id: Option<String>,
+    mirror_state_dir: Option<PathBuf>,
+    json_mode: bool,
 }
 
 impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
@@ -8626,7 +8682,38 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                             &att.mime,
                             &att.data,
                         );
-                        lease.transport.deliver_inbox(item).await?;
+                        lease.transport.deliver_inbox_confirmed(item).await?;
+                    }
+                    if let Some(ref cage_home) = self.cage_home_dir {
+                        let mut no_shutdown = None;
+                        match seed_workspace_sessions_into_guest(
+                            &mut control_sub,
+                            &lease.transport,
+                            &invocation.session_id,
+                            &self.account_key,
+                            cage_home,
+                            &invocation.agent_id,
+                            self.priority_resume_id.as_deref(),
+                            self.json_mode,
+                            &mut no_shutdown,
+                        )
+                        .await
+                        {
+                            Ok(Some(early_code)) => {
+                                return Ok(berth::vm::RawExecOutput {
+                                    stdout: String::new(),
+                                    stderr: stderr_msg,
+                                    exit_code: early_code,
+                                });
+                            }
+                            Ok(None) => {}
+                            Err(err) if self.priority_resume_id.is_some() => {
+                                return Err(berth::vm::VmError::Exec(format!(
+                                    "failed seeding requested --resume session into guest VM: {err}"
+                                )));
+                            }
+                            Err(_) => {}
+                        }
                     }
 
                     let exec_stream = lease
@@ -8719,6 +8806,23 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                     )))
                 }
             };
+            // Mirror guest sessions OUTSIDE the exec deadline so a completed turn
+            // never becomes a timeout, and cancelled runs still get a brief pull.
+            if let Some(ref state_dir) = self.mirror_state_dir {
+                let mirror_cap = if res.is_ok() {
+                    std::time::Duration::from_secs(5)
+                } else {
+                    std::time::Duration::from_secs(2)
+                };
+                mirror_guest_sessions_to_host_bounded(
+                    &lease.transport,
+                    state_dir,
+                    &self.account_key,
+                    &invocation.agent_id,
+                    mirror_cap,
+                )
+                .await;
+            }
             drop(cleanup);
             res
         })
@@ -8739,6 +8843,11 @@ async fn execute_vm_command(
         inbox_attachments: cmd_req.inbox_attachments,
         host_home: cmd_req.host_home,
         workflow_assets: cmd_req.workflow_assets,
+        account_key: cmd_req.account_key,
+        cage_home_dir: cmd_req.cage_home_dir,
+        priority_resume_id: cmd_req.priority_resume_id,
+        mirror_state_dir: cmd_req.mirror_state_dir,
+        json_mode: cmd_req.json_mode,
     });
     let orchestrator = berth::vm::ExecOrchestrator::with_driver(registry, vm_manager, driver);
     orchestrator.execute(cmd_req.orchestrated_params).await
@@ -8814,7 +8923,10 @@ fn launch_interactive_vm_session(params: VmInteractiveLaunchParams<'_>) -> anyho
     let vm_manager = std::sync::Arc::new(
         berth::vm::VmManager::new(
             std::sync::Arc::clone(&params.ready.backend),
-            berth::vm::VmManagerConfig::default(),
+            berth::vm::VmManagerConfig {
+                home_lock_wait_timeout: std::time::Duration::from_secs(5),
+                ..berth::vm::VmManagerConfig::default()
+            },
         )
         .with_image_store(std::sync::Arc::clone(&params.ready.store)),
     );
@@ -8847,6 +8959,7 @@ fn launch_interactive_vm_session(params: VmInteractiveLaunchParams<'_>) -> anyho
             params.account_key,
             params.real_home,
             params.cage_home_dir,
+            Some(params.state_dir),
             gateway_ctx,
             params.shim.listen_addr(),
             params.shim.status_handle(),
@@ -8932,8 +9045,10 @@ fn collect_seedable_agent_session_files(
             if meta.file_type().is_symlink() || !meta.file_type().is_file() {
                 return;
             }
+            let is_priority = priority_session_id
+                .is_some_and(|id| seed_rel_path_matches_resume_id(agent_id, &rel_path, id));
             let size_bytes = meta.len();
-            if size_bytes == 0 || size_bytes > MAX_GUEST_SEED_FILE_BYTES {
+            if !is_priority && (size_bytes == 0 || size_bytes > MAX_GUEST_SEED_FILE_BYTES) {
                 return;
             }
             let mtime_secs = meta
@@ -8941,8 +9056,6 @@ fn collect_seedable_agent_session_files(
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64);
-            let is_priority = priority_session_id
-                .is_some_and(|id| seed_rel_path_matches_resume_id(agent_id, &rel_path, id));
             found.push(SeedableSessionFile {
                 rel_path,
                 host_path,
@@ -9230,15 +9343,21 @@ async fn seed_workspace_sessions_into_guest(
             })
             .await;
         let Ok(Ok((mut file, total_bytes))) = open_res else {
-            if item.is_priority && !json_mode {
-                eprintln!(
-                    "[berth-vm] warning: failed opening prioritized `--resume` session file `{}` for VM seeding",
+            if item.is_priority {
+                anyhow::bail!(
+                    "failed opening prioritized `--resume` session file `{}` for VM seeding",
                     item.rel_path
                 );
             }
             continue;
         };
         if total_bytes == 0 || total_bytes > MAX_GUEST_SEED_FILE_BYTES {
+            if item.is_priority {
+                anyhow::bail!(
+                    "prioritized `--resume` session file `{}` has invalid size ({total_bytes} bytes; must be 1..={MAX_GUEST_SEED_FILE_BYTES})",
+                    item.rel_path
+                );
+            }
             continue;
         }
         let _ = item.size_bytes;
@@ -9267,9 +9386,9 @@ async fn seed_workspace_sessions_into_guest(
             let (next_file, next_hasher, chunk) = match read_res {
                 Ok(Ok(triple)) => triple,
                 _ => {
-                    if item.is_priority && !json_mode {
-                        eprintln!(
-                            "[berth-vm] warning: failed reading prioritized `--resume` session file `{}` for VM seeding",
+                    if item.is_priority {
+                        anyhow::bail!(
+                            "failed reading prioritized `--resume` session file `{}` for VM seeding",
                             item.rel_path
                         );
                     }
@@ -9280,9 +9399,9 @@ async fn seed_workspace_sessions_into_guest(
             hasher = next_hasher;
 
             if chunk.len() != want {
-                if item.is_priority && !json_mode {
-                    eprintln!(
-                        "[berth-vm] warning: prioritized `--resume` session file `{}` changed size during VM seeding",
+                if item.is_priority {
+                    anyhow::bail!(
+                        "prioritized `--resume` session file `{}` changed size during VM seeding",
                         item.rel_path
                     );
                 }
@@ -9331,6 +9450,12 @@ async fn seed_workspace_sessions_into_guest(
             let req_id = match send_res {
                 Ok(id) => id,
                 Err(err) => {
+                    if item.is_priority {
+                        anyhow::bail!(
+                            "failed sending prioritized `--resume` session seed `{}`: {err}",
+                            item.rel_path
+                        );
+                    }
                     if !json_mode {
                         eprintln!("[berth-vm] warning: session seeding stopped ({err})");
                     }
@@ -9357,6 +9482,12 @@ async fn seed_workspace_sessions_into_guest(
                     ) => ev,
                 };
                 let Ok(Ok(Some(env))) = next_ev else {
+                    if item.is_priority {
+                        anyhow::bail!(
+                            "guest did not acknowledge prioritized `--resume` session seed `{}`",
+                            item.rel_path
+                        );
+                    }
                     if !json_mode {
                         eprintln!(
                             "[berth-vm] warning: guest did not acknowledge session seed for `{}`; continuing launch",
@@ -9405,6 +9536,12 @@ async fn seed_workspace_sessions_into_guest(
                             || message.contains("unknown variant")
                             || message.contains("seed_home_file_chunk")
                         {
+                            if item.is_priority {
+                                anyhow::bail!(
+                                    "guest image does not support host session seeding for prioritized `--resume` `{}` ({code}); update VM image with `berth vm update`",
+                                    item.rel_path
+                                );
+                            }
                             if !json_mode {
                                 eprintln!(
                                     "[berth-vm] warning: guest image does not support host session seeding ({code}); update VM image with `berth vm update`"
@@ -9453,6 +9590,74 @@ async fn seed_workspace_sessions_into_guest(
     Ok(None)
 }
 
+/// Performs a bounded best-effort one-way `ChannelKind::SessionSync` pull from
+/// the guest Micro-VM into `<state_dir>/cages/<account_key>/sessions-mirror/` so
+/// host tools (`berth ls`, `berth save`) see sessions created inside the VM
+/// without booting it again.
+async fn mirror_guest_sessions_to_host_bounded(
+    transport: &berth::vm::GuestTransport,
+    state_dir: &Path,
+    account_key: &str,
+    provider: &str,
+    timeout: std::time::Duration,
+) -> usize {
+    if transport.is_closed() {
+        return 0;
+    }
+    let Ok(mut mirror) = berth::vm::SessionMirror::new(state_dir, account_key) else {
+        return 0;
+    };
+    let gen_offset = mirror.max_persisted_generation(provider);
+    let sync_fut = async {
+        let Ok(stream) = transport
+            .open_channel(berth_protocol::ChannelKind::SessionSync)
+            .await
+        else {
+            return 0usize;
+        };
+        let (reader, writer) = stream.split();
+        let req_id = transport.next_correlation_id();
+        let req_env = berth_protocol::ControlEnvelope::new(
+            req_id,
+            berth_protocol::ControlMessage::SessionSyncRequest {
+                account_key: account_key.to_string(),
+                provider: provider.to_string(),
+                since_generation: 0,
+            },
+        );
+        if writer.send_control(&req_env).await.is_err() {
+            return 0;
+        }
+        // Closing host->guest write half signals the guest handler to exit cleanly
+        // with EOF after flushing all SessionSyncChunk frames.
+        let _ = writer.finish().await;
+
+        let mut applied = 0usize;
+        while let Ok(Some(env)) = reader.recv_control().await {
+            if let berth_protocol::ControlMessage::SessionSyncChunk { .. } = &env.payload
+                && let Ok(mut chunk) = berth::vm::MirrorChunk::from_control_message(&env.payload)
+            {
+                let orig_gen = chunk.generation;
+                chunk.generation = orig_gen.saturating_add(gen_offset);
+                if let Ok(ack) = mirror.apply_chunk(&chunk) {
+                    applied += 1;
+                    if ack.durable {
+                        let _ = transport
+                            .send_control(berth_protocol::ControlMessage::SessionSyncAck {
+                                generation: orig_gen,
+                                offset: ack.offset,
+                                durable: true,
+                            })
+                            .await;
+                    }
+                }
+            }
+        }
+        applied
+    };
+    tokio::time::timeout(timeout, sync_fut).await.unwrap_or(0)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_interactive_vm_session_async(
     registry: std::sync::Arc<berth::agent_adapter::AgentRegistry>,
@@ -9463,6 +9668,7 @@ async fn run_interactive_vm_session_async(
     account_key: &str,
     real_home: &Path,
     cage_home_dir: Option<&Path>,
+    mirror_state_dir: Option<&Path>,
     gateway_ctx: berth::agent_adapter::GatewayContext,
     gateway_shim_addr: std::net::SocketAddr,
     status_handle: berth::cage_shim::LiveStatusHandle,
@@ -9935,10 +10141,12 @@ async fn run_interactive_vm_session_async(
         };
 
         let mut exit_code: Option<i32> = None;
+        let mut cancelled_by_signal = false;
         loop {
             let next_ev = tokio::select! {
                 biased;
                 sig_code = wait_opt_shutdown(&mut shutdown_rx) => {
+                    cancelled_by_signal = true;
                     let _ = tokio::time::timeout(
                         std::time::Duration::from_millis(500),
                         vm_lease.transport.send_control(
@@ -9947,6 +10155,22 @@ async fn run_interactive_vm_session_async(
                             },
                         ),
                     )
+                    .await;
+                    // Give the guest child up to 600ms to flush its final transcript
+                    // and emit `SessionExited` before mirroring.
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(600), async {
+                        while let Ok(Some(env)) = control_sub.recv().await {
+                            if matches!(
+                                env.payload,
+                                berth_protocol::ControlMessage::SessionExited {
+                                    session_id: ref sid,
+                                    ..
+                                } if sid == &session_id
+                            ) {
+                                break;
+                            }
+                        }
+                    })
                     .await;
                     exit_code = Some(sig_code);
                     break;
@@ -9983,6 +10207,24 @@ async fn run_interactive_vm_session_async(
         resize_task.abort();
         pty_in_task.abort();
 
+        if exit_code.is_some()
+            && let Some(state_dir) = mirror_state_dir
+        {
+            let cap = if cancelled_by_signal {
+                std::time::Duration::from_secs(2)
+            } else {
+                std::time::Duration::from_secs(5)
+            };
+            mirror_guest_sessions_to_host_bounded(
+                &vm_lease.transport,
+                state_dir,
+                account_key,
+                spec.id,
+                cap,
+            )
+            .await;
+        }
+
         exit_code.ok_or_else(|| {
             anyhow::anyhow!(
                 "Micro-VM control stream reached EOF before receiving SessionExited for '{session_id}'"
@@ -10015,6 +10257,53 @@ struct ExecDryRunSummary {
     gateway_binding: serde_json::Value,
     prompt_injection: serde_json::Value,
     vm_status: serde_json::Value,
+}
+
+/// Maximum raw bytes for an inline single-frame `ControlMessage::InboxDeliver`
+/// attachment (base64 expands 4/3 -> ~240 KiB, safely beneath `MAX_CONTROL_JSON_BYTES` = 256 KiB).
+const MAX_INLINE_INBOX_FILE_BYTES: usize = 180 * 1024;
+
+fn validate_inline_inbox_attachment_size(
+    att: &berth::workstation::InboxAttachment,
+) -> anyhow::Result<()> {
+    if att.data.len() > MAX_INLINE_INBOX_FILE_BYTES {
+        anyhow::bail!(
+            "attachment `{}` ({} bytes) exceeds the {} KiB inline inbox wire frame limit; place larger files in the workspace directory instead",
+            att.original_name,
+            att.data.len(),
+            MAX_INLINE_INBOX_FILE_BYTES / 1024
+        );
+    }
+    Ok(())
+}
+
+/// Formats neutral attachment metadata for `berth exec --attach` so every agent
+/// receives `/tmp/inbox` as an allowed directory (`--add-dir /tmp/inbox`) and
+/// sees the exact guest paths in its prompt without leaking raw host paths.
+fn build_exec_attach_args_and_prompt(
+    prompt: String,
+    attachments: &[(String, String, u64)],
+) -> (Vec<String>, String) {
+    if attachments.is_empty() {
+        return (Vec::new(), prompt);
+    }
+    let mut header = String::from("[Attached files in /tmp/inbox:]\n");
+    for (original_name, guest_path, size_bytes) in attachments {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            header,
+            "- {original_name} -> {guest_path} ({size_bytes} bytes)"
+        );
+    }
+    let merged_prompt = if prompt.trim().is_empty() {
+        header
+    } else {
+        format!("{header}\n{prompt}")
+    };
+    (
+        vec![berth::workstation::GUEST_INBOX_DIR.to_string()],
+        merged_prompt,
+    )
 }
 
 fn build_exec_dry_run_summary(
@@ -10071,10 +10360,15 @@ fn build_exec_dry_run_summary(
     let inbox =
         berth::workstation::InboxBroker::new(sensitive_guard).with_strip_png_on_ingest(true);
     let mut attachments = Vec::with_capacity(args.attach.len());
-    let mut attach_guest_paths = Vec::with_capacity(args.attach.len());
+    let mut attach_manifest = Vec::with_capacity(args.attach.len());
     for file_path in &args.attach {
         let ingested = inbox.ingest_file(file_path)?;
-        attach_guest_paths.push(ingested.guest_path.clone());
+        validate_inline_inbox_attachment_size(&ingested)?;
+        attach_manifest.push((
+            ingested.original_name.clone(),
+            ingested.guest_path.clone(),
+            ingested.size_bytes,
+        ));
         attachments.push(SanitizedAttachmentSummary {
             file_id: ingested.file_id,
             filename: ingested.filename,
@@ -10085,9 +10379,11 @@ fn build_exec_dry_run_summary(
             mime: ingested.mime,
         });
     }
+    let (attach_guest_paths, prompt_with_attachments) =
+        build_exec_attach_args_and_prompt(prompt, &attach_manifest);
 
     let request = berth::agent_adapter::ExecRequest {
-        prompt,
+        prompt: prompt_with_attachments,
         mode,
         resume_session_id: args.resume.clone(),
         json_output: json_mode,
@@ -10189,19 +10485,40 @@ fn build_exec_dry_run_summary(
             "config_patches": config_patch_summaries,
             "subprocess_scrub_keys": binding.subprocess_scrub_keys,
         }),
-        prompt_injection: serde_json::json!({
-            "cli_args": prompt_injection.cli_args,
-            "guest_files": prompt_injection
-                .guest_files
-                .iter()
-                .map(|f| serde_json::json!({
-                    "guest_path": f.guest_path,
-                    "mode": format!("{:#o}", f.mode),
-                    "write_mode": f.write_mode,
-                    "bytes": f.content.len(),
-                }))
-                .collect::<Vec<_>>(),
-        }),
+        prompt_injection: {
+            let rewrite_prompt = |text: &str| -> String {
+                if !plan.workstation_enabled
+                    && text.contains(berth::agent_adapter::NEUTRAL_WORKSTATION_PROMPT)
+                {
+                    text.replace(
+                        berth::agent_adapter::NEUTRAL_WORKSTATION_PROMPT,
+                        berth::agent_adapter::NEUTRAL_LOCAL_ONLY_PROMPT,
+                    )
+                } else {
+                    text.to_string()
+                }
+            };
+            serde_json::json!({
+                "cli_args": prompt_injection
+                    .cli_args
+                    .iter()
+                    .map(|a| rewrite_prompt(a))
+                    .collect::<Vec<_>>(),
+                "guest_files": prompt_injection
+                    .guest_files
+                    .iter()
+                    .map(|f| {
+                        let rendered = rewrite_prompt(&f.content);
+                        serde_json::json!({
+                            "guest_path": f.guest_path,
+                            "mode": format!("{:#o}", f.mode),
+                            "write_mode": f.write_mode,
+                            "bytes": rendered.len(),
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            })
+        },
         vm_status: serde_json::json!({
             "ready": vm_ready,
             "backend": vm_status.backend.backend_name,
@@ -10483,6 +10800,37 @@ fn ensure_hcs_home_vhdx_exists(
             )
         })?;
     }
+    // Serialize first-use VHDX creation and legacy migration across concurrent
+    // local Berth processes using a dedicated preparation lockfile so two
+    // simultaneous starts never race on creation or a shared temp filename.
+    let prep_lock_path = home_disk_path.with_extension("vhdx.prep.lock");
+    let prep_lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&prep_lock_path)
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "open HCS home disk preparation lock {}: {e}",
+                prep_lock_path.display()
+            )
+        })?;
+    let lock_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while prep_lock_file.try_lock().is_err() {
+        if std::time::Instant::now() >= lock_deadline {
+            anyhow::bail!(
+                "timed out waiting for concurrent HCS home disk preparation lock ({})",
+                prep_lock_path.display()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if home_disk_path.exists() {
+        return Ok(());
+    }
+    let _prep_lock_guard = prep_lock_file;
+
     let win_path = berth::vm::to_windows_path(home_disk_path)
         .map_err(|e| anyhow::anyhow!("convert HCS home disk path to Windows path: {e}"))?;
 
@@ -10508,7 +10856,11 @@ fn ensure_hcs_home_vhdx_exists(
         let migrated = match std::fs::rename(&legacy_home_vhdx, home_disk_path) {
             Ok(()) => true,
             Err(_) => {
-                let tmp_path = home_disk_path.with_extension("vhdx.migrate.tmp");
+                let tmp_path = home_disk_path.with_file_name(format!(
+                    ".home.vhdx.migrate.{}.{}.tmp",
+                    std::process::id(),
+                    uuid::Uuid::new_v4().simple()
+                ));
                 let copy_res = (|| -> std::io::Result<()> {
                     std::fs::copy(&legacy_home_vhdx, &tmp_path)?;
                     if let Ok(f) = std::fs::File::open(&tmp_path) {
@@ -10683,13 +11035,19 @@ fn cmd_exec(args: ExecCliArgs, json_mode: bool) -> anyhow::Result<ExitCode> {
         berth::host_mounts::SensitivePathGuard::new(&real_home, &paths.state_dir, config_dir, &[]);
     let inbox =
         berth::workstation::InboxBroker::new(sensitive_guard).with_strip_png_on_ingest(true);
-    let mut attach_guest_paths = Vec::with_capacity(args.attach.len());
     let mut inbox_attachments = Vec::with_capacity(args.attach.len());
+    let mut attach_manifest = Vec::with_capacity(args.attach.len());
     for file_path in &args.attach {
         let ingested = inbox.ingest_file(file_path)?;
-        attach_guest_paths.push(ingested.guest_path.clone());
+        validate_inline_inbox_attachment_size(&ingested)?;
+        attach_manifest.push((
+            ingested.original_name.clone(),
+            ingested.guest_path.clone(),
+            ingested.size_bytes,
+        ));
         inbox_attachments.push(ingested);
     }
+    let (attach_guest_paths, prompt) = build_exec_attach_args_and_prompt(prompt, &attach_manifest);
 
     // Verify Micro-VM image store & host virtualization backend fail-closed (NEVER bypass isolation!).
     let store_dir = resolve_vm_store_dir(&paths.state_dir, args.store_dir.as_deref());
@@ -10722,6 +11080,7 @@ fn cmd_exec(args: ExecCliArgs, json_mode: bool) -> anyhow::Result<ExitCode> {
     // Acquire Berth lease & start loopback CageShim for the guest's gateway binding.
     let mut config =
         berth::berth::load_config(&paths)?.ok_or(berth::berth::BerthError::NotConfigured)?;
+    let effective_zone = resolve_one_shot_zone_override(&config, args.zone.as_deref())?;
     let resolved_auth =
         berth::berth::resolve_auth_for_agent(&paths, &mut config, spec.id, args.key.as_deref())?;
     let accounts: Vec<String> = args
@@ -10739,22 +11098,24 @@ fn cmd_exec(args: ExecCliArgs, json_mode: bool) -> anyhow::Result<ExitCode> {
         agent: spec.id.to_string(),
         work_session_id: args.resume.clone(),
         account_preference: accounts,
-        zone_preference: config.zone_preference.clone(),
+        zone_preference: effective_zone,
         isolation_mode: berth::berth::IsolationMode::Vm.wire_lease_mode(),
         cohort_hint: None,
         rebind_ref: None,
         ags_version: berth::berth::AGS_VERSION_HEADER_VALUE.to_string(),
     };
-    let lease =
-        berth::berth::acquire_lease_with_token(&config, &resolved_auth.bearer_token, &lease_req)?;
+    let (lease, selected) = berth::berth::acquire_lease_and_select_ingress(
+        &paths,
+        &mut config,
+        &resolved_auth.bearer_token,
+        &lease_req,
+    )?;
     workspace_binding.set_regional_env(&lease.cage.timezone, &lease.cage.locale);
     let mut lease_guard = OwnedLeaseGuard::new(
         config.clone(),
         resolved_auth.bearer_token.clone(),
         lease.lease_id.clone(),
     );
-
-    let selected = berth::berth::select_best_ingress(&lease.zone.ingress_candidates)?;
     let (exec_os, exec_os_version, exec_arch) = detect_exec_os_identity();
     let mut shim = berth::cage_shim::CageShim::start(berth::cage_shim::CageShimConfig {
         bind_addr: "127.0.0.1:0".to_string(),
@@ -10801,6 +11162,88 @@ fn cmd_exec(args: ExecCliArgs, json_mode: bool) -> anyhow::Result<ExitCode> {
         .filter(|&id| id > 0)
         .map(|id| format!("acct-{id}"))
         .unwrap_or_else(|| lease.cage.cage_id.clone());
+
+    // When `berth exec --resume <id>` targets a host session (or cage prefix),
+    // sync workspace sessions and import the target into the isolated cage home
+    // so the guest seeds it before opening `ChannelKind::Exec`.
+    let mut effective_resume_id = args.resume;
+    let mut exec_cage_home_dir: Option<PathBuf> = None;
+    if let Some(ref requested_resume) = effective_resume_id.clone()
+        && berth::session_hub::auto_import_host_sessions_enabled()
+        && let Ok(account_home) = berth::cage_fs::prepare_account_cage_home(
+            &paths.state_dir,
+            lease.account_id,
+            &lease.cage,
+        )
+    {
+        let guest_cwd_path = Path::new("/workspace");
+        if let Ok(sync_agent) = berth::session_hub::canonical_agent_name(spec.id) {
+            let sync_limit = berth::session_hub::host_session_sync_limit_from_env();
+            let _ = berth::session_hub::sync_workspace_host_sessions_into_cage(
+                &paths,
+                sync_agent,
+                &cwd,
+                guest_cwd_path,
+                &account_home,
+                &real_home,
+                sync_limit,
+                Some(requested_resume.as_str()),
+            );
+        }
+        let synthetic_resume_args: Vec<String> = match spec.id {
+            "codex" => vec!["resume".to_string(), requested_resume.clone()],
+            "agy" => vec!["--conversation".to_string(), requested_resume.clone()],
+            _ => vec!["--resume".to_string(), requested_resume.clone()],
+        };
+        match berth::session_hub::auto_import_host_resume_if_needed(
+            &paths,
+            spec.id,
+            &synthetic_resume_args,
+            guest_cwd_path,
+            &account_home,
+            &real_home,
+        ) {
+            berth::session_hub::AutoHostResumeOutcome::ExpandedCagePrefix {
+                target_session_id,
+                ..
+            }
+            | berth::session_hub::AutoHostResumeOutcome::MappedSyncedHostSession {
+                target_session_id,
+                ..
+            }
+            | berth::session_hub::AutoHostResumeOutcome::Imported {
+                target_session_id, ..
+            } => {
+                effective_resume_id = Some(target_session_id);
+            }
+            berth::session_hub::AutoHostResumeOutcome::Ambiguous {
+                requested_id,
+                match_count,
+            } => {
+                lease_renewer.stop();
+                shim.shutdown();
+                lease_guard.release_now();
+                anyhow::bail!(
+                    "ambiguous {} session prefix `{requested_id}` ({match_count} matches); pass the full session ID",
+                    spec.id
+                );
+            }
+            berth::session_hub::AutoHostResumeOutcome::SkippedWithWarning {
+                requested_id,
+                reason,
+            } => {
+                if !json_mode {
+                    eprintln!(
+                        "[berth] warning: could not auto-import host {} session `{requested_id}` into isolated cage ({reason}); passing ID through to guest",
+                        spec.id
+                    );
+                }
+            }
+            berth::session_hub::AutoHostResumeOutcome::Unchanged => {}
+        }
+        exec_cage_home_dir = Some(account_home.home_dir);
+    }
+
     let mut vm_spec = build_account_vm_spec_from_manifest(
         &store,
         &manifest,
@@ -10829,8 +11272,14 @@ fn cmd_exec(args: ExecCliArgs, json_mode: bool) -> anyhow::Result<ExitCode> {
     );
 
     let vm_manager = std::sync::Arc::new(
-        berth::vm::VmManager::new(backend, berth::vm::VmManagerConfig::default())
-            .with_image_store(std::sync::Arc::new(store)),
+        berth::vm::VmManager::new(
+            backend,
+            berth::vm::VmManagerConfig {
+                home_lock_wait_timeout: std::time::Duration::from_secs(args.timeout.clamp(5, 60)),
+                ..berth::vm::VmManagerConfig::default()
+            },
+        )
+        .with_image_store(std::sync::Arc::new(store)),
     );
     let upstream: std::sync::Arc<dyn berth::vm::UpstreamEgressConnector> = std::sync::Arc::new(
         CageShimUpstreamConnector::new(shim.proxy_addr(), shim.proxy_token()),
@@ -10848,7 +11297,7 @@ fn cmd_exec(args: ExecCliArgs, json_mode: bool) -> anyhow::Result<ExitCode> {
             request: berth::agent_adapter::ExecRequest {
                 prompt,
                 mode,
-                resume_session_id: args.resume,
+                resume_session_id: effective_resume_id.clone(),
                 json_output: json_mode,
                 attach_paths: attach_guest_paths,
                 timeout_secs: args.timeout,
@@ -10862,6 +11311,11 @@ fn cmd_exec(args: ExecCliArgs, json_mode: bool) -> anyhow::Result<ExitCode> {
         inbox_attachments,
         host_home: real_home,
         workflow_assets: adapter.workflow_assets(),
+        account_key,
+        cage_home_dir: exec_cage_home_dir,
+        priority_resume_id: effective_resume_id,
+        mirror_state_dir: Some(paths.state_dir.clone()),
+        json_mode,
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -13169,7 +13623,7 @@ fn cmd_list(
         }
         if skipped.len() > SKIPPED_EXAMPLES {
             eprintln!(
-                "  … and {} more; `ags convert list --json` reports every one.",
+                "  … and {} more; `berth convert list --json` reports every one.",
                 skipped.len() - SKIPPED_EXAMPLES
             );
         }
@@ -13230,7 +13684,7 @@ fn cmd_list(
                 "No sessions found for {} {}. Run {} to check provider status.",
                 workspace_scope_label.cyan(),
                 workspace_scope.cyan(),
-                "ags convert providers".cyan(),
+                "berth convert providers".cyan(),
             );
             return Ok(());
         }
@@ -13353,7 +13807,8 @@ fn cmd_list(
 
             console.print_renderable(&table);
         }
-        console.print("[dim]Tip:[/] run [bold]ags convert info <session-id>[/] for full metadata.");
+        console
+            .print("[dim]Tip:[/] run [bold]berth convert info <session-id>[/] for full metadata.");
     }
 
     Ok(())
@@ -14137,6 +14592,7 @@ mod vm_and_exec_cli_tests {
             output: None,
             key: None,
             account: None,
+            zone: None,
             dry_run: true,
             store_dir: None,
             prompt: prompt.map(str::to_string),
@@ -14380,7 +14836,10 @@ mod vm_and_exec_cli_tests {
             !serialized.contains(&note.display().to_string()),
             "raw host attachment path must NEVER enter guest ExecPlan"
         );
-        assert!(serialized.contains(&summary.attachments[0].guest_path));
+        assert!(
+            serialized.contains("\"/tmp/inbox\""),
+            "ExecPlan --add-dir must pass /tmp/inbox directory, not a file path: {serialized}"
+        );
 
         #[cfg(unix)]
         {
@@ -14840,6 +15299,11 @@ mod vm_and_exec_cli_tests {
                         inbox_attachments: Vec::new(),
                         host_home: real_home,
                         workflow_assets: adapter.workflow_assets(),
+                        account_key: "acct-exec-test".to_string(),
+                        cage_home_dir: None,
+                        priority_resume_id: None,
+                        mirror_state_dir: None,
+                        json_mode: true,
                     };
 
                     let res = execute_vm_command(registry, std::sync::Arc::clone(&vm_manager), req)
@@ -15235,6 +15699,7 @@ mod vm_and_exec_cli_tests {
                 "acct-7",
                 &real_home,
                 None,
+                None,
                 gateway_ctx,
                 shim.listen_addr(),
                 shim.status_handle(),
@@ -15618,6 +16083,7 @@ mod vm_and_exec_cli_tests {
                 "acct-sig",
                 &real_home,
                 None,
+                None,
                 gateway_ctx,
                 shim.listen_addr(),
                 shim.status_handle(),
@@ -15989,5 +16455,102 @@ mod vm_and_exec_cli_tests {
                 "older v8.4 guestd without home-session-seed MUST NOT receive any SeedHomeFileChunk"
             );
         });
+    }
+
+    #[test]
+    fn exec_attach_passes_inbox_dir_and_neutral_manifest_and_session_sync_mirrors_to_hub() {
+        // 1. Verify `--attach` builds `/tmp/inbox` directory arg + neutral manifest without leaking host paths.
+        let (dirs, merged) = build_exec_attach_args_and_prompt(
+            "summarize this".to_string(),
+            &[(
+                "report.txt".to_string(),
+                "/tmp/inbox/att-1-report.txt".to_string(),
+                42,
+            )],
+        );
+        assert_eq!(dirs, vec!["/tmp/inbox"]);
+        assert!(merged.contains("[Attached files in /tmp/inbox:]"));
+        assert!(merged.contains("- report.txt -> /tmp/inbox/att-1-report.txt (42 bytes)"));
+        assert!(merged.ends_with("summarize this"));
+
+        // 2. Verify `mirror_guest_sessions_to_host` pulls SessionSyncChunks over ChannelKind::SessionSync
+        //    and `session_hub::list_unified_sessions` discovers `.claude/projects/-workspace/<sid>.jsonl`.
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let applied = rt.block_on(async {
+            let (host_tr, guest_tr) = berth::vm::GuestTransport::duplex_pair(256 * 1024).unwrap();
+            let raw = b"{\"type\":\"user\",\"sessionId\":\"mirrored-sid-1\",\"cwd\":\"/workspace\",\"message\":{\"role\":\"user\",\"content\":\"hello mirrored\"}}\n";
+            let sha = {
+                use sha2::Digest as _;
+                let d = sha2::Sha256::digest(raw);
+                d.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            };
+            let b64 = {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD.encode(raw)
+            };
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+            let guest_task = tokio::spawn(async move {
+                let s = guest_tr.accept_channel().await.expect("session sync stream");
+                assert_eq!(s.channel(), berth_protocol::ChannelKind::SessionSync);
+                let (reader, writer) = s.split();
+                let req = reader.recv_control().await.unwrap().unwrap();
+                assert!(matches!(
+                    req.payload,
+                    berth_protocol::ControlMessage::SessionSyncRequest { .. }
+                ));
+                let chunk = berth_protocol::ControlMessage::SessionSyncChunk {
+                    account_key: "acct-mirror".to_string(),
+                    provider: "claude".to_string(),
+                    kind: berth_protocol::SyncArtifactKind::Transcript,
+                    rel_path: ".claude/projects/-workspace/mirrored-sid-1.jsonl".to_string(),
+                    generation: 1,
+                    offset: 0,
+                    total_bytes: Some(raw.len() as u64),
+                    sha256_hex: sha,
+                    data_b64: b64,
+                    eof: true,
+                };
+                writer
+                    .send_control(&berth_protocol::ControlEnvelope::new(req.id, chunk))
+                    .await
+                    .unwrap();
+                // Wait for host writer EOF, then flush guest->host FIN while keeping guest_tr alive.
+                let _ = reader.recv_control().await;
+                let _ = writer.finish().await;
+                let _ = done_rx.await;
+            });
+
+            let count = mirror_guest_sessions_to_host_bounded(
+                &host_tr,
+                &state_dir,
+                "acct-mirror",
+                "claude",
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+            let _ = done_tx.send(());
+            host_tr.close().await;
+            let _ = guest_task.await;
+            count
+        });
+        assert_eq!(applied, 1);
+
+        let paths =
+            berth::berth::BerthPaths::new(tmp.path().join("config/berth.json"), state_dir.clone());
+        let rows =
+            berth::session_hub::discover_unified_sessions(&paths, false, Some("claude")).rows;
+        assert!(
+            rows.iter()
+                .any(|r| r.session_id == "mirrored-sid-1" && r.provider == "claude-code"),
+            "mirrored guest Claude session under .claude/projects/ must appear in berth ls --all, got: {:?}",
+            rows.iter()
+                .map(|r| (&r.provider, &r.session_id))
+                .collect::<Vec<_>>()
+        );
     }
 }

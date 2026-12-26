@@ -24,6 +24,13 @@ For host-specific tools, GPUs, services, or cross-machine commands, run them dir
 Run the read-only `workstation-info` command whenever you need the host OS, architecture, or shell details.\n\
 Keep long-running or interactive tasks scoped to the machine where their dependencies live.";
 
+/// Constant 2-line local-only workspace guidance injected into non-interactive
+/// `exec` modes (`read-only`, `workspace-write`) where remote `ssh workstation`
+/// access is disabled so agents do not waste turns attempting SSH.
+pub const NEUTRAL_LOCAL_ONLY_PROMPT: &str = "\
+Your /workspace directory is mounted locally for this task.\n\
+Perform all inspection and file operations directly inside /workspace and /tmp/inbox; remote SSH commands are not enabled for this session.";
+
 /// Case-insensitive terms that MUST NEVER appear in guest-visible neutral prompts.
 pub const BANNED_NEUTRAL_PROMPT_TERMS: &[&str] = &[
     "berth",
