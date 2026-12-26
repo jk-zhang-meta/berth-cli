@@ -546,11 +546,17 @@ struct OpenFileSlot {
     append: bool,
 }
 
+/// Short TTL for cached canonical grant roots so hot SFTP bursts skip redundant
+/// multi-component `canonicalize` syscalls while retargeted symlink roots refresh promptly.
+const CANON_ROOT_CACHE_TTL: Duration = Duration::from_secs(2);
+
 /// Safe POSIX filesystem backend built on `rustix::fs::openat`, `O_NOFOLLOW`,
 /// atomic `renameat`, `linkat`, and stable `(dev, ino)` file IDs.
 pub struct PosixHostFs {
     next_handle: AtomicU64,
-    handles: Mutex<HashMap<FsHandleId, OpenFileSlot>>,
+    handles: Mutex<HashMap<FsHandleId, Arc<OpenFileSlot>>>,
+    #[cfg(unix)]
+    canon_roots: RwLock<HashMap<PathBuf, (PathBuf, std::time::Instant)>>,
 }
 
 impl Default for PosixHostFs {
@@ -564,14 +570,57 @@ impl PosixHostFs {
         Self {
             next_handle: AtomicU64::new(1),
             handles: Mutex::new(HashMap::new()),
+            #[cfg(unix)]
+            canon_roots: RwLock::new(HashMap::new()),
         }
     }
 
     fn insert_handle(&self, file: File, append: bool) -> FsHandleId {
         let id = FsHandleId(self.next_handle.fetch_add(1, Ordering::Relaxed));
         let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(id, OpenFileSlot { file, append });
+        guard.insert(id, Arc::new(OpenFileSlot { file, append }));
         id
+    }
+
+    #[cfg(unix)]
+    fn get_handle(&self, handle: FsHandleId) -> FsResult<Arc<OpenFileSlot>> {
+        let guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&handle)
+            .cloned()
+            .ok_or_else(|| FsError::not_found("invalid file handle"))
+    }
+
+    /// Returns the cached canonical path for a grant root so hot SFTP lookups do not
+    /// repeat multi-component `fs::canonicalize` syscalls on every request.
+    #[cfg(unix)]
+    fn canonical_root(&self, root: &Path) -> FsResult<PathBuf> {
+        let now = std::time::Instant::now();
+        if let Some((cached, cached_at)) = self
+            .canon_roots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(root)
+            .cloned()
+            && now.duration_since(cached_at) < CANON_ROOT_CACHE_TTL
+        {
+            return Ok(cached);
+        }
+        let canon = fs::canonicalize(root).map_err(FsError::from_io)?;
+        let mut guard = self.canon_roots.write().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(root.to_path_buf(), (canon.clone(), now));
+        Ok(canon)
+    }
+
+    #[cfg(unix)]
+    fn invalidate_canonical_root(&self, root: &Path) {
+        self.canon_roots
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(root);
     }
 
     // `rustix::fs::Stat` field integer widths differ between Linux (`u64`/`u32`) and macOS (`i32`/`u16`).
@@ -630,10 +679,19 @@ impl PosixHostFs {
     ) -> FsResult<(rustix::fd::OwnedFd, Option<OsString>, PathBuf)> {
         use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 
-        let canon_root = fs::canonicalize(root).map_err(FsError::from_io)?;
         let initial_comps = validate_relative_components(rel_path)?;
+        let mut canon_root = self.canonical_root(root)?;
+        let mut dir_fd = match Self::open_root_dir(&canon_root) {
+            Ok(fd) => fd,
+            Err(e) if matches!(e.kind, FsErrorKind::NotFound | FsErrorKind::NotADirectory) => {
+                // Grant root path may have been recreated or retargeted; refresh cache once.
+                self.invalidate_canonical_root(root);
+                canon_root = self.canonical_root(root)?;
+                Self::open_root_dir(&canon_root)?
+            }
+            Err(e) => return Err(e),
+        };
         let mut pending: VecDeque<OsString> = initial_comps.into();
-        let mut dir_fd = Self::open_root_dir(&canon_root)?;
         let mut current_rel: Vec<OsString> = Vec::new();
         let mut symlink_hops: usize = 0;
 
@@ -892,10 +950,9 @@ impl HostFsBackend for PosixHostFs {
 
     fn read(&self, handle: FsHandleId, offset: u64, len: usize) -> FsResult<Vec<u8>> {
         use std::os::unix::fs::FileExt;
-        let guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = guard
-            .get(&handle)
-            .ok_or_else(|| FsError::not_found("invalid file handle"))?;
+        // Clone `Arc<OpenFileSlot>` and release the global handle map lock BEFORE
+        // performing blocking `pread` so slow cloud/disk reads never block other handles.
+        let slot = self.get_handle(handle)?;
         let mut buf = vec![0u8; len];
         let n = slot
             .file
@@ -908,12 +965,9 @@ impl HostFsBackend for PosixHostFs {
     fn write(&self, handle: FsHandleId, offset: u64, data: &[u8]) -> FsResult<usize> {
         use std::io::Write;
         use std::os::unix::fs::FileExt;
-        let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = guard
-            .get_mut(&handle)
-            .ok_or_else(|| FsError::not_found("invalid file handle"))?;
+        let slot = self.get_handle(handle)?;
         if slot.append {
-            write_all_loop(data.len(), |written| slot.file.write(&data[written..]))
+            write_all_loop(data.len(), |written| (&slot.file).write(&data[written..]))
         } else {
             write_all_loop(data.len(), |written| {
                 let cur_offset = offset.checked_add(written as u64).ok_or_else(|| {
@@ -925,27 +979,18 @@ impl HostFsBackend for PosixHostFs {
     }
 
     fn fsync(&self, handle: FsHandleId) -> FsResult<()> {
-        let guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = guard
-            .get(&handle)
-            .ok_or_else(|| FsError::not_found("invalid file handle"))?;
+        let slot = self.get_handle(handle)?;
         rustix::fs::fsync(&slot.file).map_err(|e| FsError::from_io(io::Error::from(e)))
     }
 
     fn fstat(&self, handle: FsHandleId) -> FsResult<FsMeta> {
-        let guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = guard
-            .get(&handle)
-            .ok_or_else(|| FsError::not_found("invalid file handle"))?;
+        let slot = self.get_handle(handle)?;
         let st = rustix::fs::fstat(&slot.file).map_err(|e| FsError::from_io(io::Error::from(e)))?;
         Ok(Self::stat_to_meta(&st))
     }
 
     fn fsetstat(&self, handle: FsHandleId, attrs: &FsSetAttr) -> FsResult<()> {
-        let guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = guard
-            .get(&handle)
-            .ok_or_else(|| FsError::not_found("invalid file handle"))?;
+        let slot = self.get_handle(handle)?;
         Self::apply_attrs_to_fd(&slot.file, attrs)
     }
 
@@ -967,10 +1012,14 @@ impl HostFsBackend for PosixHostFs {
     }
 
     fn close(&self, handle: FsHandleId) -> FsResult<()> {
-        let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .remove(&handle)
-            .map(|_| ())
+        // Remove under lock and drop the `Arc<OpenFileSlot>` AFTER releasing the lock
+        // so a slow kernel/cloud `close(2)` never stalls unrelated file handles.
+        let removed = {
+            let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&handle)
+        };
+        removed
+            .map(drop)
             .ok_or_else(|| FsError::not_found("invalid file handle"))
     }
 
@@ -1058,7 +1107,7 @@ impl HostFsBackend for PosixHostFs {
     }
 
     fn symlink(&self, root: &Path, target: &str, link_rel: &Path) -> FsResult<()> {
-        let canon_root = fs::canonicalize(root).map_err(FsError::from_io)?;
+        let canon_root = self.canonical_root(root)?;
         let (dir_fd, leaf, link_host_path) =
             self.resolve_parent_and_leaf(root, link_rel, false, true)?;
         let leaf =
@@ -1560,7 +1609,9 @@ pub struct WindowsNtfsHostFs {
     #[cfg(not(unix))]
     next_handle: AtomicU64,
     #[cfg(not(unix))]
-    handles: Mutex<HashMap<FsHandleId, OpenFileSlot>>,
+    handles: Mutex<HashMap<FsHandleId, Arc<Mutex<OpenFileSlot>>>>,
+    #[cfg(not(unix))]
+    canon_roots: RwLock<HashMap<PathBuf, (PathBuf, std::time::Instant)>>,
     retry_attempts: usize,
     retry_base_delay: Duration,
 }
@@ -1580,9 +1631,50 @@ impl WindowsNtfsHostFs {
             next_handle: AtomicU64::new(1),
             #[cfg(not(unix))]
             handles: Mutex::new(HashMap::new()),
+            #[cfg(not(unix))]
+            canon_roots: RwLock::new(HashMap::new()),
             retry_attempts: DEFAULT_SHARING_RETRY_ATTEMPTS,
             retry_base_delay: DEFAULT_SHARING_RETRY_BASE,
         }
+    }
+
+    #[cfg(not(unix))]
+    fn get_handle(&self, handle: FsHandleId) -> FsResult<Arc<Mutex<OpenFileSlot>>> {
+        let guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&handle)
+            .cloned()
+            .ok_or_else(|| FsError::not_found("invalid file handle"))
+    }
+
+    #[cfg(not(unix))]
+    fn canonical_root(&self, root: &Path) -> FsResult<PathBuf> {
+        let now = std::time::Instant::now();
+        if let Some((cached, cached_at)) = self
+            .canon_roots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(root)
+            .cloned()
+            && now.duration_since(cached_at) < CANON_ROOT_CACHE_TTL
+        {
+            return Ok(cached);
+        }
+        let canon = fs::canonicalize(root).map_err(FsError::from_io)?;
+        let mut guard = self.canon_roots.write().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(root.to_path_buf(), (canon.clone(), now));
+        Ok(canon)
+    }
+
+    #[cfg(not(unix))]
+    fn invalidate_canonical_root(&self, root: &Path) {
+        self.canon_roots
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(root);
     }
 
     pub fn with_retry_policy(mut self, attempts: usize, base_delay: Duration) -> Self {
@@ -1666,7 +1758,11 @@ impl WindowsNtfsHostFs {
         follow_final_symlink: bool,
         allow_missing_leaf: bool,
     ) -> FsResult<PathBuf> {
-        let canon_root = fs::canonicalize(root).map_err(FsError::from_io)?;
+        let mut canon_root = self.canonical_root(root)?;
+        if !canon_root.exists() {
+            self.invalidate_canonical_root(root);
+            canon_root = self.canonical_root(root)?;
+        }
         NtfsCompatValidator::validate_rel_path(rel_path)?;
         let comps = validate_relative_components(rel_path)?;
         let mut cur = canon_root.clone();
@@ -1802,10 +1898,10 @@ impl HostFsBackend for WindowsNtfsHostFs {
             let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
             guard.insert(
                 id,
-                OpenFileSlot {
+                Arc::new(Mutex::new(OpenFileSlot {
                     file,
                     append: flags.append,
-                },
+                })),
             );
             Ok(id)
         }
@@ -1823,10 +1919,8 @@ impl HostFsBackend for WindowsNtfsHostFs {
         #[cfg(not(unix))]
         {
             use std::io::{Read, Seek, SeekFrom};
-            let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-            let slot = guard
-                .get_mut(&handle)
-                .ok_or_else(|| FsError::not_found("invalid file handle"))?;
+            let slot_arc = self.get_handle(handle)?;
+            let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
             slot.file
                 .seek(SeekFrom::Start(offset))
                 .map_err(FsError::from_io)?;
@@ -1845,10 +1939,8 @@ impl HostFsBackend for WindowsNtfsHostFs {
         #[cfg(not(unix))]
         {
             use std::io::{Seek, SeekFrom, Write};
-            let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-            let slot = guard
-                .get_mut(&handle)
-                .ok_or_else(|| FsError::not_found("invalid file handle"))?;
+            let slot_arc = self.get_handle(handle)?;
+            let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
             write_all_loop(data.len(), |written| {
                 if !slot.append {
                     let cur_offset = offset.checked_add(written as u64).ok_or_else(|| {
@@ -1868,10 +1960,8 @@ impl HostFsBackend for WindowsNtfsHostFs {
         }
         #[cfg(not(unix))]
         {
-            let guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-            let slot = guard
-                .get(&handle)
-                .ok_or_else(|| FsError::not_found("invalid file handle"))?;
+            let slot_arc = self.get_handle(handle)?;
+            let slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
             slot.file.sync_all().map_err(FsError::from_io)
         }
     }
@@ -1883,10 +1973,8 @@ impl HostFsBackend for WindowsNtfsHostFs {
         }
         #[cfg(not(unix))]
         {
-            let guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-            let slot = guard
-                .get(&handle)
-                .ok_or_else(|| FsError::not_found("invalid file handle"))?;
+            let slot_arc = self.get_handle(handle)?;
+            let slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
             let meta = slot.file.metadata().map_err(FsError::from_io)?;
             Ok(meta_from_std_metadata(Path::new(""), &meta))
         }
@@ -1900,10 +1988,8 @@ impl HostFsBackend for WindowsNtfsHostFs {
         }
         #[cfg(not(unix))]
         {
-            let guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-            let slot = guard
-                .get(&handle)
-                .ok_or_else(|| FsError::not_found("invalid file handle"))?;
+            let slot_arc = self.get_handle(handle)?;
+            let slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
             Self::apply_windows_attrs(&slot.file, attrs)
         }
     }
@@ -1936,10 +2022,12 @@ impl HostFsBackend for WindowsNtfsHostFs {
         }
         #[cfg(not(unix))]
         {
-            let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .remove(&handle)
-                .map(|_| ())
+            let removed = {
+                let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+                guard.remove(&handle)
+            };
+            removed
+                .map(drop)
                 .ok_or_else(|| FsError::not_found("invalid file handle"))
         }
     }
@@ -2659,24 +2747,18 @@ impl MountPolicyGuard {
             ));
         }
 
-        self.check_sensitive_host_path(&resolved_host)?;
+        self.check_sensitive_host_path(&grant.root, &resolved_host)?;
         Ok((grant, rel, resolved_host))
     }
 
-    fn check_sensitive_host_path(&self, resolved_host: &Path) -> FsResult<()> {
-        // Validate the resolved path if it exists, or its nearest existing ancestor
-        // if creating a new entry, against SensitivePathGuard.
-        let mut cursor = Some(resolved_host);
-        while let Some(path) = cursor {
-            if fs::symlink_metadata(path).is_ok() {
-                self.sensitive_guard
-                    .validate_existing_path(path, None, false)
-                    .map_err(|e| FsError::permission_denied(e.to_string()))?;
-                break;
-            }
-            cursor = path.parent();
-        }
-        Ok(())
+    fn check_sensitive_host_path(&self, grant_root: &Path, resolved_host: &Path) -> FsResult<()> {
+        let resolved_rel = resolved_host
+            .strip_prefix(grant_root)
+            .map_err(|_| FsError::permission_denied("resolved host path escaped grant root"))?;
+        check_sensitive_relative_components(resolved_rel)?;
+        self.sensitive_guard
+            .validate_confined_descendant(grant_root, resolved_host)
+            .map_err(|e| FsError::permission_denied(e.to_string()))
     }
 
     fn verify_grant_root_identity(&self, grant: &GrantEntry) -> FsResult<()> {

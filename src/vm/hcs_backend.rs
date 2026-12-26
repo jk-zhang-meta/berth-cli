@@ -534,7 +534,7 @@ pub fn build_hcs_vm_spec(
         HcsScsiVhdxAttachment {
             lun: 0,
             path: to_windows_path(&spec.layers.base_layer_path)?,
-            read_only: true,
+            read_only: !spec.layers.base_writable,
         },
         HcsScsiVhdxAttachment {
             lun: 1,
@@ -565,10 +565,15 @@ pub fn build_hcs_vm_spec(
         });
     }
 
-    let kernel_cmd_line = build_verity_kernel_cmdline(
-        &spec.layers,
-        "console=hvc0 quiet root=/dev/sda rootfstype=erofs ro init=/sbin/init",
-    );
+    let default_cmdline = match (
+        spec.layers.effective_base_fs_format(),
+        spec.layers.base_writable,
+    ) {
+        ("ext4", true) => "console=hvc0 quiet root=/dev/sda rootfstype=ext4 rw",
+        ("ext4", false) => "console=hvc0 quiet root=/dev/sda rootfstype=ext4 ro",
+        _ => "console=hvc0 quiet root=/dev/sda rootfstype=erofs ro init=/sbin/init",
+    };
+    let kernel_cmd_line = build_verity_kernel_cmdline(&spec.layers, default_cmdline);
 
     Ok(HcsLinuxKernelDirectVmSpec {
         owner: owner.trim().to_string(),
@@ -999,6 +1004,122 @@ impl HcsBackend {
         which::which("berth-bridge.exe").ok()
     }
 
+    fn resolve_vmhost_exe(&self) -> Option<PathBuf> {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Some(bridge) = self.resolve_bridge_exe()
+            && let Some(dir) = bridge.parent()
+        {
+            dirs.push(dir.to_path_buf());
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            dirs.push(dir.to_path_buf());
+        }
+        #[cfg(windows)]
+        if let Some(user_profile) = std::env::var_os("USERPROFILE") {
+            let profile = PathBuf::from(user_profile);
+            dirs.push(profile.join(".local").join("bin"));
+            dirs.push(
+                profile
+                    .join(".local")
+                    .join("state")
+                    .join("berth")
+                    .join("vm")
+                    .join("bin"),
+            );
+        }
+        if crate::vm::backend::detect_wsl2()
+            && let Some(win_profile) = resolve_wsl2_windows_profile_mnt()
+        {
+            dirs.push(win_profile.join(".local").join("bin"));
+            dirs.push(
+                win_profile
+                    .join(".local")
+                    .join("state")
+                    .join("berth")
+                    .join("vm")
+                    .join("bin"),
+            );
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let home_dir = PathBuf::from(home);
+            dirs.push(
+                home_dir
+                    .join(".local")
+                    .join("state")
+                    .join("berth")
+                    .join("vm")
+                    .join("bin"),
+            );
+        }
+        for dir in dirs {
+            let candidate = dir.join("berth-vmhost.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        which::which("berth-vmhost.exe").ok()
+    }
+
+    /// Applies compliant Windows RW disk ACLs to a disposable per-VM `root-rw.vhdx`
+    /// clone before submitting `EnsureVm` to `berth-vmhost.exe`.
+    fn apply_writable_vhdx_acl(&self, disk_path: &Path) -> Result<(), VmError> {
+        if self.execution_mode() == HcsExecutionMode::Unsupported || !disk_path.is_file() {
+            return Ok(());
+        }
+        let vmhost = self
+            .resolve_vmhost_exe()
+            .ok_or_else(|| VmError::HostUnsupported {
+                backend: BACKEND_NAME,
+                reason: format!(
+                    "berth-vmhost.exe not found; cannot apply writable ACL to '{}'",
+                    disk_path.display()
+                ),
+            })?;
+        let win_path = to_windows_path(disk_path)?;
+        let out = Command::new(&vmhost)
+            .args(["--apply-disk-acl", "--path", &win_path])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| VmError::Backend {
+                backend: BACKEND_NAME,
+                message: format!("failed to invoke `{}` --apply-disk-acl: {e}", vmhost.display()),
+            })?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() {
+            return Err(VmError::Backend {
+                backend: BACKEND_NAME,
+                message: format!(
+                    "`{} --apply-disk-acl --path {win_path}` failed ({}): {} {}",
+                    vmhost.display(),
+                    out.status,
+                    stderr.trim(),
+                    stdout.trim()
+                ),
+            });
+        }
+        let val: serde_json::Value = serde_json::from_str(stdout.trim()).map_err(|e| {
+            VmError::VerificationFailed(format!(
+                "berth-vmhost returned malformed writable ACL audit JSON for '{win_path}': {e} (output: {})",
+                stdout.trim()
+            ))
+        })?;
+        let ok_flag = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        let compliant_flag = val
+            .get("acl_compliant")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !ok_flag || !compliant_flag {
+            return Err(VmError::VerificationFailed(format!(
+                "berth-vmhost did not confirm compliant writable ACL for '{win_path}': {}",
+                stdout.trim()
+            )));
+        }
+        Ok(())
+    }
+
     /// Builds the exact command-line invocation for `berth-bridge.exe` in WSL2 mode.
     pub fn build_wsl2_bridge_args(&self) -> Result<Vec<String>, VmError> {
         validate_local_pipe_path(&self.config.pipe_path)?;
@@ -1315,6 +1436,9 @@ impl VmBackend for HcsBackend {
     fn ensure_vm(&self, spec: &AccountVmSpec) -> Result<VmHandle, VmError> {
         let mut hcs_spec =
             build_hcs_vm_spec(spec, &self.config.owner, &self.config.hv_socket_sddl)?;
+        if spec.layers.base_writable {
+            self.apply_writable_vhdx_acl(&spec.layers.base_layer_path)?;
+        }
         if hcs_spec.com1_named_pipe.is_none()
             && let Some(ref pipe) = self.config.com1_named_pipe
         {

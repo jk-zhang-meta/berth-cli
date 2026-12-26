@@ -16,7 +16,7 @@
 //! `"subtree_overflow"` emission, and exposes [`SftpCoherenceHub::pre_ssh_drain`],
 //! [`SftpCoherenceHub::post_ssh_invalidate`], and [`SftpCoherenceHub::revoke_grant`].
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -27,7 +27,8 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio::task::JoinSet;
 
 use crate::workstation::fs_backend::{
     FsDirEntry, FsError, FsErrorKind, FsHandleId, FsMeta, FsOpenFlags, FsSetAttr, FsStatVfs,
@@ -54,6 +55,12 @@ pub const MAX_READDIRPLUS_REPLY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum entries returned in a single standard `SSH_FXP_READDIR` reply.
 const MAX_READDIR_BATCH: usize = 256;
+
+/// Maximum concurrent in-flight SFTP filesystem requests per session.
+/// Kept strictly above the guest `berth-sshfs` client's default in-flight cap (64)
+/// so pipelined client workloads can never stall the reader loop ahead of a
+/// fast-path `barrier-ack@openssh.ext` frame while still bounding host resources.
+const MAX_CONCURRENT_SFTP_REQUESTS: usize = 128;
 
 /// Bounded per-session queue capacity for server-pushed invalidations.
 const INVAL_CHANNEL_CAPACITY: usize = 512;
@@ -879,33 +886,100 @@ impl ExtendedSftpServer {
             let _ = writer.shutdown().await;
         });
 
-        let mut state = SessionState {
+        let state = Arc::new(SessionState {
             hub: Arc::clone(&self.hub),
             force_read_only: self.force_read_only,
             max_readdirplus_reply_bytes: self.max_readdirplus_reply_bytes,
             session: Arc::clone(&session),
-            initialized: true,
-            open_files: Vec::new(),
-            next_dir_id: 1,
-            open_dirs: HashMap::new(),
-        };
+            open_files: Mutex::new(HashSet::new()),
+            next_dir_id: AtomicU64::new(1),
+            open_dirs: Mutex::new(HashMap::new()),
+        });
+
+        let request_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SFTP_REQUESTS));
+        // Secondary bound for tasks queued behind the active worker semaphore so
+        // the reader loop never stalls on a saturated worker pool before reading
+        // subsequent `barrier-ack@openssh.ext` control frames.
+        let queued_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SFTP_REQUESTS * 2));
+        let mut inflight: JoinSet<()> = JoinSet::new();
+        let mut handle_fences: HashMap<Vec<u8>, HandleOrderFence> = HashMap::new();
 
         let result = loop {
+            // Reap completed handler tasks without cancelling `read_sftp_packet` (not cancel-safe).
+            while inflight.try_join_next().is_some() {}
+
             match read_sftp_packet(&mut reader).await {
                 Ok(Some((pkt_type, payload))) => {
-                    let reply = state.dispatch(pkt_type, payload).await;
-                    if reply_tx.send(reply).await.is_err() {
+                    // Handle pure in-memory control packets (`INIT`, `barrier-ack@openssh.ext`)
+                    // immediately inline without acquiring a worker permit so slow cloud/disk I/O
+                    // can never head-of-line block cache-coherence barrier acknowledgments.
+                    if is_fast_path_packet(pkt_type, &payload) {
+                        let reply = state.dispatch_fast_path(pkt_type, payload);
+                        if reply_tx.send(reply).await.is_err() {
+                            break Ok(());
+                        }
+                        continue;
+                    }
+
+                    if reply_tx.is_closed() {
                         break Ok(());
                     }
+
+                    // Acquire in-flight write guard SYNCHRONOUSLY before spawning so
+                    // `pre_ssh_drain()` can never race ahead of an already-received mutation.
+                    let write_guard = if packet_may_mutate(pkt_type, &payload, self.force_read_only)
+                    {
+                        Some(self.hub.writes.begin_write())
+                    } else {
+                        None
+                    };
+
+                    // Preserve SFTP v3 §6.1 per-handle ordering: mutating ops (`WRITE`,
+                    // `FSETSTAT`, `FSYNC`, `READDIR`, `CLOSE`) serialize strictly in
+                    // receive order on the same handle while concurrent `READ`/`FSTAT`
+                    // ops on the same handle and all ops on distinct handles run in parallel.
+                    let order_ticket =
+                        schedule_handle_order(&mut handle_fences, pkt_type, &payload);
+
+                    let Ok(queue_permit) = Arc::clone(&queued_sem).acquire_owned().await else {
+                        break Ok(());
+                    };
+                    let request_sem_task = Arc::clone(&request_sem);
+                    let state_task = Arc::clone(&state);
+                    let reply_tx_task = reply_tx.clone();
+                    inflight.spawn(async move {
+                        let _queue_permit = queue_permit;
+                        let _write_guard = write_guard;
+                        let _order_guard = order_ticket.wait_turn().await;
+                        let Ok(_permit) = request_sem_task.acquire_owned().await else {
+                            return;
+                        };
+                        let reply = state_task.dispatch(pkt_type, payload).await;
+                        drop(_order_guard);
+                        let _ = reply_tx_task.send(reply).await;
+                    });
                 }
                 Ok(None) => break Ok(()),
                 Err(e) => break Err(e),
             }
         };
 
-        // Clean up any remaining file handles opened by this SFTP connection.
-        for fid in state.open_files.drain(..) {
-            let _ = self.hub.fs.close(fid);
+        // Drain all active handler tasks before closing leftover file handles or unregistering.
+        while inflight.join_next().await.is_some() {}
+
+        // Clean up any remaining file handles opened by this SFTP connection off the async runtime.
+        let leftover_handles: Vec<FsHandleId> = {
+            let mut guard = state.open_files.lock().unwrap_or_else(|e| e.into_inner());
+            guard.drain().collect()
+        };
+        if !leftover_handles.is_empty() {
+            let fs = Arc::clone(&self.hub.fs);
+            let _ = tokio::task::spawn_blocking(move || {
+                for fid in leftover_handles {
+                    let _ = fs.close(fid);
+                }
+            })
+            .await;
         }
         self.hub.unregister_session(session_id);
         drop(reply_tx);
@@ -914,22 +988,266 @@ impl ExtendedSftpServer {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HandleOpKind {
+    /// Concurrent reads on the same handle (`READ`, `FSTAT`); wait for prior exclusive ops.
+    Shared,
+    /// Ordered per-handle mutations (`WRITE`, `FSETSTAT`, `READDIR`, `EXT_FSYNC`).
+    Exclusive,
+    /// Terminal handle release (`CLOSE`): waits for all prior ops and retires fence entry.
+    Close,
+}
+
+struct HandleOrderFence {
+    last_exclusive_done: tokio::sync::watch::Receiver<bool>,
+    active_shared: Vec<tokio::sync::oneshot::Receiver<()>>,
+}
+
+struct HandleOrderTicket {
+    wait_exclusive: Option<tokio::sync::watch::Receiver<bool>>,
+    wait_shared: Vec<tokio::sync::oneshot::Receiver<()>>,
+    done_exclusive: Option<tokio::sync::watch::Sender<bool>>,
+    done_shared: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+struct HandleOrderGuard {
+    done_exclusive: Option<tokio::sync::watch::Sender<bool>>,
+    _done_shared: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Drop for HandleOrderGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.done_exclusive.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+impl HandleOrderTicket {
+    fn none() -> Self {
+        Self {
+            wait_exclusive: None,
+            wait_shared: Vec::new(),
+            done_exclusive: None,
+            done_shared: None,
+        }
+    }
+
+    async fn wait_turn(mut self) -> HandleOrderGuard {
+        if let Some(mut rx) = self.wait_exclusive.take() {
+            let _ = rx.wait_for(|&done| done).await;
+        }
+        for rx in self.wait_shared.drain(..) {
+            let _ = rx.await;
+        }
+        HandleOrderGuard {
+            done_exclusive: self.done_exclusive.take(),
+            _done_shared: self.done_shared.take(),
+        }
+    }
+}
+
+fn extract_packet_handle_op(pkt_type: u8, payload: &Bytes) -> Option<(Vec<u8>, HandleOpKind)> {
+    let mut peek = payload.clone();
+    let _req_id = read_u32(&mut peek)?;
+    match pkt_type {
+        SSH_FXP_READ | SSH_FXP_FSTAT => Some((read_bytes(&mut peek)?, HandleOpKind::Shared)),
+        SSH_FXP_WRITE | SSH_FXP_FSETSTAT | SSH_FXP_READDIR => {
+            Some((read_bytes(&mut peek)?, HandleOpKind::Exclusive))
+        }
+        SSH_FXP_CLOSE => Some((read_bytes(&mut peek)?, HandleOpKind::Close)),
+        SSH_FXP_EXTENDED => {
+            let ext_name = read_string(&mut peek)?;
+            if ext_name == EXT_FSYNC {
+                Some((read_bytes(&mut peek)?, HandleOpKind::Exclusive))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn schedule_handle_order(
+    fences: &mut HashMap<Vec<u8>, HandleOrderFence>,
+    pkt_type: u8,
+    payload: &Bytes,
+) -> HandleOrderTicket {
+    let Some((handle, kind)) = extract_packet_handle_op(pkt_type, payload) else {
+        return HandleOrderTicket::none();
+    };
+    match kind {
+        HandleOpKind::Shared => {
+            let fence = fences.entry(handle).or_insert_with(|| {
+                let (_tx, rx) = tokio::sync::watch::channel(true);
+                HandleOrderFence {
+                    last_exclusive_done: rx,
+                    active_shared: Vec::new(),
+                }
+            });
+            // Prune completed shared reads to keep per-handle vector strictly bounded.
+            fence
+                .active_shared
+                .retain_mut(|rx| matches!(rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            fence.active_shared.push(rx);
+            HandleOrderTicket {
+                wait_exclusive: Some(fence.last_exclusive_done.clone()),
+                wait_shared: Vec::new(),
+                done_exclusive: None,
+                done_shared: Some(tx),
+            }
+        }
+        HandleOpKind::Exclusive => {
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            if let Some(fence) = fences.get_mut(&handle) {
+                let prev_excl = std::mem::replace(&mut fence.last_exclusive_done, rx);
+                let prev_shared = std::mem::take(&mut fence.active_shared);
+                HandleOrderTicket {
+                    wait_exclusive: Some(prev_excl),
+                    wait_shared: prev_shared,
+                    done_exclusive: Some(tx),
+                    done_shared: None,
+                }
+            } else {
+                fences.insert(
+                    handle,
+                    HandleOrderFence {
+                        last_exclusive_done: rx,
+                        active_shared: Vec::new(),
+                    },
+                );
+                HandleOrderTicket {
+                    wait_exclusive: None,
+                    wait_shared: Vec::new(),
+                    done_exclusive: Some(tx),
+                    done_shared: None,
+                }
+            }
+        }
+        HandleOpKind::Close => {
+            let (tx, _rx) = tokio::sync::watch::channel(false);
+            if let Some(fence) = fences.remove(&handle) {
+                HandleOrderTicket {
+                    wait_exclusive: Some(fence.last_exclusive_done),
+                    wait_shared: fence.active_shared,
+                    done_exclusive: Some(tx),
+                    done_shared: None,
+                }
+            } else {
+                HandleOrderTicket {
+                    wait_exclusive: None,
+                    wait_shared: Vec::new(),
+                    done_exclusive: Some(tx),
+                    done_shared: None,
+                }
+            }
+        }
+    }
+}
+
+/// Returns true for pure in-memory control frames that bypass the worker semaphore
+/// and run inline on the SFTP reader loop.
+fn is_fast_path_packet(pkt_type: u8, payload: &Bytes) -> bool {
+    if pkt_type == SSH_FXP_INIT {
+        return true;
+    }
+    if pkt_type == SSH_FXP_EXTENDED {
+        let mut peek = payload.clone();
+        if read_u32(&mut peek).is_some()
+            && let Some(ext_name) = read_string(&mut peek)
+        {
+            return ext_name == EXT_BARRIER_ACK;
+        }
+    }
+    false
+}
+
+/// Returns true if an incoming SFTP packet may mutate host filesystem state and must
+/// therefore hold an [`InFlightWriteGuard`] from receipt until completion.
+fn packet_may_mutate(pkt_type: u8, payload: &Bytes, force_read_only: bool) -> bool {
+    if force_read_only {
+        return false;
+    }
+    match pkt_type {
+        SSH_FXP_WRITE
+        | SSH_FXP_SETSTAT
+        | SSH_FXP_FSETSTAT
+        | SSH_FXP_REMOVE
+        | SSH_FXP_MKDIR
+        | SSH_FXP_RMDIR
+        | SSH_FXP_RENAME
+        | SSH_FXP_SYMLINK => true,
+        SSH_FXP_OPEN => {
+            let mut peek = payload.clone();
+            if read_u32(&mut peek).is_some()
+                && read_string(&mut peek).is_some()
+                && let Some(pflags) = read_u32(&mut peek)
+            {
+                (pflags
+                    & (SSH_FXF_WRITE
+                        | SSH_FXF_APPEND
+                        | SSH_FXF_CREAT
+                        | SSH_FXF_TRUNC
+                        | SSH_FXF_EXCL))
+                    != 0
+            } else {
+                false
+            }
+        }
+        SSH_FXP_EXTENDED => {
+            let mut peek = payload.clone();
+            if read_u32(&mut peek).is_some()
+                && let Some(ext_name) = read_string(&mut peek)
+            {
+                matches!(
+                    ext_name.as_str(),
+                    EXT_POSIX_RENAME | EXT_HARDLINK | EXT_FSYNC
+                )
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
 struct SessionState {
     hub: Arc<SftpCoherenceHub>,
     force_read_only: bool,
     max_readdirplus_reply_bytes: usize,
     session: Arc<RegisteredSession>,
-    initialized: bool,
-    open_files: Vec<FsHandleId>,
-    next_dir_id: u64,
-    open_dirs: HashMap<u64, DirHandleState>,
+    open_files: Mutex<HashSet<FsHandleId>>,
+    next_dir_id: AtomicU64,
+    open_dirs: Mutex<HashMap<u64, DirHandleState>>,
 }
 
 impl SessionState {
-    async fn dispatch(&mut self, pkt_type: u8, mut payload: Bytes) -> Bytes {
+    fn dispatch_fast_path(&self, pkt_type: u8, mut payload: Bytes) -> Bytes {
         if pkt_type == SSH_FXP_INIT {
             let _client_ver = read_u32(&mut payload).unwrap_or(SFTP_PROTOCOL_VERSION);
-            self.initialized = true;
+            return encode_version_packet();
+        }
+        let Some(id) = read_u32(&mut payload) else {
+            return encode_status_packet(0, SSH_FX_BAD_MESSAGE, "missing SFTP request id");
+        };
+        let Some(ext_name) = read_string(&mut payload) else {
+            return encode_status_packet(id, SSH_FX_BAD_MESSAGE, "malformed EXTENDED request name");
+        };
+        if ext_name == EXT_BARRIER_ACK {
+            self.handle_ext_barrier_ack(id, &mut payload)
+        } else {
+            encode_status_packet(
+                id,
+                SSH_FX_OP_UNSUPPORTED,
+                &format!("unsupported fast-path SFTP extension `{ext_name}`"),
+            )
+        }
+    }
+
+    async fn dispatch(&self, pkt_type: u8, mut payload: Bytes) -> Bytes {
+        if pkt_type == SSH_FXP_INIT {
+            let _client_ver = read_u32(&mut payload).unwrap_or(SFTP_PROTOCOL_VERSION);
             return encode_version_packet();
         }
 
@@ -937,35 +1255,31 @@ impl SessionState {
             return encode_status_packet(0, SSH_FX_BAD_MESSAGE, "missing SFTP request id");
         };
 
-        if !self.initialized {
-            return encode_status_packet(id, SSH_FX_BAD_MESSAGE, "SSH_FXP_INIT required first");
-        }
-
         match pkt_type {
             SSH_FXP_OPEN => self.handle_open(id, &mut payload).await,
-            SSH_FXP_CLOSE => self.handle_close(id, &mut payload),
+            SSH_FXP_CLOSE => self.handle_close(id, &mut payload).await,
             SSH_FXP_READ => self.handle_read(id, &mut payload).await,
             SSH_FXP_WRITE => self.handle_write(id, &mut payload).await,
-            SSH_FXP_LSTAT => self.handle_stat(id, &mut payload, false),
-            SSH_FXP_STAT => self.handle_stat(id, &mut payload, true),
-            SSH_FXP_FSTAT => self.handle_fstat(id, &mut payload),
+            SSH_FXP_LSTAT => self.handle_stat(id, &mut payload, false).await,
+            SSH_FXP_STAT => self.handle_stat(id, &mut payload, true).await,
+            SSH_FXP_FSTAT => self.handle_fstat(id, &mut payload).await,
             SSH_FXP_SETSTAT => self.handle_setstat(id, &mut payload).await,
             SSH_FXP_FSETSTAT => self.handle_fsetstat(id, &mut payload).await,
-            SSH_FXP_OPENDIR => self.handle_opendir(id, &mut payload),
-            SSH_FXP_READDIR => self.handle_readdir(id, &mut payload),
+            SSH_FXP_OPENDIR => self.handle_opendir(id, &mut payload).await,
+            SSH_FXP_READDIR => self.handle_readdir(id, &mut payload).await,
             SSH_FXP_REMOVE => self.handle_remove(id, &mut payload).await,
             SSH_FXP_MKDIR => self.handle_mkdir(id, &mut payload).await,
             SSH_FXP_RMDIR => self.handle_rmdir(id, &mut payload).await,
-            SSH_FXP_REALPATH => self.handle_realpath(id, &mut payload),
+            SSH_FXP_REALPATH => self.handle_realpath(id, &mut payload).await,
             SSH_FXP_RENAME => self.handle_rename(id, &mut payload, false).await,
-            SSH_FXP_READLINK => self.handle_readlink(id, &mut payload),
+            SSH_FXP_READLINK => self.handle_readlink(id, &mut payload).await,
             SSH_FXP_SYMLINK => self.handle_symlink(id, &mut payload).await,
             SSH_FXP_EXTENDED => self.handle_extended(id, &mut payload).await,
             _ => encode_status_packet(id, SSH_FX_OP_UNSUPPORTED, "unsupported SFTP packet type"),
         }
     }
 
-    async fn handle_open(&mut self, id: u32, buf: &mut Bytes) -> Bytes {
+    async fn handle_open(&self, id: u32, buf: &mut Bytes) -> Bytes {
         let Some(path) = read_string(buf) else {
             return encode_status_packet(id, SSH_FX_BAD_MESSAGE, "malformed OPEN path");
         };
@@ -991,17 +1305,14 @@ impl SessionState {
             );
         }
 
-        let _write_guard = if flags.mutates_fs() {
-            Some(self.hub.writes.begin_write())
-        } else {
-            None
-        };
-
         let fs = Arc::clone(&self.hub.fs);
         let res = tokio::task::spawn_blocking(move || fs.open(&path, flags)).await;
         match res {
             Ok(Ok(handle)) => {
-                self.open_files.push(handle);
+                self.open_files
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(handle);
                 encode_handle_packet(id, &format!("f:{}", handle.0))
             }
             Ok(Err(e)) => encode_fs_error_status(id, &e),
@@ -1009,18 +1320,31 @@ impl SessionState {
         }
     }
 
-    fn handle_close(&mut self, id: u32, buf: &mut Bytes) -> Bytes {
+    async fn handle_close(&self, id: u32, buf: &mut Bytes) -> Bytes {
         let Some(handle_str) = read_string(buf) else {
             return encode_status_packet(id, SSH_FX_BAD_MESSAGE, "malformed CLOSE handle");
         };
         if let Some(fid) = parse_file_handle(&handle_str) {
-            self.open_files.retain(|h| *h != fid);
-            match self.hub.fs.close(fid) {
-                Ok(()) => encode_status_packet(id, SSH_FX_OK, "ok"),
-                Err(e) => encode_fs_error_status(id, &e),
+            self.open_files
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&fid);
+            let fs = Arc::clone(&self.hub.fs);
+            match tokio::task::spawn_blocking(move || fs.close(fid)).await {
+                Ok(Ok(())) => encode_status_packet(id, SSH_FX_OK, "ok"),
+                Ok(Err(e)) => encode_fs_error_status(id, &e),
+                Err(e) => {
+                    encode_status_packet(id, SSH_FX_FAILURE, &format!("close join error: {e}"))
+                }
             }
         } else if let Some(did) = parse_dir_handle(&handle_str) {
-            if self.open_dirs.remove(&did).is_some() {
+            let removed = self
+                .open_dirs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&did)
+                .is_some();
+            if removed {
                 encode_status_packet(id, SSH_FX_OK, "ok")
             } else {
                 encode_status_packet(id, SSH_FX_FAILURE, "invalid directory handle")
@@ -1030,7 +1354,7 @@ impl SessionState {
         }
     }
 
-    async fn handle_read(&mut self, id: u32, buf: &mut Bytes) -> Bytes {
+    async fn handle_read(&self, id: u32, buf: &mut Bytes) -> Bytes {
         let Some(handle_str) = read_string(buf) else {
             return encode_status_packet(id, SSH_FX_BAD_MESSAGE, "malformed READ handle");
         };
@@ -1053,7 +1377,7 @@ impl SessionState {
         }
     }
 
-    async fn handle_write(&mut self, id: u32, buf: &mut Bytes) -> Bytes {
+    async fn handle_write(&self, id: u32, buf: &mut Bytes) -> Bytes {
         let Some(handle_str) = read_string(buf) else {
             return encode_status_packet(id, SSH_FX_BAD_MESSAGE, "malformed WRITE handle");
         };
@@ -1077,7 +1401,6 @@ impl SessionState {
             return encode_status_packet(id, SSH_FX_FAILURE, "invalid file handle");
         };
         let expected_len = data.len();
-        let _write_guard = self.hub.writes.begin_write();
         let fs = Arc::clone(&self.hub.fs);
         match tokio::task::spawn_blocking(move || fs.write(fid, offset, &data)).await {
             Ok(Ok(written)) if written == expected_len => encode_status_packet(id, SSH_FX_OK, "ok"),
@@ -1091,31 +1414,38 @@ impl SessionState {
         }
     }
 
-    fn handle_stat(&self, id: u32, buf: &mut Bytes, follow: bool) -> Bytes {
+    async fn handle_stat(&self, id: u32, buf: &mut Bytes, follow: bool) -> Bytes {
         let Some(path) = read_string(buf) else {
             return encode_status_packet(id, SSH_FX_BAD_MESSAGE, "malformed STAT path");
         };
-        let res = if follow {
-            self.hub.fs.stat(&path)
-        } else {
-            self.hub.fs.lstat(&path)
-        };
+        let fs = Arc::clone(&self.hub.fs);
+        let res = tokio::task::spawn_blocking(move || {
+            if follow {
+                fs.stat(&path)
+            } else {
+                fs.lstat(&path)
+            }
+        })
+        .await;
         match res {
-            Ok(meta) => encode_attrs_packet(id, &WireFileAttrs::from_fs_meta(&meta)),
-            Err(e) => encode_fs_error_status(id, &e),
+            Ok(Ok(meta)) => encode_attrs_packet(id, &WireFileAttrs::from_fs_meta(&meta)),
+            Ok(Err(e)) => encode_fs_error_status(id, &e),
+            Err(e) => encode_status_packet(id, SSH_FX_FAILURE, &format!("stat join error: {e}")),
         }
     }
 
-    fn handle_fstat(&self, id: u32, buf: &mut Bytes) -> Bytes {
+    async fn handle_fstat(&self, id: u32, buf: &mut Bytes) -> Bytes {
         let Some(handle_str) = read_string(buf) else {
             return encode_status_packet(id, SSH_FX_BAD_MESSAGE, "malformed FSTAT handle");
         };
         let Some(fid) = parse_file_handle(&handle_str) else {
             return encode_status_packet(id, SSH_FX_FAILURE, "invalid file handle");
         };
-        match self.hub.fs.fstat(fid) {
-            Ok(meta) => encode_attrs_packet(id, &WireFileAttrs::from_fs_meta(&meta)),
-            Err(e) => encode_fs_error_status(id, &e),
+        let fs = Arc::clone(&self.hub.fs);
+        match tokio::task::spawn_blocking(move || fs.fstat(fid)).await {
+            Ok(Ok(meta)) => encode_attrs_packet(id, &WireFileAttrs::from_fs_meta(&meta)),
+            Ok(Err(e)) => encode_fs_error_status(id, &e),
+            Err(e) => encode_status_packet(id, SSH_FX_FAILURE, &format!("fstat join error: {e}")),
         }
     }
 
@@ -1133,7 +1463,6 @@ impl SessionState {
                 "workstation is in read-only mode",
             );
         }
-        let _write_guard = self.hub.writes.begin_write();
         let fs = Arc::clone(&self.hub.fs);
         let set_attr = attrs.to_set_attr();
         match tokio::task::spawn_blocking(move || fs.setstat(&path, &set_attr)).await {
@@ -1160,7 +1489,6 @@ impl SessionState {
         let Some(fid) = parse_file_handle(&handle_str) else {
             return encode_status_packet(id, SSH_FX_FAILURE, "invalid file handle");
         };
-        let _write_guard = self.hub.writes.begin_write();
         let fs = Arc::clone(&self.hub.fs);
         let set_attr = attrs.to_set_attr();
         match tokio::task::spawn_blocking(move || fs.fsetstat(fid, &set_attr)).await {
@@ -1172,15 +1500,15 @@ impl SessionState {
         }
     }
 
-    fn handle_opendir(&mut self, id: u32, buf: &mut Bytes) -> Bytes {
+    async fn handle_opendir(&self, id: u32, buf: &mut Bytes) -> Bytes {
         let Some(path) = read_string(buf) else {
             return encode_status_packet(id, SSH_FX_BAD_MESSAGE, "malformed OPENDIR path");
         };
-        match self.hub.fs.readdir_plus(&path) {
-            Ok((export_name, generation, entries)) => {
-                let did = self.next_dir_id;
-                self.next_dir_id = self.next_dir_id.wrapping_add(1);
-                self.open_dirs.insert(
+        let fs = Arc::clone(&self.hub.fs);
+        match tokio::task::spawn_blocking(move || fs.readdir_plus(&path)).await {
+            Ok(Ok((export_name, generation, entries))) => {
+                let did = self.next_dir_id.fetch_add(1, Ordering::Relaxed);
+                self.open_dirs.lock().unwrap_or_else(|e| e.into_inner()).insert(
                     did,
                     DirHandleState {
                         export_name,
@@ -1191,36 +1519,71 @@ impl SessionState {
                 );
                 encode_handle_packet(id, &format!("d:{did}"))
             }
-            Err(e) => encode_fs_error_status(id, &e),
+            Ok(Err(e)) => encode_fs_error_status(id, &e),
+            Err(e) => {
+                encode_status_packet(id, SSH_FX_FAILURE, &format!("opendir join error: {e}"))
+            }
         }
     }
 
-    fn handle_readdir(&mut self, id: u32, buf: &mut Bytes) -> Bytes {
+    async fn handle_readdir(&self, id: u32, buf: &mut Bytes) -> Bytes {
         let Some(handle_str) = read_string(buf) else {
             return encode_status_packet(id, SSH_FX_BAD_MESSAGE, "malformed READDIR handle");
         };
         let Some(did) = parse_dir_handle(&handle_str) else {
             return encode_status_packet(id, SSH_FX_FAILURE, "invalid directory handle");
         };
-        let Some(state) = self.open_dirs.get_mut(&did) else {
-            return encode_status_packet(id, SSH_FX_FAILURE, "invalid directory handle");
+        let check_meta = {
+            let dirs = self.open_dirs.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(state) = dirs.get(&did) else {
+                return encode_status_packet(id, SSH_FX_FAILURE, "invalid directory handle");
+            };
+            (state.export_name.clone(), state.generation)
         };
-        if state.export_name != "/"
-            && let Err(e) = self
-                .hub
-                .fs
-                .verify_grant_generation(&state.export_name, state.generation)
-        {
-            self.open_dirs.remove(&did);
-            return encode_fs_error_status(id, &e);
+        if check_meta.0 != "/" {
+            let fs = Arc::clone(&self.hub.fs);
+            let (exp_name, expected_gen) = check_meta;
+            match tokio::task::spawn_blocking(move || {
+                fs.verify_grant_generation(&exp_name, expected_gen)
+                    .map(|_| ())
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    self.open_dirs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&did);
+                    return encode_fs_error_status(id, &e);
+                }
+                Err(e) => {
+                    return encode_status_packet(
+                        id,
+                        SSH_FX_FAILURE,
+                        &format!("readdir join error: {e}"),
+                    );
+                }
+            }
         }
-        if state.cursor >= state.entries.len() {
-            return encode_status_packet(id, SSH_FX_EOF, "eof");
+        let batch: Option<Vec<FsDirEntry>> = {
+            let mut dirs = self.open_dirs.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(state) = dirs.get_mut(&did) else {
+                return encode_status_packet(id, SSH_FX_FAILURE, "invalid directory handle");
+            };
+            if state.cursor >= state.entries.len() {
+                None
+            } else {
+                let end = (state.cursor + MAX_READDIR_BATCH).min(state.entries.len());
+                let slice = state.entries[state.cursor..end].to_vec();
+                state.cursor = end;
+                Some(slice)
+            }
+        };
+        match batch {
+            Some(entries) => encode_name_packet(id, &entries),
+            None => encode_status_packet(id, SSH_FX_EOF, "eof"),
         }
-        let end = (state.cursor + MAX_READDIR_BATCH).min(state.entries.len());
-        let slice = &state.entries[state.cursor..end];
-        state.cursor = end;
-        encode_name_packet(id, slice)
     }
 
     async fn handle_remove(&self, id: u32, buf: &mut Bytes) -> Bytes {
@@ -1234,7 +1597,6 @@ impl SessionState {
                 "workstation is in read-only mode",
             );
         }
-        let _write_guard = self.hub.writes.begin_write();
         let fs = Arc::clone(&self.hub.fs);
         match tokio::task::spawn_blocking(move || fs.unlink(&path)).await {
             Ok(Ok(())) => encode_status_packet(id, SSH_FX_OK, "ok"),
@@ -1256,7 +1618,6 @@ impl SessionState {
             );
         }
         let mode = attrs.permissions.unwrap_or(0o755);
-        let _write_guard = self.hub.writes.begin_write();
         let fs = Arc::clone(&self.hub.fs);
         match tokio::task::spawn_blocking(move || fs.mkdir(&path, mode)).await {
             Ok(Ok(())) => encode_status_packet(id, SSH_FX_OK, "ok"),
@@ -1276,7 +1637,6 @@ impl SessionState {
                 "workstation is in read-only mode",
             );
         }
-        let _write_guard = self.hub.writes.begin_write();
         let fs = Arc::clone(&self.hub.fs);
         match tokio::task::spawn_blocking(move || fs.rmdir(&path)).await {
             Ok(Ok(())) => encode_status_packet(id, SSH_FX_OK, "ok"),
@@ -1285,13 +1645,17 @@ impl SessionState {
         }
     }
 
-    fn handle_realpath(&self, id: u32, buf: &mut Bytes) -> Bytes {
+    async fn handle_realpath(&self, id: u32, buf: &mut Bytes) -> Bytes {
         let Some(path) = read_string(buf) else {
             return encode_status_packet(id, SSH_FX_BAD_MESSAGE, "malformed REALPATH path");
         };
-        match self.hub.fs.realpath_virtual(&path) {
-            Ok(norm) => encode_single_name_packet(id, &norm, &WireFileAttrs::default()),
-            Err(e) => encode_fs_error_status(id, &e),
+        let fs = Arc::clone(&self.hub.fs);
+        match tokio::task::spawn_blocking(move || fs.realpath_virtual(&path)).await {
+            Ok(Ok(norm)) => encode_single_name_packet(id, &norm, &WireFileAttrs::default()),
+            Ok(Err(e)) => encode_fs_error_status(id, &e),
+            Err(e) => {
+                encode_status_packet(id, SSH_FX_FAILURE, &format!("realpath join error: {e}"))
+            }
         }
     }
 
@@ -1309,7 +1673,6 @@ impl SessionState {
                 "workstation is in read-only mode",
             );
         }
-        let _write_guard = self.hub.writes.begin_write();
         let fs = Arc::clone(&self.hub.fs);
         let res = tokio::task::spawn_blocking(move || {
             if posix_replace {
@@ -1326,13 +1689,17 @@ impl SessionState {
         }
     }
 
-    fn handle_readlink(&self, id: u32, buf: &mut Bytes) -> Bytes {
+    async fn handle_readlink(&self, id: u32, buf: &mut Bytes) -> Bytes {
         let Some(path) = read_string(buf) else {
             return encode_status_packet(id, SSH_FX_BAD_MESSAGE, "malformed READLINK path");
         };
-        match self.hub.fs.readlink(&path) {
-            Ok(target) => encode_single_name_packet(id, &target, &WireFileAttrs::default()),
-            Err(e) => encode_fs_error_status(id, &e),
+        let fs = Arc::clone(&self.hub.fs);
+        match tokio::task::spawn_blocking(move || fs.readlink(&path)).await {
+            Ok(Ok(target)) => encode_single_name_packet(id, &target, &WireFileAttrs::default()),
+            Ok(Err(e)) => encode_fs_error_status(id, &e),
+            Err(e) => {
+                encode_status_packet(id, SSH_FX_FAILURE, &format!("readlink join error: {e}"))
+            }
         }
     }
 
@@ -1351,7 +1718,6 @@ impl SessionState {
                 "workstation is in read-only mode",
             );
         }
-        let _write_guard = self.hub.writes.begin_write();
         let fs = Arc::clone(&self.hub.fs);
         match tokio::task::spawn_blocking(move || fs.symlink(&link_path, &target_path)).await {
             Ok(Ok(())) => encode_status_packet(id, SSH_FX_OK, "ok"),
@@ -1360,7 +1726,7 @@ impl SessionState {
         }
     }
 
-    async fn handle_extended(&mut self, id: u32, buf: &mut Bytes) -> Bytes {
+    async fn handle_extended(&self, id: u32, buf: &mut Bytes) -> Bytes {
         let Some(ext_name) = read_string(buf) else {
             return encode_status_packet(id, SSH_FX_BAD_MESSAGE, "malformed EXTENDED request name");
         };
@@ -1368,7 +1734,7 @@ impl SessionState {
             EXT_POSIX_RENAME => self.handle_rename(id, buf, true).await,
             EXT_HARDLINK => self.handle_ext_hardlink(id, buf).await,
             EXT_FSYNC => self.handle_ext_fsync(id, buf).await,
-            EXT_STATVFS => self.handle_ext_statvfs(id, buf),
+            EXT_STATVFS => self.handle_ext_statvfs(id, buf).await,
             EXT_READDIRPLUS => self.handle_ext_readdirplus(id, buf).await,
             EXT_BARRIER_ACK => self.handle_ext_barrier_ack(id, buf),
             _ => encode_status_packet(
@@ -1393,7 +1759,6 @@ impl SessionState {
                 "workstation is in read-only mode",
             );
         }
-        let _write_guard = self.hub.writes.begin_write();
         let fs = Arc::clone(&self.hub.fs);
         match tokio::task::spawn_blocking(move || fs.hardlink(&old_path, &new_path)).await {
             Ok(Ok(())) => encode_status_packet(id, SSH_FX_OK, "ok"),
@@ -1418,7 +1783,6 @@ impl SessionState {
         let Some(fid) = parse_file_handle(&handle_str) else {
             return encode_status_packet(id, SSH_FX_FAILURE, "invalid file handle");
         };
-        let _write_guard = self.hub.writes.begin_write();
         let fs = Arc::clone(&self.hub.fs);
         match tokio::task::spawn_blocking(move || fs.fsync(fid)).await {
             Ok(Ok(())) => encode_status_packet(id, SSH_FX_OK, "ok"),
@@ -1427,13 +1791,15 @@ impl SessionState {
         }
     }
 
-    fn handle_ext_statvfs(&self, id: u32, buf: &mut Bytes) -> Bytes {
+    async fn handle_ext_statvfs(&self, id: u32, buf: &mut Bytes) -> Bytes {
         let Some(path) = read_string(buf) else {
             return encode_status_packet(id, SSH_FX_BAD_MESSAGE, "malformed statvfs path");
         };
-        match self.hub.fs.statvfs(&path) {
-            Ok(vfs) => encode_statvfs_reply(id, &vfs),
-            Err(e) => encode_fs_error_status(id, &e),
+        let fs = Arc::clone(&self.hub.fs);
+        match tokio::task::spawn_blocking(move || fs.statvfs(&path)).await {
+            Ok(Ok(vfs)) => encode_statvfs_reply(id, &vfs),
+            Ok(Err(e)) => encode_fs_error_status(id, &e),
+            Err(e) => encode_status_packet(id, SSH_FX_FAILURE, &format!("statvfs join error: {e}")),
         }
     }
 
@@ -1469,7 +1835,7 @@ impl SessionState {
         }
     }
 
-    fn handle_ext_barrier_ack(&mut self, id: u32, buf: &mut Bytes) -> Bytes {
+    fn handle_ext_barrier_ack(&self, id: u32, buf: &mut Bytes) -> Bytes {
         let seq = if buf.remaining() == 8 {
             read_u64(buf)
         } else if let Some(json_str) = read_string(buf) {

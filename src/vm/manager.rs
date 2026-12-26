@@ -202,27 +202,138 @@ impl ImagePin {
     }
 }
 
-/// Exclusive ownership bundle holding `HomeDiskLock` and optional `ImagePin`
-/// until VM termination is confirmed.
+/// Exclusive ownership bundle holding `HomeDiskLock`, optional `ImagePin`, and
+/// optional disposable per-VM writable rootfs clone until VM termination is confirmed.
 struct VmResourceLease {
     home_lock: Option<HomeDiskLock>,
     image_pin: Option<ImagePin>,
+    disposable_root_path: Option<PathBuf>,
 }
 
 impl VmResourceLease {
-    fn new(home_lock: HomeDiskLock, image_pin: Option<ImagePin>) -> Self {
+    fn new(
+        home_lock: HomeDiskLock,
+        image_pin: Option<ImagePin>,
+        disposable_root_path: Option<PathBuf>,
+    ) -> Self {
         Self {
             home_lock: Some(home_lock),
             image_pin,
+            disposable_root_path,
         }
     }
 
     fn release_confirmed(mut self) {
+        if let Some(root_clone) = self.disposable_root_path.take() {
+            let _ = std::fs::remove_file(&root_clone);
+        }
         if let Some(pin) = self.image_pin.take() {
             pin.release_confirmed();
         }
         let _ = self.home_lock.take();
     }
+}
+
+/// Prepares a disposable per-VM writable clone of a verified golden `ext4` rootfs
+/// image next to `home_disk_path` (same filesystem volume so APFS `cp -c` / Linux
+/// `cp --reflink=auto` performs an instant zero-byte COW clone).
+fn prepare_disposable_ext4_root_clone(
+    golden_base: &Path,
+    home_disk_path: &Path,
+) -> Result<PathBuf, VmError> {
+    let parent = home_disk_path.parent().ok_or_else(|| {
+        VmError::InvalidConfig(format!(
+            "home_disk_path '{}' has no parent directory for disposable root clone",
+            home_disk_path.display()
+        ))
+    })?;
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let is_vhdx = golden_base
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("vhdx"));
+    let home_name = home_disk_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("home.img");
+    let ext = if is_vhdx { "vhdx" } else { "ext4" };
+    // Scope clone path strictly to the locked `home_disk_path` filename so two
+    // accounts sharing one parent directory can never collide on `root-rw.*`.
+    let clone_path = parent.join(format!("{home_name}.root-rw.{ext}"));
+    let tmp_clone = parent.join(format!(
+        ".{home_name}.root-rw.{}.{}.{ext}.tmp",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+
+    // Clear any stale clone left behind by an unclean host crash (safe: we hold HomeDiskLock).
+    let _ = std::fs::remove_file(&clone_path);
+    let _ = std::fs::remove_file(&tmp_clone);
+
+    let cloned = clone_file_cow_or_copy(golden_base, &tmp_clone);
+    if let Err(err) = cloned {
+        let _ = std::fs::remove_file(&tmp_clone);
+        return Err(VmError::Io(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to clone base rootfs '{}' -> '{}': {err}",
+                golden_base.display(),
+                clone_path.display()
+            ),
+        )));
+    }
+    if let Err(err) = std::fs::rename(&tmp_clone, &clone_path) {
+        let _ = std::fs::remove_file(&tmp_clone);
+        return Err(VmError::Io(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to publish disposable rootfs clone '{}': {err}",
+                clone_path.display()
+            ),
+        )));
+    }
+    Ok(clone_path)
+}
+
+fn clone_file_cow_or_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(st) = std::process::Command::new("/bin/cp")
+            .arg("-c")
+            .arg(src)
+            .arg(dst)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            && st.success()
+        {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(dst);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(st) = std::process::Command::new("cp")
+            .arg("--reflink=auto")
+            .arg("--sparse=auto")
+            .arg(src)
+            .arg(dst)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            && st.success()
+        {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(dst);
+    }
+    std::fs::copy(src, dst)?;
+    Ok(())
 }
 
 struct ManagedAccountVm {
@@ -412,27 +523,85 @@ impl VmManager {
                 }
                 None => None,
             };
-            let resources = VmResourceLease::new(home_lock, image_pin);
+            let mut ensure_spec = spec_owned.clone();
+            let mut disposable_root_path: Option<PathBuf> = None;
+
+            // For direct-boot `ext4` base images (no initrd), clone the immutable
+            // Ed25519+SHA256-verified golden base image into a disposable per-VM
+            // writable copy under `HomeDiskLock` so `/` boots genuine `ext4 rw`
+            // while resetting cleanly on shutdown. Direct boot has no initrd
+            // dm-verity mapper, so omit any unused `base_verity_path` sidecar.
+            if ensure_spec.layers.effective_base_fs_format() == "ext4"
+                && ensure_spec.layers.initrd_path.is_none()
+                && ensure_spec.layers.base_layer_path.is_file()
+            {
+                let golden_src = ensure_spec.layers.base_layer_path.clone();
+                let home_disk = ensure_spec.layers.home_disk_path.clone();
+                match tokio::task::spawn_blocking(move || {
+                    prepare_disposable_ext4_root_clone(&golden_src, &home_disk)
+                })
+                .await
+                {
+                    Ok(Ok(clone_path)) => {
+                        ensure_spec.layers.base_layer_path = clone_path.clone();
+                        ensure_spec.layers.base_writable = true;
+                        ensure_spec.layers.base_verity_path = None;
+                        ensure_spec.layers.agents_verity_path = None;
+                        disposable_root_path = Some(clone_path);
+                    }
+                    Ok(Err(err)) => {
+                        let resources = VmResourceLease::new(home_lock, image_pin, None);
+                        resources.release_confirmed();
+                        let _ = reply_tx.send(Err(err));
+                        return;
+                    }
+                    Err(join_err) => {
+                        let resources = VmResourceLease::new(home_lock, image_pin, None);
+                        resources.release_confirmed();
+                        let _ = reply_tx.send(Err(VmError::Backend {
+                            backend: backend.name(),
+                            message: format!("disposable rootfs clone task failed: {join_err}"),
+                        }));
+                        return;
+                    }
+                }
+            }
+
+            let resources = VmResourceLease::new(home_lock, image_pin, disposable_root_path);
 
             // Boot VM on blocking pool while holding `resources` + `_acct_guard` in this
             // detached supervisor task (immune to caller future cancellation!).
             let ensure_backend = Arc::clone(&backend);
-            let ensure_spec = spec_owned.clone();
             let ensure_join =
                 tokio::task::spawn_blocking(move || ensure_backend.ensure_vm(&ensure_spec)).await;
             let handle = match ensure_join {
                 Ok(Ok(h)) => h,
                 Ok(Err(err)) => {
-                    resources.release_confirmed();
+                    reconcile_failed_ensure_resources(
+                        &backend,
+                        &spec_owned,
+                        &err,
+                        resources,
+                        &retained,
+                    )
+                    .await;
                     let _ = reply_tx.send(Err(err));
                     return;
                 }
                 Err(join_err) => {
-                    resources.release_confirmed();
-                    let _ = reply_tx.send(Err(VmError::Backend {
+                    let err = VmError::Backend {
                         backend: backend.name(),
                         message: format!("ensure_vm task failed: {join_err}"),
-                    }));
+                    };
+                    reconcile_failed_ensure_resources(
+                        &backend,
+                        &spec_owned,
+                        &err,
+                        resources,
+                        &retained,
+                    )
+                    .await;
+                    let _ = reply_tx.send(Err(err));
                     return;
                 }
             };
@@ -893,6 +1062,56 @@ async fn teardown_entry_owned(
         &retained,
     )
     .await
+}
+
+/// Reconciles `VmResourceLease` after `backend.ensure_vm()` returns an error.
+///
+/// Only releases `HomeDiskLock`, `ImagePin`, and disposable rootfs clone once
+/// backend state confirms no VM for `spec.vm_id` is still running (or after
+/// `force_kill` succeeds). If an RPC timed out after creation and the backend
+/// cannot confirm non-existence, retains ownership defensively in `retained`.
+async fn reconcile_failed_ensure_resources(
+    backend: &Arc<dyn VmBackend>,
+    spec: &AccountVmSpec,
+    ensure_err: &VmError,
+    resources: VmResourceLease,
+    retained: &Arc<StdMutex<HashMap<String, RetainedUnconfirmedVm>>>,
+) {
+    if matches!(
+        ensure_err,
+        VmError::InvalidConfig(_)
+            | VmError::HostUnsupported { .. }
+            | VmError::LockConflict(_)
+            | VmError::ImageStore(_)
+            | VmError::VerificationFailed(_)
+    ) {
+        resources.release_confirmed();
+        return;
+    }
+
+    let synthetic_handle = VmHandle {
+        vm_id: spec.vm_id.clone(),
+        account_key: spec.account_key.clone(),
+        backend_name: backend.name().to_string(),
+        generation_id: spec.generation_id.clone(),
+        runtime_id: spec.vm_id.clone(),
+        control_endpoint: String::new(),
+        vsock_cid: spec.vsock_cid,
+        vsock_port: spec.vsock_port,
+        pid: None,
+        created_at_unix: chrono::Utc::now().timestamp(),
+    };
+    let _ = terminate_and_release_or_retain(
+        backend,
+        &synthetic_handle,
+        None,
+        false,
+        Duration::ZERO,
+        true,
+        resources,
+        retained,
+    )
+    .await;
 }
 
 async fn retry_retained_for_account(

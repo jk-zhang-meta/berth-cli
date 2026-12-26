@@ -41,18 +41,27 @@ use crate::init::{
 };
 use crate::session_sync::sha256_hex;
 use crate::status::{
-    StatusError, StatusRegistry, atomic_write_readonly, publish_workstation_metadata,
-    publish_workstation_prompt,
+    StatusError, StatusRegistry, publish_workstation_metadata, publish_workstation_prompt,
 };
 
 #[cfg(unix)]
-pub use pty_unix::run_exec_trampoline;
+pub use pty_unix::{run_exec_trampoline, run_session_trampoline_from_env};
 
-/// Default session-local IPv4 CIDR assigned to each isolated `netns`'s `tun0`.
-pub const SESSION_TUN_IFNAME: &str = "tun0";
+/// Private root-only environment variable names used to hand the start-gate and
+/// launch-spec descriptors to the synchronous session trampoline without placing
+/// any trampoline flags in `/proc/1/cmdline`.
+pub const INIT_GATE_FD_ENV: &str = "_INIT_GATE_FD";
+pub const INIT_SPEC_FD_ENV: &str = "_INIT_SPEC_FD";
+
+/// Default session-local IPv4 CIDR assigned to each isolated `netns`'s L2 `eth0` interface.
+pub const SESSION_TUN_IFNAME: &str = "eth0";
 pub const SESSION_TUN_IPV4_CIDR: &str = "10.200.0.2/24";
 pub const SESSION_TUN_GATEWAY_IPV4: &str = "10.200.0.1";
 pub const SESSION_TUN_MTU: u32 = 1500;
+pub const SESSION_GUEST_MAC: &str = "52:54:00:12:34:56";
+pub const SESSION_GUEST_MAC_BYTES: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+pub const SESSION_GATEWAY_MAC: &str = "52:54:00:00:00:01";
+pub const SESSION_GATEWAY_MAC_BYTES: [u8; 6] = [0x52, 0x54, 0x00, 0x00, 0x00, 0x01];
 
 /// Default host-side SFTP VIP reachable inside each session's isolated `netns`.
 pub const SESSION_SSHFS_HOST: &str = "10.200.0.10";
@@ -543,7 +552,43 @@ impl MountRunner for LinuxSshfsMountRunner {
             &req.export_name,
         )?;
 
-        let key_dir = req.session_root.join(".sshfs-keys").join(&req.mount_id);
+        // In LinuxKernel (`enter_namespaces == true`), `/run/.rt` is detached inside the
+        // session's private mount namespace so sibling staging mounts never appear in
+        // `/proc/self/mountinfo`. Stage ephemeral 0700 root-only SSHFS keys inside
+        // `sys-state/.k/<mount_id>` (visible inside the session mntns at
+        // `/run/sys-state/.k/<mount_id>` as root, unreadable by unprivileged `dev`,
+        // and shredded immediately after READY).
+        let (key_dir, child_identity_path, child_host_pubkey_path) = if self.enter_namespaces {
+            let parent_k = req.session_root.join("sys-state").join(".k");
+            fs::create_dir_all(&parent_k).map_err(|source| SessionError::Io {
+                path: parent_k.clone(),
+                source,
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&parent_k, fs::Permissions::from_mode(0o700)).map_err(
+                    |source| SessionError::Io {
+                        path: parent_k.clone(),
+                        source,
+                    },
+                )?;
+            }
+            let dir = parent_k.join(&req.mount_id);
+            let child_dir = Path::new(GUEST_SYS_STATE_DIR)
+                .join(".k")
+                .join(&req.mount_id);
+            (
+                dir,
+                child_dir.join("identity"),
+                child_dir.join("host.pub"),
+            )
+        } else {
+            let dir = req.session_root.join(".sshfs-keys").join(&req.mount_id);
+            let id = dir.join("identity");
+            let pubk = dir.join("host.pub");
+            (dir, id, pubk)
+        };
         fs::create_dir_all(&key_dir).map_err(|source| SessionError::Io {
             path: key_dir.clone(),
             source,
@@ -585,8 +630,8 @@ impl MountRunner for LinuxSshfsMountRunner {
             &remote_spec,
             &req.mount_point,
             req.remote_port,
-            &identity_path,
-            &host_pubkey_path,
+            &child_identity_path,
+            &child_host_pubkey_path,
             req.read_only,
             req.dev_uid,
             req.dev_gid,
@@ -1117,11 +1162,65 @@ impl SessionNetRouter {
     }
 }
 
-/// Dropping the write end closes the start-gate pipe and wakes the
-/// `--exec-trampoline` child to `chdir(<guest_cwd>)` and `execvp(argv)`.
+/// Explicit start-gate pipe controlling when the session trampoline forks and
+/// launches the guest workload.
+///
+/// - [`StartGate::go`] writes explicit byte `b'G'` before closing the pipe so
+///   the trampoline proceeds to launch PID 1 / PID 2.
+/// - Dropping [`StartGate`] without calling `go()` (cancellation, setup failure,
+///   or supervisor crash) delivers EOF so the trampoline aborts cleanly without
+///   ever launching the workload.
 struct StartGate {
     #[cfg(unix)]
-    _write_fd: std::os::fd::OwnedFd,
+    write_fd: std::os::fd::OwnedFd,
+}
+
+impl StartGate {
+    /// Signals explicit GO (`b'G'`) to the session trampoline so it forks PID 1
+    /// and executes the guest workload.
+    fn go(self) {
+        #[cfg(unix)]
+        {
+            let mut file = fs::File::from(self.write_fd);
+            let _ = file.write_all(b"G");
+            let _ = file.flush();
+        }
+    }
+}
+
+/// Pure L2 Ethernet frame helpers bridging `IFF_TAP` (`eth0`) to raw IPv4 `NetFrame`.
+pub(crate) fn extract_ipv4_from_ethernet(frame: &[u8]) -> Option<&[u8]> {
+    // Minimum 14-byte Ethernet header + 20-byte IPv4 header.
+    if frame.len() < 34 {
+        return None;
+    }
+    // EtherType 0x0800 = IPv4.
+    if frame[12] != 0x08 || frame[13] != 0x00 {
+        return None;
+    }
+    let ip = &frame[14..];
+    if (ip[0] >> 4) != 4 {
+        return None;
+    }
+    let total_len = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+    if total_len < 20 || total_len > ip.len() {
+        return None;
+    }
+    // Trim any Ethernet minimum-frame trailing padding (60-byte floor).
+    Some(&ip[..total_len])
+}
+
+pub(crate) fn wrap_ipv4_in_ethernet(
+    ipv4: &[u8],
+    dst_mac: &[u8; 6],
+    src_mac: &[u8; 6],
+) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(14 + ipv4.len());
+    frame.extend_from_slice(dst_mac);
+    frame.extend_from_slice(src_mac);
+    frame.extend_from_slice(&[0x08, 0x00]);
+    frame.extend_from_slice(ipv4);
+    frame
 }
 
 struct GatewayConnTasksGuard {
@@ -1291,6 +1390,8 @@ pub struct SessionContext {
     tun_pump_task: Mutex<Option<JoinHandle<()>>>,
     gateway_proxy_task: Mutex<Option<JoinHandle<()>>>,
     start_gate: Mutex<Option<StartGate>>,
+    #[cfg(target_os = "linux")]
+    mnt_ns_fd: Mutex<Option<std::os::fd::OwnedFd>>,
     net_router: Arc<SessionNetRouter>,
     net_ready: bool,
     mounts: Mutex<BTreeMap<String, SessionMountMeta>>,
@@ -1302,7 +1403,7 @@ pub struct SessionContext {
 
 impl Drop for SessionContext {
     fn drop(&mut self) {
-        self.release_start_gate();
+        self.abort_start_gate();
         if let Ok(mut slot) = self.gateway_proxy_task.lock()
             && let Some(task) = slot.take()
         {
@@ -1313,9 +1414,19 @@ impl Drop for SessionContext {
 }
 
 impl SessionContext {
-    /// Releases the synchronous `--exec-trampoline` start gate (idempotent),
-    /// waking the child to `chdir(<guest_cwd>)` and `execvp` its target argv.
+    /// Signals explicit GO (`b'G'`) on the synchronous session trampoline start
+    /// gate (idempotent), allowing it to launch the guest workload.
     pub fn release_start_gate(&self) {
+        if let Ok(mut slot) = self.start_gate.lock()
+            && let Some(gate) = slot.take()
+        {
+            gate.go();
+        }
+    }
+
+    /// Aborts a pending start gate (EOF without GO byte) so a cancelled or failed
+    /// trampoline exits immediately without ever launching the workload.
+    pub fn abort_start_gate(&self) {
         if let Ok(mut slot) = self.start_gate.lock() {
             drop(slot.take());
         }
@@ -1487,7 +1598,10 @@ impl SessionContext {
     /// Resizes the session's PTY and delivers `SIGWINCH`.
     pub fn resize_pty(&self, cols: u16, rows: u16) -> Result<(), SessionError> {
         if let Some(master) = &self.pty_master {
+            // `TIOCSWINSZ` on the PTY master natively delivers `SIGWINCH` to
+            // the foreground process group (including inside `CLONE_NEWPID`).
             master.resize(cols, rows)?;
+            return Ok(());
         }
         if !*self.exited.lock().expect("exited lock") && self.pid > 0 {
             pty_unix::signal_process_group(self.pid, libc::SIGWINCH)?;
@@ -1495,7 +1609,7 @@ impl SessionContext {
         Ok(())
     }
 
-    /// Forwards a POSIX signal to the session process group.
+    /// Forwards a POSIX signal to the session process/supervisor.
     pub fn send_signal(&self, signal: i32) -> Result<(), SessionError> {
         if signal <= 0 || signal > 64 {
             return Err(SessionError::Pty(format!("invalid signal number {signal}")));
@@ -1503,7 +1617,14 @@ impl SessionContext {
         if *self.exited.lock().expect("exited lock") || self.pid == 0 {
             return Ok(());
         }
-        pty_unix::signal_process_group(self.pid, signal)
+        if self.namespace_mode == NamespaceMode::LinuxKernel {
+            // In LinuxKernel mode, `self.pid` is the root-ns outer supervisor which
+            // forwards SIGTERM/SIGHUP into the isolated PID namespace and triggers
+            // PR_SET_PDEATHSIG(SIGKILL) on SIGKILL.
+            pty_unix::signal_direct_pid(self.pid, signal)
+        } else {
+            pty_unix::signal_process_group(self.pid, signal)
+        }
     }
 
     /// Delivers a verified read-only (`0400`) file into this session's private
@@ -1547,7 +1668,12 @@ impl SessionContext {
             path: self.paths.inbox_dir.clone(),
             source,
         })?;
-        atomic_write_readonly(&self.paths.inbox_dir, filename, &decoded, 0o400)?;
+        let inbox_owner = (self.namespace_mode == NamespaceMode::LinuxKernel).then_some((
+            self.os_ops.as_ref(),
+            self.dev_uid,
+            self.dev_gid,
+        ));
+        atomic_write_session_file(&self.paths.inbox_dir, filename, &decoded, 0o400, inbox_owner)?;
 
         Ok(format!("{GUEST_INBOX_DIR}/{filename}"))
     }
@@ -1901,7 +2027,7 @@ impl SessionContext {
 
     fn mark_exited(&self) {
         *self.exited.lock().expect("exited lock") = true;
-        self.release_start_gate();
+        self.abort_start_gate();
         self.net_router.shutdown();
         if let Some(task) = self.tun_pump_task.lock().expect("tun pump lock").take() {
             task.abort();
@@ -1935,6 +2061,7 @@ pub struct SessionManager {
     exit_tx: mpsc::Sender<SessionExitEvent>,
     mux: Mutex<Option<Weak<StreamMux>>>,
     sessions: Mutex<BTreeMap<String, Arc<SessionContext>>>,
+    starting_sessions: Mutex<BTreeSet<String>>,
 }
 
 impl SessionManager {
@@ -1994,6 +2121,7 @@ impl SessionManager {
             exit_tx,
             mux: Mutex::new(None),
             sessions: Mutex::new(BTreeMap::new()),
+            starting_sessions: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -2057,20 +2185,45 @@ impl SessionManager {
             ));
         }
 
-        // Prevent duplicate session IDs.
+        // Atomically reserve `spec.session_id` across concurrent `start_session` calls.
         {
             let map = self.sessions.lock().expect("sessions lock");
-            if map.contains_key(&spec.session_id) {
+            let mut starting = self
+                .starting_sessions
+                .lock()
+                .expect("starting_sessions lock");
+            if map.contains_key(&spec.session_id) || !starting.insert(spec.session_id.clone()) {
                 return Err(SessionError::DuplicateSession(spec.session_id));
             }
         }
+        struct StartReservationGuard<'a> {
+            set: &'a Mutex<BTreeSet<String>>,
+            sid: String,
+        }
+        impl Drop for StartReservationGuard<'_> {
+            fn drop(&mut self) {
+                self.set
+                    .lock()
+                    .expect("starting_sessions lock")
+                    .remove(&self.sid);
+            }
+        }
+        let _start_reservation = StartReservationGuard {
+            set: &self.starting_sessions,
+            sid: spec.session_id.clone(),
+        };
 
         let paths = self.prepare_session_dirs(&spec.session_id)?;
 
         // Register per-session atomic status publisher pointing at THIS session's
         // isolated sys-state directory (never shared with sibling sessions!).
-        self.status_registry
-            .register_session(&spec.session_id, paths.sys_state_dir.clone())?;
+        if let Err(err) = self
+            .status_registry
+            .register_session(&spec.session_id, paths.sys_state_dir.clone())
+        {
+            self.cleanup_session_staging(&paths);
+            return Err(err.into());
+        }
 
         // Publish optional workstation prompt atomically to neutral
         // `/run/sys-state/workstation-prompt.txt` (`0444`).
@@ -2078,6 +2231,7 @@ impl SessionManager {
             && let Err(err) = publish_workstation_prompt(&paths.sys_state_dir, prompt_text)
         {
             self.status_registry.unregister_session(&spec.session_id);
+            self.cleanup_session_staging(&paths);
             return Err(err.into());
         }
 
@@ -2098,6 +2252,7 @@ impl SessionManager {
             })();
             if let Err(err) = sim_res {
                 self.status_registry.unregister_session(&spec.session_id);
+                self.cleanup_session_staging(&paths);
                 return Err(err);
             }
         }
@@ -2126,6 +2281,7 @@ impl SessionManager {
             Ok(cwd) => cwd,
             Err(err) => {
                 self.status_registry.unregister_session(&spec.session_id);
+                self.cleanup_session_staging(&paths);
                 return Err(err);
             }
         };
@@ -2144,6 +2300,7 @@ impl SessionManager {
                 spec.cols.max(1),
                 spec.rows.max(1),
                 self.namespace_mode,
+                &self.sessions_base_dir,
                 &paths,
                 spec.read_only_workspace,
                 self.dev_uid,
@@ -2158,8 +2315,16 @@ impl SessionManager {
             Ok(tup) => tup,
             Err(err) => {
                 self.status_registry.unregister_session(&spec.session_id);
+                self.cleanup_session_staging(&paths);
                 return Err(err);
             }
+        };
+
+        #[cfg(target_os = "linux")]
+        let retained_mnt_ns_fd = if self.namespace_mode == NamespaceMode::LinuxKernel && pid > 0 {
+            pty_unix::open_pid_mnt_ns_fd(pid).ok()
+        } else {
+            None
         };
 
         let net_router = Arc::new(SessionNetRouter::new());
@@ -2172,7 +2337,7 @@ impl SessionManager {
             == NamespaceMode::LinuxKernel
         {
             if pid == 0 {
-                self.cleanup_failed_start(&spec.session_id, pid, &mut child)
+                self.cleanup_failed_start(&spec.session_id, pid, &mut child, &paths)
                     .await;
                 drop(start_gate);
                 return Err(SessionError::NetSetup(
@@ -2196,7 +2361,7 @@ impl SessionManager {
             let (tun_fd, gateway_listener) = match tun_setup {
                 Ok(pair) => pair,
                 Err(err) => {
-                    self.cleanup_failed_start(&spec.session_id, pid, &mut child)
+                    self.cleanup_failed_start(&spec.session_id, pid, &mut child, &paths)
                         .await;
                     drop(start_gate);
                     return Err(err);
@@ -2204,7 +2369,7 @@ impl SessionManager {
             };
 
             let Some(ep) = net_router.take_guest_endpoint() else {
-                self.cleanup_failed_start(&spec.session_id, pid, &mut child)
+                self.cleanup_failed_start(&spec.session_id, pid, &mut child, &paths)
                     .await;
                 drop(start_gate);
                 return Err(SessionError::NetSetup(
@@ -2216,7 +2381,7 @@ impl SessionManager {
                 match pty_unix::spawn_linux_tun_pump(spec.session_id.clone(), tun_fd, ep).await {
                     Ok(handle) => handle,
                     Err(err) => {
-                        self.cleanup_failed_start(&spec.session_id, pid, &mut child)
+                        self.cleanup_failed_start(&spec.session_id, pid, &mut child, &paths)
                             .await;
                         drop(start_gate);
                         return Err(err);
@@ -2230,7 +2395,7 @@ impl SessionManager {
                         Ok(h) => Some(h),
                         Err(err) => {
                             tun_handle.abort();
-                            self.cleanup_failed_start(&spec.session_id, pid, &mut child)
+                            self.cleanup_failed_start(&spec.session_id, pid, &mut child, &paths)
                                 .await;
                             drop(start_gate);
                             return Err(err);
@@ -2251,7 +2416,7 @@ impl SessionManager {
             (Some(tun_handle), gw_handle)
         } else {
             if !net_router.is_ready() {
-                self.cleanup_failed_start(&spec.session_id, pid, &mut child)
+                self.cleanup_failed_start(&spec.session_id, pid, &mut child, &paths)
                     .await;
                 drop(start_gate);
                 return Err(SessionError::NetSetup(
@@ -2266,7 +2431,7 @@ impl SessionManager {
             Option<JoinHandle<()>>,
         ) = {
             if self.namespace_mode == NamespaceMode::LinuxKernel {
-                self.cleanup_failed_start(&spec.session_id, pid, &mut child)
+                self.cleanup_failed_start(&spec.session_id, pid, &mut child, &paths)
                     .await;
                 drop(start_gate);
                 return Err(SessionError::NetSetup(
@@ -2274,7 +2439,7 @@ impl SessionManager {
                 ));
             }
             if !net_router.is_ready() {
-                self.cleanup_failed_start(&spec.session_id, pid, &mut child)
+                self.cleanup_failed_start(&spec.session_id, pid, &mut child, &paths)
                     .await;
                 drop(start_gate);
                 return Err(SessionError::NetSetup(
@@ -2293,7 +2458,7 @@ impl SessionManager {
             session_id: spec.session_id.clone(),
             agent: spec.agent.clone(),
             pid,
-            paths,
+            paths: paths.clone(),
             workstation_enabled: spec.workstation_enabled,
             read_only_workspace: spec.read_only_workspace,
             gateway_loopback_port: spec.gateway_loopback_port,
@@ -2310,6 +2475,8 @@ impl SessionManager {
             tun_pump_task: Mutex::new(tun_pump_task),
             gateway_proxy_task: Mutex::new(gateway_proxy_task),
             start_gate: Mutex::new(start_gate),
+            #[cfg(target_os = "linux")]
+            mnt_ns_fd: Mutex::new(retained_mnt_ns_fd),
             net_router,
             net_ready: true,
             mounts: Mutex::new(BTreeMap::new()),
@@ -2320,7 +2487,7 @@ impl SessionManager {
         });
         if let Err(err) = ctx.publish_workstation_state() {
             ctx.mark_exited();
-            self.cleanup_failed_start(&spec.session_id, pid, &mut child)
+            self.cleanup_failed_start(&spec.session_id, pid, &mut child, &paths)
                 .await;
             return Err(err);
         }
@@ -2385,6 +2552,12 @@ impl SessionManager {
                 })
                 .await;
             }
+            #[cfg(target_os = "linux")]
+            if let Some(c) = ctx_weak.upgrade() {
+                drop(c.mnt_ns_fd.lock().expect("mnt_ns_fd lock").take());
+            }
+            mgr.status_registry.unregister_session(&sid);
+            mgr.cleanup_session_staging(&paths);
             mgr.sessions.lock().expect("sessions lock").remove(&sid);
             let _ = exit_tx
                 .send(SessionExitEvent {
@@ -2404,14 +2577,29 @@ impl SessionManager {
         session_id: &str,
         pid: u32,
         child: &mut tokio::process::Child,
+        paths: &SessionPaths,
     ) {
         if pid > 0 {
-            let _ = pty_unix::signal_process_group(pid, libc::SIGKILL);
+            let _ = if self.namespace_mode == NamespaceMode::LinuxKernel {
+                pty_unix::signal_direct_pid(pid, libc::SIGKILL)
+            } else {
+                pty_unix::signal_process_group(pid, libc::SIGKILL)
+            };
         }
         let _ = child.kill().await;
         let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         self.pid_registry.unregister(pid);
         self.status_registry.unregister_session(session_id);
+        self.cleanup_session_staging(paths);
+    }
+
+    fn cleanup_session_staging(&self, paths: &SessionPaths) {
+        if self.namespace_mode == NamespaceMode::LinuxKernel {
+            for dir in [&paths.sys_state_dir, &paths.inbox_dir, &paths.workstation_dir] {
+                let _ = self.os_ops.umount(dir, true, false);
+            }
+            let _ = fs::remove_dir_all(&paths.root);
+        }
     }
 
     /// Looks up an active session by ID.
@@ -2465,6 +2653,9 @@ impl SessionManager {
             source,
         })?;
 
+        let effective_read_only =
+            spec.read_only || (spec.mount_point == GUEST_WORKSPACE_DIR && ctx.read_only_workspace);
+
         let mount_req = SshfsMountRequest {
             session_id: spec.session_id.clone(),
             mount_id: spec.mount_id.clone(),
@@ -2473,7 +2664,7 @@ impl SessionManager {
             session_root: ctx.paths.root.clone(),
             namespace_pid: ctx.pid,
             export_name: spec.export_name.clone(),
-            read_only: spec.read_only,
+            read_only: effective_read_only,
             ssh_user: spec.ssh_user,
             ssh_private_key_openssh: spec.ssh_private_key_openssh,
             ssh_host_pubkey_openssh: spec.ssh_host_pubkey_openssh,
@@ -2511,7 +2702,7 @@ impl SessionManager {
                 mount_id: spec.mount_id.clone(),
                 mount_point: spec.mount_point,
                 export_name: spec.export_name,
-                read_only: spec.read_only,
+                read_only: effective_read_only,
             },
             handle.clone(),
         ) {
@@ -2624,7 +2815,7 @@ impl SessionManager {
             .ok_or_else(|| SessionError::UnknownSession(session_id.to_string()))?;
         ctx.signal_cancel_waiters();
         let _ = ctx.send_signal(libc::SIGTERM);
-        ctx.release_start_gate();
+        ctx.abort_start_gate();
         let _ = self.fuse_watchdog.abort_session_mounts(session_id);
 
         let ctx_kill = Arc::clone(&ctx);
@@ -2655,7 +2846,7 @@ impl SessionManager {
         for ctx in &active {
             ctx.signal_cancel_waiters();
             let _ = ctx.send_signal(libc::SIGTERM);
-            ctx.release_start_gate();
+            ctx.abort_start_gate();
         }
 
         let deadline = tokio::time::Instant::now() + Duration::from_millis(grace_ms.min(30_000));
@@ -2696,12 +2887,11 @@ impl SessionManager {
         let workflow_dir = sys_state_dir.join("workflow");
 
         for (dir, mode) in [
-            (&root, 0o755),
+            (&root, 0o700),
             (&sys_state_dir, 0o755),
             (&inbox_dir, 0o755),
             (&workspace_dir, 0o755),
             (&workstation_dir, 0o755),
-            (&workflow_dir, 0o755),
         ] {
             fs::create_dir_all(dir).map_err(|source| SessionError::Io {
                 path: dir.clone(),
@@ -2721,12 +2911,81 @@ impl SessionManager {
             let _ = mode;
         }
 
+        // RAII guard ensures any partial tmpfs mounts or staging directories are
+        // unmounted and removed if subdirectory creation, chmod, or chown fails.
+        struct StagingCleanupGuard<'a> {
+            os_ops: &'a dyn GuestOsOps,
+            root: &'a Path,
+            mounted: Vec<&'a Path>,
+            armed: bool,
+        }
+        impl Drop for StagingCleanupGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    for prev in self.mounted.iter().rev() {
+                        let _ = self.os_ops.umount(prev, true, false);
+                    }
+                    let _ = fs::remove_dir_all(self.root);
+                }
+            }
+        }
+        let mut cleanup_guard = StagingCleanupGuard {
+            os_ops: self.os_ops.as_ref(),
+            root: &root,
+            mounted: Vec::new(),
+            armed: self.namespace_mode == NamespaceMode::LinuxKernel,
+        };
+
+        // In LinuxKernel mode, mount dedicated bounded per-session tmpfs instances
+        // on `sys-state`, `inbox`, and `workstation` BEFORE creating subdirectories
+        // or setting ownership. When bind-mounted into the session's private mount
+        // namespace (followed by `umount2("/run/.rt", MNT_DETACH)`), their mount root
+        // in `/proc/self/mountinfo` is cleanly `/` with ZERO staging/session-ID path leakage.
+        if self.namespace_mode == NamespaceMode::LinuxKernel {
+            let mounts: [(&Path, &str); 3] = [
+                // Bounded to accommodate two atomic generations of up to 256 workflow
+                // asset files plus subdirectories, metadata, and temp staging files.
+                (sys_state_dir.as_path(), "mode=0755,size=16M,nr_inodes=2048"),
+                (inbox_dir.as_path(), "mode=0755,size=64M,nr_inodes=1024"),
+                (workstation_dir.as_path(), "mode=0755,size=1M,nr_inodes=128"),
+            ];
+            for (target, opts) in mounts {
+                self.os_ops.mount(&MountSpec {
+                    source: "tmpfs".to_string(),
+                    target: target.to_path_buf(),
+                    fstype: Some("tmpfs".to_string()),
+                    flags: MountFlags::NOSUID | MountFlags::NODEV,
+                    options: Some(opts.to_string()),
+                })?;
+                cleanup_guard.mounted.push(target);
+            }
+        }
+
+        fs::create_dir_all(&workflow_dir).map_err(|source| SessionError::Io {
+            path: workflow_dir.clone(),
+            source,
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&workflow_dir, fs::Permissions::from_mode(0o755)).map_err(
+                |source| SessionError::Io {
+                    path: workflow_dir.clone(),
+                    source,
+                },
+            )?;
+        }
+
         // In LinuxKernel mode, enforce root:root ownership on sys-state so `dev`
         // user cannot unlink or replace `quota.json` / `workstation.json`.
         if self.namespace_mode == NamespaceMode::LinuxKernel {
             self.os_ops.chown(&sys_state_dir, 0, 0)?;
+            self.os_ops.chown(&workflow_dir, 0, 0)?;
             self.os_ops.chown(&inbox_dir, self.dev_uid, self.dev_gid)?;
         }
+
+        cleanup_guard.armed = false;
+        drop(cleanup_guard);
 
         Ok(SessionPaths {
             root,
@@ -4488,22 +4747,429 @@ mod pty_unix {
     use std::process::Stdio;
     use std::sync::Arc;
     #[cfg(target_os = "linux")]
+    use std::sync::atomic::{AtomicI32, Ordering};
+    #[cfg(target_os = "linux")]
     use std::time::{Duration, Instant};
 
     #[cfg(target_os = "linux")]
     use berth_protocol::BarrierPhase;
     use berth_protocol::MuxStream;
     use bytes::Bytes;
+    #[cfg(target_os = "linux")]
+    use serde::{Deserialize, Serialize};
     use tokio::io::unix::AsyncFd;
     use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
     use tracing::debug;
 
-    use super::{NamespaceMode, SESSION_TUN_GATEWAY_IPV4, SessionError, SessionPaths, StartGate};
+    use super::{
+        INIT_GATE_FD_ENV, INIT_SPEC_FD_ENV, NamespaceMode, SESSION_GATEWAY_MAC,
+        SESSION_GATEWAY_MAC_BYTES, SESSION_GUEST_MAC, SESSION_GUEST_MAC_BYTES,
+        SESSION_SSHFS_HOST, SESSION_TUN_GATEWAY_IPV4, SessionError, SessionPaths, StartGate,
+        extract_ipv4_from_ethernet, wrap_ipv4_in_ethernet,
+    };
     #[cfg(target_os = "linux")]
     use crate::init::global_pid_registry;
-    use crate::init::{
-        GUEST_INBOX_DIR, GUEST_SYS_STATE_DIR, GUEST_WORKSPACE_DIR, GUEST_WORKSTATION_MNT_DIR,
-    };
+    use crate::init::{GUEST_INBOX_DIR, GUEST_SYS_STATE_DIR, GUEST_WORKSTATION_MNT_DIR};
+
+    #[cfg(target_os = "linux")]
+    #[derive(Debug, Serialize, Deserialize)]
+    struct SessionLaunchSpec {
+        cwd: String,
+        uid: u32,
+        gid: u32,
+        use_pipes: bool,
+        argv: Vec<String>,
+        env: BTreeMap<String, String>,
+    }
+
+    #[cfg(target_os = "linux")]
+    const TRAMPOLINE_FORWARDED_SIGS: &[libc::c_int] = &[
+        libc::SIGTERM,
+        libc::SIGHUP,
+        libc::SIGINT,
+        libc::SIGQUIT,
+        libc::SIGUSR1,
+        libc::SIGUSR2,
+    ];
+
+    /// Dummy no-op signal handler required so Linux PID 1 (`SIGNAL_UNKILLABLE`)
+    /// queues forwarded signals into its pending set instead of silently dropping
+    /// them when their disposition would otherwise be `SIG_DFL`.
+    #[cfg(target_os = "linux")]
+    extern "C" fn trampoline_noop_handler(_sig: libc::c_int) {}
+
+    /// Installs non-`SIG_DFL` handlers and blocks all forwarded signals + `SIGCHLD`
+    /// BEFORE `fork()`, returning the blocked `sigset_t` for per-process `signalfd`.
+    /// Eliminates both PID 1 default-signal drops and `waitpid` lost-wakeup races.
+    #[cfg(target_os = "linux")]
+    fn block_and_prepare_trampoline_signals() -> Option<libc::sigset_t> {
+        unsafe {
+            let mut mask: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut mask);
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = trampoline_noop_handler as *const () as libc::sighandler_t;
+            libc::sigemptyset(&mut sa.sa_mask);
+            sa.sa_flags = 0;
+
+            for &sig in TRAMPOLINE_FORWARDED_SIGS {
+                libc::sigaction(sig, &sa, std::ptr::null_mut());
+                libc::sigaddset(&mut mask, sig);
+            }
+            libc::sigaction(libc::SIGCHLD, &sa, std::ptr::null_mut());
+            libc::sigaddset(&mut mask, libc::SIGCHLD);
+
+            for ignored in [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU] {
+                libc::signal(ignored, libc::SIG_IGN);
+            }
+            if libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()) < 0 {
+                return None;
+            }
+            Some(mask)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_trampoline_signalfd(mask: &libc::sigset_t) -> Option<OwnedFd> {
+        let fd = unsafe { libc::signalfd(-1, mask, libc::SFD_CLOEXEC) };
+        if fd < 0 {
+            None
+        } else {
+            // SAFETY: `signalfd` returned a freshly owned valid file descriptor.
+            Some(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_next_signalfd_sig(sfd: RawFd) -> Option<libc::c_int> {
+        let mut info: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::signalfd_siginfo>();
+        loop {
+            let n = unsafe { libc::read(sfd, (&mut info as *mut libc::signalfd_siginfo).cast(), size) };
+            if n == size as isize {
+                return Some(info.ssi_signo as libc::c_int);
+            }
+            if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reset_child_signals() {
+        unsafe {
+            for &sig in TRAMPOLINE_FORWARDED_SIGS {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+            for sig in [
+                libc::SIGCHLD,
+                libc::SIGTSTP,
+                libc::SIGTTIN,
+                libc::SIGTTOU,
+            ] {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+            let mut empty: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut empty);
+            libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn redirect_stdio_to_dev_null() {
+        let devnull = CString::new("/dev/null").expect("valid cstr");
+        unsafe {
+            let fd = libc::open(devnull.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+            if fd >= 0 {
+                let _ = libc::dup2(fd, 0);
+                let _ = libc::dup2(fd, 1);
+                let _ = libc::dup2(fd, 2);
+                if fd > 2 {
+                    let _ = libc::close(fd);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mirror_wait_status(status: libc::c_int) -> ! {
+        if libc::WIFEXITED(status) {
+            unsafe { libc::_exit(libc::WEXITSTATUS(status)) }
+        }
+        if libc::WIFSIGNALED(status) {
+            let sig = libc::WTERMSIG(status);
+            unsafe {
+                libc::signal(sig, libc::SIG_DFL);
+                let mut empty: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut empty);
+                libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+                libc::kill(libc::getpid(), sig);
+                libc::_exit(128 + sig);
+            }
+        }
+        unsafe { libc::_exit(1) }
+    }
+
+    /// Synchronous session trampoline triggered via private root-only env vars
+    /// (`_INIT_GATE_FD`, `_INIT_SPEC_FD`) with clean `argv = ["/sbin/init"]`.
+    ///
+    /// Runs inside the session's `CLONE_NEWNS | CLONE_NEWNET` with `CLONE_NEWPID`
+    /// armed for its first `fork()`:
+    /// 1. Reads [`SessionLaunchSpec`] from `spec_fd` and waits for explicit GO
+    ///    (`b'G'`) on `gate_fd` (EOF aborts cleanly without launching).
+    /// 2. Forks inner PID 1 inside the isolated PID namespace, which mounts a
+    ///    clean `/proc` (NO `hidepid=2`!), forks PID 2 (the actual PTY/exec
+    ///    workload running as unprivileged `dev` with sanitized env), reaps all
+    ///    session zombies, and streams raw `waitpid` status back to the outer
+    ///    supervisor for lossless exit/signal propagation.
+    pub fn run_session_trampoline_from_env(gate_raw: &str, spec_raw: &str) -> ! {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (gate_raw, spec_raw);
+            let _ = writeln!(
+                io::stderr(),
+                "session trampoline requires Linux namespaces"
+            );
+            std::process::exit(126);
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let Some(gate_fd) = gate_raw.parse::<RawFd>().ok().filter(|&f| f >= 3) else {
+                unsafe { libc::_exit(126) }
+            };
+            let Some(spec_fd) = spec_raw.parse::<RawFd>().ok().filter(|&f| f >= 3) else {
+                unsafe { libc::_exit(126) }
+            };
+
+            // SAFETY: `spec_fd` and `gate_fd` were explicitly inherited by this process.
+            let mut spec_file = unsafe { std::fs::File::from_raw_fd(spec_fd) };
+            let mut spec_bytes = Vec::new();
+            if spec_file.read_to_end(&mut spec_bytes).is_err() {
+                unsafe { libc::_exit(126) }
+            }
+            drop(spec_file);
+
+            let Ok(spec) = serde_json::from_slice::<SessionLaunchSpec>(&spec_bytes) else {
+                unsafe { libc::_exit(126) }
+            };
+            if spec.argv.is_empty() {
+                unsafe { libc::_exit(126) }
+            }
+
+            // Wait for explicit GO (`b'G'`). EOF (cancel/setup failure) MUST abort.
+            let mut gate_file = unsafe { std::fs::File::from_raw_fd(gate_fd) };
+            let mut wake_buf = [0u8; 1];
+            let got_go = loop {
+                match gate_file.read(&mut wake_buf) {
+                    Ok(1) => break wake_buf[0] == b'G',
+                    Ok(_) => break false,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break false,
+                }
+            };
+            drop(gate_file);
+            if !got_go {
+                unsafe { libc::_exit(125) }
+            }
+
+            let Ok((alive_rd, alive_wr)) = open_cloexec_pipe() else {
+                unsafe { libc::_exit(126) }
+            };
+            let Ok((status_rd, status_wr)) = open_cloexec_pipe() else {
+                unsafe { libc::_exit(126) }
+            };
+
+            let Some(sig_mask) = block_and_prepare_trampoline_signals() else {
+                unsafe { libc::_exit(126) }
+            };
+
+            // First fork enters the armed `CLONE_NEWPID` namespace as PID 1.
+            // SAFETY: Single-threaded synchronous process prior to Tokio init.
+            let inner_pid = unsafe { libc::fork() };
+            if inner_pid < 0 {
+                unsafe { libc::_exit(126) }
+            }
+
+            if inner_pid > 0 {
+                // Outer supervisor (root PID ns): release PTY/pipe FDs so EOF never hangs.
+                drop(alive_rd);
+                drop(status_wr);
+                redirect_stdio_to_dev_null();
+
+                let Some(sfd) = open_trampoline_signalfd(&sig_mask) else {
+                    unsafe { libc::_exit(126) }
+                };
+
+                let mut raw_inner_st: libc::c_int = 0;
+                'outer: loop {
+                    loop {
+                        let rc =
+                            unsafe { libc::waitpid(inner_pid, &mut raw_inner_st, libc::WNOHANG) };
+                        if rc == inner_pid {
+                            break 'outer;
+                        }
+                        if rc == 0 {
+                            break;
+                        }
+                        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                            break 'outer;
+                        }
+                    }
+                    let Some(sig) = read_next_signalfd_sig(sfd.as_raw_fd()) else {
+                        break 'outer;
+                    };
+                    if sig != libc::SIGCHLD {
+                        unsafe {
+                            let _ = libc::kill(inner_pid, sig);
+                        }
+                    }
+                }
+
+                // Prefer exact raw wait status reported by PID 1 for PID 2.
+                let mut status_file = std::fs::File::from(status_rd);
+                let mut st_buf = [0u8; 4];
+                let final_st = if status_file.read_exact(&mut st_buf).is_ok() {
+                    i32::from_ne_bytes(st_buf)
+                } else {
+                    raw_inner_st
+                };
+                drop(alive_wr);
+                mirror_wait_status(final_st);
+            }
+
+            // ---- Inner PID 1 (isolated session PID namespace) ----
+            drop(alive_wr);
+            drop(status_rd);
+
+            // Guarantee full PID-namespace teardown if outer supervisor dies (e.g. SIGKILL).
+            unsafe {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
+                let mut pfd = libc::pollfd {
+                    fd: alive_rd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let prc = libc::poll(&mut pfd, 1, 0);
+                if prc > 0 && (pfd.revents & libc::POLLHUP) != 0 {
+                    libc::_exit(1);
+                }
+            }
+            drop(alive_rd);
+
+            // Mount a clean private procfs for THIS PID namespace — NO `hidepid=2`!
+            let proc_c = CString::new("proc").expect("valid cstr");
+            let proc_target_c = CString::new("/proc").expect("valid cstr");
+            if unsafe {
+                libc::mount(
+                    proc_c.as_ptr(),
+                    proc_target_c.as_ptr(),
+                    proc_c.as_ptr(),
+                    libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                    std::ptr::null(),
+                )
+            } < 0
+            {
+                unsafe { libc::_exit(126) }
+            }
+
+            // Fork PID 2 (the unprivileged agent/shell workload).
+            let pid2 = unsafe { libc::fork() };
+            if pid2 < 0 {
+                unsafe { libc::_exit(126) }
+            }
+
+            if pid2 == 0 {
+                // ---- PID 2: session leader + controlling terminal + unprivileged exec ----
+                drop(status_wr);
+                reset_child_signals();
+
+                if unsafe { libc::setsid() } < 0 {
+                    unsafe { libc::_exit(126) }
+                }
+                if !spec.use_pipes
+                    && unsafe { libc::ioctl(0, libc::TIOCSCTTY as libc::Ioctl, 0) } < 0
+                {
+                    unsafe { libc::_exit(126) }
+                }
+                if unsafe { libc::setgroups(0, std::ptr::null()) } < 0 {
+                    unsafe { libc::_exit(126) }
+                }
+                if spec.gid > 0 && unsafe { libc::setgid(spec.gid) } < 0 {
+                    unsafe { libc::_exit(126) }
+                }
+                if spec.uid > 0 && unsafe { libc::setuid(spec.uid) } < 0 {
+                    unsafe { libc::_exit(126) }
+                }
+                if std::env::set_current_dir(&spec.cwd).is_err() {
+                    unsafe { libc::_exit(126) }
+                }
+
+                let err = std::process::Command::new(&spec.argv[0])
+                    .args(&spec.argv[1..])
+                    .env_clear()
+                    .envs(&spec.env)
+                    .exec();
+                let _ = writeln!(
+                    io::stderr(),
+                    "failed to exec '{}': {err}",
+                    spec.argv[0]
+                );
+                let code = if err.kind() == io::ErrorKind::NotFound {
+                    127
+                } else {
+                    126
+                };
+                unsafe { libc::_exit(code) }
+            }
+
+            // ---- Inner PID 1 reaper loop (race-free signalfd + nonblocking waitpid) ----
+            redirect_stdio_to_dev_null();
+            let Some(sfd) = open_trampoline_signalfd(&sig_mask) else {
+                unsafe { libc::_exit(126) }
+            };
+            let mut status_file = std::fs::File::from(status_wr);
+
+            loop {
+                loop {
+                    let mut st: libc::c_int = 0;
+                    let rc = unsafe { libc::waitpid(-1, &mut st, libc::WNOHANG) };
+                    if rc == pid2 {
+                        let _ = status_file.write_all(&st.to_ne_bytes());
+                        let _ = status_file.flush();
+                        drop(status_file);
+                        unsafe { libc::_exit(0) }
+                    }
+                    if rc == 0 {
+                        break;
+                    }
+                    if rc < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        if err.raw_os_error() == Some(libc::ECHILD) {
+                            unsafe { libc::_exit(0) }
+                        }
+                        unsafe { libc::_exit(1) }
+                    }
+                    // Reaped an orphaned descendant zombie; keep reaping until none ready.
+                }
+
+                let Some(sig) = read_next_signalfd_sig(sfd.as_raw_fd()) else {
+                    unsafe { libc::_exit(1) }
+                };
+                if sig != libc::SIGCHLD {
+                    unsafe {
+                        // Target PID 2's session process group first, falling back to direct PID 2.
+                        if libc::kill(-pid2, sig) < 0 {
+                            let _ = libc::kill(pid2, sig);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// Synchronous `--exec-trampoline` entrypoint invoked via:
     /// `/sbin/init --exec-trampoline --gate-fd <FD> --cwd <PATH> -- <prog> [args...]`
@@ -4885,6 +5551,25 @@ mod pty_unix {
         }
     }
 
+    pub(crate) fn signal_direct_pid(pid: u32, signal: i32) -> Result<(), SessionError> {
+        let pid_t = libc::pid_t::try_from(pid)
+            .map_err(|_| SessionError::Pty(format!("pid {pid} out of range")))?;
+        // SAFETY: Sending signal directly to the managed supervisor PID.
+        let rc = unsafe { libc::kill(pid_t, signal) };
+        if rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return Ok(());
+        }
+        Err(SessionError::Pty(format!(
+            "kill({pid}, {signal}) failed: {}",
+            io::Error::last_os_error()
+        )))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_pid_mnt_ns_fd(pid: u32) -> Result<OwnedFd, SessionError> {
+        open_ns_fd(pid, "mnt")
+    }
+
     pub(crate) fn signal_process_group(pid: u32, signal: i32) -> Result<(), SessionError> {
         let pid_t = libc::pid_t::try_from(pid)
             .map_err(|_| SessionError::Pty(format!("pid {pid} out of range")))?;
@@ -5042,9 +5727,7 @@ mod pty_unix {
     #[cfg(target_os = "linux")]
     struct PreExecLinuxNs {
         root_c: CString,
-        proc_fstype_c: CString,
-        proc_target_c: CString,
-        proc_opts_c: CString,
+        staging_root_c: CString,
         binds: Vec<PreExecNsBind>,
     }
 
@@ -5057,11 +5740,13 @@ mod pty_unix {
         cols: u16,
         rows: u16,
         namespace_mode: NamespaceMode,
+        sessions_base_dir: &Path,
         paths: &SessionPaths,
         read_only_workspace: bool,
         dev_uid: u32,
         dev_gid: u32,
     ) -> Result<(u32, SessionIo, Option<StartGate>, Child), SessionError> {
+        let _ = read_only_workspace;
         let pty_fds = if use_pipes {
             None
         } else {
@@ -5073,18 +5758,21 @@ mod pty_unix {
         };
 
         #[cfg(target_os = "linux")]
-        let (linux_ns, gate_pipe, current_exe) = if namespace_mode == NamespaceMode::LinuxKernel {
+        let (linux_ns, gate_pipe, spec_pipe, current_exe) = if namespace_mode
+            == NamespaceMode::LinuxKernel
+        {
             let mk_c = |p: &Path| {
                 CString::new(p.as_os_str().as_bytes())
                     .map_err(|_| SessionError::Spawn("path contains interior NUL".to_string()))
             };
             // Pre-allocate ALL CStrings BEFORE `fork` so `pre_exec` performs
             // ZERO heap allocations (strictly async-signal-safe).
+            // NOTE: Do NOT bind-mount `/workspace` here — `berth-sshfs` mounts FUSE
+            // directly onto `/workspace` inside this session's private `CLONE_NEWNS`
+            // so `/proc/self/mountinfo` never shows an underlying tmpfs/staging path.
             let ns = PreExecLinuxNs {
                 root_c: CString::new("/").expect("valid cstr"),
-                proc_fstype_c: CString::new("proc").expect("valid cstr"),
-                proc_target_c: CString::new("/proc").expect("valid cstr"),
-                proc_opts_c: CString::new("hidepid=2").expect("valid cstr"),
+                staging_root_c: mk_c(sessions_base_dir)?,
                 binds: vec![
                     PreExecNsBind {
                         source: mk_c(&paths.sys_state_dir)?,
@@ -5097,11 +5785,6 @@ mod pty_unix {
                         read_only: false,
                     },
                     PreExecNsBind {
-                        source: mk_c(&paths.workspace_dir)?,
-                        target: CString::new(GUEST_WORKSPACE_DIR).expect("valid cstr"),
-                        read_only: read_only_workspace,
-                    },
-                    PreExecNsBind {
                         source: mk_c(&paths.workstation_dir)?,
                         target: CString::new(GUEST_WORKSTATION_MNT_DIR).expect("valid cstr"),
                         read_only: false,
@@ -5111,20 +5794,46 @@ mod pty_unix {
             let (gate_rd, gate_wr) = open_cloexec_pipe().map_err(|e| {
                 SessionError::Spawn(format!("failed to create start-gate pipe: {e}"))
             })?;
+            let spec_payload = serde_json::to_vec(&SessionLaunchSpec {
+                cwd: cwd.to_string_lossy().into_owned(),
+                uid: dev_uid,
+                gid: dev_gid,
+                use_pipes,
+                argv: argv.to_vec(),
+                env: env.clone(),
+            })
+            .map_err(|e| SessionError::Spawn(format!("failed to encode launch spec: {e}")))?;
+            // Use an anonymous seekable memfd (never blocks on Linux pipe buffer limits).
+            let spec_name = CString::new("spec").expect("valid cstr");
+            let spec_raw_fd = unsafe { libc::memfd_create(spec_name.as_ptr(), libc::MFD_CLOEXEC) };
+            if spec_raw_fd < 0 {
+                return Err(SessionError::Spawn(format!(
+                    "failed to create launch-spec memfd: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+            // SAFETY: `memfd_create` returned a freshly owned valid file descriptor.
+            let mut spec_file = unsafe { std::fs::File::from_raw_fd(spec_raw_fd) };
+            spec_file.write_all(&spec_payload).map_err(|e| {
+                SessionError::Spawn(format!("failed to write launch spec memfd: {e}"))
+            })?;
+            use std::io::Seek as _;
+            spec_file.seek(io::SeekFrom::Start(0)).map_err(|e| {
+                SessionError::Spawn(format!("failed to rewind launch spec memfd: {e}"))
+            })?;
+            let spec_rd = OwnedFd::from(spec_file);
             let exe = std::env::current_exe().map_err(|e| {
                 SessionError::Spawn(format!("failed to resolve current_exe for trampoline: {e}"))
             })?;
-            (Some(ns), Some((gate_rd, gate_wr)), Some(exe))
+            (Some(ns), Some((gate_rd, gate_wr)), Some(spec_rd), Some(exe))
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
         #[cfg(not(target_os = "linux"))]
-        let _ = (namespace_mode, paths, read_only_workspace, dev_uid, dev_gid);
+        let _ = (namespace_mode, sessions_base_dir, paths, dev_uid, dev_gid);
 
         // Pre-allocate chdir target CString BEFORE fork so `pre_exec` performs
         // ZERO heap allocations (strictly async-signal-safe!).
-        // In LinuxKernel trampoline mode, `pre_exec` chdirs to `/` and the
-        // trampoline chdirs to `cwd` AFTER the host mounts FUSE onto `/workspace`.
         #[cfg(target_os = "linux")]
         let pre_exec_cwd_c = if gate_pipe.is_some() {
             CString::new("/").expect("valid cstr")
@@ -5138,44 +5847,44 @@ mod pty_unix {
 
         #[cfg(target_os = "linux")]
         let (gate_rd_raw, gate_rd_owner, start_gate) = match gate_pipe {
-            Some((rd, wr)) => (
-                Some(rd.as_raw_fd()),
-                Some(rd),
-                Some(StartGate { _write_fd: wr }),
-            ),
+            Some((rd, wr)) => (Some(rd.as_raw_fd()), Some(rd), Some(StartGate { write_fd: wr })),
             None => (None, None, None),
+        };
+        #[cfg(target_os = "linux")]
+        let (spec_rd_raw, spec_rd_owner) = match spec_pipe {
+            Some(rd) => (Some(rd.as_raw_fd()), Some(rd)),
+            None => (None, None),
         };
         #[cfg(not(target_os = "linux"))]
         let start_gate: Option<StartGate> = None;
 
-        // Intentionally do NOT call `cmd.current_dir(cwd)` here: Rust runs
-        // `Command::current_dir` BEFORE `pre_exec`, which would resolve `cwd`
-        // in the root mount namespace rather than after `CLONE_NEWNS` bind-mounts!
+        // In LinuxKernel mode, invoke `/sbin/init` with ZERO CLI arguments and
+        // ZERO untrusted user env vars so `/proc/1/cmdline` is cleanly `/sbin/init`
+        // and the root supervisor never inherits user loader/env overrides.
         #[cfg(target_os = "linux")]
-        let mut cmd = if let (Some(exe), Some(rd_raw)) = (&current_exe, gate_rd_raw) {
+        let mut cmd = if let (Some(exe), Some(g_raw), Some(s_raw)) =
+            (&current_exe, gate_rd_raw, spec_rd_raw)
+        {
             let mut c = Command::new(exe);
-            c.arg("--exec-trampoline")
-                .arg("--gate-fd")
-                .arg(rd_raw.to_string())
-                .arg("--cwd")
-                .arg(cwd)
-                .arg("--")
-                .args(argv);
+            c.env_clear();
+            c.env(INIT_GATE_FD_ENV, g_raw.to_string());
+            c.env(INIT_SPEC_FD_ENV, s_raw.to_string());
             c
         } else {
             let mut c = Command::new(&argv[0]);
             c.args(&argv[1..]);
+            c.env_clear();
+            c.envs(env);
             c
         };
         #[cfg(not(target_os = "linux"))]
         let mut cmd = {
             let mut c = Command::new(&argv[0]);
             c.args(&argv[1..]);
+            c.env_clear();
+            c.envs(env);
             c
         };
-
-        cmd.env_clear();
-        cmd.envs(env);
 
         let (master_fd_opt, slave_fd_opt) = match pty_fds {
             Some((master_fd, slave_fd, stdin_fd, stdout_fd, stderr_fd)) => {
@@ -5196,19 +5905,14 @@ mod pty_unix {
         // using pre-allocated CStrings.
         unsafe {
             cmd.pre_exec(move || {
-                if libc::setsid() < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if !use_pipes {
-                    // Attach controlling terminal to fd 0 (stdin = slave PTY).
-                    if libc::ioctl(0, libc::TIOCSCTTY as libc::Ioctl, 0) < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
-
                 #[cfg(target_os = "linux")]
                 if let Some(ns) = &linux_ns {
-                    if libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWNET) < 0 {
+                    // Enter private mount, network, and armed PID namespaces.
+                    // `setsid()`, `TIOCSCTTY`, `/proc` mount, and privilege drop
+                    // happen inside the forked PID 1 / PID 2 hierarchy once GO arrives.
+                    if libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWNET | libc::CLONE_NEWPID)
+                        < 0
+                    {
                         return Err(io::Error::last_os_error());
                     }
                     if libc::mount(
@@ -5251,39 +5955,41 @@ mod pty_unix {
                             }
                         }
                     }
-                    // Mount a fresh private procfs with `hidepid=2` inside this
-                    // session's isolated mount namespace so the unprivileged child
-                    // cannot inspect root supervisor or sibling session processes.
-                    if libc::mount(
-                        ns.proc_fstype_c.as_ptr(),
-                        ns.proc_target_c.as_ptr(),
-                        ns.proc_fstype_c.as_ptr(),
-                        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-                        ns.proc_opts_c.as_ptr().cast(),
-                    ) < 0
+                    // Detach the staging root inside THIS session's private mount
+                    // namespace so sibling staging tmpfs mounts never appear in
+                    // `/proc/self/mountinfo` and are never pinned by this session.
+                    if libc::umount2(ns.staging_root_c.as_ptr(), libc::MNT_DETACH) < 0 {
+                        let err = io::Error::last_os_error();
+                        if !matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOENT)) {
+                            return Err(err);
+                        }
+                    }
+
+                    if let Some(rd_raw) = gate_rd_raw
+                        && libc::fcntl(rd_raw, libc::F_SETFD, 0) < 0
                     {
                         return Err(io::Error::last_os_error());
                     }
-                    if libc::setgroups(0, std::ptr::null()) < 0 {
+                    if let Some(rd_raw) = spec_rd_raw
+                        && libc::fcntl(rd_raw, libc::F_SETFD, 0) < 0
+                    {
                         return Err(io::Error::last_os_error());
                     }
-                    if dev_gid > 0 && libc::setgid(dev_gid) < 0 {
+                    if libc::chdir(pre_exec_cwd_c.as_ptr()) < 0 {
                         return Err(io::Error::last_os_error());
                     }
-                    if dev_uid > 0 && libc::setuid(dev_uid) < 0 {
+                    return Ok(());
+                }
+
+                // Simulated / non-Linux fallback path: directly become session leader.
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if !use_pipes {
+                    if libc::ioctl(0, libc::TIOCSCTTY as libc::Ioctl, 0) < 0 {
                         return Err(io::Error::last_os_error());
                     }
                 }
-
-                #[cfg(target_os = "linux")]
-                if let Some(rd_raw) = gate_rd_raw {
-                    // Inherit ONLY `gate_rd` across exec into `--exec-trampoline`.
-                    if libc::fcntl(rd_raw, libc::F_SETFD, 0) < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
-
-                // Enter target dir AFTER `CLONE_NEWNS` bind-mounts (and privilege drop).
                 if libc::chdir(pre_exec_cwd_c.as_ptr()) < 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -5296,10 +6002,13 @@ mod pty_unix {
             .spawn()
             .map_err(|e| SessionError::Spawn(format!("failed to spawn {}: {e}", argv[0])))?;
 
-        // Close parent's copies of slave PTY and start-gate read end immediately.
+        // Close parent's copies of slave PTY and inherited pipe read ends immediately.
         drop(slave_fd_opt);
         #[cfg(target_os = "linux")]
-        drop(gate_rd_owner);
+        {
+            drop(gate_rd_owner);
+            drop(spec_rd_owner);
+        }
 
         let pid = child.id().unwrap_or(0);
         let session_io =
@@ -5332,8 +6041,8 @@ mod pty_unix {
         Ok((pid, session_io, start_gate, child))
     }
 
-    /// Opens a Linux `/dev/net/tun` interface (`IFF_TUN | IFF_NO_PI`) inside
-    /// the current network namespace.
+    /// Opens a Linux `/dev/net/tun` L2 Ethernet TAP interface (`IFF_TAP | IFF_NO_PI`)
+    /// inside the current network namespace (named `eth0`, `ARPHRD_ETHER`).
     #[cfg(target_os = "linux")]
     fn open_linux_tun(ifname: &str) -> Result<OwnedFd, SessionError> {
         #[repr(C)]
@@ -5344,12 +6053,12 @@ mod pty_unix {
         }
         // Linux `_IOW('T', 202, int)` = 0x400454CA.
         const TUNSETIFF: libc::Ioctl = 0x4004_54CA_u32 as libc::Ioctl;
-        const IFF_TUN: libc::c_short = 0x0001;
+        const IFF_TAP: libc::c_short = 0x0002;
         const IFF_NO_PI: libc::c_short = 0x1000;
 
         if ifname.is_empty() || ifname.len() >= libc::IFNAMSIZ {
             return Err(SessionError::Pty(format!(
-                "invalid tun interface name: {ifname}"
+                "invalid interface name: {ifname}"
             )));
         }
         let dev_tun = CString::new("/dev/net/tun").expect("valid cstr");
@@ -5371,7 +6080,7 @@ mod pty_unix {
 
         let mut req = IfReq {
             ifr_name: [0; libc::IFNAMSIZ],
-            ifr_flags: IFF_TUN | IFF_NO_PI,
+            ifr_flags: IFF_TAP | IFF_NO_PI,
             _pad: [0; 22],
         };
         for (dst, &src) in req.ifr_name.iter_mut().zip(ifname.as_bytes()) {
@@ -5388,10 +6097,11 @@ mod pty_unix {
     }
 
     /// Enters the child session's `/proc/<pid>/ns/net` on a dedicated short-lived
-    /// OS thread, verifies namespace isolation, allocates `tun0`, assigns
-    /// `ipv4_cidr` + `mtu` + default route via `10.200.0.1`, verifies `tun0` is
-    /// UP with the configured address, optionally binds `127.0.0.1:<gateway_loopback_port>`
-    /// inside that isolated netns, and returns `(tun_fd, gateway_listener)`.
+    /// OS thread, verifies namespace isolation, allocates L2 Ethernet `eth0`
+    /// (`IFF_TAP`), assigns a standard unicast MAC + `ipv4_cidr` + `mtu` +
+    /// default route via `10.200.0.1` + permanent L2 neighbour entries for
+    /// `10.200.0.1` and `10.200.0.10`, verifies `UP,LOWER_UP`, optionally binds
+    /// `127.0.0.1:<gateway_loopback_port>`, and returns `(tap_fd, gateway_listener)`.
     #[cfg(target_os = "linux")]
     pub(crate) fn open_tun_in_pid_netns(
         pid: u32,
@@ -5444,6 +6154,7 @@ mod pty_unix {
                 open_linux_tun(&ifname).map_err(|e| SessionError::NetSetup(e.to_string()))?;
 
             run_checked_ip(&["link", "set", "dev", "lo", "up"])?;
+            run_checked_ip(&["link", "set", "dev", &ifname, "address", SESSION_GUEST_MAC])?;
             run_checked_ip(&["addr", "add", &ipv4_cidr, "dev", &ifname])?;
             let mtu_str = mtu.to_string();
             run_checked_ip(&["link", "set", "dev", &ifname, "mtu", &mtu_str, "up"])?;
@@ -5456,6 +6167,22 @@ mod pty_unix {
                 "dev",
                 &ifname,
             ])?;
+            // Install permanent L2 neighbour entries for both on-link virtual endpoints
+            // (`10.200.0.1` router/DNS and `10.200.0.10` workstation SSH) so the kernel
+            // transmits IPv4 frames immediately without requiring a userspace ARP daemon.
+            for peer_ip in [SESSION_TUN_GATEWAY_IPV4, SESSION_SSHFS_HOST] {
+                run_checked_ip(&[
+                    "neigh",
+                    "replace",
+                    peer_ip,
+                    "lladdr",
+                    SESSION_GATEWAY_MAC,
+                    "nud",
+                    "permanent",
+                    "dev",
+                    &ifname,
+                ])?;
+            }
 
             verify_tun_interface_ready(&ifname, &ipv4_cidr)?;
 
@@ -5479,7 +6206,7 @@ mod pty_unix {
             Ok((tun_fd, gateway_listener))
         })
         .join()
-        .map_err(|_| SessionError::NetSetup("netns tun helper thread panicked".to_string()))?
+        .map_err(|_| SessionError::NetSetup("netns interface helper thread panicked".to_string()))?
     }
 
     #[cfg(target_os = "linux")]
@@ -5546,28 +6273,28 @@ mod pty_unix {
             )));
         }
         let link_stdout = String::from_utf8_lossy(&link_out.stdout);
-        if !link_stdout.contains("UP") {
+        if !link_stdout.contains("UP") || !link_stdout.contains("LOWER_UP") {
             return Err(SessionError::NetSetup(format!(
-                "interface `{ifname}` is not UP (got: {})",
+                "interface `{ifname}` is not UP+LOWER_UP (got: {})",
                 link_stdout.trim()
             )));
         }
         Ok(())
     }
 
-    /// Spawns a bidirectional async L3 packet pump between a session's `tun0`
-    /// fd and its [`super::SessionNetEndpoint`], awaiting pump task readiness
-    /// before returning so `SessionStarted` is never emitted prematurely.
+    /// Spawns a bidirectional async L2-Ethernet <-> L3-IPv4 packet pump between a
+    /// session's `eth0` TAP fd and its raw-IPv4 [`super::SessionNetEndpoint`],
+    /// awaiting pump task readiness before returning.
     #[cfg(target_os = "linux")]
     pub(crate) async fn spawn_linux_tun_pump(
         session_id: String,
         tun_fd: OwnedFd,
         mut endpoint: super::SessionNetEndpoint,
     ) -> Result<tokio::task::JoinHandle<()>, SessionError> {
-        // SAFETY: `tun_fd` is a uniquely owned, valid, non-blocking `/dev/net/tun` fd.
+        // SAFETY: `tun_fd` is a uniquely owned, valid, non-blocking `/dev/net/tun` TAP fd.
         let async_fd =
             Arc::new(unsafe { AsyncFd::register(tun_fd) }.map_err(|e| {
-                SessionError::NetSetup(format!("tun AsyncFd register failed: {e}"))
+                SessionError::NetSetup(format!("tap AsyncFd register failed: {e}"))
             })?);
 
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
@@ -5586,9 +6313,13 @@ mod pty_unix {
                         libc::read(rx_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
                     };
                     if rc > 0 {
-                        let pkt = Bytes::copy_from_slice(&buf[..rc as usize]);
-                        if endpoint.tx_to_host.send(pkt).await.is_err() {
-                            break;
+                        // Extract validated IPv4 packet from L2 Ethernet frame (trimming
+                        // trailing Ethernet padding; dropping non-IPv4 frames like IPv6 RS).
+                        if let Some(ipv4) = extract_ipv4_from_ethernet(&buf[..rc as usize]) {
+                            let pkt = Bytes::copy_from_slice(ipv4);
+                            if endpoint.tx_to_host.send(pkt).await.is_err() {
+                                break;
+                            }
                         }
                         continue;
                     }
@@ -5602,19 +6333,24 @@ mod pty_unix {
                     }
                     break;
                 }
-                debug!(session_id = %sid_r, "tun0 -> NetFrame loop ended");
+                debug!(session_id = %sid_r, "eth0 -> NetFrame loop ended");
             };
 
             let sid_w = session_id;
             let host_to_tun = async move {
                 while let Some(pkt) = endpoint.rx_from_host.recv().await {
+                    let frame = wrap_ipv4_in_ethernet(
+                        &pkt,
+                        &SESSION_GUEST_MAC_BYTES,
+                        &SESSION_GATEWAY_MAC_BYTES,
+                    );
                     loop {
                         let Ok(mut guard) = tx_fd.writable().await else {
                             return;
                         };
-                        // SAFETY: `pkt` is valid readable memory and fd is open.
+                        // SAFETY: `frame` is valid readable memory and fd is open.
                         let rc = unsafe {
-                            libc::write(tx_fd.as_raw_fd(), pkt.as_ptr().cast(), pkt.len())
+                            libc::write(tx_fd.as_raw_fd(), frame.as_ptr().cast(), frame.len())
                         };
                         if rc >= 0 {
                             break;
@@ -5630,7 +6366,7 @@ mod pty_unix {
                         return;
                     }
                 }
-                debug!(session_id = %sid_w, "NetFrame -> tun0 loop ended");
+                debug!(session_id = %sid_w, "NetFrame -> eth0 loop ended");
             };
 
             let _ = ready_tx.send(());
@@ -5645,13 +6381,13 @@ mod pty_unix {
             Ok(Err(_)) => {
                 handle.abort();
                 Err(SessionError::NetSetup(
-                    "tun0 pump task exited before signaling ready".to_string(),
+                    "eth0 pump task exited before signaling ready".to_string(),
                 ))
             }
             Err(_) => {
                 handle.abort();
                 Err(SessionError::NetSetup(
-                    "timed out waiting for tun0 pump task readiness".to_string(),
+                    "timed out waiting for eth0 pump task readiness".to_string(),
                 ))
             }
         }
@@ -6742,6 +7478,48 @@ sleep 30
             fs::canonicalize(actual_pwd.trim()).expect("canon actual"),
             fs::canonicalize(&expected_dir).expect("canon expected")
         );
+    }
+
+    #[test]
+    fn ethernet_tap_framing_extracts_ipv4_trims_padding_and_wraps_cleanly() {
+        assert_eq!(SESSION_TUN_IFNAME, "eth0");
+        assert_ne!(SESSION_GUEST_MAC_BYTES, SESSION_GATEWAY_MAC_BYTES);
+        assert_eq!(crate::init::GUEST_SESSIONS_STAGE_DIR, "/run/.rt");
+
+        // Construct a minimal 28-byte IPv4 packet (total_len = 28) padded to 60-byte Ethernet frame.
+        let mut ipv4 = vec![0u8; 28];
+        ipv4[0] = 0x45; // IPv4, IHL=5
+        ipv4[2] = 0x00;
+        ipv4[3] = 28; // total_len = 28
+        ipv4[20..28].copy_from_slice(b"PAYLOAD!");
+
+        let mut frame =
+            wrap_ipv4_in_ethernet(&ipv4, &SESSION_GUEST_MAC_BYTES, &SESSION_GATEWAY_MAC_BYTES);
+        assert_eq!(&frame[0..6], &SESSION_GUEST_MAC_BYTES);
+        assert_eq!(&frame[6..12], &SESSION_GATEWAY_MAC_BYTES);
+        assert_eq!(&frame[12..14], &[0x08, 0x00]);
+        // Append trailing Ethernet frame padding bytes.
+        frame.extend_from_slice(&[0u8; 18]);
+        assert_eq!(frame.len(), 60);
+
+        // Extraction MUST return exact 28-byte IPv4 packet with padding stripped!
+        let extracted = extract_ipv4_from_ethernet(&frame).expect("valid IPv4 Ethernet frame");
+        assert_eq!(extracted, ipv4.as_slice());
+
+        // Non-IPv4 EtherType (e.g. IPv6 0x86DD or ARP 0x0806) MUST be ignored.
+        let mut ipv6_frame = frame.clone();
+        ipv6_frame[12] = 0x86;
+        ipv6_frame[13] = 0xDD;
+        assert!(extract_ipv4_from_ethernet(&ipv6_frame).is_none());
+
+        // Truncated IPv4 total_len > payload length MUST be rejected.
+        let mut trunc = wrap_ipv4_in_ethernet(
+            &ipv4,
+            &SESSION_GUEST_MAC_BYTES,
+            &SESSION_GATEWAY_MAC_BYTES,
+        );
+        trunc[16] = 0x01; // total_len = 284 > 28
+        assert!(extract_ipv4_from_ethernet(&trunc).is_none());
     }
 
     #[cfg(target_os = "linux")]

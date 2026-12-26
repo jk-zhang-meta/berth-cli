@@ -121,6 +121,8 @@ fn sample_vm_spec(
             kernel_path: base_dir.join("vmlinux"),
             initrd_path: Some(base_dir.join("initrd.img")),
             base_layer_path: base_dir.join("base.erofs"),
+            base_fs_format: None,
+            base_writable: false,
             base_verity_path: Some(base_dir.join("base.verity")),
             base_verity_root_hash: Some("a".repeat(64)),
             agents_layer_path: base_dir.join("agents.erofs"),
@@ -971,6 +973,7 @@ fn create_generation_fixture(
             verity_salt: "deadbeef".to_string(),
             data_blocks: 1024,
             size_bytes: b_sz,
+            fs_format: None,
             verity_layout: Some(if separate_verity_and_vhdx {
                 VerityLayout::Separate
             } else {
@@ -995,6 +998,7 @@ fn create_generation_fixture(
                 version: "2.1.0".into(),
                 sha256: "3".repeat(64),
             }],
+            fs_format: None,
             verity_layout: Some(if separate_verity_and_vhdx {
                 VerityLayout::Separate
             } else {
@@ -4070,6 +4074,7 @@ fn gate_wave3_vm_init_and_update_cli_download_and_offline_modes() {
                 verity_salt: "deadbeef".into(),
                 data_blocks: 64,
                 size_bytes: base_bytes.len() as u64,
+                fs_format: None,
                 verity_layout: Some(berth::vm::VerityLayout::Appended),
                 verity_filename: None,
                 verity_sha256: None,
@@ -4090,6 +4095,7 @@ fn gate_wave3_vm_init_and_update_cli_download_and_offline_modes() {
                     version: "2.1.0".into(),
                     sha256: "3".repeat(64),
                 }],
+                fs_format: None,
                 verity_layout: Some(berth::vm::VerityLayout::Appended),
                 verity_filename: None,
                 verity_sha256: None,

@@ -30,7 +30,7 @@ use smoltcp::wire::{
     UdpPacket, UdpRepr,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 
 use berth_protocol::MuxStream;
 
@@ -51,9 +51,9 @@ pub const WORKSTATION_SSH_PORT: u16 = 22;
 /// Default MTU for the guest `tun0` link.
 pub const DEFAULT_MTU: usize = 1500;
 
-const TCP_SOCKET_BUFFER_BYTES: usize = 64 * 1024;
-const FLOW_CHANNEL_CAPACITY: usize = 64;
-const MAX_PENDING_TO_GUEST_BYTES: usize = 64 * 1024;
+const TCP_SOCKET_BUFFER_BYTES: usize = 256 * 1024;
+const FLOW_CHANNEL_CAPACITY: usize = 32;
+const MAX_PENDING_TO_GUEST_BYTES: usize = 256 * 1024;
 const MAX_CONCURRENT_TCP_FLOWS: usize = 256;
 const MAX_CONCURRENT_UDP_TASKS: usize = 128;
 const DEFAULT_UDP_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -401,6 +401,7 @@ pub struct UserspaceNetRouter {
     udp_timeout: Duration,
     udp_reply_tx: mpsc::Sender<Vec<u8>>,
     udp_reply_rx: mpsc::Receiver<Vec<u8>>,
+    upstream_notify: Arc<Notify>,
     metrics: RouterMetrics,
 }
 
@@ -442,6 +443,7 @@ impl UserspaceNetRouter {
             udp_timeout: DEFAULT_UDP_EXCHANGE_TIMEOUT,
             udp_reply_tx,
             udp_reply_rx,
+            upstream_notify: Arc::new(Notify::new()),
             metrics: RouterMetrics::default(),
         }
     }
@@ -606,11 +608,14 @@ impl UserspaceNetRouter {
             }
         };
 
+        let upstream_notify = Arc::clone(&self.upstream_notify);
         let pump_task = tokio::spawn(async move {
             let Ok(stream) = connect_fut.await else {
+                drop(from_upstream_tx);
+                upstream_notify.notify_one();
                 return;
             };
-            pump_tcp_stream(stream, to_upstream_rx, from_upstream_tx).await;
+            pump_tcp_stream(stream, to_upstream_rx, from_upstream_tx, upstream_notify).await;
         });
 
         self.tcp_flows.insert(
@@ -642,6 +647,7 @@ impl UserspaceNetRouter {
         self.metrics.public_udp_datagrams += 1;
         let upstream = Arc::clone(&self.upstream);
         let reply_tx = self.udp_reply_tx.clone();
+        let upstream_notify = Arc::clone(&self.upstream_notify);
         let udp_timeout = self.udp_timeout;
         tokio::spawn(async move {
             let _permit = permit;
@@ -651,8 +657,11 @@ impl UserspaceNetRouter {
                 && let Some(raw_ip) =
                     build_ipv4_udp_packet(dst_ip, dst_port, src_ip, src_port, &reply_payload)
             {
-                let _ =
-                    tokio::time::timeout(Duration::from_millis(250), reply_tx.send(raw_ip)).await;
+                if let Ok(Ok(())) =
+                    tokio::time::timeout(Duration::from_millis(250), reply_tx.send(raw_ip)).await
+                {
+                    upstream_notify.notify_one();
+                }
             }
         });
     }
@@ -676,7 +685,7 @@ impl UserspaceNetRouter {
                 while sock.can_recv() {
                     match tx.try_reserve() {
                         Ok(permit) => {
-                            let mut buf = [0u8; 16 * 1024];
+                            let mut buf = [0u8; 32 * 1024];
                             match sock.recv_slice(&mut buf) {
                                 Ok(n) if n > 0 => {
                                     permit.send(Bytes::copy_from_slice(&buf[..n]));
@@ -772,7 +781,7 @@ impl UserspaceNetRouter {
 
     /// Runs the router asynchronously over a live [`ChannelKind::NetFrame`] [`MuxStream`].
     pub async fn run_on_mux_stream(mut self, stream: MuxStream) -> Result<RouterMetrics, VmError> {
-        let mut tick = tokio::time::interval(Duration::from_millis(5));
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
@@ -786,6 +795,12 @@ impl UserspaceNetRouter {
                             }
                         }
                         None => break,
+                    }
+                }
+                _ = self.upstream_notify.notified() => {
+                    let replies = self.poll_once();
+                    for pkt in replies {
+                        stream.send_message(Bytes::from(pkt)).await?;
                     }
                 }
                 _ = tick.tick() => {
@@ -827,6 +842,7 @@ async fn pump_tcp_stream(
     stream: Box<dyn AsyncByteStream>,
     mut to_upstream_rx: mpsc::Receiver<Bytes>,
     from_upstream_tx: mpsc::Sender<Bytes>,
+    upstream_notify: Arc<Notify>,
 ) {
     let (mut rd, mut wr) = tokio::io::split(stream);
 
@@ -834,17 +850,21 @@ async fn pump_tcp_stream(
     // upstream read half without aborting an active guest->upstream writer, and
     // guest->upstream FIN shuts down only the upstream write half while continuing
     // to drain upstream->guest responses.
+    let write_notify = Arc::clone(&upstream_notify);
     let write_fut = async move {
         while let Some(chunk) = to_upstream_rx.recv().await {
+            // Wake the router immediately whenever channel headroom frees up under backpressure.
+            write_notify.notify_one();
             if wr.write_all(&chunk).await.is_err() {
                 break;
             }
         }
         let _ = wr.shutdown().await;
+        write_notify.notify_one();
     };
 
     let read_fut = async move {
-        let mut buf = vec![0u8; 16 * 1024];
+        let mut buf = vec![0u8; 32 * 1024];
         loop {
             match rd.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
@@ -856,10 +876,12 @@ async fn pump_tcp_stream(
                     {
                         break;
                     }
+                    upstream_notify.notify_one();
                 }
             }
         }
         drop(from_upstream_tx);
+        upstream_notify.notify_one();
     };
 
     tokio::join!(read_fut, write_fut);

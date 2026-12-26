@@ -31,10 +31,10 @@ use crate::workstation::sftp_server::{
     EXT_STATVFS, ExtendedSftpServer, InvalKind, MAX_READDIRPLUS_REPLY_BYTES,
     MAX_SFTP_IO_CHUNK_BYTES, NotifyInvalPayload, SSH_FX_BAD_MESSAGE, SSH_FX_EOF, SSH_FX_FAILURE,
     SSH_FX_OK, SSH_FX_OP_UNSUPPORTED, SSH_FX_PERMISSION_DENIED, SSH_FXF_CREAT, SSH_FXF_READ,
-    SSH_FXF_TRUNC, SSH_FXF_WRITE, SSH_FXP_CLOSE, SSH_FXP_DATA, SSH_FXP_EXTENDED,
+    SSH_FXF_TRUNC, SSH_FXF_WRITE, SSH_FXP_ATTRS, SSH_FXP_CLOSE, SSH_FXP_DATA, SSH_FXP_EXTENDED,
     SSH_FXP_EXTENDED_REPLY, SSH_FXP_FSETSTAT, SSH_FXP_HANDLE, SSH_FXP_INIT, SSH_FXP_NAME,
-    SSH_FXP_OPEN, SSH_FXP_OPENDIR, SSH_FXP_READ, SSH_FXP_READDIR, SSH_FXP_SETSTAT, SSH_FXP_STATUS,
-    SSH_FXP_VERSION, SSH_FXP_WRITE, SftpCoherenceHub, WireFileAttrs, decode_notify_inval_payload,
+    SSH_FXP_OPEN, SSH_FXP_OPENDIR, SSH_FXP_READ, SSH_FXP_READDIR, SSH_FXP_SETSTAT, SSH_FXP_STAT,
+    SSH_FXP_STATUS, SSH_FXP_VERSION, SSH_FXP_WRITE, SftpCoherenceHub, WireFileAttrs, decode_notify_inval_payload,
     decode_readdirplus_reply, decode_statvfs_reply, encode_barrier_ack_request, frame_sftp_packet,
     put_file_attrs, put_string, read_bytes, read_file_attrs, read_sftp_packet, read_string,
     read_u32, try_encode_readdirplus_reply_capped, write_raw_sftp_frame,
@@ -2700,4 +2700,382 @@ async fn metadata_fidelity_preserves_uid_gid_and_rejects_unsupported_ntfs_attrs(
 
     drop(client_io);
     let _ = srv.await;
+}
+
+/// Mock `HostFsBackend` that holds `open()` on a single named path on a channel gate
+/// (simulating a cloud-only OneDrive `dataless` file hydration stall) while letting
+/// all other paths proceed at full native speed.
+struct GatedSlowPathBackend {
+    inner: PosixHostFs,
+    slow_rel_name: String,
+    entered_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl HostFsBackend for GatedSlowPathBackend {
+    fn resolve_confined(
+        &self,
+        root: &Path,
+        rel_path: &Path,
+        follow_final_symlink: bool,
+    ) -> FsResult<PathBuf> {
+        self.inner
+            .resolve_confined(root, rel_path, follow_final_symlink)
+    }
+    fn stat(&self, root: &Path, rel_path: &Path) -> FsResult<FsMeta> {
+        self.inner.stat(root, rel_path)
+    }
+    fn lstat(&self, root: &Path, rel_path: &Path) -> FsResult<FsMeta> {
+        self.inner.lstat(root, rel_path)
+    }
+    fn open(&self, root: &Path, rel_path: &Path, flags: FsOpenFlags) -> FsResult<FsHandleId> {
+        if rel_path.to_string_lossy() == self.slow_rel_name {
+            if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+        }
+        self.inner.open(root, rel_path, flags)
+    }
+    fn create_exclusive(&self, root: &Path, rel_path: &Path, mode: u32) -> FsResult<FsHandleId> {
+        self.inner.create_exclusive(root, rel_path, mode)
+    }
+    fn read(&self, handle: FsHandleId, offset: u64, len: usize) -> FsResult<Vec<u8>> {
+        self.inner.read(handle, offset, len)
+    }
+    fn write(&self, handle: FsHandleId, offset: u64, data: &[u8]) -> FsResult<usize> {
+        self.inner.write(handle, offset, data)
+    }
+    fn fsync(&self, handle: FsHandleId) -> FsResult<()> {
+        self.inner.fsync(handle)
+    }
+    fn fstat(&self, handle: FsHandleId) -> FsResult<FsMeta> {
+        self.inner.fstat(handle)
+    }
+    fn fsetstat(&self, handle: FsHandleId, attrs: &FsSetAttr) -> FsResult<()> {
+        self.inner.fsetstat(handle, attrs)
+    }
+    fn setstat(&self, root: &Path, rel_path: &Path, attrs: &FsSetAttr) -> FsResult<()> {
+        self.inner.setstat(root, rel_path, attrs)
+    }
+    fn close(&self, handle: FsHandleId) -> FsResult<()> {
+        self.inner.close(handle)
+    }
+    fn mkdir(&self, root: &Path, rel_path: &Path, mode: u32) -> FsResult<()> {
+        self.inner.mkdir(root, rel_path, mode)
+    }
+    fn rmdir(&self, root: &Path, rel_path: &Path) -> FsResult<()> {
+        self.inner.rmdir(root, rel_path)
+    }
+    fn unlink(&self, root: &Path, rel_path: &Path) -> FsResult<()> {
+        self.inner.unlink(root, rel_path)
+    }
+    fn posix_rename(&self, root: &Path, old_rel: &Path, new_rel: &Path) -> FsResult<()> {
+        self.inner.posix_rename(root, old_rel, new_rel)
+    }
+    fn rename_no_replace(&self, root: &Path, old_rel: &Path, new_rel: &Path) -> FsResult<()> {
+        self.inner.rename_no_replace(root, old_rel, new_rel)
+    }
+    fn hardlink(&self, root: &Path, existing_rel: &Path, new_rel: &Path) -> FsResult<()> {
+        self.inner.hardlink(root, existing_rel, new_rel)
+    }
+    fn symlink(&self, root: &Path, target: &str, link_rel: &Path) -> FsResult<()> {
+        self.inner.symlink(root, target, link_rel)
+    }
+    fn readlink(&self, root: &Path, rel_path: &Path) -> FsResult<String> {
+        self.inner.readlink(root, rel_path)
+    }
+    fn readdir_plus(&self, root: &Path, rel_path: &Path) -> FsResult<Vec<FsDirEntry>> {
+        self.inner.readdir_plus(root, rel_path)
+    }
+    fn statvfs(&self, root: &Path, rel_path: &Path) -> FsResult<FsStatVfs> {
+        self.inner.statvfs(root, rel_path)
+    }
+}
+
+#[tokio::test]
+async fn sftp_concurrent_dispatch_and_barrier_ack_bypass_slow_io() {
+    let sb = TestSandbox::new();
+    fs::write(sb.workspace.join("slow.bin"), b"cloud-hydrating-file").unwrap();
+    fs::write(sb.workspace.join("fast.txt"), b"fast-sibling").unwrap();
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let backend = Arc::new(GatedSlowPathBackend {
+        inner: PosixHostFs::new(),
+        slow_rel_name: "slow.bin".to_string(),
+        entered_tx: std::sync::Mutex::new(Some(entered_tx)),
+        release_rx: std::sync::Mutex::new(Some(release_rx)),
+    });
+    let guard = Arc::new(MountPolicyGuard::new(backend, sb.guard.clone()));
+    guard
+        .add_grant("workspace", &sb.workspace, MountAccess::Rw)
+        .unwrap();
+    let hub = SftpCoherenceHub::new(guard);
+
+    let (mut client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let hub_srv = Arc::clone(&hub);
+    let srv_task = tokio::spawn(async move {
+        ExtendedSftpServer::new(hub_srv, false)
+            .serve_stream(server_io)
+            .await
+    });
+
+    // Handshake
+    let mut init_pl = BytesMut::new();
+    init_pl.put_u32(3);
+    write_raw_sftp_frame(&mut client_io, &frame_sftp_packet(SSH_FXP_INIT, &init_pl))
+        .await
+        .unwrap();
+    let (t, _) = read_sftp_packet(&mut client_io).await.unwrap().unwrap();
+    assert_eq!(t, SSH_FXP_VERSION);
+
+    // 1. Send slow OPEN (id=101) which blocks inside the blocking pool on `release_rx`.
+    let mut open_slow = BytesMut::new();
+    open_slow.put_u32(101);
+    put_string(&mut open_slow, "/workspace/slow.bin");
+    open_slow.put_u32(SSH_FXF_READ);
+    open_slow.put_u32(0);
+    write_raw_sftp_frame(&mut client_io, &frame_sftp_packet(SSH_FXP_OPEN, &open_slow))
+        .await
+        .unwrap();
+
+    // Confirm slow OPEN is actively blocked inside the backend.
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(2)))
+        .await
+        .unwrap()
+        .expect("slow OPEN should enter blocking backend");
+
+    // 2. While id=101 is stuck, send STAT (id=102) on `/workspace/fast.txt`.
+    //    With concurrent dispatch, id=102 MUST finish immediately (out-of-order ahead of 101!).
+    let mut stat_fast = BytesMut::new();
+    stat_fast.put_u32(102);
+    put_string(&mut stat_fast, "/workspace/fast.txt");
+    write_raw_sftp_frame(&mut client_io, &frame_sftp_packet(SSH_FXP_STAT, &stat_fast))
+        .await
+        .unwrap();
+
+    let (t, mut pl) =
+        tokio::time::timeout(Duration::from_millis(500), read_sftp_packet(&mut client_io))
+            .await
+            .expect("fast STAT must NOT head-of-line block behind slow OPEN")
+            .unwrap()
+            .unwrap();
+    assert_eq!(t, SSH_FXP_ATTRS);
+    assert_eq!(read_u32(&mut pl), Some(102));
+    let attrs = read_file_attrs(&mut pl).unwrap();
+    assert_eq!(attrs.size, Some(b"fast-sibling".len() as u64));
+
+    // 3. While id=101 is STILL stuck, run `post_ssh_invalidate` and send `barrier-ack@openssh.ext` (id=103).
+    //    Fast-path inline barrier-ack MUST complete immediately without waiting for id=101!
+    let hub_barrier = Arc::clone(&hub);
+    let barrier_task = tokio::spawn(async move {
+        hub_barrier
+            .post_ssh_invalidate(&[], Some("/workspace"), Duration::from_secs(2))
+            .await
+    });
+
+    let (t, mut pl) =
+        tokio::time::timeout(Duration::from_millis(500), read_sftp_packet(&mut client_io))
+            .await
+            .expect("notify-inval must arrive while slow OPEN is stuck")
+            .unwrap()
+            .unwrap();
+    assert_eq!(t, SSH_FXP_EXTENDED);
+    let inval = decode_notify_inval_payload(&mut pl).unwrap();
+
+    write_raw_sftp_frame(
+        &mut client_io,
+        &encode_barrier_ack_request(103, inval.seq),
+    )
+    .await
+    .unwrap();
+
+    let (t, mut pl) =
+        tokio::time::timeout(Duration::from_millis(500), read_sftp_packet(&mut client_io))
+            .await
+            .expect("barrier-ack reply must NOT block behind slow OPEN")
+            .unwrap()
+            .unwrap();
+    assert_eq!(t, SSH_FXP_STATUS);
+    assert_eq!(read_u32(&mut pl), Some(103));
+    assert_eq!(read_u32(&mut pl), Some(SSH_FX_OK));
+
+    let acked_seq = tokio::time::timeout(Duration::from_millis(500), barrier_task)
+        .await
+        .expect("post_ssh_invalidate must resolve immediately after barrier-ack")
+        .unwrap()
+        .unwrap();
+    assert_eq!(acked_seq, inval.seq);
+
+    // 4. Release slow OPEN -> id=101 now completes cleanly with SSH_FXP_HANDLE.
+    release_tx.send(()).unwrap();
+    let (t, mut pl) =
+        tokio::time::timeout(Duration::from_secs(2), read_sftp_packet(&mut client_io))
+            .await
+            .expect("released slow OPEN should complete")
+            .unwrap()
+            .unwrap();
+    assert_eq!(t, SSH_FXP_HANDLE);
+    assert_eq!(read_u32(&mut pl), Some(101));
+
+    drop(client_io);
+    let _ = srv_task.await;
+}
+
+#[test]
+fn posix_host_fs_concurrent_handles_and_cached_root_recovery() {
+    let sb = TestSandbox::new();
+    fs::write(sb.workspace.join("a.txt"), b"alpha-content").unwrap();
+    fs::write(sb.workspace.join("b.txt"), b"beta-content").unwrap();
+
+    let posix = Arc::new(PosixHostFs::new());
+    let h_a = posix
+        .open(&sb.workspace, Path::new("a.txt"), FsOpenFlags::read_only())
+        .unwrap();
+    let h_b = posix
+        .open(&sb.workspace, Path::new("b.txt"), FsOpenFlags::read_only())
+        .unwrap();
+
+    let p1 = Arc::clone(&posix);
+    let p2 = Arc::clone(&posix);
+    let t1 = std::thread::spawn(move || {
+        for _ in 0..32 {
+            assert_eq!(p1.read(h_a, 0, 64).unwrap(), b"alpha-content");
+            assert_eq!(p1.fstat(h_a).unwrap().size, 13);
+        }
+    });
+    let t2 = std::thread::spawn(move || {
+        for _ in 0..32 {
+            assert_eq!(p2.read(h_b, 0, 64).unwrap(), b"beta-content");
+            assert_eq!(p2.fstat(h_b).unwrap().size, 12);
+        }
+    });
+    t1.join().unwrap();
+    t2.join().unwrap();
+    posix.close(h_a).unwrap();
+    posix.close(h_b).unwrap();
+
+    // Verify canonical_root cache invalidates and recovers if a symlinked root is retargeted.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let dir1 = sb._tmp.path().join("r1");
+        let dir2 = sb._tmp.path().join("r2");
+        fs::create_dir_all(&dir1).unwrap();
+        fs::create_dir_all(&dir2).unwrap();
+        fs::write(dir1.join("f.txt"), b"v1").unwrap();
+        fs::write(dir2.join("f.txt"), b"v2-longer").unwrap();
+        let link_root = sb._tmp.path().join("link_root");
+        symlink(&dir1, &link_root).unwrap();
+
+        assert_eq!(posix.stat(&link_root, Path::new("f.txt")).unwrap().size, 2);
+
+        // Retarget symlink and remove old target -> cached canonical root must self-heal.
+        fs::remove_file(&link_root).unwrap();
+        fs::remove_dir_all(&dir1).unwrap();
+        symlink(&dir2, &link_root).unwrap();
+        assert_eq!(posix.stat(&link_root, Path::new("f.txt")).unwrap().size, 9);
+    }
+}
+
+#[tokio::test]
+async fn sftp_per_handle_write_fsync_close_strict_fifo_order() {
+    let sb = TestSandbox::new();
+    let hub = SftpCoherenceHub::new(sb.policy_guard_posix());
+    let (mut client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let hub_srv = Arc::clone(&hub);
+    let srv_task = tokio::spawn(async move {
+        ExtendedSftpServer::new(hub_srv, false)
+            .serve_stream(server_io)
+            .await
+    });
+
+    let put_raw = |buf: &mut BytesMut, b: &[u8]| {
+        buf.put_u32(b.len() as u32);
+        buf.put_slice(b);
+    };
+
+    let mut init_pl = BytesMut::new();
+    init_pl.put_u32(3);
+    write_raw_sftp_frame(&mut client_io, &frame_sftp_packet(SSH_FXP_INIT, &init_pl))
+        .await
+        .unwrap();
+    let (t, _) = read_sftp_packet(&mut client_io).await.unwrap().unwrap();
+    assert_eq!(t, SSH_FXP_VERSION);
+
+    for iter in 0u32..16 {
+        let path = format!("/workspace/ordered-{iter}.bin");
+        let base_id = 1000 + iter * 10;
+
+        let mut open_pl = BytesMut::new();
+        open_pl.put_u32(base_id);
+        put_string(&mut open_pl, &path);
+        open_pl.put_u32(SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC);
+        open_pl.put_u32(0);
+        write_raw_sftp_frame(&mut client_io, &frame_sftp_packet(SSH_FXP_OPEN, &open_pl))
+            .await
+            .unwrap();
+
+        let (t, mut pl) = read_sftp_packet(&mut client_io).await.unwrap().unwrap();
+        assert_eq!(t, SSH_FXP_HANDLE);
+        assert_eq!(read_u32(&mut pl), Some(base_id));
+        let handle = read_bytes(&mut pl).unwrap();
+
+        // Pipeline overlapping WRITE #1, WRITE #2, WRITE #3, FSYNC, and CLOSE back-to-back
+        // without waiting for replies. Strict per-handle FIFO guarantees final bytes == "BBBBCCCC"
+        // and ZERO premature EBADF on CLOSE racing ahead of WRITE/FSYNC.
+        for (req_id, off, chunk) in [
+            (base_id + 1, 0u64, b"AAAA".as_slice()),
+            (base_id + 2, 0u64, b"BBBB".as_slice()),
+            (base_id + 3, 4u64, b"CCCC".as_slice()),
+        ] {
+            let mut w_pl = BytesMut::new();
+            w_pl.put_u32(req_id);
+            put_raw(&mut w_pl, &handle);
+            w_pl.put_u64(off);
+            put_raw(&mut w_pl, chunk);
+            write_raw_sftp_frame(&mut client_io, &frame_sftp_packet(SSH_FXP_WRITE, &w_pl))
+                .await
+                .unwrap();
+        }
+
+        let mut fsync_pl = BytesMut::new();
+        fsync_pl.put_u32(base_id + 4);
+        put_string(&mut fsync_pl, EXT_FSYNC);
+        put_raw(&mut fsync_pl, &handle);
+        write_raw_sftp_frame(
+            &mut client_io,
+            &frame_sftp_packet(SSH_FXP_EXTENDED, &fsync_pl),
+        )
+        .await
+        .unwrap();
+
+        let mut close_pl = BytesMut::new();
+        close_pl.put_u32(base_id + 5);
+        put_raw(&mut close_pl, &handle);
+        write_raw_sftp_frame(&mut client_io, &frame_sftp_packet(SSH_FXP_CLOSE, &close_pl))
+            .await
+            .unwrap();
+
+        let mut ok_ids = Vec::new();
+        for _ in 0..5 {
+            let (t, mut pl) = read_sftp_packet(&mut client_io).await.unwrap().unwrap();
+            assert_eq!(t, SSH_FXP_STATUS);
+            let rid = read_u32(&mut pl).unwrap();
+            let code = read_u32(&mut pl).unwrap();
+            assert_eq!(code, SSH_FX_OK, "iter {iter} req {rid} failed with status {code}");
+            ok_ids.push(rid);
+        }
+        assert_eq!(ok_ids.len(), 5);
+        assert_eq!(
+            fs::read(sb.workspace.join(format!("ordered-{iter}.bin"))).unwrap(),
+            b"BBBBCCCC"
+        );
+    }
+
+    drop(client_io);
+    let _ = srv_task.await;
 }

@@ -268,8 +268,10 @@ extension AppleVzLaunchSpec {
         guard let base = byTag["layer1_base"] else {
             throw VmSpecError.invalidField("missing required block device 'layer1_base'")
         }
-        guard base.readOnly else {
-            throw VmSpecError.forbiddenDevice("block device 'layer1_base' must be read_only=true")
+        // A read-only base layer is mandatory whenever dm-verity is attached; disposable
+        // per-VM ext4 root clones (without a verity sidecar) may attach writable.
+        if byTag["layer1_base_verity"] != nil && !base.readOnly {
+            throw VmSpecError.forbiddenDevice("block device 'layer1_base' must be read_only=true when dm-verity is attached")
         }
 
         guard let agents = byTag["layer2_agents"] else {

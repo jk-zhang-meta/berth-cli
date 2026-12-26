@@ -183,10 +183,15 @@ pub fn build_firecracker_plan(spec: &AccountVmSpec) -> Result<FirecrackerVmPlan,
     let api_socket_path = spec.runtime_dir.join(format!("{}-api.sock", spec.vm_id));
     let vsock_uds_path = spec.runtime_dir.join(format!("{}-vsock.sock", spec.vm_id));
 
-    let boot_args = build_verity_kernel_cmdline(
-        &spec.layers,
-        "console=ttyS0 quiet reboot=k panic=1 pci=off root=/dev/vda rootfstype=erofs ro init=/sbin/init",
-    );
+    let default_cmdline = match (
+        spec.layers.effective_base_fs_format(),
+        spec.layers.base_writable,
+    ) {
+        ("ext4", true) => "console=ttyS0 quiet reboot=k panic=1 pci=off root=/dev/vda rootfstype=ext4 rw",
+        ("ext4", false) => "console=ttyS0 quiet reboot=k panic=1 pci=off root=/dev/vda rootfstype=ext4 ro",
+        _ => "console=ttyS0 quiet reboot=k panic=1 pci=off root=/dev/vda rootfstype=erofs ro init=/sbin/init",
+    };
+    let boot_args = build_verity_kernel_cmdline(&spec.layers, default_cmdline);
 
     let boot_source = FirecrackerBootSource {
         kernel_image_path: spec.layers.kernel_path.to_string_lossy().into_owned(),
@@ -202,7 +207,7 @@ pub fn build_firecracker_plan(spec: &AccountVmSpec) -> Result<FirecrackerVmPlan,
         drive_id: "layer1_base".to_string(),
         path_on_host: spec.layers.base_layer_path.to_string_lossy().into_owned(),
         is_root_device: true,
-        is_read_only: true,
+        is_read_only: !spec.layers.base_writable,
     }];
     if let Some(ref verity_path) = spec.layers.base_verity_path {
         drives.push(FirecrackerDrive {

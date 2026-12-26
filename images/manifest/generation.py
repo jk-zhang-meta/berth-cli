@@ -171,6 +171,9 @@ def _copy_file_verified(
         raise
 
 
+VALID_FS_FORMATS = frozenset({"erofs", "ext4"})
+
+
 def _validate_layer_extras(
     prefix: str,
     filename: str,
@@ -181,7 +184,12 @@ def _validate_layer_extras(
     vhdx_filename: str | None,
     vhdx_sha256: str | None,
     vhdx_size_bytes: int | None,
+    fs_format: str | None = None,
 ) -> None:
+    if fs_format is not None and (not isinstance(fs_format, str) or fs_format not in VALID_FS_FORMATS):
+        raise SchemaError(
+            f"{prefix}.fs_format must be one of {sorted(VALID_FS_FORMATS)}, got {fs_format!r}"
+        )
     if not isinstance(verity_layout, str) or verity_layout not in VALID_VERITY_LAYOUTS:
         raise SchemaError(
             f"{prefix}.verity_layout must be one of {sorted(VALID_VERITY_LAYOUTS)}, got {verity_layout!r}"
@@ -222,6 +230,7 @@ def _extract_layer_extras(data: dict[str, Any]) -> dict[str, Any]:
     else:
         verity_layout = raw_layout
     return {
+        "fs_format": data.get("fs_format"),
         "verity_layout": verity_layout,
         "verity_filename": verity_filename,
         "verity_sha256": verity_sha256,
@@ -240,8 +249,11 @@ def _layer_extras_to_dict(
     vhdx_filename: str | None,
     vhdx_sha256: str | None,
     vhdx_size_bytes: int | None,
+    fs_format: str | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {"verity_layout": verity_layout}
+    if fs_format is not None:
+        out["fs_format"] = fs_format
     if verity_layout == "separate":
         out["verity_filename"] = verity_filename
         out["verity_sha256"] = verity_sha256
@@ -292,6 +304,7 @@ class BaseLayerArtifact:
     verity_salt: str
     data_blocks: int
     size_bytes: int
+    fs_format: str | None = None
     verity_layout: str = "appended"
     verity_filename: str | None = None
     verity_sha256: str | None = None
@@ -317,6 +330,7 @@ class BaseLayerArtifact:
             self.vhdx_filename,
             self.vhdx_sha256,
             self.vhdx_size_bytes,
+            fs_format=self.fs_format,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -337,6 +351,7 @@ class BaseLayerArtifact:
                 self.vhdx_filename,
                 self.vhdx_sha256,
                 self.vhdx_size_bytes,
+                fs_format=self.fs_format,
             )
         )
         return payload
@@ -399,6 +414,7 @@ class AgentsLayerArtifact:
     data_blocks: int
     size_bytes: int
     agents: tuple[AgentEntry, ...]
+    fs_format: str | None = None
     verity_layout: str = "appended"
     verity_filename: str | None = None
     verity_sha256: str | None = None
@@ -424,6 +440,7 @@ class AgentsLayerArtifact:
             self.vhdx_filename,
             self.vhdx_sha256,
             self.vhdx_size_bytes,
+            fs_format=self.fs_format,
         )
         if not isinstance(self.agents, (tuple, list)) or len(self.agents) == 0:
             raise SchemaError("agents_layer.agents must be a non-empty list")
@@ -453,6 +470,7 @@ class AgentsLayerArtifact:
                 self.vhdx_filename,
                 self.vhdx_sha256,
                 self.vhdx_size_bytes,
+                fs_format=self.fs_format,
             )
         )
         return payload

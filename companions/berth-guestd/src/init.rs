@@ -31,7 +31,7 @@ pub const GUEST_TOOLS_DIR: &str = "/opt/tools";
 pub const GUEST_HOME_DIR: &str = "/home/dev";
 pub const GUEST_WORKSPACE_DIR: &str = "/workspace";
 pub const GUEST_WORKSTATION_MNT_DIR: &str = "/mnt/workstation";
-pub const GUEST_SESSIONS_STAGE_DIR: &str = "/run/sessions";
+pub const GUEST_SESSIONS_STAGE_DIR: &str = "/run/.rt";
 pub const GUEST_RESOLV_CONF_PATH: &str = "/run/resolv.conf";
 pub const FUSE_CONNECTIONS_ROOT: &str = "/sys/fs/fuse/connections";
 pub const PROC_MOUNTINFO_PATH: &str = "/proc/self/mountinfo";
@@ -620,6 +620,20 @@ pub fn bootstrap_guest(
     let sessions_stage_dir = cfg.resolve(GUEST_SESSIONS_STAGE_DIR);
     ops.ensure_dir(&sessions_stage_dir, 0o700)?;
     ops.chown(&sessions_stage_dir, 0, 0)?;
+    if is_real_root {
+        // Dedicated private tmpfs for per-session staging trees so each session's
+        // `CLONE_NEWNS` setup can detach `/run/.rt` cleanly with `MNT_DETACH`,
+        // keeping sibling staging paths absent from `/proc/self/mountinfo`.
+        ops.mount(&MountSpec {
+            source: "tmpfs".to_string(),
+            target: sessions_stage_dir.clone(),
+            fstype: Some("tmpfs".to_string()),
+            flags: MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+            options: Some("mode=0700,size=8M,nr_inodes=1024".to_string()),
+        })?;
+        ops.chown(&sessions_stage_dir, 0, 0)?;
+        ops.chmod(&sessions_stage_dir, 0o700)?;
+    }
 
     let inbox_dir = cfg.resolve(GUEST_INBOX_DIR);
     ops.ensure_dir(&inbox_dir, 0o755)?;
@@ -697,23 +711,12 @@ fn mount_tools_layer(
 ) -> Result<(), InitError> {
     let mut fstypes: Vec<&str> = Vec::with_capacity(3);
     if is_real_root {
-        if tools_dev == "/dev/sdb" {
-            // Hyper-V HCS SCSI Layer 2 (`agents.vhdx`) is EROFS; try erofs first.
+        fstypes.push(cfg.tools_fstype.as_str());
+        if !fstypes.contains(&"ext4") {
+            fstypes.push("ext4");
+        }
+        if !fstypes.contains(&"erofs") {
             fstypes.push("erofs");
-            if !fstypes.contains(&cfg.tools_fstype.as_str()) {
-                fstypes.push(cfg.tools_fstype.as_str());
-            }
-            if !fstypes.contains(&"ext4") {
-                fstypes.push("ext4");
-            }
-        } else {
-            fstypes.push(cfg.tools_fstype.as_str());
-            if !fstypes.contains(&"erofs") {
-                fstypes.push("erofs");
-            }
-            if !fstypes.contains(&"ext4") {
-                fstypes.push("ext4");
-            }
         }
     } else {
         fstypes.push(cfg.tools_fstype.as_str());
@@ -2221,7 +2224,7 @@ mod tests {
             mode: 0o644,
         }));
 
-        // Layer 2 /opt/tools mounted /dev/sdb as read-only EROFS.
+        // Layer 2 /opt/tools mounted /dev/sdb as read-only ext4 (with automatic erofs fallback).
         let tools_mount = records
             .iter()
             .find_map(|r| match r {
@@ -2230,8 +2233,26 @@ mod tests {
             })
             .expect("tools mount");
         assert_eq!(tools_mount.source, "/dev/sdb");
-        assert_eq!(tools_mount.fstype.as_deref(), Some("erofs"));
+        assert_eq!(tools_mount.fstype.as_deref(), Some("ext4"));
         assert!(tools_mount.flags.contains(MountFlags::RDONLY));
+
+        // Verify legacy EROFS Layer 2 still mounts cleanly via automatic fallback when ext4 fails.
+        let erofs_ops = MockGuestOsOps::new().with_strict_virtual_paths();
+        erofs_ops.add_existing_path("/dev/sdb");
+        erofs_ops.add_existing_path("/dev/sdc");
+        erofs_ops.fail_mount_once_at("/opt/tools");
+        bootstrap_guest(&erofs_ops, &cfg).expect("legacy EROFS Layer 2 fallback succeeds");
+        let erofs_records = erofs_ops.records();
+        let erofs_tools_mount = erofs_records
+            .iter()
+            .rev()
+            .find_map(|r| match r {
+                OsOpRecord::Mount(spec) if spec.target == Path::new("/opt/tools") => Some(spec),
+                _ => None,
+            })
+            .expect("fallback erofs tools mount");
+        assert_eq!(erofs_tools_mount.source, "/dev/sdb");
+        assert_eq!(erofs_tools_mount.fstype.as_deref(), Some("erofs"));
 
         // Layer 3 /home/dev formatted blank /dev/sdc via mkfs.ext4 and then mounted RW ext4.
         let fmt_pos = records

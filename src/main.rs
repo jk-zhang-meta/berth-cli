@@ -9349,6 +9349,8 @@ fn build_account_vm_spec_from_manifest(
             kernel_path: gen_dir.join(&manifest.kernel.filename),
             initrd_path: None,
             base_layer_path,
+            base_fs_format: manifest.base_layer.fs_format.clone(),
+            base_writable: false,
             base_verity_path: manifest
                 .base_layer
                 .verity_filename
@@ -13393,6 +13395,7 @@ mod vm_and_exec_cli_tests {
                 verity_salt: "deadbeef".to_string(),
                 data_blocks: 1024,
                 size_bytes: b_sz,
+                fs_format: None,
                 verity_layout: Some(berth::vm::VerityLayout::Appended),
                 verity_filename: None,
                 verity_sha256: None,
@@ -13413,6 +13416,7 @@ mod vm_and_exec_cli_tests {
                     version: "2.1.0".into(),
                     sha256: "3".repeat(64),
                 }],
+                fs_format: None,
                 verity_layout: Some(berth::vm::VerityLayout::Appended),
                 verity_filename: None,
                 verity_sha256: None,

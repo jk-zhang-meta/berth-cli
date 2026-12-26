@@ -653,16 +653,39 @@ impl SftpClient {
         &self,
         make_packet: impl FnOnce(u32) -> SftpPacket,
     ) -> Result<SftpPacket, SftpError> {
+        self.roundtrip_inner(make_packet, false).await
+    }
+
+    /// Sends an urgent cache-coherence control packet (e.g. `barrier-ack@openssh.ext`)
+    /// bypassing the ordinary data in-flight semaphore so 64 slow file I/O requests
+    /// can never head-of-line block barrier acknowledgments.
+    async fn roundtrip_control(
+        &self,
+        make_packet: impl FnOnce(u32) -> SftpPacket,
+    ) -> Result<SftpPacket, SftpError> {
+        self.roundtrip_inner(make_packet, true).await
+    }
+
+    async fn roundtrip_inner(
+        &self,
+        make_packet: impl FnOnce(u32) -> SftpPacket,
+        bypass_data_limit: bool,
+    ) -> Result<SftpPacket, SftpError> {
         if self.is_closed() {
             return Err(SftpError::TransportClosed);
         }
 
-        let _permit = self
-            .inner
-            .in_flight_sem
-            .acquire()
-            .await
-            .map_err(|_| SftpError::TransportClosed)?;
+        let _permit = if bypass_data_limit {
+            None
+        } else {
+            Some(
+                self.inner
+                    .in_flight_sem
+                    .acquire()
+                    .await
+                    .map_err(|_| SftpError::TransportClosed)?,
+            )
+        };
 
         let id = self.alloc_id();
         let pkt = make_packet(id);
@@ -1333,7 +1356,7 @@ impl SftpClient {
     pub async fn barrier_ack(&self, seq: u64) -> Result<(), SftpError> {
         let payload = encode_barrier_ack_payload(seq);
         let reply = self
-            .roundtrip(move |id| SftpPacket::Extended {
+            .roundtrip_control(move |id| SftpPacket::Extended {
                 id,
                 request: EXT_BARRIER_ACK.to_owned(),
                 data: payload,

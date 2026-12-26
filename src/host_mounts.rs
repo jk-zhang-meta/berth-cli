@@ -676,6 +676,121 @@ impl SensitivePathGuard {
         Ok((canon, id, meta))
     }
 
+    /// Validates a path already confined under an already-validated canonical `grant_root`,
+    /// avoiding repeated `canonicalize` + ancestor `stat` walks above `grant_root` on every
+    /// SFTP operation while preserving every denylist, `(st_dev, st_ino)`, and special-file check.
+    pub fn validate_confined_descendant(
+        &self,
+        grant_root: &Path,
+        resolved_descendant: &Path,
+    ) -> Result<(), BerthError> {
+        let Ok(rel) = resolved_descendant.strip_prefix(grant_root) else {
+            return Err(BerthError::InvalidArgument(format!(
+                "refusing path `{}` outside grant root `{}`",
+                resolved_descendant.display(),
+                grant_root.display()
+            )));
+        };
+        if rel.as_os_str().is_empty() {
+            return Ok(());
+        }
+
+        let mut cur = grant_root.to_path_buf();
+        let mut last_existing_dir: Option<PathBuf> = None;
+        for comp in rel.components() {
+            let Component::Normal(seg) = comp else {
+                return Err(BerthError::InvalidArgument(format!(
+                    "refusing non-normal path component in `{}`",
+                    resolved_descendant.display()
+                )));
+            };
+            cur.push(seg);
+
+            let logical = strip_macos_data_volume(&cur).unwrap_or_else(|| cur.clone());
+            if self.matches_subtree_denied_path(&cur)
+                || self.matches_subtree_denied_path(&logical)
+                || self.is_wsl_windows_sensitive_path(&logical)
+                || self.matches_exact_denied_path(&cur)
+                || self.matches_exact_denied_path(&logical)
+                || self.is_dynamic_exact_denied_root(&cur)
+                || self.is_dynamic_exact_denied_root(&logical)
+            {
+                return Err(BerthError::InvalidArgument(format!(
+                    "refusing protected path `{}`",
+                    cur.display()
+                )));
+            }
+
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        // Fall back to full canonicalized validation for symlinks (including
+                        // racing intermediate symlinks or `lstat`/`readlink` targets).
+                        self.validate_existing_path(&cur, None, false)?;
+                        return Ok(());
+                    }
+                    if !meta.is_dir() && !meta.is_file() {
+                        return Err(BerthError::InvalidArgument(format!(
+                            "refusing special filesystem object `{}` (only regular files and directories allowed)",
+                            cur.display()
+                        )));
+                    }
+                    #[cfg(unix)]
+                    {
+                        let id = FileIdentity::from_metadata(&meta);
+                        if self.subtree_denied_ids.contains(&id)
+                            || self.exact_only_denied_ids.contains(&id)
+                        {
+                            return Err(BerthError::InvalidArgument(format!(
+                                "refusing protected path `{}`",
+                                cur.display()
+                            )));
+                        }
+                    }
+                    if meta.is_dir() {
+                        last_existing_dir = Some(cur.clone());
+                    } else {
+                        last_existing_dir = None;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    // Leaf (or parent) does not exist yet (e.g., `open(O_CREAT)` / `mkdir`);
+                    // all existing ancestors down from `grant_root` have already been checked.
+                    break;
+                }
+                Err(e) => {
+                    return Err(BerthError::InvalidArgument(format!(
+                        "cannot stat host path `{}`: {e}",
+                        cur.display()
+                    )));
+                }
+            }
+        }
+
+        if let Some(dir_path) = last_existing_dir {
+            let dir_logical =
+                strip_macos_data_volume(&dir_path).unwrap_or_else(|| dir_path.clone());
+            for prot in &self.subtree_denied_paths {
+                if path_starts_with_os(prot, &dir_path) || path_starts_with_os(prot, &dir_logical)
+                {
+                    return Err(BerthError::InvalidArgument(format!(
+                        "refusing directory `{}` because it contains protected path `{}`",
+                        dir_path.display(),
+                        prot.display()
+                    )));
+                }
+            }
+            if self.is_dynamic_protected_container(&dir_logical) {
+                return Err(BerthError::InvalidArgument(format!(
+                    "refusing directory `{}` because it contains dynamically protected user credentials/state",
+                    dir_path.display()
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
     fn check_lexical_ancestors(&self, candidate: &Path) -> Result<(), BerthError> {
         // Normalize macOS `/System/Volumes/Data/...` firmlink spelling before checking lexical
         // ancestors so safe projects under `/System/Volumes/Data/Users/<me>/...` don't hit `/System`.

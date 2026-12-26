@@ -137,7 +137,7 @@ pub fn build_apple_vz_spec(spec: &AccountVmSpec) -> Result<AppleVzLaunchSpec, Vm
         AppleVzBlockDevice {
             tag: "layer1_base".to_string(),
             path: spec.layers.base_layer_path.clone(),
-            read_only: true,
+            read_only: !spec.layers.base_writable,
         },
         AppleVzBlockDevice {
             tag: "layer2_agents".to_string(),
@@ -165,10 +165,15 @@ pub fn build_apple_vz_spec(spec: &AccountVmSpec) -> Result<AppleVzLaunchSpec, Vm
         });
     }
 
-    let kernel_cmdline = build_verity_kernel_cmdline(
-        &spec.layers,
-        "console=hvc0 quiet root=/dev/vda rootfstype=erofs ro init=/sbin/init",
-    );
+    let default_cmdline = match (
+        spec.layers.effective_base_fs_format(),
+        spec.layers.base_writable,
+    ) {
+        ("ext4", true) => "console=hvc0 quiet root=/dev/vda rootfstype=ext4 rw",
+        ("ext4", false) => "console=hvc0 quiet root=/dev/vda rootfstype=ext4 ro",
+        _ => "console=hvc0 quiet root=/dev/vda rootfstype=erofs ro init=/sbin/init",
+    };
+    let kernel_cmdline = build_verity_kernel_cmdline(&spec.layers, default_cmdline);
 
     let default_vsock = spec
         .runtime_dir

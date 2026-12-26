@@ -128,10 +128,19 @@ fn parse_args() -> Result<CliArgs> {
 }
 
 fn main() -> Result<()> {
-    // Fast-path synchronous exec trampoline for race-free LinuxKernel session startup:
-    //   /sbin/init --exec-trampoline --gate-fd <FD> --cwd <PATH> -- <prog> [args...]
-    // Must execute BEFORE initializing Tokio or tracing so the child remains
-    // single-threaded and execvp replaces this process in-place with zero overhead.
+    // Fast-path synchronous session trampoline for race-free LinuxKernel startup.
+    // Triggered via private root-only env vars (`_INIT_GATE_FD` + `_INIT_SPEC_FD`)
+    // so `/proc/1/cmdline` inside the session PID namespace stays clean (`/sbin/init`)
+    // and real VM PID 1 boot (where those env vars are absent) never takes this path.
+    #[cfg(unix)]
+    if let (Ok(gate_raw), Ok(spec_raw)) = (
+        std::env::var(berth_guestd::session::INIT_GATE_FD_ENV),
+        std::env::var(berth_guestd::session::INIT_SPEC_FD_ENV),
+    ) {
+        berth_guestd::session::run_session_trampoline_from_env(&gate_raw, &spec_raw);
+    }
+
+    // Legacy CLI trampoline form retained for direct unit/integration testing.
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if raw_args.get(1).and_then(|a| a.to_str()) == Some("--exec-trampoline") {
         #[cfg(unix)]

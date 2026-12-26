@@ -314,6 +314,24 @@ class TestGenerationManifestSigning(unittest.TestCase):
         with self.assertRaises(gen.SchemaError):
             gen.GenerationManifest.from_dict(raw)
 
+        # fs_format="ext4" is signed and round-trips; legacy None omits the key.
+        self.assertNotIn("fs_format", base.to_dict()["base_layer"])
+        ext4_raw = base.to_dict()
+        ext4_raw["base_layer"]["fs_format"] = "ext4"
+        ext4_raw["agents_layer"]["fs_format"] = "ext4"
+        ext4_manifest = gen.GenerationManifest.from_dict(ext4_raw)
+        signed_ext4 = gen.sign_manifest(ext4_manifest, self.priv_key, backend="openssl")
+        gen.verify_manifest(signed_ext4, self.pub_key, backend="openssl")
+        self.assertEqual(signed_ext4.base_layer.fs_format, "ext4")
+        self.assertEqual(signed_ext4.agents_layer.fs_format, "ext4")
+        self.assertIn(b'"fs_format":"ext4"', signed_ext4.canonical_payload_bytes())
+
+        # Invalid fs_format must be rejected fail-closed.
+        bad_fs = base.to_dict()
+        bad_fs["base_layer"]["fs_format"] = "squashfs"
+        with self.assertRaises(gen.SchemaError):
+            gen.GenerationManifest.from_dict(bad_fs)
+
 
 class TestRawToVhdx(unittest.TestCase):
     def setUp(self) -> None:

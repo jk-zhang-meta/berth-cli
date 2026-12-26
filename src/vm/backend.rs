@@ -158,12 +158,16 @@ impl MemoryPolicy {
     }
 }
 
-/// 3-layer immutable EROFS + mutable sparse `home.img` disk layout for a Micro-VM.
+/// 3-layer base/agents + mutable sparse `home.img` disk layout for a Micro-VM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayerDiskSpec {
     pub kernel_path: PathBuf,
     pub initrd_path: Option<PathBuf>,
     pub base_layer_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_fs_format: Option<String>,
+    #[serde(default)]
+    pub base_writable: bool,
     pub base_verity_path: Option<PathBuf>,
     pub base_verity_root_hash: Option<String>,
     pub agents_layer_path: PathBuf,
@@ -174,6 +178,14 @@ pub struct LayerDiskSpec {
 }
 
 impl LayerDiskSpec {
+    /// Returns the declared Layer 1 root filesystem format (`"ext4"` or legacy `"erofs"`).
+    pub fn effective_base_fs_format(&self) -> &str {
+        match self.base_fs_format.as_deref() {
+            Some("ext4") => "ext4",
+            _ => "erofs",
+        }
+    }
+
     pub fn validate(&self) -> Result<(), VmError> {
         if self.kernel_path.as_os_str().is_empty() {
             return Err(VmError::InvalidConfig(
@@ -183,6 +195,23 @@ impl LayerDiskSpec {
         if self.base_layer_path.as_os_str().is_empty() {
             return Err(VmError::InvalidConfig(
                 "base_layer_path must not be empty".into(),
+            ));
+        }
+        if let Some(ref fmt) = self.base_fs_format
+            && !matches!(fmt.as_str(), "erofs" | "ext4")
+        {
+            return Err(VmError::InvalidConfig(format!(
+                "base_fs_format must be 'erofs' or 'ext4', got '{fmt}'"
+            )));
+        }
+        if self.base_writable && self.base_verity_path.is_some() {
+            return Err(VmError::InvalidConfig(
+                "base_writable cannot be enabled when base_verity_path is attached".into(),
+            ));
+        }
+        if self.base_writable && self.effective_base_fs_format() != "ext4" {
+            return Err(VmError::InvalidConfig(
+                "base_writable requires base_fs_format = 'ext4'".into(),
             ));
         }
         if self.agents_layer_path.as_os_str().is_empty() {

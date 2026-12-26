@@ -11,6 +11,7 @@ BINARIES_DIR=""
 STATUSLINE_DIR=""
 OUT_DIR=""
 COMPRESSION="lz4"
+FSTYPE="erofs"
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1735689600}"
 REQUIRE_PINS=0
 SEPARATE_VERITY=0
@@ -74,6 +75,11 @@ while [[ $# -gt 0 ]]; do
       COMPRESSION="$2"
       shift 2
       ;;
+    --fstype)
+      [[ $# -ge 2 ]] || die "--fstype requires a value (erofs or ext4)"
+      FSTYPE="$2"
+      shift 2
+      ;;
     --source-date-epoch)
       [[ $# -ge 2 ]] || die "--source-date-epoch requires a value"
       SOURCE_DATE_EPOCH="$2"
@@ -118,10 +124,21 @@ case "$COMPRESSION" in
   *)    die "unsupported --compression '${COMPRESSION}' (expected lz4 or zstd)" ;;
 esac
 
+case "$FSTYPE" in
+  erofs|ext4) ;;
+  *) die "unsupported --fstype '${FSTYPE}' (expected erofs or ext4)" ;;
+esac
+
 check_prerequisites() {
   local missing=()
   local tool
-  for tool in mkfs.erofs veritysetup sha256sum python3 truncate; do
+  local fs_tools=(veritysetup sha256sum python3 truncate)
+  if [[ "$FSTYPE" == "ext4" ]]; then
+    fs_tools+=(mkfs.ext4 e2fsck)
+  else
+    fs_tools+=(mkfs.erofs)
+  fi
+  for tool in "${fs_tools[@]}"; do
     if ! command -v "$tool" >/dev/null 2>&1; then
       missing+=("$tool")
     fi
@@ -344,16 +361,42 @@ with open(out_meta_json, "w", encoding="utf-8") as fh:
     fh.write("\n")
 PY
 
-EROFS_UUID="$(python3 -c 'import sys, uuid; print(uuid.uuid5(uuid.NAMESPACE_URL, f"layer2-agents:{sys.argv[1]}:{sys.argv[2]}:{sys.argv[3]}"))' "$ARCH" "$COMPRESSION" "$SOURCE_DATE_EPOCH")"
+FS_UUID="$(python3 -c 'import sys, uuid; print(uuid.uuid5(uuid.NAMESPACE_URL, f"layer2-agents:{sys.argv[1]}:{sys.argv[2]}:{sys.argv[3]}:{sys.argv[4]}"))' "$ARCH" "$FSTYPE" "$COMPRESSION" "$SOURCE_DATE_EPOCH")"
 
-TMP_IMG="${WORK_DIR}/agents.erofs"
-mkfs.erofs \
-  "$EROFS_ZOPT" \
-  -T "${SOURCE_DATE_EPOCH}" \
-  -U "${EROFS_UUID}" \
-  --force-uid=0 \
-  --force-gid=0 \
-  "$TMP_IMG" "$STAGE_DIR"
+if [[ "$FSTYPE" == "ext4" ]]; then
+  TMP_IMG="${WORK_DIR}/agents.ext4"
+  CONTENT_MIB="$(du -sm "$STAGE_DIR" | awk '{print $1}')"
+  FILE_COUNT="$(find "$STAGE_DIR" | wc -l)"
+  INODE_COUNT="$(( FILE_COUNT + 4096 ))"
+  [[ "$INODE_COUNT" -ge 16384 ]] || INODE_COUNT=16384
+  INODE_MIB="$(( (INODE_COUNT * 256) / (1024 * 1024) + 16 ))"
+  TOTAL_MIB="$(( ((CONTENT_MIB + INODE_MIB + 64 + 3) / 4) * 4 ))"
+  truncate -s "${TOTAL_MIB}M" "$TMP_IMG"
+  E2FSPROGS_FAKE_TIME="${SOURCE_DATE_EPOCH}" mkfs.ext4 \
+    -q -F \
+    -d "$STAGE_DIR" \
+    -L tools \
+    -U "${FS_UUID}" \
+    -b 4096 \
+    -N "${INODE_COUNT}" \
+    -m 0 \
+    -O ^has_journal \
+    -E "root_owner=0:0" \
+    "$TMP_IMG"
+  e2fsck -fy "$TMP_IMG" >/dev/null || {
+    rc=$?
+    [[ $rc -le 1 ]] || die "e2fsck failed with code ${rc}"
+  }
+else
+  TMP_IMG="${WORK_DIR}/agents.erofs"
+  mkfs.erofs \
+    "$EROFS_ZOPT" \
+    -T "${SOURCE_DATE_EPOCH}" \
+    -U "${FS_UUID}" \
+    --force-uid=0 \
+    --force-gid=0 \
+    "$TMP_IMG" "$STAGE_DIR"
+fi
 
 # Pad data region to 4096-byte dm-verity block boundary.
 RAW_SIZE="$(stat -c '%s' "$TMP_IMG")"
@@ -364,7 +407,7 @@ truncate -s "$DATA_SIZE" "$TMP_IMG"
 VERITY_SALT="$(sha256sum "$TMP_IMG" | awk '{print $1}')"
 
 if [[ "$SEPARATE_VERITY" -eq 1 ]]; then
-  TMP_VERITY="${WORK_DIR}/agents.erofs.verity"
+  TMP_VERITY="${WORK_DIR}/agents.${FSTYPE}.verity"
   VERITY_OUT="$(veritysetup format \
     --data-blocks="$DATA_BLOCKS" \
     --data-block-size=4096 \
@@ -398,7 +441,7 @@ FINAL_SHA256="$(sha256sum "$TMP_IMG" | awk '{print $1}')"
 FINAL_SIZE="$(stat -c '%s' "$TMP_IMG")"
 SHORT_HASH="${FINAL_SHA256:0:12}"
 
-OUT_FILENAME="agents-${SHORT_HASH}.erofs"
+OUT_FILENAME="agents-${SHORT_HASH}.${FSTYPE}"
 OUT_IMAGE="${OUT_DIR}/${OUT_FILENAME}"
 OUT_RECEIPT="${OUT_DIR}/agents-${SHORT_HASH}.receipt.json"
 VERITY_LAYOUT="appended"
@@ -422,7 +465,7 @@ if [[ "$SEPARATE_VERITY" -eq 1 ]]; then
 fi
 
 if [[ "$BUILD_VHDX" -eq 1 ]]; then
-  VHDX_FILENAME="${OUT_FILENAME%.erofs}.vhdx"
+  VHDX_FILENAME="agents-${SHORT_HASH}.vhdx"
   VHDX_META="$(python3 "${SCRIPT_DIR}/../manifest/raw_to_vhdx.py" \
     --input "$OUT_IMAGE" \
     --output "${OUT_DIR}/${VHDX_FILENAME}" \
@@ -431,14 +474,14 @@ if [[ "$BUILD_VHDX" -eq 1 ]]; then
   VHDX_SIZE="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["vhdx_size_bytes"])' "$VHDX_META")"
 fi
 
-python3 - "$OUT_RECEIPT" "$OUT_FILENAME" "$ARCH" "$COMPRESSION" "$FINAL_SHA256" "$FINAL_SIZE" \
+python3 - "$OUT_RECEIPT" "$OUT_FILENAME" "$ARCH" "$FSTYPE" "$COMPRESSION" "$FINAL_SHA256" "$FINAL_SIZE" \
   "$VERITY_ROOT_HASH" "$VERITY_SALT" "$DATA_BLOCKS" "$HASH_OFFSET" \
   "$VERITY_LAYOUT" "$VERITY_FILENAME" "$VERITY_SHA256" "$VERITY_SIZE" \
   "$VHDX_FILENAME" "$VHDX_SHA256" "$VHDX_SIZE" \
   "$AGENTS_META_JSON" "$SOURCE_DATE_EPOCH" <<'PY'
 import datetime, json, os, sys
 (
-    receipt_path, filename, arch, compression, sha256, size_bytes,
+    receipt_path, filename, arch, fstype, compression, sha256, size_bytes,
     root_hash, salt, data_blocks, hash_offset,
     verity_layout, verity_file, verity_sha256, verity_size,
     vhdx_file, vhdx_sha256, vhdx_size, agents_json_path, epoch_s,
@@ -450,7 +493,7 @@ payload = {
     "artifact_type": "agents_layer",
     "filename": filename,
     "arch": arch,
-    "compression": compression,
+    "compression": "none" if fstype == "ext4" else compression,
     "sha256": sha256,
     "size_bytes": int(size_bytes),
     "verity_layout": verity_layout,
@@ -464,6 +507,8 @@ payload = {
     "source_date_epoch": epoch,
     "built_at": datetime.datetime.fromtimestamp(epoch, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
 }
+if fstype == "ext4":
+    payload["fs_format"] = "ext4"
 if verity_file:
     payload["verity_filename"] = verity_file
     payload["verity_sha256"] = verity_sha256

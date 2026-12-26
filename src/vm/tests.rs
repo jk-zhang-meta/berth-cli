@@ -93,6 +93,8 @@ fn sample_spec(dir: &Path, account: &str, vm_id: &str, idle_timeout: Duration) -
             kernel_path: dir.join("vmlinux"),
             initrd_path: Some(dir.join("initrd.img")),
             base_layer_path: dir.join("base.erofs"),
+            base_fs_format: None,
+            base_writable: false,
             base_verity_path: Some(dir.join("base.verity")),
             base_verity_root_hash: Some("a".repeat(64)),
             agents_layer_path: dir.join("agents.erofs"),
@@ -1310,6 +1312,7 @@ fn create_test_generation(
             verity_salt: "deadbeef".to_string(),
             data_blocks: 1024,
             size_bytes: b_sz,
+            fs_format: None,
             verity_layout: Some(if with_separate_verity_and_vhdx {
                 VerityLayout::Separate
             } else {
@@ -1334,6 +1337,7 @@ fn create_test_generation(
                 version: "2.1.0".into(),
                 sha256: "3".repeat(64),
             }],
+            fs_format: None,
             verity_layout: Some(if with_separate_verity_and_vhdx {
                 VerityLayout::Separate
             } else {
@@ -2246,11 +2250,39 @@ async fn net_router_runs_live_over_netframe_mux_stream() {
     let udp_reply = smoltcp::wire::UdpPacket::new_checked(ip_reply.payload()).unwrap();
     assert_eq!(udp_reply.payload(), b"UDP(1.1.1.1:53):q-mux");
 
+    // Verify event-driven upstream wakeup: 20 sequential UDP exchanges must NOT incur
+    // a 10ms tick sleep per round-trip (20 * 10ms = 200ms without event-driven Notify).
+    let burst_start = Instant::now();
+    for i in 0..20u16 {
+        let req = build_ipv4_udp_packet(
+            GUEST_IPV4,
+            53200 + i,
+            Ipv4Addr::new(1, 1, 1, 1),
+            53,
+            format!("q-{i}").as_bytes(),
+        )
+        .unwrap();
+        guest_net.send_message(Bytes::from(req)).await.unwrap();
+        let rep = tokio::time::timeout(Duration::from_secs(1), guest_net.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("burst UDP reply");
+        let ip = Ipv4Packet::new_checked(&rep).unwrap();
+        let udp = smoltcp::wire::UdpPacket::new_checked(ip.payload()).unwrap();
+        assert_eq!(udp.payload(), format!("UDP(1.1.1.1:53):q-{i}").as_bytes());
+    }
+    let burst_elapsed = burst_start.elapsed();
+    assert!(
+        burst_elapsed < Duration::from_millis(120),
+        "20 sequential NetFrame UDP round-trips should wake immediately without tick sleeps (took {burst_elapsed:?})"
+    );
+
     guest_net.finish().await.unwrap();
     let metrics = router_task.await.unwrap();
     assert_eq!(metrics.dropped_packets, 1);
-    assert_eq!(metrics.public_udp_datagrams, 1);
-    assert_eq!(udp_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(metrics.public_udp_datagrams, 21);
+    assert_eq!(udp_hits.load(Ordering::SeqCst), 21);
     guest_tr.close().await;
 }
 
@@ -5168,6 +5200,147 @@ fn wsl2_profile_path_conversion_live_store_resolution_and_vhdx_ro_acls() {
         .unwrap_err();
         assert!(matches!(err_missing, VmError::VerificationFailed(_)));
     }
+}
+
+#[test]
+fn backends_ext4_writable_specs_and_validation_reject_invalid_combos() {
+    let tmp = TempDir::new().unwrap();
+    let mut spec = sample_spec(tmp.path(), "acct-ext4", "vm-ext4-1", Duration::from_secs(60));
+    spec.layers.initrd_path = None;
+    spec.layers.base_layer_path = tmp.path().join("root-rw.ext4");
+    spec.layers.base_fs_format = Some("ext4".to_string());
+    spec.layers.base_writable = true;
+    spec.layers.base_verity_path = None;
+    spec.layers.kernel_cmdline = String::new();
+
+    // AppleVZ: layer1_base writable + rootfstype=ext4 rw + zero verity sidecar for base.
+    let vz = build_apple_vz_spec(&spec).unwrap();
+    assert!(!vz.block_devices[0].read_only);
+    assert_eq!(vz.block_devices[0].tag, "layer1_base");
+    assert!(vz.kernel_cmdline.contains("rootfstype=ext4 rw"));
+    assert!(!vz.kernel_cmdline.contains("erofs"));
+    assert!(vz.block_devices.iter().all(|d| d.tag != "layer1_base_verity"));
+
+    // Firecracker: layer1_base writable + rootfstype=ext4 rw.
+    let fc = build_firecracker_plan(&spec).unwrap();
+    assert!(!fc.drives[0].is_read_only);
+    assert!(fc.boot_source.boot_args.contains("rootfstype=ext4 rw"));
+
+    // HCS: LUN 0 writable + rootfstype=ext4 rw.
+    let mut hcs_spec_in = sample_spec(
+        Path::new("/mnt/c/Berth"),
+        "acct-hcs-ext4",
+        "vm-hcs-ext4",
+        Duration::from_secs(60),
+    );
+    hcs_spec_in.layers.initrd_path = None;
+    hcs_spec_in.layers.base_layer_path = PathBuf::from("/mnt/c/Berth/root-rw.vhdx");
+    hcs_spec_in.layers.base_fs_format = Some("ext4".to_string());
+    hcs_spec_in.layers.base_writable = true;
+    hcs_spec_in.layers.base_verity_path = None;
+    hcs_spec_in.layers.agents_layer_path = PathBuf::from("/mnt/c/Berth/agents.vhdx");
+    hcs_spec_in.layers.agents_verity_path = None;
+    hcs_spec_in.layers.home_disk_path = PathBuf::from("/mnt/c/Berth/home.vhdx");
+    hcs_spec_in.layers.kernel_cmdline = String::new();
+    let hcs = build_hcs_vm_spec(&hcs_spec_in, "berth-vmhost", DEFAULT_HCS_HVSOCKET_SDDL).unwrap();
+    assert!(!hcs.scsi_attachments[0].read_only);
+    assert!(hcs.kernel_cmd_line.contains("rootfstype=ext4 rw"));
+
+    // Reject invalid combinations: writable + verity, writable + erofs, unknown fs_format.
+    let mut bad_verity = spec.clone();
+    bad_verity.layers.base_verity_path = Some(tmp.path().join("base.ext4.verity"));
+    assert!(matches!(bad_verity.validate(), Err(VmError::InvalidConfig(_))));
+
+    let mut bad_erofs = spec.clone();
+    bad_erofs.layers.base_fs_format = Some("erofs".to_string());
+    assert!(matches!(bad_erofs.validate(), Err(VmError::InvalidConfig(_))));
+
+    let mut bad_fmt = spec.clone();
+    bad_fmt.layers.base_writable = false;
+    bad_fmt.layers.base_fs_format = Some("btrfs".to_string());
+    assert!(matches!(bad_fmt.validate(), Err(VmError::InvalidConfig(_))));
+}
+
+#[tokio::test]
+async fn vm_manager_clones_and_cleans_up_disposable_ext4_root_disk() {
+    let tmp = TempDir::new().unwrap();
+    let golden_base = tmp.path().join("base-golden.ext4");
+    fs::write(&golden_base, b"golden-ext4-image-bytes").unwrap();
+
+    let fake = Arc::new(FakeVmBackend::new());
+    let manager = VmManager::new(
+        Arc::clone(&fake) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    );
+
+    let mut spec = sample_spec(
+        tmp.path(),
+        "acct-ext4-clone",
+        "vm-ext4-clone",
+        Duration::from_secs(60),
+    );
+    spec.layers.initrd_path = None;
+    spec.layers.base_layer_path = golden_base.clone();
+    spec.layers.base_fs_format = Some("ext4".to_string());
+    spec.layers.base_writable = false;
+    // Even if manifest carries a separate verity sidecar, direct-boot ext4 clones RW and drops it.
+    spec.layers.base_verity_path = Some(tmp.path().join("base-golden.ext4.verity"));
+
+    let lease = manager.acquire_session(&spec, "tty-ext4").await.unwrap();
+    let expected_clone = spec
+        .layers
+        .home_disk_path
+        .parent()
+        .unwrap()
+        .join("acct-ext4-clone-home.img.root-rw.ext4");
+    assert!(
+        expected_clone.is_file(),
+        "disposable per-home root-rw.ext4 clone must exist while VM runs"
+    );
+    assert_eq!(fs::read(&expected_clone).unwrap(), b"golden-ext4-image-bytes");
+
+    // Second distinct account sharing the SAME homes/ parent directory gets its own
+    // non-colliding clone and cannot clobber or delete account 1's clone.
+    let mut spec2 = sample_spec(
+        tmp.path(),
+        "acct-ext4-clone-b",
+        "vm-ext4-clone-b",
+        Duration::from_secs(60),
+    );
+    spec2.layers.initrd_path = None;
+    spec2.layers.base_layer_path = golden_base.clone();
+    spec2.layers.base_fs_format = Some("ext4".to_string());
+    spec2.layers.base_writable = false;
+    let lease2 = manager.acquire_session(&spec2, "tty-ext4-b").await.unwrap();
+    let expected_clone2 = spec2
+        .layers
+        .home_disk_path
+        .parent()
+        .unwrap()
+        .join("acct-ext4-clone-b-home.img.root-rw.ext4");
+    assert!(expected_clone2.is_file());
+    assert_ne!(expected_clone, expected_clone2);
+
+    // Mutate disposable clone 1 to verify golden base & clone 2 remain untouched and clones are removed on shutdown.
+    fs::write(&expected_clone, b"dirty-session-overlay-bytes").unwrap();
+    assert_eq!(fs::read(&golden_base).unwrap(), b"golden-ext4-image-bytes");
+    assert_eq!(fs::read(&expected_clone2).unwrap(), b"golden-ext4-image-bytes");
+
+    manager
+        .release_session(&lease.account_key, &lease.session_id)
+        .await;
+    manager
+        .release_session(&lease2.account_key, &lease2.session_id)
+        .await;
+    manager.shutdown_all(false).await.unwrap();
+    assert!(
+        !expected_clone.exists(),
+        "disposable clone 1 must be deleted after confirmed VM shutdown"
+    );
+    assert!(
+        !expected_clone2.exists(),
+        "disposable clone 2 must be deleted after confirmed VM shutdown"
+    );
 }
 
 // =========================================================================

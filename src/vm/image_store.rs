@@ -199,7 +199,7 @@ impl KernelArtifact {
     }
 }
 
-/// Layer 1 base rootfs EROFS + dm-verity (+ optional VHDX) descriptor.
+/// Layer 1 base rootfs (EROFS or ext4) + dm-verity (+ optional VHDX) descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BaseLayerArtifact {
     pub filename: String,
@@ -208,6 +208,8 @@ pub struct BaseLayerArtifact {
     pub verity_salt: String,
     pub data_blocks: u64,
     pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verity_layout: Option<VerityLayout>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -225,6 +227,14 @@ pub struct BaseLayerArtifact {
 }
 
 impl BaseLayerArtifact {
+    /// Returns the signed filesystem format (`"ext4"` or legacy default `"erofs"`).
+    pub fn effective_fs_format(&self) -> &str {
+        match self.fs_format.as_deref() {
+            Some("ext4") => "ext4",
+            _ => "erofs",
+        }
+    }
+
     /// Resolves effective `verity_layout` matching `generation.py::_extract_layer_extras`.
     pub fn effective_verity_layout(&self) -> VerityLayout {
         if let Some(layout) = self.verity_layout {
@@ -247,6 +257,13 @@ impl BaseLayerArtifact {
         validate_hex_salt(&self.verity_salt, "base_layer.verity_salt")?;
         require_pos_u64(self.data_blocks, "base_layer.data_blocks")?;
         require_pos_u64(self.size_bytes, "base_layer.size_bytes")?;
+        if let Some(ref fmt) = self.fs_format
+            && !matches!(fmt.as_str(), "erofs" | "ext4")
+        {
+            return Err(VmError::ImageStore(format!(
+                "base_layer.fs_format must be 'erofs' or 'ext4', got '{fmt}'"
+            )));
+        }
         validate_layer_extras(
             "base_layer",
             &self.filename,
@@ -264,6 +281,9 @@ impl BaseLayerArtifact {
         let mut map = serde_json::Map::new();
         map.insert("data_blocks".into(), self.data_blocks.into());
         map.insert("filename".into(), self.filename.clone().into());
+        if let Some(ref fmt) = self.fs_format {
+            map.insert("fs_format".into(), fmt.clone().into());
+        }
         map.insert("sha256".into(), self.sha256.clone().into());
         map.insert("size_bytes".into(), self.size_bytes.into());
         map.insert(
@@ -320,7 +340,7 @@ impl AgentManifestEntry {
     }
 }
 
-/// Layer 2 agents bundle EROFS + dm-verity (+ optional VHDX) descriptor.
+/// Layer 2 agents bundle (EROFS or ext4) + dm-verity (+ optional VHDX) descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentsLayerArtifact {
     pub filename: String,
@@ -330,6 +350,8 @@ pub struct AgentsLayerArtifact {
     pub data_blocks: u64,
     pub size_bytes: u64,
     pub agents: Vec<AgentManifestEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verity_layout: Option<VerityLayout>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -347,6 +369,14 @@ pub struct AgentsLayerArtifact {
 }
 
 impl AgentsLayerArtifact {
+    /// Returns the signed filesystem format (`"ext4"` or legacy default `"erofs"`).
+    pub fn effective_fs_format(&self) -> &str {
+        match self.fs_format.as_deref() {
+            Some("ext4") => "ext4",
+            _ => "erofs",
+        }
+    }
+
     pub fn effective_verity_layout(&self) -> VerityLayout {
         if let Some(layout) = self.verity_layout {
             return layout;
@@ -368,6 +398,13 @@ impl AgentsLayerArtifact {
         validate_hex_salt(&self.verity_salt, "agents_layer.verity_salt")?;
         require_pos_u64(self.data_blocks, "agents_layer.data_blocks")?;
         require_pos_u64(self.size_bytes, "agents_layer.size_bytes")?;
+        if let Some(ref fmt) = self.fs_format
+            && !matches!(fmt.as_str(), "erofs" | "ext4")
+        {
+            return Err(VmError::ImageStore(format!(
+                "agents_layer.fs_format must be 'erofs' or 'ext4', got '{fmt}'"
+            )));
+        }
         validate_layer_extras(
             "agents_layer",
             &self.filename,
@@ -413,6 +450,9 @@ impl AgentsLayerArtifact {
         map.insert("agents".into(), serde_json::Value::Array(agents_arr));
         map.insert("data_blocks".into(), self.data_blocks.into());
         map.insert("filename".into(), self.filename.clone().into());
+        if let Some(ref fmt) = self.fs_format {
+            map.insert("fs_format".into(), fmt.clone().into());
+        }
         map.insert("sha256".into(), self.sha256.clone().into());
         map.insert("size_bytes".into(), self.size_bytes.into());
         map.insert(
