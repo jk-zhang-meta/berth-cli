@@ -26,8 +26,8 @@ use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxT
 use smoltcp::socket::tcp::{self, Socket as TcpSocket, SocketBuffer as TcpSocketBuffer};
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{
-    HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpProtocol, Ipv4Packet, Ipv4Repr, TcpPacket,
-    UdpPacket, UdpRepr,
+    HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpProtocol, Ipv4Packet, Ipv4Repr, TcpControl,
+    TcpPacket, TcpRepr, TcpSeqNumber, UdpPacket, UdpRepr,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, Semaphore, mpsc};
@@ -54,7 +54,16 @@ pub const DEFAULT_MTU: usize = 1500;
 const TCP_SOCKET_BUFFER_BYTES: usize = 256 * 1024;
 const FLOW_CHANNEL_CAPACITY: usize = 32;
 const MAX_PENDING_TO_GUEST_BYTES: usize = 256 * 1024;
-const MAX_CONCURRENT_TCP_FLOWS: usize = 256;
+/// Maximum concurrent public TCP flows (active + pending upstream connects).
+pub const MAX_PUBLIC_TCP_FLOWS: usize = 256;
+/// Dedicated concurrent TCP flow cap reserved exclusively for `WorkstationSsh`
+/// (`10.200.0.10:22`) so public bursts can never starve `/workspace` or SSH.
+pub const MAX_WORKSTATION_TCP_FLOWS: usize = 32;
+/// Maximum UDP DNS reply payload size before truncating with `TC=1` so guest
+/// resolvers cleanly fall back to TCP `10.200.0.1:53`.
+pub const MAX_UDP_DNS_REPLY_BYTES: usize = 1232;
+/// Default deadline for deferred upstream public TCP connects before dropping cleanly.
+pub const DEFAULT_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONCURRENT_UDP_TASKS: usize = 128;
 const DEFAULT_UDP_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -130,10 +139,10 @@ impl EgressPolicy {
             return EgressDecision::Drop(DropReason::WorkstationNonSshPort);
         }
 
-        // Explicit router DNS-over-HTTPS intercept check: UDP 10.200.0.1:53 ONLY.
-        // All TCP traffic to 10.200.0.1, all other ports on 10.200.0.1, and all
-        // other 10.0.0.0/8 addresses remain strictly dropped fail-closed.
-        if dst_ip == ROUTER_IPV4 && proto == TransportProto::Udp && dst_port == 53 {
+        // Explicit router DNS-over-HTTPS intercept check: UDP and TCP 10.200.0.1:53 ONLY.
+        // All other ports on 10.200.0.1 and all other 10.0.0.0/8 addresses remain strictly
+        // dropped fail-closed.
+        if dst_ip == ROUTER_IPV4 && dst_port == 53 {
             return if self.public_egress_enabled {
                 EgressDecision::RouterDns
             } else {
@@ -375,13 +384,35 @@ struct TcpFourTuple {
     dst_port: u16,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TcpFlowKind {
+    WorkstationSsh,
+    RouterDns,
+    Public,
+}
+
 struct ActiveTcpFlow {
+    kind: TcpFlowKind,
     handle: SocketHandle,
     to_upstream_tx: Option<mpsc::Sender<Bytes>>,
     from_upstream_rx: mpsc::Receiver<Bytes>,
     pending_to_guest: VecDeque<u8>,
     upstream_closed: bool,
     pump_task: tokio::task::JoinHandle<()>,
+}
+
+struct PendingTcpConnect {
+    connect_gen: u64,
+    initial_syn: Vec<u8>,
+    syn_seq: u32,
+    started_at: Instant,
+    task: tokio::task::JoinHandle<()>,
+}
+
+struct PendingTcpConnectResult {
+    tuple: TcpFourTuple,
+    connect_gen: u64,
+    outcome: Result<Box<dyn AsyncByteStream>, VmError>,
 }
 
 /// Host userspace IPv4 router powered by `smoltcp 0.12`.
@@ -395,6 +426,12 @@ pub struct UserspaceNetRouter {
     iface: Interface,
     sockets: SocketSet<'static>,
     tcp_flows: HashMap<TcpFourTuple, ActiveTcpFlow>,
+    pending_tcp_connects: HashMap<TcpFourTuple, PendingTcpConnect>,
+    next_connect_gen: u64,
+    tcp_connect_timeout: Duration,
+    tcp_connect_tx: mpsc::Sender<PendingTcpConnectResult>,
+    tcp_connect_rx: mpsc::Receiver<PendingTcpConnectResult>,
+    synthetic_tx_queue: VecDeque<Vec<u8>>,
     flow_channel_capacity: usize,
     max_pending_to_guest_bytes: usize,
     udp_semaphore: Arc<Semaphore>,
@@ -403,6 +440,17 @@ pub struct UserspaceNetRouter {
     udp_reply_rx: mpsc::Receiver<Vec<u8>>,
     upstream_notify: Arc<Notify>,
     metrics: RouterMetrics,
+}
+
+impl Drop for UserspaceNetRouter {
+    fn drop(&mut self) {
+        for (_, pending) in self.pending_tcp_connects.drain() {
+            pending.task.abort();
+        }
+        for (_, flow) in self.tcp_flows.drain() {
+            flow.pump_task.abort();
+        }
+    }
 }
 
 impl UserspaceNetRouter {
@@ -426,6 +474,7 @@ impl UserspaceNetRouter {
         let _ = iface.routes_mut().add_default_ipv4_route(ROUTER_IPV4);
 
         let (udp_reply_tx, udp_reply_rx) = mpsc::channel(256);
+        let (tcp_connect_tx, tcp_connect_rx) = mpsc::channel(MAX_PUBLIC_TCP_FLOWS.max(64));
 
         Self {
             session_id: session_id.into(),
@@ -437,6 +486,12 @@ impl UserspaceNetRouter {
             iface,
             sockets: SocketSet::new(vec![]),
             tcp_flows: HashMap::new(),
+            pending_tcp_connects: HashMap::new(),
+            next_connect_gen: 1,
+            tcp_connect_timeout: DEFAULT_TCP_CONNECT_TIMEOUT,
+            tcp_connect_tx,
+            tcp_connect_rx,
+            synthetic_tx_queue: VecDeque::new(),
             flow_channel_capacity: FLOW_CHANNEL_CAPACITY,
             max_pending_to_guest_bytes: MAX_PENDING_TO_GUEST_BYTES,
             udp_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_UDP_TASKS)),
@@ -465,6 +520,28 @@ impl UserspaceNetRouter {
         self.udp_semaphore = Arc::new(Semaphore::new(max_concurrent.max(1)));
         self.udp_timeout = timeout.max(Duration::from_millis(1));
         self
+    }
+
+    /// Configures the timeout applied to deferred upstream public TCP connects.
+    pub fn with_tcp_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.tcp_connect_timeout = timeout.max(Duration::from_millis(1));
+        self
+    }
+
+    fn workstation_tcp_flow_count(&self) -> usize {
+        self.tcp_flows
+            .values()
+            .filter(|f| f.kind == TcpFlowKind::WorkstationSsh)
+            .count()
+    }
+
+    fn public_tcp_flow_count(&self) -> usize {
+        let active_non_ws = self
+            .tcp_flows
+            .values()
+            .filter(|f| f.kind != TcpFlowKind::WorkstationSsh)
+            .count();
+        active_non_ws + self.pending_tcp_connects.len()
     }
 
     /// Returns the current router metrics snapshot.
@@ -519,12 +596,7 @@ impl UserspaceNetRouter {
                         self.record_drop(reason);
                         return Ok(Vec::new());
                     }
-                    EgressDecision::RouterDns => {
-                        // Never possible for TCP, fail closed defensively.
-                        self.record_drop(DropReason::PrivateRfc1918);
-                        return Ok(Vec::new());
-                    }
-                    EgressDecision::WorkstationSsh | EgressDecision::AllowPublic => {
+                    EgressDecision::WorkstationSsh => {
                         let tuple = TcpFourTuple {
                             src_ip,
                             src_port,
@@ -532,13 +604,60 @@ impl UserspaceNetRouter {
                             dst_port,
                         };
                         if tcp.syn() && !tcp.ack() && !self.tcp_flows.contains_key(&tuple) {
-                            if self.tcp_flows.len() >= MAX_CONCURRENT_TCP_FLOWS {
+                            if self.workstation_tcp_flow_count() >= MAX_WORKSTATION_TCP_FLOWS {
                                 self.record_drop(DropReason::FlowLimitReached);
                                 return Ok(Vec::new());
                             }
-                            self.open_tcp_flow(tuple, decision)?;
+                            self.open_immediate_tcp_flow(tuple, TcpFlowKind::WorkstationSsh)?;
                         }
                         self.device.push_rx(raw_ip.to_vec());
+                    }
+                    EgressDecision::RouterDns => {
+                        let tuple = TcpFourTuple {
+                            src_ip,
+                            src_port,
+                            dst_ip,
+                            dst_port,
+                        };
+                        if tcp.syn() && !tcp.ack() && !self.tcp_flows.contains_key(&tuple) {
+                            if self.public_tcp_flow_count() >= MAX_PUBLIC_TCP_FLOWS {
+                                self.record_drop(DropReason::FlowLimitReached);
+                                return Ok(Vec::new());
+                            }
+                            self.open_immediate_tcp_flow(tuple, TcpFlowKind::RouterDns)?;
+                        }
+                        self.device.push_rx(raw_ip.to_vec());
+                    }
+                    EgressDecision::AllowPublic => {
+                        let tuple = TcpFourTuple {
+                            src_ip,
+                            src_port,
+                            dst_ip,
+                            dst_port,
+                        };
+                        if self.tcp_flows.contains_key(&tuple) {
+                            self.device.push_rx(raw_ip.to_vec());
+                        } else if let Some(pending) = self.pending_tcp_connects.get_mut(&tuple) {
+                            if tcp.rst() {
+                                if let Some(cancelled) = self.pending_tcp_connects.remove(&tuple) {
+                                    cancelled.task.abort();
+                                }
+                            } else if tcp.syn() && !tcp.ack() {
+                                // Coalesce duplicate SYN retransmit without spawning another connect.
+                                pending.initial_syn = raw_ip.to_vec();
+                                pending.syn_seq = tcp.seq_number().0 as u32;
+                            }
+                        } else if tcp.syn() && !tcp.ack() {
+                            if self.public_tcp_flow_count() >= MAX_PUBLIC_TCP_FLOWS {
+                                self.record_drop(DropReason::FlowLimitReached);
+                                return Ok(Vec::new());
+                            }
+                            self.start_deferred_public_tcp_connect(
+                                tuple,
+                                raw_ip.to_vec(),
+                                tcp.seq_number().0 as u32,
+                            );
+                        }
                     }
                 }
             }
@@ -575,10 +694,10 @@ impl UserspaceNetRouter {
         Ok(self.poll_once())
     }
 
-    fn open_tcp_flow(
+    fn open_immediate_tcp_flow(
         &mut self,
         tuple: TcpFourTuple,
-        decision: EgressDecision,
+        kind: TcpFlowKind,
     ) -> Result<(), VmError> {
         let mut sock = TcpSocket::new(
             TcpSocketBuffer::new(vec![0u8; TCP_SOCKET_BUFFER_BYTES]),
@@ -593,34 +712,44 @@ impl UserspaceNetRouter {
         let (from_upstream_tx, from_upstream_rx) =
             mpsc::channel::<Bytes>(self.flow_channel_capacity);
 
-        let connect_fut = match decision {
-            EgressDecision::WorkstationSsh => {
+        let upstream_notify = Arc::clone(&self.upstream_notify);
+        let pump_task = match kind {
+            TcpFlowKind::WorkstationSsh => {
                 self.metrics.workstation_tcp_flows += 1;
-                self.workstation.connect_ssh(&self.session_id)
+                let connect_fut = self.workstation.connect_ssh(&self.session_id);
+                tokio::spawn(async move {
+                    let Ok(stream) = connect_fut.await else {
+                        drop(from_upstream_tx);
+                        upstream_notify.notify_one();
+                        return;
+                    };
+                    pump_tcp_stream(stream, to_upstream_rx, from_upstream_tx, upstream_notify)
+                        .await;
+                })
             }
-            EgressDecision::AllowPublic => {
-                self.metrics.public_tcp_flows += 1;
-                self.upstream
-                    .connect_tcp(SocketAddrV4::new(tuple.dst_ip, tuple.dst_port))
+            TcpFlowKind::RouterDns => {
+                let (router_side, dns_side) = tokio::io::duplex(64 * 1024);
+                let upstream = Arc::clone(&self.upstream);
+                let timeout = self.udp_timeout;
+                let stream: Box<dyn AsyncByteStream> = Box::new(router_side);
+                let notify_after = Arc::clone(&upstream_notify);
+                tokio::spawn(async move {
+                    tokio::select! {
+                        () = pump_tcp_stream(stream, to_upstream_rx, from_upstream_tx, upstream_notify) => {}
+                        () = serve_tcp_dns_stream(dns_side, upstream, timeout) => {}
+                    }
+                    notify_after.notify_one();
+                })
             }
-            EgressDecision::RouterDns | EgressDecision::Drop(_) => {
-                unreachable!("dropped or UDP-only packets never open TCP flows")
+            TcpFlowKind::Public => {
+                unreachable!("public TCP flows use causal deferred-SYN connect")
             }
         };
-
-        let upstream_notify = Arc::clone(&self.upstream_notify);
-        let pump_task = tokio::spawn(async move {
-            let Ok(stream) = connect_fut.await else {
-                drop(from_upstream_tx);
-                upstream_notify.notify_one();
-                return;
-            };
-            pump_tcp_stream(stream, to_upstream_rx, from_upstream_tx, upstream_notify).await;
-        });
 
         self.tcp_flows.insert(
             tuple,
             ActiveTcpFlow {
+                kind,
                 handle,
                 to_upstream_tx: Some(to_upstream_tx),
                 from_upstream_rx,
@@ -630,6 +759,153 @@ impl UserspaceNetRouter {
             },
         );
         Ok(())
+    }
+
+    fn start_deferred_public_tcp_connect(
+        &mut self,
+        tuple: TcpFourTuple,
+        initial_syn: Vec<u8>,
+        syn_seq: u32,
+    ) {
+        let connect_gen = self.next_connect_gen;
+        self.next_connect_gen = self.next_connect_gen.wrapping_add(1).max(1);
+
+        let upstream = Arc::clone(&self.upstream);
+        let tx = self.tcp_connect_tx.clone();
+        let notify = Arc::clone(&self.upstream_notify);
+        let timeout = self.tcp_connect_timeout;
+        let dst = SocketAddrV4::new(tuple.dst_ip, tuple.dst_port);
+
+        let task = tokio::spawn(async move {
+            let outcome = match tokio::time::timeout(timeout, upstream.connect_tcp(dst)).await {
+                Ok(res) => res,
+                Err(_) => Err(VmError::Timeout(format!(
+                    "upstream TCP connect to {dst} timed out after {timeout:?}"
+                ))),
+            };
+            let _ = tx
+                .send(PendingTcpConnectResult {
+                    tuple,
+                    connect_gen,
+                    outcome,
+                })
+                .await;
+            notify.notify_one();
+        });
+
+        self.pending_tcp_connects.insert(
+            tuple,
+            PendingTcpConnect {
+                connect_gen,
+                initial_syn,
+                syn_seq,
+                started_at: Instant::now(),
+                task,
+            },
+        );
+    }
+
+    fn install_established_public_tcp_flow(
+        &mut self,
+        tuple: TcpFourTuple,
+        stream: Box<dyn AsyncByteStream>,
+    ) -> Result<(), VmError> {
+        let mut sock = TcpSocket::new(
+            TcpSocketBuffer::new(vec![0u8; TCP_SOCKET_BUFFER_BYTES]),
+            TcpSocketBuffer::new(vec![0u8; TCP_SOCKET_BUFFER_BYTES]),
+        );
+        let listen_ep = IpEndpoint::new(IpAddress::Ipv4(tuple.dst_ip), tuple.dst_port);
+        sock.listen(listen_ep)
+            .map_err(|e| VmError::Network(format!("smoltcp listen({listen_ep}): {e:?}")))?;
+        let handle = self.sockets.add(sock);
+
+        let (to_upstream_tx, to_upstream_rx) = mpsc::channel::<Bytes>(self.flow_channel_capacity);
+        let (from_upstream_tx, from_upstream_rx) =
+            mpsc::channel::<Bytes>(self.flow_channel_capacity);
+
+        self.metrics.public_tcp_flows += 1;
+        let upstream_notify = Arc::clone(&self.upstream_notify);
+        let pump_task = tokio::spawn(async move {
+            pump_tcp_stream(stream, to_upstream_rx, from_upstream_tx, upstream_notify).await;
+        });
+
+        self.tcp_flows.insert(
+            tuple,
+            ActiveTcpFlow {
+                kind: TcpFlowKind::Public,
+                handle,
+                to_upstream_tx: Some(to_upstream_tx),
+                from_upstream_rx,
+                pending_to_guest: VecDeque::new(),
+                upstream_closed: false,
+                pump_task,
+            },
+        );
+        Ok(())
+    }
+
+    fn process_pending_tcp_connects(&mut self) {
+        while let Ok(res) = self.tcp_connect_rx.try_recv() {
+            let matches_current = self
+                .pending_tcp_connects
+                .get(&res.tuple)
+                .is_some_and(|p| p.connect_gen == res.connect_gen);
+            if !matches_current {
+                continue;
+            }
+            let Some(pending) = self.pending_tcp_connects.remove(&res.tuple) else {
+                continue;
+            };
+            match res.outcome {
+                Ok(stream) => {
+                    if self
+                        .install_established_public_tcp_flow(res.tuple, stream)
+                        .is_ok()
+                    {
+                        // Replay buffered guest SYN strictly AFTER upstream connect succeeded
+                        // so smoltcp emits SYN-ACK with causal RTT fidelity.
+                        self.device.push_rx(pending.initial_syn);
+                    } else if let Some(rst) = build_ipv4_tcp_rst_ack_packet(
+                        res.tuple.dst_ip,
+                        res.tuple.dst_port,
+                        res.tuple.src_ip,
+                        res.tuple.src_port,
+                        pending.syn_seq.wrapping_add(1),
+                    ) {
+                        self.synthetic_tx_queue.push_back(rst);
+                    }
+                }
+                Err(VmError::Timeout(_)) => {
+                    // Authentic TCP connect timeout: drop cleanly without SYN-ACK or RST.
+                }
+                Err(_) => {
+                    // Authentic refusal/error: emit valid IPv4 TCP RST|ACK.
+                    if let Some(rst) = build_ipv4_tcp_rst_ack_packet(
+                        res.tuple.dst_ip,
+                        res.tuple.dst_port,
+                        res.tuple.src_ip,
+                        res.tuple.src_port,
+                        pending.syn_seq.wrapping_add(1),
+                    ) {
+                        self.synthetic_tx_queue.push_back(rst);
+                    }
+                }
+            }
+        }
+
+        let timeout = self.tcp_connect_timeout;
+        let expired: Vec<TcpFourTuple> = self
+            .pending_tcp_connects
+            .iter()
+            .filter_map(|(tuple, pending)| {
+                (pending.started_at.elapsed() >= timeout).then_some(*tuple)
+            })
+            .collect();
+        for tuple in expired {
+            if let Some(pending) = self.pending_tcp_connects.remove(&tuple) {
+                pending.task.abort();
+            }
+        }
     }
 
     fn dispatch_udp(
@@ -649,16 +925,34 @@ impl UserspaceNetRouter {
         let reply_tx = self.udp_reply_tx.clone();
         let upstream_notify = Arc::clone(&self.upstream_notify);
         let udp_timeout = self.udp_timeout;
+        let udp_reply_limit = if dst_port == 53 {
+            extract_dns_udp_payload_limit(&payload)
+        } else {
+            MAX_UDP_DNS_REPLY_BYTES
+        };
+        let outbound_payload = if dst_port == 53 {
+            Bytes::from(strip_edns_client_subnet(&payload))
+        } else {
+            payload
+        };
         tokio::spawn(async move {
             let _permit = permit;
             let target = SocketAddrV4::new(dst_ip, dst_port);
-            if let Ok(Ok(Some(reply_payload))) =
-                tokio::time::timeout(udp_timeout, upstream.exchange_udp(target, payload)).await
-                && let Some(raw_ip) =
-                    build_ipv4_udp_packet(dst_ip, dst_port, src_ip, src_port, &reply_payload)
+            if let Ok(Ok(Some(mut reply_payload))) =
+                tokio::time::timeout(udp_timeout, upstream.exchange_udp(target, outbound_payload))
+                    .await
             {
-                if let Ok(Ok(())) =
-                    tokio::time::timeout(Duration::from_millis(250), reply_tx.send(raw_ip)).await
+                if dst_port == 53 && reply_payload.len() > udp_reply_limit {
+                    reply_payload = Bytes::from(build_truncated_dns_reply_for_limit(
+                        &reply_payload,
+                        udp_reply_limit,
+                    ));
+                }
+                if let Some(raw_ip) =
+                    build_ipv4_udp_packet(dst_ip, dst_port, src_ip, src_port, &reply_payload)
+                    && let Ok(Ok(())) =
+                        tokio::time::timeout(Duration::from_millis(250), reply_tx.send(raw_ip))
+                            .await
                 {
                     upstream_notify.notify_one();
                 }
@@ -669,6 +963,8 @@ impl UserspaceNetRouter {
     /// Pumps `smoltcp`, exchanges buffered bytes with upstream tasks, reaps closed
     /// sockets, and drains outbound IPv4 packets bound for the guest `tun0`.
     pub fn poll_once(&mut self) -> Vec<Vec<u8>> {
+        self.process_pending_tcp_connects();
+
         let now = self.now_smol();
         let _ = self.iface.poll(now, &mut self.device, &mut self.sockets);
 
@@ -772,6 +1068,7 @@ impl UserspaceNetRouter {
         }
 
         let mut out = self.device.drain_tx();
+        out.extend(self.synthetic_tx_queue.drain(..));
         while let Ok(udp_pkt) = self.udp_reply_rx.try_recv() {
             out.push(udp_pkt);
         }
@@ -812,11 +1109,14 @@ impl UserspaceNetRouter {
             }
         }
 
+        for (_, pending) in self.pending_tcp_connects.drain() {
+            pending.task.abort();
+        }
         for (_, flow) in self.tcp_flows.drain() {
             self.sockets.remove(flow.handle);
             flow.pump_task.abort();
         }
-        Ok(self.metrics)
+        Ok(self.metrics.clone())
     }
 }
 
@@ -924,4 +1224,360 @@ pub fn build_ipv4_udp_packet(
         &checksum_caps,
     );
     Some(buf)
+}
+
+/// Builds a valid IPv4 + TCP `RST|ACK` packet with computed IPv4 and TCP checksums
+/// (`seq = 0`, `ack = ack_num`) so a refused deferred-SYN connect yields authentic
+/// `ECONNREFUSED` in the guest network stack.
+pub fn build_ipv4_tcp_rst_ack_packet(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    ack_num: u32,
+) -> Option<Vec<u8>> {
+    let tcp_repr = TcpRepr {
+        src_port,
+        dst_port,
+        control: TcpControl::Rst,
+        seq_number: TcpSeqNumber(0),
+        ack_number: Some(TcpSeqNumber(ack_num as i32)),
+        window_len: 0,
+        window_scale: None,
+        max_seg_size: None,
+        sack_permitted: false,
+        sack_ranges: [None, None, None],
+        timestamp: None,
+        payload: &[],
+    };
+    let tcp_len = tcp_repr.buffer_len();
+    let total_len = 20usize.checked_add(tcp_len)?;
+    if total_len > u16::MAX as usize {
+        return None;
+    }
+
+    let mut buf = vec![0u8; total_len];
+    let checksum_caps = ChecksumCapabilities::default();
+    let ipv4_repr = Ipv4Repr {
+        src_addr: src_ip,
+        dst_addr: dst_ip,
+        next_header: IpProtocol::Tcp,
+        payload_len: tcp_len,
+        hop_limit: 64,
+    };
+    let mut ipv4_pkt = Ipv4Packet::new_unchecked(&mut buf[..]);
+    ipv4_repr.emit(&mut ipv4_pkt, &checksum_caps);
+
+    let mut tcp_pkt = TcpPacket::new_unchecked(ipv4_pkt.payload_mut());
+    tcp_repr.emit(
+        &mut tcp_pkt,
+        &IpAddress::Ipv4(src_ip),
+        &IpAddress::Ipv4(dst_ip),
+        &checksum_caps,
+    );
+    Some(buf)
+}
+
+/// Serves RFC 1035 / RFC 7766 TCP DNS fallback (`10.200.0.1:53`) over an
+/// in-router duplex stream by reading 2-byte BE length-prefixed queries,
+/// stripping EDNS0 Client Subnet (option 8), forwarding to DoH upstream,
+/// and writing 2-byte BE length-prefixed responses.
+async fn serve_tcp_dns_stream(
+    mut stream: tokio::io::DuplexStream,
+    upstream: Arc<dyn UpstreamEgressConnector>,
+    timeout: Duration,
+) {
+    let target = SocketAddrV4::new(ROUTER_IPV4, 53);
+    loop {
+        let mut len_buf = [0u8; 2];
+        match tokio::time::timeout(timeout, stream.read_exact(&mut len_buf)).await {
+            Ok(Ok(_)) => {}
+            _ => break,
+        }
+        let msg_len = u16::from_be_bytes(len_buf) as usize;
+        if !(12..=4096).contains(&msg_len) {
+            break;
+        }
+        let mut query = vec![0u8; msg_len];
+        match tokio::time::timeout(timeout, stream.read_exact(&mut query)).await {
+            Ok(Ok(_)) => {}
+            _ => break,
+        }
+        let sanitized = strip_edns_client_subnet(&query);
+        let reply = match tokio::time::timeout(
+            timeout,
+            upstream.exchange_udp(target, Bytes::from(sanitized)),
+        )
+        .await
+        {
+            Ok(Ok(Some(bytes))) if bytes.len() <= u16::MAX as usize => bytes,
+            _ => break,
+        };
+        let reply_len = (reply.len() as u16).to_be_bytes();
+        let write_res = tokio::time::timeout(timeout, async {
+            stream.write_all(&reply_len).await?;
+            stream.write_all(&reply).await?;
+            stream.flush().await
+        })
+        .await;
+        if !matches!(write_res, Ok(Ok(()))) {
+            break;
+        }
+    }
+    let _ = stream.shutdown().await;
+}
+
+fn skip_dns_name(msg: &[u8], mut off: usize) -> Option<usize> {
+    let mut steps = 0usize;
+    while off < msg.len() {
+        steps += 1;
+        if steps > msg.len() {
+            return None;
+        }
+        let b = msg[off];
+        if b == 0 {
+            return Some(off + 1);
+        }
+        if (b & 0xC0) == 0xC0 {
+            if off + 2 <= msg.len() {
+                return Some(off + 2);
+            }
+            return None;
+        }
+        if (b & 0xC0) != 0 {
+            return None;
+        }
+        off = off.checked_add(1)?.checked_add(b as usize)?;
+        if off > msg.len() {
+            return None;
+        }
+    }
+    None
+}
+
+fn skip_dns_questions(msg: &[u8], mut off: usize, qdcount: u16) -> Option<usize> {
+    for _ in 0..qdcount {
+        off = skip_dns_name(msg, off)?;
+        off = off.checked_add(4)?;
+        if off > msg.len() {
+            return None;
+        }
+    }
+    Some(off)
+}
+
+fn skip_dns_rrs(msg: &[u8], mut off: usize, count: u16) -> Option<usize> {
+    for _ in 0..count {
+        off = skip_dns_name(msg, off)?;
+        let header_end = off.checked_add(10)?;
+        if header_end > msg.len() {
+            return None;
+        }
+        let rdlen = u16::from_be_bytes([msg[off + 8], msg[off + 9]]) as usize;
+        off = header_end.checked_add(rdlen)?;
+        if off > msg.len() {
+            return None;
+        }
+    }
+    Some(off)
+}
+
+/// Removes EDNS0 Client Subnet (option code `8`, RFC 7871) from any `OPT`
+/// (TYPE 41) Additional RR in `dns_query` while preserving all other EDNS0
+/// options and DNS sections untouched. Malformed packets pass through unchanged.
+#[must_use]
+pub fn strip_edns_client_subnet(dns_query: &[u8]) -> Vec<u8> {
+    const EDNS_OPT_TYPE: u16 = 41;
+    const EDNS_OPTION_ECS: u16 = 8;
+
+    if dns_query.len() < 12 {
+        return dns_query.to_vec();
+    }
+    let qdcount = u16::from_be_bytes([dns_query[4], dns_query[5]]);
+    let ancount = u16::from_be_bytes([dns_query[6], dns_query[7]]);
+    let nscount = u16::from_be_bytes([dns_query[8], dns_query[9]]);
+    let arcount = u16::from_be_bytes([dns_query[10], dns_query[11]]);
+    if arcount == 0 {
+        return dns_query.to_vec();
+    }
+
+    let Some(after_q) = skip_dns_questions(dns_query, 12, qdcount) else {
+        return dns_query.to_vec();
+    };
+    let Some(after_an) = skip_dns_rrs(dns_query, after_q, ancount) else {
+        return dns_query.to_vec();
+    };
+    let Some(ar_start) = skip_dns_rrs(dns_query, after_an, nscount) else {
+        return dns_query.to_vec();
+    };
+
+    let mut out = Vec::with_capacity(dns_query.len());
+    out.extend_from_slice(&dns_query[..ar_start]);
+
+    let mut off = ar_start;
+    let mut modified = false;
+    for _ in 0..arcount {
+        let rr_start = off;
+        let Some(name_end) = skip_dns_name(dns_query, rr_start) else {
+            return dns_query.to_vec();
+        };
+        let Some(rdata_start) = name_end.checked_add(10) else {
+            return dns_query.to_vec();
+        };
+        if rdata_start > dns_query.len() {
+            return dns_query.to_vec();
+        }
+        let rr_type = u16::from_be_bytes([dns_query[name_end], dns_query[name_end + 1]]);
+        let rdlen = u16::from_be_bytes([dns_query[name_end + 8], dns_query[name_end + 9]]) as usize;
+        let Some(rr_end) = rdata_start.checked_add(rdlen) else {
+            return dns_query.to_vec();
+        };
+        if rr_end > dns_query.len() {
+            return dns_query.to_vec();
+        }
+
+        if rr_type == EDNS_OPT_TYPE && name_end == rr_start + 1 && dns_query[rr_start] == 0 {
+            let rdata = &dns_query[rdata_start..rr_end];
+            let mut filtered_rdata = Vec::with_capacity(rdata.len());
+            let mut pos = 0usize;
+            let mut valid_tlvs = true;
+            let mut stripped_any = false;
+            while pos < rdata.len() {
+                if rdata.len() - pos < 4 {
+                    valid_tlvs = false;
+                    break;
+                }
+                let opt_code = u16::from_be_bytes([rdata[pos], rdata[pos + 1]]);
+                let opt_len = u16::from_be_bytes([rdata[pos + 2], rdata[pos + 3]]) as usize;
+                let Some(next_pos) = pos.checked_add(4).and_then(|v| v.checked_add(opt_len)) else {
+                    valid_tlvs = false;
+                    break;
+                };
+                if next_pos > rdata.len() {
+                    valid_tlvs = false;
+                    break;
+                }
+                if opt_code == EDNS_OPTION_ECS {
+                    stripped_any = true;
+                } else {
+                    filtered_rdata.extend_from_slice(&rdata[pos..next_pos]);
+                }
+                pos = next_pos;
+            }
+
+            if valid_tlvs && stripped_any && filtered_rdata.len() <= u16::MAX as usize {
+                // Copy RR name + TYPE + CLASS + TTL (everything up to RDLENGTH), then emit new RDLENGTH + filtered RDATA.
+                out.extend_from_slice(&dns_query[rr_start..name_end + 8]);
+                out.extend_from_slice(&(filtered_rdata.len() as u16).to_be_bytes());
+                out.extend_from_slice(&filtered_rdata);
+                modified = true;
+            } else {
+                out.extend_from_slice(&dns_query[rr_start..rr_end]);
+            }
+        } else {
+            out.extend_from_slice(&dns_query[rr_start..rr_end]);
+        }
+
+        off = rr_end;
+    }
+
+    if !modified {
+        return dns_query.to_vec();
+    }
+    if off < dns_query.len() {
+        out.extend_from_slice(&dns_query[off..]);
+    }
+    out
+}
+
+/// Parses the requester's advertised EDNS0 UDP payload size from any root-name
+/// `OPT` (TYPE 41) Additional RR (RFC 6891 §6.2.3). Returns `512` when no valid
+/// `OPT` RR is present, otherwise clamps the advertised size to
+/// `512..=MAX_UDP_DNS_REPLY_BYTES`.
+#[must_use]
+pub fn extract_dns_udp_payload_limit(dns_query: &[u8]) -> usize {
+    const EDNS_OPT_TYPE: u16 = 41;
+    const RFC1035_MIN_UDP_DNS_BYTES: usize = 512;
+
+    if dns_query.len() < 12 {
+        return RFC1035_MIN_UDP_DNS_BYTES;
+    }
+    let qdcount = u16::from_be_bytes([dns_query[4], dns_query[5]]);
+    let ancount = u16::from_be_bytes([dns_query[6], dns_query[7]]);
+    let nscount = u16::from_be_bytes([dns_query[8], dns_query[9]]);
+    let arcount = u16::from_be_bytes([dns_query[10], dns_query[11]]);
+    if arcount == 0 {
+        return RFC1035_MIN_UDP_DNS_BYTES;
+    }
+
+    let Some(after_q) = skip_dns_questions(dns_query, 12, qdcount) else {
+        return RFC1035_MIN_UDP_DNS_BYTES;
+    };
+    let Some(after_an) = skip_dns_rrs(dns_query, after_q, ancount) else {
+        return RFC1035_MIN_UDP_DNS_BYTES;
+    };
+    let Some(mut off) = skip_dns_rrs(dns_query, after_an, nscount) else {
+        return RFC1035_MIN_UDP_DNS_BYTES;
+    };
+
+    for _ in 0..arcount {
+        let rr_start = off;
+        let Some(name_end) = skip_dns_name(dns_query, rr_start) else {
+            return RFC1035_MIN_UDP_DNS_BYTES;
+        };
+        let Some(rdata_start) = name_end.checked_add(10) else {
+            return RFC1035_MIN_UDP_DNS_BYTES;
+        };
+        if rdata_start > dns_query.len() {
+            return RFC1035_MIN_UDP_DNS_BYTES;
+        }
+        let rr_type = u16::from_be_bytes([dns_query[name_end], dns_query[name_end + 1]]);
+        let rr_class = u16::from_be_bytes([dns_query[name_end + 2], dns_query[name_end + 3]]);
+        let rdlen = u16::from_be_bytes([dns_query[name_end + 8], dns_query[name_end + 9]]) as usize;
+        let Some(rr_end) = rdata_start.checked_add(rdlen) else {
+            return RFC1035_MIN_UDP_DNS_BYTES;
+        };
+        if rr_end > dns_query.len() {
+            return RFC1035_MIN_UDP_DNS_BYTES;
+        }
+        if rr_type == EDNS_OPT_TYPE && name_end == rr_start + 1 && dns_query[rr_start] == 0 {
+            return (rr_class as usize).clamp(RFC1035_MIN_UDP_DNS_BYTES, MAX_UDP_DNS_REPLY_BYTES);
+        }
+        off = rr_end;
+    }
+    RFC1035_MIN_UDP_DNS_BYTES
+}
+
+/// Builds a truncated (`TC=1`, `ANCOUNT=NSCOUNT=ARCOUNT=0`) DNS reply bounded by
+/// `max_bytes`, preserving the header and Question section when they fit so UDP
+/// resolvers cleanly retry over TCP.
+#[must_use]
+pub fn build_truncated_dns_reply_for_limit(dns_reply: &[u8], max_bytes: usize) -> Vec<u8> {
+    if dns_reply.len() < 12 {
+        return dns_reply.to_vec();
+    }
+    let qdcount = u16::from_be_bytes([dns_reply[4], dns_reply[5]]);
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(&dns_reply[..12]);
+    // Set TC=1 bit in header flags high byte.
+    out[2] |= 0x02;
+    // Clear ANCOUNT, NSCOUNT, ARCOUNT.
+    out[6..12].fill(0);
+
+    match skip_dns_questions(dns_reply, 12, qdcount) {
+        Some(q_end) if q_end <= max_bytes => {
+            out.extend_from_slice(&dns_reply[12..q_end]);
+        }
+        _ => {
+            out[4..6].fill(0);
+        }
+    }
+    out
+}
+
+/// Builds a truncated (`TC=1`, `ANCOUNT=NSCOUNT=ARCOUNT=0`) DNS reply preserving
+/// the header and Question section so UDP resolvers cleanly retry over TCP.
+#[must_use]
+pub fn build_truncated_dns_reply(dns_reply: &[u8]) -> Vec<u8> {
+    build_truncated_dns_reply_for_limit(dns_reply, MAX_UDP_DNS_REPLY_BYTES)
 }

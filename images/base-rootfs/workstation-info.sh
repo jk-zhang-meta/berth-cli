@@ -10,8 +10,8 @@ usage() {
   cat <<'EOF'
 Usage: workstation-info [--json | --field <name>] [--state-file <path>]
 
-Reads workstation environment metadata (shell, workspace, mounts) from
-/run/sys-state/workstation.json in read-only mode.
+Reads workstation environment metadata (host_os, host_arch, mode, shell,
+workspace, mounts) from /run/sys-state/workstation.json in read-only mode.
 EOF
 }
 
@@ -62,6 +62,9 @@ if command -v jq >/dev/null 2>&1; then
       ;;
     summary)
       jq -r '
+        "host_os: " + (.host_os // .os // "unknown"),
+        "host_arch: " + (.host_arch // "unknown"),
+        "mode: " + (.mode // "unknown"),
         "shell: " + (.shell // "unknown"),
         "workspace: " + (.workspace // .workspace_path // "unknown"),
         "mounts: " + (
@@ -94,6 +97,9 @@ elif mode == "field":
     val = data[field]
     print(val if isinstance(val, str) else json.dumps(val, separators=(",", ":")))
 else:
+    host_os = data.get("host_os") or data.get("os") or "unknown"
+    host_arch = data.get("host_arch") or "unknown"
+    ws_mode = data.get("mode") or "unknown"
     shell = data.get("shell") or "unknown"
     workspace = data.get("workspace") or data.get("workspace_path") or "unknown"
     mounts = data.get("mounts")
@@ -109,6 +115,9 @@ else:
         mounts_str = ", ".join(rendered)
     else:
         mounts_str = "none"
+    print(f"host_os: {host_os}")
+    print(f"host_arch: {host_arch}")
+    print(f"mode: {ws_mode}")
     print(f"shell: {shell}")
     print(f"workspace: {workspace}")
     print(f"mounts: {mounts_str}")

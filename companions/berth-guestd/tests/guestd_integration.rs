@@ -58,6 +58,13 @@ fn start_session_msg(session_id: &str, argv: Vec<&str>, prompt: Option<&str>) ->
         prompt_content: prompt.map(String::from),
         gateway_loopback_port: 18443,
         session_token: "super-secret-token-never-expose".to_string(),
+        timezone: None,
+        locale: None,
+        strict_region: false,
+        workstation_host_os: Some("linux".to_string()),
+        workstation_host_arch: Some("x86_64".to_string()),
+        workstation_shell: Some("/bin/sh".to_string()),
+        workstation_mode: Some("standard".to_string()),
     }
 }
 

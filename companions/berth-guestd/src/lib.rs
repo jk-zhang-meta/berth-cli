@@ -510,6 +510,8 @@ impl GuestDaemon {
                         "jsonl-sync".to_string(),
                         "sqlite-online-backup".to_string(),
                         "fstrim".to_string(),
+                        "regional-fs-sync".to_string(),
+                        "home-session-seed".to_string(),
                     ],
                 })
             }
@@ -529,6 +531,13 @@ impl GuestDaemon {
                 prompt_content,
                 gateway_loopback_port,
                 session_token: _,
+                timezone,
+                locale,
+                strict_region,
+                workstation_host_os,
+                workstation_host_arch,
+                workstation_shell,
+                workstation_mode,
             } => {
                 let spec = StartSessionSpec {
                     session_id: session_id.clone(),
@@ -544,6 +553,13 @@ impl GuestDaemon {
                     prompt_file_path,
                     prompt_content,
                     gateway_loopback_port,
+                    timezone,
+                    locale,
+                    strict_region,
+                    workstation_host_os,
+                    workstation_host_arch,
+                    workstation_shell,
+                    workstation_mode,
                 };
                 match self.session_manager.start_session(spec).await {
                     Ok(ctx) => Some(ControlMessage::SessionStarted {
@@ -805,6 +821,39 @@ impl GuestDaemon {
                     }),
                 }
             }
+
+            ControlMessage::SeedHomeFileChunk {
+                session_id,
+                rel_path,
+                offset,
+                total_bytes,
+                sha256_hex,
+                mtime_secs,
+                data_b64,
+                eof,
+            } => match self.session_manager.seed_home_file_chunk(
+                &session_id,
+                &rel_path,
+                offset,
+                total_bytes,
+                &sha256_hex,
+                mtime_secs,
+                &data_b64,
+                eof,
+            ) {
+                Ok(status) => Some(ControlMessage::SeedHomeFileAck {
+                    session_id,
+                    rel_path,
+                    status,
+                    error: None,
+                }),
+                Err(err) => Some(ControlMessage::SeedHomeFileAck {
+                    session_id,
+                    rel_path,
+                    status: "error".to_string(),
+                    error: Some(err.to_string()),
+                }),
+            },
 
             ControlMessage::SessionSyncRequest {
                 account_key,

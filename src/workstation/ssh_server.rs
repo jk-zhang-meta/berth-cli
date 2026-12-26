@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use russh::keys::ssh_key::private::Ed25519Keypair;
@@ -139,35 +139,361 @@ pub fn check_and_increment_host_call_depth(
     Ok(next)
 }
 
-/// Scrubs ALL `BERTH_*` and `AGS_BERTH_*` variables from a host environment snapshot
-/// and injects the incremented host-side-only `_BERTH_HOST_CALL_DEPTH`.
-pub fn build_scrubbed_host_env<I, K, V>(base_env: I, next_depth: u32) -> Vec<(OsString, OsString)>
+/// Regional timezone and locale conventions applied to native host commands
+/// executed over `ssh workstation`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkstationRegionalEnv {
+    pub timezone: String,
+    pub locale: String,
+}
+
+/// Detects the native workstation's `(host_os, host_arch, shell)` metadata
+/// for unified `/run/sys-state/workstation.json` reporting.
+#[must_use]
+pub fn detect_workstation_host_metadata() -> (String, String, String) {
+    let host_os = if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        std::env::consts::OS
+    };
+    let host_arch = std::env::consts::ARCH;
+    let shell = if cfg!(windows) {
+        "powershell.exe"
+    } else {
+        "/bin/sh"
+    };
+    (
+        host_os.to_string(),
+        host_arch.to_string(),
+        shell.to_string(),
+    )
+}
+
+fn is_safe_locale_token(locale: &str) -> bool {
+    !locale.is_empty()
+        && locale.len() <= 128
+        && locale != "."
+        && locale != ".."
+        && !locale.contains('\0')
+        && !locale.contains('/')
+        && !locale.contains('\\')
+        && !locale.contains('=')
+        && !locale.chars().any(char::is_whitespace)
+        && locale
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'@'))
+}
+
+#[cfg(unix)]
+fn host_locale_in_glibc_archive(archive_path: &Path, locale: &str, normalized: &str) -> bool {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let Ok(mut file) = std::fs::File::open(archive_path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 56];
+    if file.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    let read_u32 = |off: usize| -> u32 {
+        u32::from_ne_bytes([hdr[off], hdr[off + 1], hdr[off + 2], hdr[off + 3]])
+    };
+    const LOCALE_ARCHIVE_MAGIC: u32 = 0xde02_0109;
+    if read_u32(0) != LOCALE_ARCHIVE_MAGIC {
+        return false;
+    }
+    let namehash_offset = u64::from(read_u32(8));
+    let namehash_size = read_u32(16) as usize;
+    let string_offset = u64::from(read_u32(20));
+    let string_used = read_u32(24) as usize;
+
+    const MAX_NAMEHASH_ENTRIES: usize = 1_000_000;
+    const MAX_STRING_TABLE_BYTES: usize = 16 * 1024 * 1024;
+    if namehash_size == 0
+        || namehash_size > MAX_NAMEHASH_ENTRIES
+        || string_used == 0
+        || string_used > MAX_STRING_TABLE_BYTES
+    {
+        return false;
+    }
+    let Some(namehash_bytes_len) = namehash_size.checked_mul(12) else {
+        return false;
+    };
+    let mut namehash_buf = vec![0u8; namehash_bytes_len];
+    if file.seek(SeekFrom::Start(namehash_offset)).is_err()
+        || file.read_exact(&mut namehash_buf).is_err()
+    {
+        return false;
+    }
+    let mut string_buf = vec![0u8; string_used];
+    if file.seek(SeekFrom::Start(string_offset)).is_err()
+        || file.read_exact(&mut string_buf).is_err()
+    {
+        return false;
+    }
+
+    let target_exact = locale.as_bytes();
+    let target_norm = normalized.as_bytes();
+    for slot in namehash_buf.as_chunks::<12>().0 {
+        let name_offset = u64::from(u32::from_ne_bytes([slot[4], slot[5], slot[6], slot[7]]));
+        let locrec_offset = u32::from_ne_bytes([slot[8], slot[9], slot[10], slot[11]]);
+        if locrec_offset == 0 || name_offset < string_offset {
+            continue;
+        }
+        let rel = (name_offset - string_offset) as usize;
+        if rel >= string_buf.len() {
+            continue;
+        }
+        let tail = &string_buf[rel..];
+        let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+        let entry = &tail[..end];
+        if entry == target_exact || entry == target_norm {
+            return true;
+        }
+    }
+    false
+}
+
+/// Curated regional UTF-8 locales accepted on Windows hosts (normalizing `.UTF-8`
+/// and `.utf8` codeset spellings) so arbitrary bogus strings fall back to `en_US.UTF-8`.
+#[cfg(any(not(unix), test))]
+const CURATED_WINDOWS_UTF8_LOCALES: &[&str] = &[
+    "en_US.utf8",
+    "en_SG.utf8",
+    "ja_JP.utf8",
+    "en_AU.utf8",
+    "en_GB.utf8",
+    "en_HK.utf8",
+    "de_DE.utf8",
+    "fr_FR.utf8",
+    "ko_KR.utf8",
+    "zh_TW.utf8",
+    "C.utf8",
+];
+
+fn normalize_strict_utf8_locale(locale: &str) -> Option<String> {
+    let (without_mod, modifier) = match locale.split_once('@') {
+        Some((prefix, m)) if !m.is_empty() => (prefix, Some(m)),
+        Some(_) => return None,
+        None => (locale, None),
+    };
+    let (lang, codeset) = without_mod.split_once('.')?;
+    if lang.is_empty() {
+        return None;
+    }
+    if !(codeset.eq_ignore_ascii_case("UTF-8") || codeset.eq_ignore_ascii_case("utf8")) {
+        return None;
+    }
+    let mut normalized = format!("{lang}.utf8");
+    if let Some(m) = modifier {
+        normalized.push('@');
+        normalized.push_str(m);
+    }
+    Some(normalized)
+}
+
+fn canonical_utf8_locale_name(locale: &str) -> Option<String> {
+    let (without_mod, modifier) = match locale.split_once('@') {
+        Some((prefix, m)) if !m.is_empty() => (prefix, Some(m)),
+        Some(_) => return None,
+        None => (locale, None),
+    };
+    let (lang, codeset) = without_mod.split_once('.')?;
+    if lang.is_empty()
+        || !(codeset.eq_ignore_ascii_case("UTF-8") || codeset.eq_ignore_ascii_case("utf8"))
+    {
+        return None;
+    }
+    let mut canonical = format!("{lang}.UTF-8");
+    if let Some(m) = modifier {
+        canonical.push('@');
+        canonical.push_str(m);
+    }
+    Some(canonical)
+}
+
+#[cfg(any(not(unix), test))]
+pub(crate) fn is_curated_windows_utf8_locale(locale: &str) -> bool {
+    if !is_safe_locale_token(locale) {
+        return false;
+    }
+    let Some(normalized) = normalize_strict_utf8_locale(locale) else {
+        return false;
+    };
+    CURATED_WINDOWS_UTF8_LOCALES.contains(&normalized.as_str())
+}
+
+fn is_host_locale_installed(locale: &str) -> bool {
+    if !is_safe_locale_token(locale) {
+        return false;
+    }
+    let Some(normalized) = normalize_strict_utf8_locale(locale) else {
+        return false;
+    };
+
+    #[cfg(unix)]
+    {
+        let canonical = canonical_utf8_locale_name(locale).unwrap_or_else(|| locale.to_string());
+        for base in [Path::new("/usr/lib/locale"), Path::new("/usr/share/locale")] {
+            if base.join(&canonical).join("LC_CTYPE").is_file()
+                || base.join(&normalized).join("LC_CTYPE").is_file()
+            {
+                return true;
+            }
+        }
+        if host_locale_in_glibc_archive(
+            Path::new("/usr/lib/locale/locale-archive"),
+            &canonical,
+            &normalized,
+        ) {
+            return true;
+        }
+        // Linux glibc always provides C.UTF-8 even when unpacked outside locale-archive.
+        #[cfg(target_os = "linux")]
+        if matches!(canonical.as_str(), "C.UTF-8") {
+            return true;
+        }
+        false
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = normalized;
+        is_curated_windows_utf8_locale(locale)
+    }
+}
+
+/// Resolves `requested` to a UTF-8 locale supported on the native host without
+/// spawning any subprocesses, falling back to `en_US.UTF-8` or `C.UTF-8` so
+/// `git`, `perl`, and `python3` never emit locale warnings.
+#[must_use]
+pub fn resolve_host_supported_locale(requested: &str) -> String {
+    resolve_host_supported_locale_with(requested, is_host_locale_installed)
+}
+
+pub(crate) fn resolve_host_supported_locale_with(
+    requested: &str,
+    is_installed: impl Fn(&str) -> bool,
+) -> String {
+    let trimmed = requested.trim();
+    if is_safe_locale_token(trimmed)
+        && let Some(canonical) = canonical_utf8_locale_name(trimmed)
+        && is_installed(&canonical)
+    {
+        return canonical;
+    }
+    if is_installed("en_US.UTF-8") {
+        return "en_US.UTF-8".to_string();
+    }
+    if is_installed("C.UTF-8") {
+        return "C.UTF-8".to_string();
+    }
+    "C.UTF-8".to_string()
+}
+
+fn is_always_stripped_host_env_key(upper: &str) -> bool {
+    upper.starts_with("BERTH_")
+        || upper.starts_with("AGS_BERTH_")
+        || matches!(
+            upper,
+            HOST_CALL_DEPTH_ENV
+                | "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "ALL_PROXY"
+                | "NO_PROXY"
+                | "FTP_PROXY"
+                | "SSH_CLIENT"
+                | "SSH_CONNECTION"
+                | "SSH_TTY"
+                | "__CF_USER_TEXT_ENCODING"
+                | "WSLENV"
+                | "LANGUAGE"
+                | "TZDIR"
+        )
+}
+
+/// Scrubs Berth, ambient proxy, SSH context, and host-leak variables from a
+/// host environment snapshot, optionally applies regional `TZ`/`LANG`/`LC_ALL`/
+/// `LC_TIME` conventions, and injects the incremented host-side-only
+/// `_BERTH_HOST_CALL_DEPTH`.
+pub fn build_scrubbed_host_env_with_region<I, K, V>(
+    base_env: I,
+    next_depth: u32,
+    regional_env: Option<&WorkstationRegionalEnv>,
+) -> Vec<(OsString, OsString)>
 where
     I: IntoIterator<Item = (K, V)>,
     K: Into<OsString>,
     V: Into<OsString>,
 {
+    build_scrubbed_host_env_with_region_and_probe(
+        base_env,
+        next_depth,
+        regional_env,
+        is_host_locale_installed,
+    )
+}
+
+pub(crate) fn build_scrubbed_host_env_with_region_and_probe<I, K, V>(
+    base_env: I,
+    next_depth: u32,
+    regional_env: Option<&WorkstationRegionalEnv>,
+    is_installed: impl Fn(&str) -> bool,
+) -> Vec<(OsString, OsString)>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: Into<OsString>,
+    V: Into<OsString>,
+{
+    let apply_region = regional_env.is_some();
     let mut out: Vec<(OsString, OsString)> = base_env
         .into_iter()
         .filter_map(|(k, v)| {
             let k_os: OsString = k.into();
             let v_os: OsString = v.into();
             let upper = k_os.to_string_lossy().to_ascii_uppercase();
-            if upper.starts_with("BERTH_")
-                || upper.starts_with("AGS_BERTH_")
-                || upper == HOST_CALL_DEPTH_ENV
-            {
-                None
-            } else {
-                Some((k_os, v_os))
+            if is_always_stripped_host_env_key(&upper) {
+                return None;
             }
+            if apply_region && (upper == "TZ" || upper == "LANG" || upper.starts_with("LC_")) {
+                return None;
+            }
+            Some((k_os, v_os))
         })
         .collect();
+
+    if let Some(region) = regional_env {
+        let tz = region.timezone.trim();
+        if !tz.is_empty() && !tz.contains('\0') {
+            out.push((OsString::from("TZ"), OsString::from(tz)));
+        }
+        let eff_locale = resolve_host_supported_locale_with(&region.locale, is_installed);
+        out.push((OsString::from("LANG"), OsString::from(&eff_locale)));
+        out.push((OsString::from("LC_ALL"), OsString::from(&eff_locale)));
+        out.push((OsString::from("LC_TIME"), OsString::from(&eff_locale)));
+    }
+
     out.push((
         OsString::from(HOST_CALL_DEPTH_ENV),
         OsString::from(next_depth.to_string()),
     ));
     out
+}
+
+/// Scrubs ALL `BERTH_*`, `AGS_BERTH_*`, ambient proxy, and SSH context variables
+/// from a host environment snapshot and injects the incremented host-side-only
+/// `_BERTH_HOST_CALL_DEPTH`.
+pub fn build_scrubbed_host_env<I, K, V>(base_env: I, next_depth: u32) -> Vec<(OsString, OsString)>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: Into<OsString>,
+    V: Into<OsString>,
+{
+    build_scrubbed_host_env_with_region(base_env, next_depth, None)
 }
 
 /// Configuration for [`WorkstationSshServer`].
@@ -184,6 +510,8 @@ pub struct WorkstationSshConfig {
     /// Optional explicit base environment (used by tests to avoid mutating
     /// process-wide env vars under `#![forbid(unsafe_code)]`).
     pub base_env_override: Option<Vec<(OsString, OsString)>>,
+    /// Live regional timezone/locale applied to native host SSH exec commands.
+    pub regional_env: Arc<RwLock<Option<WorkstationRegionalEnv>>>,
     pub observer: Option<Arc<dyn ExecLifecycleObserver>>,
 }
 
@@ -207,6 +535,7 @@ impl WorkstationSshConfig {
             barrier_timeout: DEFAULT_BARRIER_TIMEOUT,
             max_recursion_depth: DEFAULT_MAX_HOST_CALL_DEPTH,
             base_env_override: None,
+            regional_env: Arc::new(RwLock::new(None)),
             observer: None,
         })
     }
@@ -255,6 +584,26 @@ impl WorkstationSshServer {
 
     pub fn mode(&self) -> WorkstationMode {
         self.config.mode
+    }
+
+    /// Updates the regional timezone/locale applied to subsequent `ssh workstation`
+    /// exec invocations on this binding.
+    pub fn set_regional_env(&self, env: Option<WorkstationRegionalEnv>) {
+        let mut guard = self
+            .config
+            .regional_env
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = env;
+    }
+
+    /// Returns a snapshot of the currently configured regional environment, if any.
+    pub fn regional_env(&self) -> Option<WorkstationRegionalEnv> {
+        self.config
+            .regional_env
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Serves an in-memory or virtual-network byte stream directly using
@@ -510,7 +859,13 @@ async fn run_host_exec_channel(
         }
     };
 
-    let scrubbed_env = build_scrubbed_host_env(base_env, next_depth);
+    let regional_snapshot = config
+        .regional_env
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let scrubbed_env =
+        build_scrubbed_host_env_with_region(base_env, next_depth, regional_snapshot.as_ref());
 
     // Step 1: Drain in-flight guest SFTP/FUSE writes before executing host command.
     notify_obs(ExecLifecycleEvent::PreSshDrainStart);
@@ -528,9 +883,14 @@ async fn run_host_exec_channel(
     // streaming stdout/stderr chunks to the SSH channel in real time so long commands never
     // appear frozen and never deadlock on full OS pipe buffers.
     notify_obs(ExecLifecycleEvent::ExecStart(cmd_str.clone()));
-    let exit_code =
-        stream_host_shell_command(&cmd_str, &config.default_cwd, &scrubbed_env, &handle, channel_id)
-            .await;
+    let exit_code = stream_host_shell_command(
+        &cmd_str,
+        &config.default_cwd,
+        &scrubbed_env,
+        &handle,
+        channel_id,
+    )
+    .await;
     notify_obs(ExecLifecycleEvent::ExecDone(exit_code));
 
     // Step 3: Push invalidations & await client `barrier-ack@openssh.ext`

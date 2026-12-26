@@ -29,9 +29,9 @@ pub use assets::{
 };
 pub use backend::{
     AccountVmSpec, DEFAULT_GUESTD_VSOCK_PORT, DEFAULT_IDLE_SHUTDOWN_TIMEOUT,
-    DEFAULT_SHUTDOWN_GRACE, HostVmCapabilities, LayerDiskSpec, MemoryPolicy, VmBackend, VmError,
-    VmHandle, build_verity_kernel_cmdline, detect_hcs_mode, detect_wsl2, detect_wsl2_from_signals,
-    select_host_backend, validate_safe_filename, validate_safe_id,
+    DEFAULT_SHUTDOWN_GRACE, HostVmCapabilities, LayerDiskSpec, MemoryPolicy, RegionalProfile,
+    VmBackend, VmError, VmHandle, build_verity_kernel_cmdline, detect_hcs_mode, detect_wsl2,
+    detect_wsl2_from_signals, select_host_backend, validate_safe_filename, validate_safe_id,
 };
 pub use downloader::{
     DownloadOptions, DownloadPublishResult, MAX_MANIFEST_BYTES, current_host_vm_arch,
@@ -73,10 +73,13 @@ pub use manager::{
     ActiveSessionInfo, ManagedVmSnapshot, VmManager, VmManagerConfig, VmSessionLease,
 };
 pub use net_router::{
-    AsyncByteStream, DEFAULT_MTU, DisabledEgressConnector, DisabledWorkstationConnector,
-    DropReason, EgressDecision, EgressPolicy, GUEST_IPV4, ROUTER_IPV4, RouterMetrics,
-    TransportProto, UpstreamEgressConnector, UserspaceNetRouter, WORKSTATION_SSH_IP,
-    WORKSTATION_SSH_PORT, WorkstationConnector, build_ipv4_udp_packet, classify_forbidden_ipv4,
+    AsyncByteStream, DEFAULT_MTU, DEFAULT_TCP_CONNECT_TIMEOUT, DisabledEgressConnector,
+    DisabledWorkstationConnector, DropReason, EgressDecision, EgressPolicy, GUEST_IPV4,
+    MAX_PUBLIC_TCP_FLOWS, MAX_UDP_DNS_REPLY_BYTES, MAX_WORKSTATION_TCP_FLOWS, ROUTER_IPV4,
+    RouterMetrics, TransportProto, UpstreamEgressConnector, UserspaceNetRouter, WORKSTATION_SSH_IP,
+    WORKSTATION_SSH_PORT, WorkstationConnector, build_ipv4_tcp_rst_ack_packet,
+    build_ipv4_udp_packet, build_truncated_dns_reply, build_truncated_dns_reply_for_limit,
+    classify_forbidden_ipv4, extract_dns_udp_payload_limit, strip_edns_client_subnet,
 };
 pub use session_sync::{
     ImportSessionReport, MirrorAck, MirrorArtifactKind, MirrorChunk, SessionMirror,

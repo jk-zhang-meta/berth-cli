@@ -137,6 +137,7 @@ fn sample_vm_spec(
         extra_vsock_ports: vec![5001],
         runtime_dir: base_dir.join("run").join(account),
         idle_timeout,
+        regional_profile: None,
     }
 }
 
@@ -4026,8 +4027,8 @@ fn gate_wave3_vm_init_and_update_cli_download_and_offline_modes() {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::process::Command;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let tmp = TempDir::new().expect("tempdir");
     let arch = berth::vm::current_host_vm_arch().expect("supported host arch");
@@ -4054,7 +4055,10 @@ fn gate_wave3_vm_init_and_update_cli_download_and_offline_modes() {
             .success()
     );
 
-    let build_signed = |gen_id: &str, created_at: &str, base_bytes: &[u8]| -> (berth::vm::GenerationManifest, Vec<(String, Vec<u8>)>) {
+    let build_signed = |gen_id: &str,
+                        created_at: &str,
+                        base_bytes: &[u8]|
+     -> (berth::vm::GenerationManifest, Vec<(String, Vec<u8>)>) {
         let k_bytes = format!("kernel-{gen_id}").into_bytes();
         let a_bytes = b"shared-agents-layer".to_vec();
         let mut manifest = berth::vm::GenerationManifest {
@@ -4121,8 +4125,8 @@ fn gate_wave3_vm_init_and_update_cli_download_and_offline_modes() {
                 .unwrap()
                 .success()
         );
-        manifest.signature_ed25519_b64 = base64::engine::general_purpose::STANDARD
-            .encode(fs::read(&sig_file).unwrap());
+        manifest.signature_ed25519_b64 =
+            base64::engine::general_purpose::STANDARD.encode(fs::read(&sig_file).unwrap());
         let files = vec![
             ("vmlinux".to_string(), k_bytes),
             ("base.erofs".to_string(), base_bytes.to_vec()),
@@ -4152,7 +4156,8 @@ fn gate_wave3_vm_init_and_update_cli_download_and_offline_modes() {
                     }
                     loop {
                         let mut hdr = String::new();
-                        if br.read_line(&mut hdr).unwrap_or(0) == 0 || hdr == "\r\n" || hdr == "\n" {
+                        if br.read_line(&mut hdr).unwrap_or(0) == 0 || hdr == "\r\n" || hdr == "\n"
+                        {
                             break;
                         }
                     }

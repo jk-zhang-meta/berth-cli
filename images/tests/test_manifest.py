@@ -971,6 +971,7 @@ class TestImageConfigsAndGuestNeutrality(unittest.TestCase):
             "git",
             "iproute2",
             "jq",
+            "locales",
             "openssh-client",
             "procps",
             "python3",
@@ -1038,6 +1039,38 @@ class TestImageConfigsAndGuestNeutrality(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(json.loads(res_json.stdout)["workspace"], "/workspace")
+
+            # v2 schema with real host metadata renders cleanly in summary & --field modes.
+            state_v2 = Path(tmp) / "workstation-v2.json"
+            state_v2.write_text(
+                json.dumps({
+                    "schema_version": 2,
+                    "enabled": True,
+                    "read_only_workspace": False,
+                    "mode": "standard",
+                    "host_os": "macos",
+                    "host_arch": "aarch64",
+                    "shell": "/bin/sh",
+                    "shell_type": "posix",
+                    "workspace": "/workspace",
+                    "workspace_path": "/workspace",
+                    "mount_root": "/mnt/workstation",
+                    "mounts": [{"mount_id": "m1", "mount_point": "/workspace", "export_name": "workspace", "read_only": False}],
+                }),
+                encoding="utf-8",
+            )
+            res_v2 = subprocess.run(
+                ["bash", str(script), "--state-file", str(state_v2)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("host_os: macos", res_v2.stdout)
+            self.assertIn("host_arch: aarch64", res_v2.stdout)
+            self.assertIn("mode: standard", res_v2.stdout)
+            self.assertIn("shell: /bin/sh", res_v2.stdout)
+            self.assertIn("workspace: /workspace", res_v2.stdout)
+            self.assertIn("mounts: /workspace", res_v2.stdout)
 
 
 if __name__ == "__main__":

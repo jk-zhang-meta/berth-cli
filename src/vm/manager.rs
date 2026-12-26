@@ -28,8 +28,8 @@ use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 use crate::vm::backend::{
-    AccountVmSpec, DEFAULT_IDLE_SHUTDOWN_TIMEOUT, DEFAULT_SHUTDOWN_GRACE, VmBackend, VmError,
-    VmHandle,
+    AccountVmSpec, DEFAULT_IDLE_SHUTDOWN_TIMEOUT, DEFAULT_SHUTDOWN_GRACE, RegionalProfile,
+    VmBackend, VmError, VmHandle,
 };
 use crate::vm::image_store::ImageStore;
 use crate::vm::transport::GuestTransport;
@@ -154,6 +154,11 @@ impl HomeDiskLock {
 
 impl Drop for HomeDiskLock {
     fn drop(&mut self) {
+        // Explicitly release the OS advisory lock before closing the fd so a
+        // concurrent `Command::spawn` (between fork and execve/O_CLOEXEC) in
+        // another thread can never transiently keep the flock alive across an
+        // immediate idle-VM retirement and cold re-acquire.
+        let _ = self._file.unlock();
         in_process_disk_locks()
             .lock()
             .expect("home disk lock table poisoned")
@@ -298,6 +303,29 @@ fn prepare_disposable_ext4_root_clone(
     Ok(clone_path)
 }
 
+#[cfg(target_os = "linux")]
+fn is_wsl_windows_drive_path(path: &Path) -> bool {
+    let Some(s) = path.to_str() else {
+        return false;
+    };
+    let Some(rest) = s.strip_prefix("/mnt/") else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b'/'
+}
+
+#[cfg(target_os = "linux")]
+fn is_safe_cmd_copy_arg(win_path: &str) -> bool {
+    !win_path.is_empty()
+        && !win_path.chars().any(|c| {
+            matches!(
+                c,
+                '&' | '|' | '<' | '>' | '^' | '%' | '"' | '\n' | '\r' | '\0'
+            )
+        })
+}
+
 fn clone_file_cow_or_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -317,6 +345,35 @@ fn clone_file_cow_or_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
+        // Under WSL2, copying a large base VHDX across two `/mnt/<drive>/...` paths
+        // via Linux `cp` round-trips every byte through the 9p filesystem bridge.
+        // Prefer native Windows NTFS local copy via `cmd.exe /D /C copy /B /Y`,
+        // verifying exit code + destination file length before falling back.
+        if crate::vm::detect_wsl2()
+            && is_wsl_windows_drive_path(src)
+            && is_wsl_windows_drive_path(dst)
+            && let (Ok(win_src), Ok(win_dst)) = (
+                crate::vm::to_windows_path(src),
+                crate::vm::to_windows_path(dst),
+            )
+            && is_safe_cmd_copy_arg(&win_src)
+            && is_safe_cmd_copy_arg(&win_dst)
+            && let Ok(src_len) = std::fs::metadata(src).map(|m| m.len())
+        {
+            if let Ok(st) = std::process::Command::new("/mnt/c/Windows/System32/cmd.exe")
+                .args(["/D", "/C", "copy", "/B", "/Y", &win_src, &win_dst])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                && st.success()
+                && dst.is_file()
+                && std::fs::metadata(dst).map(|m| m.len()).ok() == Some(src_len)
+            {
+                return Ok(());
+            }
+            let _ = std::fs::remove_file(dst);
+        }
         if let Ok(st) = std::process::Command::new("cp")
             .arg("--reflink=auto")
             .arg("--sparse=auto")
@@ -339,6 +396,7 @@ fn clone_file_cow_or_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
 struct ManagedAccountVm {
     handle: VmHandle,
     transport: GuestTransport,
+    regional_profile: Option<RegionalProfile>,
     sessions: BTreeMap<String, ActiveSessionInfo>,
     idle_since: Option<Instant>,
     idle_timeout: Duration,
@@ -443,11 +501,24 @@ impl VmManager {
                 return;
             }
 
-            // Fast path: reuse existing live VM, OR extract stale closed-transport VM for retirement.
+            // Fast path: reuse existing live VM when its regional profile matches;
+            // retire idle VMs with a mismatched regional profile (or closed transport);
+            // fail closed if an active session holds a conflicting regional profile.
             let stale_entry = {
                 let mut map = vms.lock().expect("vms lock poisoned");
-                match map.get_mut(&spec_owned.account_key) {
-                    Some(entry) if !entry.transport.is_closed() => {
+                let existing_state = map.get(&spec_owned.account_key).map(|entry| {
+                    (
+                        !entry.transport.is_closed(),
+                        entry.regional_profile == spec_owned.regional_profile,
+                        entry.sessions.is_empty(),
+                        entry.regional_profile.clone(),
+                    )
+                });
+                match existing_state {
+                    Some((true, true, _, _)) => {
+                        let entry = map
+                            .get_mut(&spec_owned.account_key)
+                            .expect("checked entry exists");
                         entry.idle_since = None;
                         entry.sessions.insert(
                             session_id.clone(),
@@ -467,6 +538,14 @@ impl VmManager {
                         if reply_tx.send(Ok(lease)).is_err() {
                             release_session_in_map(&vms, &spec_owned.account_key, &session_id);
                         }
+                        return;
+                    }
+                    Some((true, false, false, existing_profile)) => {
+                        drop(map);
+                        let _ = reply_tx.send(Err(VmError::InvalidConfig(format!(
+                            "account '{}' already has an active Micro-VM bound to regional profile {:?}; cannot launch conflicting regional profile {:?} concurrently",
+                            spec_owned.account_key, existing_profile, spec_owned.regional_profile
+                        ))));
                         return;
                     }
                     Some(_) => map.remove(&spec_owned.account_key),
@@ -711,6 +790,7 @@ impl VmManager {
                 ManagedAccountVm {
                     handle: handle.clone(),
                     transport,
+                    regional_profile: spec_owned.regional_profile.clone(),
                     sessions,
                     idle_since: None,
                     idle_timeout,

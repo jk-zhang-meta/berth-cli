@@ -216,7 +216,11 @@ pub async fn pump_gateway_mux_stream_to_tcp(
                     break;
                 }
                 Ok(n) => {
-                    if mux_wr.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
+                    if mux_wr
+                        .send(Bytes::copy_from_slice(&buf[..n]))
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -264,7 +268,9 @@ pub fn control_message_session_id(msg: &ControlMessage) -> Option<&str> {
         | ControlMessage::InboxDeliver { session_id, .. }
         | ControlMessage::InboxDeliverAck { session_id, .. }
         | ControlMessage::InboxPurge { session_id }
-        | ControlMessage::WorkflowAssetSync { session_id, .. } => Some(session_id.as_str()),
+        | ControlMessage::WorkflowAssetSync { session_id, .. }
+        | ControlMessage::SeedHomeFileChunk { session_id, .. }
+        | ControlMessage::SeedHomeFileAck { session_id, .. } => Some(session_id.as_str()),
         ControlMessage::Hello { .. }
         | ControlMessage::HelloAck { .. }
         | ControlMessage::SessionSyncRequest { .. }
@@ -363,6 +369,7 @@ pub struct GuestTransport {
     status_stream: Arc<AsyncMutex<Option<Arc<MuxStream>>>>,
     inbox_stream: Arc<AsyncMutex<Option<Arc<MuxStream>>>>,
     demux: Arc<StdMutex<ControlDemuxState>>,
+    guest_capabilities: Arc<StdMutex<Option<Vec<String>>>>,
     gateway_dispatcher: Arc<StdMutex<GatewayDispatcherState>>,
     unscoped_rx: Arc<AsyncMutex<mpsc::UnboundedReceiver<ControlEventResult>>>,
     control_sent: Arc<AtomicU64>,
@@ -390,6 +397,7 @@ impl GuestTransport {
                 reader_started: false,
                 reader_task: None,
             })),
+            guest_capabilities: Arc::new(StdMutex::new(None)),
             gateway_dispatcher: Arc::new(StdMutex::new(GatewayDispatcherState {
                 routes: HashMap::new(),
                 acceptor_started: false,
@@ -427,6 +435,42 @@ impl GuestTransport {
     /// Allocates the next monotonic correlation ID for a [`ControlEnvelope`].
     pub fn next_correlation_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Returns capabilities advertised by `berth-guestd` in `HelloAck`, or an
+    /// empty list if no `HelloAck` has been observed on this transport yet.
+    pub fn guest_capabilities(&self) -> Vec<String> {
+        self.guest_capabilities
+            .lock()
+            .expect("guest_capabilities lock poisoned")
+            .clone()
+            .unwrap_or_default()
+    }
+
+    /// Returns `true` if `berth-guestd` advertised `cap` in `HelloAck`.
+    pub fn has_capability(&self, cap: &str) -> bool {
+        self.guest_capabilities
+            .lock()
+            .expect("guest_capabilities lock poisoned")
+            .as_ref()
+            .is_some_and(|caps| caps.iter().any(|c| c == cap))
+    }
+
+    /// Returns `true` once a `HelloAck` capability list has been recorded on
+    /// this transport.
+    pub fn capabilities_known(&self) -> bool {
+        self.guest_capabilities
+            .lock()
+            .expect("guest_capabilities lock poisoned")
+            .is_some()
+    }
+
+    /// Explicitly records guest capabilities (used by handshake callers & tests).
+    pub fn set_guest_capabilities(&self, capabilities: Vec<String>) {
+        *self
+            .guest_capabilities
+            .lock()
+            .expect("guest_capabilities lock poisoned") = Some(capabilities);
     }
 
     /// Binds an already-accepted [`ChannelKind::Control`] stream (typically used
@@ -486,12 +530,22 @@ impl GuestTransport {
         state.reader_started = true;
 
         let demux = Arc::clone(&self.demux);
+        let guest_capabilities = Arc::clone(&self.guest_capabilities);
         let control_received = Arc::clone(&self.control_received);
         let task = tokio::spawn(async move {
             loop {
                 match stream.recv_control().await {
                     Ok(Some(env)) => {
                         control_received.fetch_add(1, Ordering::Relaxed);
+                        if let ControlMessage::HelloAck {
+                            ref capabilities, ..
+                        } = env.payload
+                        {
+                            *guest_capabilities
+                                .lock()
+                                .expect("guest_capabilities lock poisoned") =
+                                Some(capabilities.clone());
+                        }
                         let mut st = demux.lock().expect("control demux lock poisoned");
                         let sid_from_msg =
                             control_message_session_id(&env.payload).map(str::to_string);

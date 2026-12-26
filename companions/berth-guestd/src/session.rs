@@ -164,6 +164,9 @@ pub enum SessionError {
     #[error("session network readiness failed: {0}")]
     NetSetup(String),
 
+    #[error("regional configuration error: {0}")]
+    RegionalConfig(String),
+
     #[error("OS error: {0}")]
     Os(#[from] InitError),
 
@@ -208,6 +211,20 @@ pub struct StartSessionSpec {
     pub prompt_file_path: Option<String>,
     pub prompt_content: Option<String>,
     pub gateway_loopback_port: u16,
+    pub timezone: Option<String>,
+    pub locale: Option<String>,
+    pub strict_region: bool,
+    pub workstation_host_os: Option<String>,
+    pub workstation_host_arch: Option<String>,
+    pub workstation_shell: Option<String>,
+    pub workstation_mode: Option<String>,
+}
+
+/// Effective guest regional settings applied to the session's rootfs and environment.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AppliedRegionalConfig {
+    pub timezone: Option<String>,
+    pub locale: Option<String>,
 }
 
 /// Notification emitted when a session's child process exits.
@@ -578,11 +595,7 @@ impl MountRunner for LinuxSshfsMountRunner {
             let child_dir = Path::new(GUEST_SYS_STATE_DIR)
                 .join(".k")
                 .join(&req.mount_id);
-            (
-                dir,
-                child_dir.join("identity"),
-                child_dir.join("host.pub"),
-            )
+            (dir, child_dir.join("identity"), child_dir.join("host.pub"))
         } else {
             let dir = req.session_root.join(".sshfs-keys").join(&req.mount_id);
             let id = dir.join("identity");
@@ -1210,11 +1223,7 @@ pub(crate) fn extract_ipv4_from_ethernet(frame: &[u8]) -> Option<&[u8]> {
     Some(&ip[..total_len])
 }
 
-pub(crate) fn wrap_ipv4_in_ethernet(
-    ipv4: &[u8],
-    dst_mac: &[u8; 6],
-    src_mac: &[u8; 6],
-) -> Vec<u8> {
+pub(crate) fn wrap_ipv4_in_ethernet(ipv4: &[u8], dst_mac: &[u8; 6], src_mac: &[u8; 6]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(14 + ipv4.len());
     frame.extend_from_slice(dst_mac);
     frame.extend_from_slice(src_mac);
@@ -1377,6 +1386,12 @@ pub struct SessionContext {
     pub workstation_enabled: bool,
     pub read_only_workspace: bool,
     pub gateway_loopback_port: u16,
+    pub timezone: Option<String>,
+    pub locale: Option<String>,
+    workstation_host_os: Option<String>,
+    workstation_host_arch: Option<String>,
+    workstation_shell: Option<String>,
+    workstation_mode: Option<String>,
     namespace_mode: NamespaceMode,
     home_dir: PathBuf,
     dev_uid: u32,
@@ -1673,7 +1688,13 @@ impl SessionContext {
             self.dev_uid,
             self.dev_gid,
         ));
-        atomic_write_session_file(&self.paths.inbox_dir, filename, &decoded, 0o400, inbox_owner)?;
+        atomic_write_session_file(
+            &self.paths.inbox_dir,
+            filename,
+            &decoded,
+            0o400,
+            inbox_owner,
+        )?;
 
         Ok(format!("{GUEST_INBOX_DIR}/{filename}"))
     }
@@ -1966,10 +1987,52 @@ impl SessionContext {
             .values()
             .cloned()
             .collect();
+        let host_os = self
+            .workstation_host_os
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("unknown");
+        let host_arch = self
+            .workstation_host_arch
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("unknown");
+        let shell = self
+            .workstation_shell
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("/bin/sh");
+        let shell_type = if shell.to_ascii_lowercase().contains("powershell")
+            || host_os.eq_ignore_ascii_case("windows")
+        {
+            "powershell"
+        } else {
+            "posix"
+        };
+        let mode = self
+            .workstation_mode
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(if !self.workstation_enabled {
+                if self.read_only_workspace {
+                    "read_only"
+                } else {
+                    "off"
+                }
+            } else if self.read_only_workspace {
+                "read_only"
+            } else {
+                "standard"
+            });
         let doc = serde_json::json!({
+            "schema_version": 2,
             "enabled": self.workstation_enabled,
             "read_only_workspace": self.read_only_workspace,
-            "shell": "/bin/bash",
+            "mode": mode,
+            "host_os": host_os,
+            "host_arch": host_arch,
+            "shell": shell,
+            "shell_type": shell_type,
             "workspace": GUEST_WORKSPACE_DIR,
             "workspace_path": GUEST_WORKSPACE_DIR,
             "mount_root": GUEST_WORKSTATION_MNT_DIR,
@@ -2046,6 +2109,16 @@ impl SessionContext {
     }
 }
 
+/// Maximum size of a single host-seeded agent session file (16 MiB).
+pub const MAX_HOME_SEED_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+struct SeedFileStagingState {
+    tmp_path: PathBuf,
+    expected_offset: u64,
+    total_bytes: u64,
+    expected_sha256: Option<String>,
+}
+
 /// Manages all concurrent isolated sessions inside `berth-guestd`.
 pub struct SessionManager {
     sessions_base_dir: PathBuf,
@@ -2062,6 +2135,7 @@ pub struct SessionManager {
     mux: Mutex<Option<Weak<StreamMux>>>,
     sessions: Mutex<BTreeMap<String, Arc<SessionContext>>>,
     starting_sessions: Mutex<BTreeSet<String>>,
+    seed_staging: Mutex<BTreeMap<(String, String), SeedFileStagingState>>,
 }
 
 impl SessionManager {
@@ -2122,6 +2196,7 @@ impl SessionManager {
             mux: Mutex::new(None),
             sessions: Mutex::new(BTreeMap::new()),
             starting_sessions: Mutex::new(BTreeSet::new()),
+            seed_staging: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -2168,6 +2243,352 @@ impl SessionManager {
     #[must_use]
     pub fn pid_registry(&self) -> &Arc<ManagedPidRegistry> {
         &self.pid_registry
+    }
+
+    /// Receives one chunk of a sanitized host agent session file to seed into
+    /// `<home_dir>/<rel_path>` without overwriting any existing guest file.
+    /// Intermediate chunks (`eof == false`) may pass an empty `sha256_hex_expected`
+    /// so hosts can short-circuit `"exists"` after chunk 0 without hashing large
+    /// files; the final chunk (`eof == true`) MUST carry the 64-hex full-file
+    /// SHA-256 digest. Returns `"exists"`, `"chunk_ok"`, or `"written"`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seed_home_file_chunk(
+        &self,
+        session_id: &str,
+        rel_path: &str,
+        offset: u64,
+        total_bytes: u64,
+        sha256_hex_expected: &str,
+        mtime_secs: Option<i64>,
+        data_b64: &str,
+        eof: bool,
+    ) -> Result<String, SessionError> {
+        if self.get(session_id).is_none() {
+            return Err(SessionError::UnknownSession(session_id.to_string()));
+        }
+        let clean_rel = validate_seed_home_session_rel_path(rel_path)?;
+        if total_bytes == 0 || total_bytes > MAX_HOME_SEED_FILE_BYTES {
+            return Err(SessionError::WorkflowAssetRejected {
+                rel_path: rel_path.to_string(),
+                reason: format!(
+                    "seed file size {total_bytes} outside allowed 1..={MAX_HOME_SEED_FILE_BYTES} bytes"
+                ),
+            });
+        }
+        let valid_sha_hex = sha256_hex_expected.len() == 64
+            && sha256_hex_expected.bytes().all(|b| b.is_ascii_hexdigit());
+        if (eof && !valid_sha_hex) || (!eof && !sha256_hex_expected.is_empty() && !valid_sha_hex) {
+            return Err(SessionError::WorkflowAssetRejected {
+                rel_path: rel_path.to_string(),
+                reason: "invalid SHA-256 hex digest".to_string(),
+            });
+        }
+
+        // Refuse symlink traversal anywhere under `<home_dir>/<clean_rel>`.
+        ensure_seed_path_no_symlinks(&self.home_dir, &clean_rel, rel_path)?;
+        let dest = self.home_dir.join(&clean_rel);
+
+        // If the destination file already exists (even if currently 0 bytes),
+        // NEVER overwrite it!
+        if let Ok(meta) = fs::symlink_metadata(&dest) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(SessionError::WorkflowAssetRejected {
+                    rel_path: rel_path.to_string(),
+                    reason: "destination path exists and is not a regular file".to_string(),
+                });
+            }
+            self.discard_seed_staging_entry(session_id, rel_path);
+            return Ok("exists".to_string());
+        }
+
+        let decoded =
+            BASE64_STD
+                .decode(data_b64)
+                .map_err(|e| SessionError::WorkflowAssetRejected {
+                    rel_path: rel_path.to_string(),
+                    reason: format!("invalid base64 chunk: {e}"),
+                })?;
+        let end_offset = offset.checked_add(decoded.len() as u64).ok_or_else(|| {
+            SessionError::WorkflowAssetRejected {
+                rel_path: rel_path.to_string(),
+                reason: "chunk offset overflow".to_string(),
+            }
+        })?;
+        if end_offset > total_bytes || end_offset > MAX_HOME_SEED_FILE_BYTES {
+            self.discard_seed_staging_entry(session_id, rel_path);
+            return Err(SessionError::WorkflowAssetRejected {
+                rel_path: rel_path.to_string(),
+                reason: format!("chunk end {end_offset} exceeds total_bytes {total_bytes}"),
+            });
+        }
+
+        let stage_rel = PathBuf::from(SYNC_MANIFEST_REL_DIR).join(".seed-tmp");
+        ensure_seed_path_no_symlinks(&self.home_dir, &stage_rel, ".local/state/.seed-tmp")?;
+        let stage_dir = self.home_dir.join(&stage_rel);
+        create_dirs_owned(
+            &self.home_dir,
+            &stage_rel,
+            self.namespace_mode,
+            self.dev_uid,
+            self.dev_gid,
+            self.os_ops.as_ref(),
+        )?;
+
+        let key = (session_id.to_string(), rel_path.to_string());
+        if offset == 0 {
+            self.discard_seed_staging_entry(session_id, rel_path);
+            let seq = CREDENTIAL_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = stage_dir.join(format!(".seed.{}.{seq}.tmp", std::process::id()));
+            let write_res: Result<(), SessionError> = (|| {
+                let mut opts = OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                let mut file = opts.open(&tmp_path).map_err(|source| SessionError::Io {
+                    path: tmp_path.clone(),
+                    source,
+                })?;
+                file.write_all(&decoded)
+                    .map_err(|source| SessionError::Io {
+                        path: tmp_path.clone(),
+                        source,
+                    })?;
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+            self.seed_staging.lock().expect("seed_staging lock").insert(
+                key.clone(),
+                SeedFileStagingState {
+                    tmp_path,
+                    expected_offset: decoded.len() as u64,
+                    total_bytes,
+                    expected_sha256: (!sha256_hex_expected.is_empty())
+                        .then(|| sha256_hex_expected.to_ascii_lowercase()),
+                },
+            );
+        } else {
+            let mut staging = self.seed_staging.lock().expect("seed_staging lock");
+            let Some(entry) = staging.get_mut(&key) else {
+                return Err(SessionError::WorkflowAssetRejected {
+                    rel_path: rel_path.to_string(),
+                    reason: format!(
+                        "received non-zero chunk offset {offset} with no active staging file"
+                    ),
+                });
+            };
+            let sha_mismatch = match (&entry.expected_sha256, sha256_hex_expected.is_empty()) {
+                (Some(prev), false) => !prev.eq_ignore_ascii_case(sha256_hex_expected),
+                _ => false,
+            };
+            if entry.expected_offset != offset || entry.total_bytes != total_bytes || sha_mismatch {
+                let expected_offset = entry.expected_offset;
+                let bad_tmp = entry.tmp_path.clone();
+                staging.remove(&key);
+                drop(staging);
+                let _ = fs::remove_file(&bad_tmp);
+                return Err(SessionError::WorkflowAssetRejected {
+                    rel_path: rel_path.to_string(),
+                    reason: format!(
+                        "non-contiguous offset or mismatched metadata (expected offset {expected_offset}, got {offset})"
+                    ),
+                });
+            }
+            if !sha256_hex_expected.is_empty() && entry.expected_sha256.is_none() {
+                entry.expected_sha256 = Some(sha256_hex_expected.to_ascii_lowercase());
+            }
+            let tmp_path = entry.tmp_path.clone();
+            let append_res: Result<(), SessionError> = (|| {
+                let mut file =
+                    OpenOptions::new()
+                        .append(true)
+                        .open(&tmp_path)
+                        .map_err(|source| SessionError::Io {
+                            path: tmp_path.clone(),
+                            source,
+                        })?;
+                file.write_all(&decoded)
+                    .map_err(|source| SessionError::Io {
+                        path: tmp_path.clone(),
+                        source,
+                    })?;
+                Ok(())
+            })();
+            if let Err(err) = append_res {
+                staging.remove(&key);
+                drop(staging);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+            entry.expected_offset = end_offset;
+        }
+
+        if !eof {
+            return Ok("chunk_ok".to_string());
+        }
+
+        let Some(state) = self
+            .seed_staging
+            .lock()
+            .expect("seed_staging lock")
+            .remove(&key)
+        else {
+            return Err(SessionError::WorkflowAssetRejected {
+                rel_path: rel_path.to_string(),
+                reason: "missing staged seed file on EOF".to_string(),
+            });
+        };
+
+        let finalize_res: Result<String, SessionError> = (|| {
+            if state.expected_offset != state.total_bytes {
+                return Err(SessionError::WorkflowAssetRejected {
+                    rel_path: rel_path.to_string(),
+                    reason: format!(
+                        "seed file truncated: received {} of {} bytes",
+                        state.expected_offset, state.total_bytes
+                    ),
+                });
+            }
+            let final_expected_sha = sha256_hex_expected.to_ascii_lowercase();
+            if let Some(ref staged_sha) = state.expected_sha256
+                && !staged_sha.eq_ignore_ascii_case(&final_expected_sha)
+            {
+                return Err(SessionError::WorkflowAssetRejected {
+                    rel_path: rel_path.to_string(),
+                    reason: format!(
+                        "SHA-256 metadata mismatch across chunks: staged {staged_sha}, final {final_expected_sha}"
+                    ),
+                });
+            }
+            let raw = fs::read(&state.tmp_path).map_err(|source| SessionError::Io {
+                path: state.tmp_path.clone(),
+                source,
+            })?;
+            let actual_sha = sha256_hex(&raw);
+            if !actual_sha.eq_ignore_ascii_case(&final_expected_sha) {
+                return Err(SessionError::WorkflowAssetRejected {
+                    rel_path: rel_path.to_string(),
+                    reason: format!(
+                        "SHA-256 mismatch: expected {final_expected_sha}, computed {actual_sha}"
+                    ),
+                });
+            }
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&state.tmp_path, fs::Permissions::from_mode(0o600)).map_err(
+                    |source| SessionError::Io {
+                        path: state.tmp_path.clone(),
+                        source,
+                    },
+                )?;
+            }
+            if self.namespace_mode == NamespaceMode::LinuxKernel {
+                self.os_ops
+                    .chown(&state.tmp_path, self.dev_uid, self.dev_gid)?;
+            }
+            if let Some(secs) = mtime_secs {
+                let secs_u64 =
+                    u64::try_from(secs).map_err(|_| SessionError::WorkflowAssetRejected {
+                        rel_path: rel_path.to_string(),
+                        reason: format!("invalid negative mtime_secs {secs}"),
+                    })?;
+                let f = OpenOptions::new()
+                    .write(true)
+                    .open(&state.tmp_path)
+                    .map_err(|source| SessionError::Io {
+                        path: state.tmp_path.clone(),
+                        source,
+                    })?;
+                let target_time = std::time::UNIX_EPOCH
+                    .checked_add(Duration::from_secs(secs_u64))
+                    .ok_or_else(|| SessionError::WorkflowAssetRejected {
+                        rel_path: rel_path.to_string(),
+                        reason: format!("mtime_secs {secs} overflows SystemTime"),
+                    })?;
+                f.set_times(fs::FileTimes::new().set_modified(target_time))
+                    .map_err(|source| SessionError::Io {
+                        path: state.tmp_path.clone(),
+                        source,
+                    })?;
+            }
+
+            if let Some(parent_rel) = clean_rel.parent()
+                && !parent_rel.as_os_str().is_empty()
+            {
+                create_dirs_owned(
+                    &self.home_dir,
+                    parent_rel,
+                    self.namespace_mode,
+                    self.dev_uid,
+                    self.dev_gid,
+                    self.os_ops.as_ref(),
+                )?;
+            }
+
+            ensure_seed_path_no_symlinks(&self.home_dir, &clean_rel, rel_path)?;
+            if let Ok(meta) = fs::symlink_metadata(&dest) {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(SessionError::WorkflowAssetRejected {
+                        rel_path: rel_path.to_string(),
+                        reason: "destination path is not a regular file".to_string(),
+                    });
+                }
+                let _ = fs::remove_file(&state.tmp_path);
+                return Ok("exists".to_string());
+            }
+
+            match fs::hard_link(&state.tmp_path, &dest) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&state.tmp_path);
+                    Ok("written".to_string())
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = fs::remove_file(&state.tmp_path);
+                    Ok("exists".to_string())
+                }
+                Err(source) => Err(SessionError::Io {
+                    path: dest.clone(),
+                    source,
+                }),
+            }
+        })();
+
+        if finalize_res.is_err() {
+            let _ = fs::remove_file(&state.tmp_path);
+        }
+        finalize_res
+    }
+
+    fn discard_seed_staging_entry(&self, session_id: &str, rel_path: &str) {
+        let removed = self
+            .seed_staging
+            .lock()
+            .expect("seed_staging lock")
+            .remove(&(session_id.to_string(), rel_path.to_string()));
+        if let Some(state) = removed {
+            let _ = fs::remove_file(&state.tmp_path);
+        }
+    }
+
+    fn discard_all_seed_staging_for_session(&self, session_id: &str) {
+        let mut guard = self.seed_staging.lock().expect("seed_staging lock");
+        let keys: Vec<(String, String)> = guard
+            .keys()
+            .filter(|(sid, _)| sid == session_id)
+            .cloned()
+            .collect();
+        for k in keys {
+            if let Some(state) = guard.remove(&k) {
+                let _ = fs::remove_file(&state.tmp_path);
+            }
+        }
     }
 
     /// Allocates isolated session directories, namespace mount/network plan,
@@ -2257,14 +2678,62 @@ impl SessionManager {
             }
         }
 
+        // Synchronize guest system timezone and locale onto the disposable
+        // writable ext4 rootfs in LinuxKernel mode; in Simulated mode enforce
+        // all validation / strict_region checks without mutating the host `/`.
+        let regional_res = match self.namespace_mode {
+            NamespaceMode::LinuxKernel => apply_guest_regional_system_config(
+                Path::new("/"),
+                spec.timezone.as_deref(),
+                spec.locale.as_deref(),
+                spec.strict_region,
+                is_locale_available,
+            ),
+            NamespaceMode::Simulated => validate_simulated_regional_config(
+                &paths.root,
+                spec.timezone.as_deref(),
+                spec.locale.as_deref(),
+                spec.strict_region,
+                is_locale_available,
+            ),
+        };
+        let applied_region = match regional_res {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                self.status_registry.unregister_session(&spec.session_id);
+                self.cleanup_session_staging(&paths);
+                return Err(err);
+            }
+        };
+
         // Build strictly neutral child environment (ZERO `berth` env vars,
-        // ZERO leaked `session_token`).
-        let child_env = sanitize_guest_env(&spec.env, &spec.term, GUEST_HOME_DIR);
+        // ZERO leaked `session_token`), honoring ONLY validated regional
+        // timezone/locale (never injecting an unavailable timezone in non-strict mode).
+        let mut child_env = sanitize_guest_env_with_region(
+            &spec.env,
+            &spec.term,
+            GUEST_HOME_DIR,
+            applied_region.timezone.as_deref(),
+            applied_region.locale.as_deref(),
+        );
+        if spec.timezone.is_some() && applied_region.timezone.is_none() {
+            child_env.remove("TZ");
+        }
 
         // In real LinuxKernel mode, idempotently merge safe writable home
         // defaults (statusLine, onboarding/workspace trust) for the agent
         // without clobbering user preferences or following symlinks.
+        // Hold BOTH `sessions` and `starting_sessions` locks (same lock order
+        // as reservation above) across empty-transcript pruning so no concurrent
+        // sibling can start or transition while stale 0-byte `.jsonl` files are
+        // unlinked.
         if self.namespace_mode == NamespaceMode::LinuxKernel && self.home_dir.is_dir() {
+            let sessions_guard = self.sessions.lock().expect("sessions lock");
+            let starting_guard = self
+                .starting_sessions
+                .lock()
+                .expect("starting_sessions lock");
+            let allow_empty_prune = sessions_guard.is_empty() && starting_guard.len() <= 1;
             seed_guest_agent_home_defaults(
                 &self.home_dir,
                 Path::new(GUEST_TOOLS_DIR),
@@ -2273,7 +2742,10 @@ impl SessionManager {
                 self.dev_gid,
                 self.namespace_mode,
                 self.os_ops.as_ref(),
+                allow_empty_prune,
             );
+            drop(starting_guard);
+            drop(sessions_guard);
         }
 
         // Resolve working directory safely.
@@ -2462,6 +2934,12 @@ impl SessionManager {
             workstation_enabled: spec.workstation_enabled,
             read_only_workspace: spec.read_only_workspace,
             gateway_loopback_port: spec.gateway_loopback_port,
+            timezone: applied_region.timezone.clone(),
+            locale: applied_region.locale.clone().or(spec.locale.clone()),
+            workstation_host_os: spec.workstation_host_os.clone(),
+            workstation_host_arch: spec.workstation_host_arch.clone(),
+            workstation_shell: spec.workstation_shell.clone(),
+            workstation_mode: spec.workstation_mode.clone(),
             namespace_mode: self.namespace_mode,
             home_dir: self.home_dir.clone(),
             dev_uid: self.dev_uid,
@@ -2556,6 +3034,7 @@ impl SessionManager {
             if let Some(c) = ctx_weak.upgrade() {
                 drop(c.mnt_ns_fd.lock().expect("mnt_ns_fd lock").take());
             }
+            mgr.discard_all_seed_staging_for_session(&sid);
             mgr.status_registry.unregister_session(&sid);
             mgr.cleanup_session_staging(&paths);
             mgr.sessions.lock().expect("sessions lock").remove(&sid);
@@ -2595,7 +3074,11 @@ impl SessionManager {
 
     fn cleanup_session_staging(&self, paths: &SessionPaths) {
         if self.namespace_mode == NamespaceMode::LinuxKernel {
-            for dir in [&paths.sys_state_dir, &paths.inbox_dir, &paths.workstation_dir] {
+            for dir in [
+                &paths.sys_state_dir,
+                &paths.inbox_dir,
+                &paths.workstation_dir,
+            ] {
                 let _ = self.os_ops.umount(dir, true, false);
             }
             let _ = fs::remove_dir_all(&paths.root);
@@ -3324,6 +3807,368 @@ pub fn is_locale_available(locale: &str) -> bool {
     }
 }
 
+/// Validates an IANA timezone identifier (e.g. `Asia/Singapore`, `UTC`,
+/// `America/Argentina/Buenos_Aires`, `Etc/GMT+8`), rejecting traversal,
+/// whitespace, NUL, non-IANA characters, or forbidden guest brand terms.
+pub fn validate_iana_timezone(tz: &str) -> Result<(), SessionError> {
+    if tz.is_empty()
+        || tz.len() > 128
+        || tz.starts_with('/')
+        || tz.ends_with('/')
+        || tz.contains("//")
+        || tz.contains('\0')
+        || tz.chars().any(char::is_whitespace)
+        || contains_forbidden_guest_brand(tz)
+    {
+        return Err(SessionError::RegionalConfig(format!(
+            "invalid IANA timezone '{tz}'"
+        )));
+    }
+    if !tz
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-' | b'/' | b'.'))
+    {
+        return Err(SessionError::RegionalConfig(format!(
+            "IANA timezone '{tz}' contains disallowed characters"
+        )));
+    }
+    for segment in tz.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(SessionError::RegionalConfig(format!(
+                "invalid IANA timezone segment in '{tz}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates a POSIX/glibc locale identifier (e.g. `en_SG.UTF-8`, `C.UTF-8`,
+/// `sr_RS.UTF-8@latin`), rejecting control chars, `=`, path separators, or
+/// forbidden guest brand terms.
+pub fn validate_locale_name(locale: &str) -> Result<(), SessionError> {
+    if locale.is_empty()
+        || locale.len() > 128
+        || locale == "."
+        || locale == ".."
+        || locale.contains('\0')
+        || locale.contains('\n')
+        || locale.contains('\r')
+        || locale.contains('=')
+        || locale.contains('/')
+        || locale.contains('\\')
+        || locale.chars().any(char::is_whitespace)
+        || contains_forbidden_guest_brand(locale)
+        || !locale
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'@'))
+    {
+        return Err(SessionError::RegionalConfig(format!(
+            "invalid locale identifier '{locale}'"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_zoneinfo_entry(root_dir: &Path, tz: &str) -> Result<bool, SessionError> {
+    let zoneinfo_dir = root_dir.join("usr/share/zoneinfo");
+    let Ok(canon_root) = fs::canonicalize(&zoneinfo_dir) else {
+        return Ok(false);
+    };
+    let candidate = zoneinfo_dir.join(tz);
+    if fs::symlink_metadata(&candidate).is_err() {
+        return Ok(false);
+    }
+    let Ok(canon_target) = fs::canonicalize(&candidate) else {
+        return Ok(false);
+    };
+    if !canon_target.starts_with(&canon_root) {
+        return Err(SessionError::RegionalConfig(format!(
+            "timezone '{tz}' symlink escapes zoneinfo root"
+        )));
+    }
+    Ok(canon_target.is_file())
+}
+
+fn atomic_write_regional_file(path: &Path, content: &[u8]) -> Result<(), SessionError> {
+    let parent = path.parent().ok_or_else(|| {
+        SessionError::RegionalConfig(format!("missing parent dir for {}", path.display()))
+    })?;
+    fs::create_dir_all(parent).map_err(|source| SessionError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| SessionError::RegionalConfig(format!("invalid path {}", path.display())))?;
+    let _ = atomic_write_session_file(parent, filename, content, 0o644, None)?;
+    Ok(())
+}
+
+fn atomic_replace_symlink(target: &Path, link_path: &Path) -> Result<(), SessionError> {
+    let parent = link_path.parent().ok_or_else(|| {
+        SessionError::RegionalConfig(format!("missing parent dir for {}", link_path.display()))
+    })?;
+    fs::create_dir_all(parent).map_err(|source| SessionError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+
+    #[cfg(unix)]
+    {
+        let seq = CREDENTIAL_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let filename = link_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("localtime");
+        let tmp_link = parent.join(format!(".{filename}.tmp.{}.{seq}", std::process::id()));
+        let _ = fs::remove_file(&tmp_link);
+        std::os::unix::fs::symlink(target, &tmp_link).map_err(|source| SessionError::Io {
+            path: tmp_link.clone(),
+            source,
+        })?;
+        if let Err(source) = fs::rename(&tmp_link, link_path) {
+            let _ = fs::remove_file(&tmp_link);
+            return Err(SessionError::Io {
+                path: link_path.to_path_buf(),
+                source,
+            });
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (target, link_path);
+        Ok(())
+    }
+}
+
+fn is_read_only_fs_error(err: &SessionError) -> bool {
+    matches!(
+        err,
+        SessionError::Io { source, .. }
+            if source.kind() == std::io::ErrorKind::ReadOnlyFilesystem
+                || source.raw_os_error() == Some(30)
+    )
+}
+
+fn handle_regional_etc_write_error(
+    root_dir: &Path,
+    strict_region: bool,
+    err: SessionError,
+) -> Result<bool, SessionError> {
+    if is_read_only_fs_error(&err) {
+        if strict_region {
+            return Err(SessionError::RegionalConfig(
+                "read-only rootfs cannot apply regional /etc config; update VM base image to writable ext4".to_string(),
+            ));
+        }
+        warn!(
+            root = %root_dir.display(),
+            error = %err,
+            "read-only rootfs prevented regional /etc sync; continuing in non-strict mode"
+        );
+        return Ok(true);
+    }
+    Err(err)
+}
+
+/// Synchronizes `/etc/localtime`, `/etc/timezone`, `/etc/default/locale`, and
+/// `/etc/locale.conf` directly onto the disposable writable `ext4 rw` guest
+/// rootfs rooted at `root_dir` (avoiding overlayfs mountinfo leakage).
+///
+/// Validates ALL requested regional inputs before mutating any file under
+/// `/etc` so strict validation failures leave `/etc` completely untouched.
+pub fn apply_guest_regional_system_config(
+    root_dir: &Path,
+    timezone: Option<&str>,
+    locale: Option<&str>,
+    strict_region: bool,
+    locale_available: impl Fn(&str) -> bool,
+) -> Result<AppliedRegionalConfig, SessionError> {
+    // Phase 1: Validate BOTH timezone and locale up front before touching `/etc`.
+    let planned_tz = if let Some(tz) = timezone {
+        validate_iana_timezone(tz)?;
+        if verify_zoneinfo_entry(root_dir, tz)? {
+            Some(tz.to_string())
+        } else if strict_region {
+            return Err(SessionError::RegionalConfig(format!(
+                "requested timezone '{tz}' not found under {}/usr/share/zoneinfo",
+                root_dir.display()
+            )));
+        } else {
+            warn!(
+                timezone = %tz,
+                root = %root_dir.display(),
+                "requested guest timezone missing from zoneinfo; leaving /etc/localtime unchanged"
+            );
+            None
+        }
+    } else {
+        None
+    };
+
+    let planned_locale = if let Some(loc) = locale {
+        validate_locale_name(loc)?;
+        if locale_available(loc) {
+            Some(loc.to_string())
+        } else if strict_region {
+            return Err(SessionError::RegionalConfig(format!(
+                "requested locale '{loc}' is not installed in guest image"
+            )));
+        } else {
+            warn!(
+                requested_locale = %loc,
+                "requested guest locale unavailable; falling back to C.UTF-8"
+            );
+            Some("C.UTF-8".to_string())
+        }
+    } else {
+        None
+    };
+
+    // Phase 2: Snapshot prior `/etc` regional files and publish transactionally
+    // so strict failure on any step restores previous files cleanly.
+    enum SavedRegionalEntry {
+        Missing,
+        Symlink(PathBuf),
+        File(Vec<u8>),
+    }
+    let snapshot_entry = |path: &Path| -> SavedRegionalEntry {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => fs::read_link(path)
+                .map(SavedRegionalEntry::Symlink)
+                .unwrap_or(SavedRegionalEntry::Missing),
+            Ok(meta) if meta.is_file() => fs::read(path)
+                .map(SavedRegionalEntry::File)
+                .unwrap_or(SavedRegionalEntry::Missing),
+            _ => SavedRegionalEntry::Missing,
+        }
+    };
+    let restore_entry = |path: &Path, saved: &SavedRegionalEntry| match saved {
+        SavedRegionalEntry::Missing => {
+            let _ = fs::remove_file(path);
+        }
+        SavedRegionalEntry::Symlink(target) => {
+            let _ = atomic_replace_symlink(target, path);
+        }
+        SavedRegionalEntry::File(bytes) => {
+            let _ = atomic_write_regional_file(path, bytes);
+        }
+    };
+
+    let mut applied = AppliedRegionalConfig::default();
+    let etc_dir = root_dir.join("etc");
+    let localtime_path = etc_dir.join("localtime");
+    let timezone_path = etc_dir.join("timezone");
+    let default_locale_path = etc_dir.join("default/locale");
+    let locale_conf_path = etc_dir.join("locale.conf");
+    let prev_localtime = snapshot_entry(&localtime_path);
+    let prev_timezone = snapshot_entry(&timezone_path);
+    let prev_default_locale = snapshot_entry(&default_locale_path);
+    let prev_locale_conf = snapshot_entry(&locale_conf_path);
+    let restore_all = || {
+        restore_entry(&localtime_path, &prev_localtime);
+        restore_entry(&timezone_path, &prev_timezone);
+        restore_entry(&default_locale_path, &prev_default_locale);
+        restore_entry(&locale_conf_path, &prev_locale_conf);
+    };
+
+    if let Some(tz) = planned_tz {
+        let tz_write: Result<(), SessionError> = (|| {
+            let rel_target = PathBuf::from(format!("../usr/share/zoneinfo/{tz}"));
+            atomic_replace_symlink(&rel_target, &localtime_path)?;
+            atomic_write_regional_file(&timezone_path, format!("{tz}\n").as_bytes())?;
+            Ok(())
+        })();
+        match tz_write {
+            Ok(()) => applied.timezone = Some(tz),
+            Err(err) => {
+                restore_all();
+                if handle_regional_etc_write_error(root_dir, strict_region, err)? {
+                    return Ok(AppliedRegionalConfig::default());
+                }
+            }
+        }
+    }
+
+    if let Some(effective) = planned_locale {
+        let loc_write: Result<(), SessionError> = (|| {
+            let default_locale_body =
+                format!("LANG={effective}\nLC_ALL={effective}\nLC_TIME={effective}\n");
+            atomic_write_regional_file(&default_locale_path, default_locale_body.as_bytes())?;
+            atomic_write_regional_file(
+                &locale_conf_path,
+                format!("LANG={effective}\n").as_bytes(),
+            )?;
+            Ok(())
+        })();
+        match loc_write {
+            Ok(()) => applied.locale = Some(effective),
+            Err(err) => {
+                restore_all();
+                if handle_regional_etc_write_error(root_dir, strict_region, err)? {
+                    return Ok(AppliedRegionalConfig::default());
+                }
+            }
+        }
+    }
+
+    Ok(applied)
+}
+
+fn validate_simulated_regional_config(
+    session_root: &Path,
+    timezone: Option<&str>,
+    locale: Option<&str>,
+    strict_region: bool,
+    locale_available: impl Fn(&str) -> bool,
+) -> Result<AppliedRegionalConfig, SessionError> {
+    if session_root.join("usr/share/zoneinfo").is_dir() {
+        return apply_guest_regional_system_config(
+            session_root,
+            timezone,
+            locale,
+            strict_region,
+            locale_available,
+        );
+    }
+
+    let mut applied = AppliedRegionalConfig::default();
+    if let Some(tz) = timezone {
+        validate_iana_timezone(tz)?;
+        let host_has_zone = verify_zoneinfo_entry(Path::new("/"), tz)?;
+        if host_has_zone {
+            applied.timezone = Some(tz.to_string());
+        } else if strict_region {
+            return Err(SessionError::RegionalConfig(format!(
+                "requested timezone '{tz}' not found in zoneinfo"
+            )));
+        } else {
+            warn!(timezone = %tz, "simulated session: requested timezone unavailable");
+        }
+    }
+
+    if let Some(loc) = locale {
+        validate_locale_name(loc)?;
+        if locale_available(loc) {
+            applied.locale = Some(loc.to_string());
+        } else if strict_region {
+            return Err(SessionError::RegionalConfig(format!(
+                "requested locale '{loc}' is not installed"
+            )));
+        } else {
+            warn!(
+                requested_locale = %loc,
+                "simulated session: requested locale unavailable; falling back to C.UTF-8"
+            );
+            applied.locale = Some("C.UTF-8".to_string());
+        }
+    }
+
+    Ok(applied)
+}
+
 /// Filters and constructs a strictly neutral environment for the guest child.
 ///
 /// Any key containing `"berth"` (case-insensitive) or `"session_token"` is
@@ -3337,6 +4182,19 @@ pub fn sanitize_guest_env(
     requested: &BTreeMap<String, String>,
     term: &str,
     home_dir: &str,
+) -> BTreeMap<String, String> {
+    sanitize_guest_env_with_region(requested, term, home_dir, None, None)
+}
+
+/// Same as [`sanitize_guest_env`], additionally applying validated effective
+/// session `timezone` (`TZ`) and `effective_locale` (`LANG`, `LC_ALL`, `LC_TIME`).
+#[must_use]
+pub fn sanitize_guest_env_with_region(
+    requested: &BTreeMap<String, String>,
+    term: &str,
+    home_dir: &str,
+    effective_timezone: Option<&str>,
+    effective_locale: Option<&str>,
 ) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     env.insert("HOME".to_string(), home_dir.to_string());
@@ -3377,6 +4235,19 @@ pub fn sanitize_guest_env(
             continue;
         }
         env.insert(k.clone(), v.clone());
+    }
+
+    if let Some(tz) = effective_timezone
+        && validate_iana_timezone(tz).is_ok()
+    {
+        env.insert("TZ".to_string(), tz.to_string());
+    }
+    if let Some(loc) = effective_locale
+        && validate_locale_name(loc).is_ok()
+    {
+        env.insert("LANG".to_string(), loc.to_string());
+        env.insert("LC_ALL".to_string(), loc.to_string());
+        env.insert("LC_TIME".to_string(), loc.to_string());
     }
     env
 }
@@ -3926,14 +4797,8 @@ fn persist_workflow_sync_manifest(
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     let rel_dir = Path::new(SYNC_MANIFEST_REL_DIR);
-    if !ensure_home_subdir_no_symlinks(
-        home_dir,
-        rel_dir,
-        dev_uid,
-        dev_gid,
-        namespace_mode,
-        os_ops,
-    ) {
+    if !ensure_home_subdir_no_symlinks(home_dir, rel_dir, dev_uid, dev_gid, namespace_mode, os_ops)
+    {
         return false;
     }
 
@@ -4188,6 +5053,180 @@ where
     }
 }
 
+/// Validates that `rel_path` targets ONLY an approved agent session history
+/// store under `/home/dev` (`.claude/projects/-workspace/*.jsonl`,
+/// `.codex/sessions/**/*.jsonl`, or `.grok/sessions/**/*.json{,l}`), with zero
+/// path traversal, zero dotfiles, and zero credential/config paths.
+pub fn validate_seed_home_session_rel_path(rel_path: &str) -> Result<PathBuf, SessionError> {
+    if rel_path.is_empty()
+        || rel_path.len() > 512
+        || rel_path.starts_with('/')
+        || rel_path.ends_with('/')
+        || rel_path.contains('\\')
+        || rel_path.contains('\0')
+        || rel_path.contains("//")
+        || rel_path.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || contains_forbidden_guest_brand(rel_path)
+    {
+        return Err(SessionError::WorkflowAssetRejected {
+            rel_path: rel_path.to_string(),
+            reason: "invalid seed session relative path".to_string(),
+        });
+    }
+
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    for seg in &parts {
+        if seg.is_empty() || *seg == "." || *seg == ".." {
+            return Err(SessionError::WorkflowAssetRejected {
+                rel_path: rel_path.to_string(),
+                reason: "path traversal component rejected".to_string(),
+            });
+        }
+    }
+
+    let filename = *parts.last().expect("non-empty parts");
+    if filename.starts_with('.') {
+        return Err(SessionError::WorkflowAssetRejected {
+            rel_path: rel_path.to_string(),
+            reason: "hidden dotfile rejected".to_string(),
+        });
+    }
+
+    let allowed = match parts.as_slice() {
+        [".claude", "projects", "-workspace", file] => file.ends_with(".jsonl"),
+        [".codex", "sessions", rest @ ..] if !rest.is_empty() => filename.ends_with(".jsonl"),
+        [".grok", "sessions", rest @ ..] if !rest.is_empty() => {
+            filename.ends_with(".json") || filename.ends_with(".jsonl")
+        }
+        _ => false,
+    };
+    if !allowed {
+        return Err(SessionError::WorkflowAssetRejected {
+            rel_path: rel_path.to_string(),
+            reason: "path is outside allowed agent session roots".to_string(),
+        });
+    }
+
+    let mut clean = PathBuf::new();
+    for seg in parts {
+        clean.push(seg);
+    }
+    Ok(clean)
+}
+
+fn ensure_seed_path_no_symlinks(
+    base: &Path,
+    rel: &Path,
+    display_rel: &str,
+) -> Result<(), SessionError> {
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            return Err(SessionError::WorkflowAssetRejected {
+                rel_path: display_rel.to_string(),
+                reason: "non-normal path component rejected".to_string(),
+            });
+        };
+        cur.push(seg);
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return Err(SessionError::WorkflowAssetRejected {
+                rel_path: display_rel.to_string(),
+                reason: format!("symlink rejected at {}", cur.display()),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn create_dirs_owned(
+    base: &Path,
+    rel_dir: &Path,
+    namespace_mode: NamespaceMode,
+    dev_uid: u32,
+    dev_gid: u32,
+    os_ops: &dyn GuestOsOps,
+) -> Result<(), SessionError> {
+    let mut cur = base.to_path_buf();
+    for comp in rel_dir.components() {
+        let Component::Normal(seg) = comp else {
+            continue;
+        };
+        cur.push(seg);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(SessionError::WorkflowAssetRejected {
+                    rel_path: rel_dir.display().to_string(),
+                    reason: format!("expected directory at {}", cur.display()),
+                });
+            }
+            continue;
+        }
+        fs::create_dir(&cur).map_err(|source| SessionError::Io {
+            path: cur.clone(),
+            source,
+        })?;
+        if namespace_mode == NamespaceMode::LinuxKernel {
+            let _ = os_ops.chown(&cur, dev_uid, dev_gid);
+        }
+    }
+    Ok(())
+}
+
+/// Safely removes stale 0-byte empty `.jsonl` files under `<home_dir>/.claude/projects/*/`
+/// that are older than `min_age`, without following symlinks or touching non-empty/recent files.
+pub(crate) fn prune_stale_empty_claude_jsonl_files(home_dir: &Path, min_age: Duration) -> usize {
+    let projects_dir = home_dir.join(".claude").join("projects");
+    let Ok(root_meta) = fs::symlink_metadata(&projects_dir) else {
+        return 0;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return 0;
+    }
+    let Ok(project_entries) = fs::read_dir(&projects_dir) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+    for proj_entry in project_entries.flatten() {
+        let proj_path = proj_entry.path();
+        let Ok(proj_meta) = fs::symlink_metadata(&proj_path) else {
+            continue;
+        };
+        if proj_meta.file_type().is_symlink() || !proj_meta.is_dir() {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(&proj_path) else {
+            continue;
+        };
+        for file_entry in files.flatten() {
+            let file_path = file_entry.path();
+            let Some(name) = file_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".jsonl") {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&file_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() != 0 {
+                continue;
+            }
+            let Ok(mtime) = meta.modified() else {
+                continue;
+            };
+            if now.duration_since(mtime).is_ok_and(|age| age > min_age)
+                && fs::remove_file(&file_path).is_ok()
+            {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 /// Idempotently seeds safe writable agent home defaults (such as interactive
 /// statusLine commands pointing at Layer 2 `/opt/tools/statusline/<agent>.py`,
 /// onboarding completion flags, and `/workspace` trust) without overwriting
@@ -4201,6 +5240,7 @@ pub(crate) fn seed_guest_agent_home_defaults(
     dev_gid: u32,
     namespace_mode: NamespaceMode,
     os_ops: &dyn GuestOsOps,
+    allow_empty_prune: bool,
 ) -> usize {
     #[cfg(not(unix))]
     {
@@ -4212,6 +5252,7 @@ pub(crate) fn seed_guest_agent_home_defaults(
             dev_gid,
             namespace_mode,
             os_ops,
+            allow_empty_prune,
         );
         return 0;
     }
@@ -4327,6 +5368,12 @@ pub(crate) fn seed_guest_agent_home_defaults(
                 ) {
                     updated += 1;
                 }
+                // 3. Auto-prune stale 0-byte empty Claude `.jsonl` files older than
+                //    60 seconds ONLY when no sibling session is active/starting in
+                //    this VM so an open transcript can never be unlinked.
+                if allow_empty_prune {
+                    prune_stale_empty_claude_jsonl_files(home_dir, Duration::from_secs(60));
+                }
             }
             "agy" => {
                 let has_statusline = tools_dir.join("statusline/agy.py").is_file();
@@ -4360,9 +5407,7 @@ pub(crate) fn seed_guest_agent_home_defaults(
                         } else if let Some(arr) = settings
                             .get_mut("trustedWorkspaces")
                             .and_then(|v| v.as_array_mut())
-                            && !arr
-                                .iter()
-                                .any(|v| v.as_str() == Some(GUEST_WORKSPACE_DIR))
+                            && !arr.iter().any(|v| v.as_str() == Some(GUEST_WORKSPACE_DIR))
                         {
                             arr.push(serde_json::Value::String(GUEST_WORKSPACE_DIR.to_string()));
                             changed = true;
@@ -4747,8 +5792,6 @@ mod pty_unix {
     use std::process::Stdio;
     use std::sync::Arc;
     #[cfg(target_os = "linux")]
-    use std::sync::atomic::{AtomicI32, Ordering};
-    #[cfg(target_os = "linux")]
     use std::time::{Duration, Instant};
 
     #[cfg(target_os = "linux")]
@@ -4763,8 +5806,8 @@ mod pty_unix {
 
     use super::{
         INIT_GATE_FD_ENV, INIT_SPEC_FD_ENV, NamespaceMode, SESSION_GATEWAY_MAC,
-        SESSION_GATEWAY_MAC_BYTES, SESSION_GUEST_MAC, SESSION_GUEST_MAC_BYTES,
-        SESSION_SSHFS_HOST, SESSION_TUN_GATEWAY_IPV4, SessionError, SessionPaths, StartGate,
+        SESSION_GATEWAY_MAC_BYTES, SESSION_GUEST_MAC, SESSION_GUEST_MAC_BYTES, SESSION_SSHFS_HOST,
+        SESSION_TUN_GATEWAY_IPV4, SessionError, SessionPaths, StartGate,
         extract_ipv4_from_ethernet, wrap_ipv4_in_ethernet,
     };
     #[cfg(target_os = "linux")]
@@ -4844,7 +5887,8 @@ mod pty_unix {
         let mut info: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<libc::signalfd_siginfo>();
         loop {
-            let n = unsafe { libc::read(sfd, (&mut info as *mut libc::signalfd_siginfo).cast(), size) };
+            let n =
+                unsafe { libc::read(sfd, (&mut info as *mut libc::signalfd_siginfo).cast(), size) };
             if n == size as isize {
                 return Some(info.ssi_signo as libc::c_int);
             }
@@ -4861,12 +5905,7 @@ mod pty_unix {
             for &sig in TRAMPOLINE_FORWARDED_SIGS {
                 libc::signal(sig, libc::SIG_DFL);
             }
-            for sig in [
-                libc::SIGCHLD,
-                libc::SIGTSTP,
-                libc::SIGTTIN,
-                libc::SIGTTOU,
-            ] {
+            for sig in [libc::SIGCHLD, libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU] {
                 libc::signal(sig, libc::SIG_DFL);
             }
             let mut empty: libc::sigset_t = std::mem::zeroed();
@@ -4926,10 +5965,7 @@ mod pty_unix {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (gate_raw, spec_raw);
-            let _ = writeln!(
-                io::stderr(),
-                "session trampoline requires Linux namespaces"
-            );
+            let _ = writeln!(io::stderr(), "session trampoline requires Linux namespaces");
             std::process::exit(126);
         }
 
@@ -5110,11 +6146,7 @@ mod pty_unix {
                     .env_clear()
                     .envs(&spec.env)
                     .exec();
-                let _ = writeln!(
-                    io::stderr(),
-                    "failed to exec '{}': {err}",
-                    spec.argv[0]
-                );
+                let _ = writeln!(io::stderr(), "failed to exec '{}': {err}", spec.argv[0]);
                 let code = if err.kind() == io::ErrorKind::NotFound {
                     127
                 } else {
@@ -5847,7 +6879,11 @@ mod pty_unix {
 
         #[cfg(target_os = "linux")]
         let (gate_rd_raw, gate_rd_owner, start_gate) = match gate_pipe {
-            Some((rd, wr)) => (Some(rd.as_raw_fd()), Some(rd), Some(StartGate { write_fd: wr })),
+            Some((rd, wr)) => (
+                Some(rd.as_raw_fd()),
+                Some(rd),
+                Some(StartGate { write_fd: wr }),
+            ),
             None => (None, None, None),
         };
         #[cfg(target_os = "linux")]
@@ -5985,10 +7021,8 @@ mod pty_unix {
                 if libc::setsid() < 0 {
                     return Err(io::Error::last_os_error());
                 }
-                if !use_pipes {
-                    if libc::ioctl(0, libc::TIOCSCTTY as libc::Ioctl, 0) < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
+                if !use_pipes && libc::ioctl(0, libc::TIOCSCTTY as libc::Ioctl, 0) < 0 {
+                    return Err(io::Error::last_os_error());
                 }
                 if libc::chdir(pre_exec_cwd_c.as_ptr()) < 0 {
                     return Err(io::Error::last_os_error());
@@ -6876,10 +7910,7 @@ mod tests {
         assert!(!clean.contains_key("LC_CTYPE"));
         assert!(!clean.contains_key("LC_MESSAGES"));
         assert_eq!(clean.get("LC_TIME").map(String::as_str), Some("C.UTF-8"));
-        assert_eq!(
-            clean.get("TZ").map(String::as_str),
-            Some("Asia/Singapore")
-        );
+        assert_eq!(clean.get("TZ").map(String::as_str), Some("Asia/Singapore"));
 
         let mut valid_req = BTreeMap::new();
         valid_req.insert("LANG".to_string(), "C.UTF-8".to_string());
@@ -6971,6 +8002,13 @@ mod tests {
                 prompt_file_path: None,
                 prompt_content: None,
                 gateway_loopback_port: 18443,
+                timezone: None,
+                locale: None,
+                strict_region: false,
+                workstation_host_os: None,
+                workstation_host_arch: None,
+                workstation_shell: None,
+                workstation_mode: None,
             })
             .await
             .expect("start session");
@@ -7153,6 +8191,13 @@ mod tests {
                 prompt_file_path: None,
                 prompt_content: None,
                 gateway_loopback_port: 18443,
+                timezone: None,
+                locale: None,
+                strict_region: false,
+                workstation_host_os: None,
+                workstation_host_arch: None,
+                workstation_shell: None,
+                workstation_mode: None,
             })
             .await
             .expect("start session");
@@ -7435,6 +8480,13 @@ sleep 30
                 prompt_file_path: None,
                 prompt_content: None,
                 gateway_loopback_port: 18443,
+                timezone: None,
+                locale: None,
+                strict_region: false,
+                workstation_host_os: None,
+                workstation_host_arch: None,
+                workstation_shell: None,
+                workstation_mode: None,
             })
             .await
             .err()
@@ -7461,6 +8513,13 @@ sleep 30
                 prompt_file_path: None,
                 prompt_content: None,
                 gateway_loopback_port: 18443,
+                timezone: None,
+                locale: None,
+                strict_region: false,
+                workstation_host_os: None,
+                workstation_host_arch: None,
+                workstation_shell: None,
+                workstation_mode: None,
             })
             .await
             .expect("start chdir session");
@@ -7513,11 +8572,8 @@ sleep 30
         assert!(extract_ipv4_from_ethernet(&ipv6_frame).is_none());
 
         // Truncated IPv4 total_len > payload length MUST be rejected.
-        let mut trunc = wrap_ipv4_in_ethernet(
-            &ipv4,
-            &SESSION_GUEST_MAC_BYTES,
-            &SESSION_GATEWAY_MAC_BYTES,
-        );
+        let mut trunc =
+            wrap_ipv4_in_ethernet(&ipv4, &SESSION_GUEST_MAC_BYTES, &SESSION_GATEWAY_MAC_BYTES);
         trunc[16] = 0x01; // total_len = 284 > 28
         assert!(extract_ipv4_from_ethernet(&trunc).is_none());
     }
@@ -7558,6 +8614,13 @@ sleep 30
                 prompt_file_path: None,
                 prompt_content: None,
                 gateway_loopback_port: 18443,
+                timezone: None,
+                locale: None,
+                strict_region: false,
+                workstation_host_os: None,
+                workstation_host_arch: None,
+                workstation_shell: None,
+                workstation_mode: None,
             })
             .await
             .expect("start session");
@@ -7623,6 +8686,13 @@ sleep 30
                 prompt_file_path: None,
                 prompt_content: None,
                 gateway_loopback_port: 0,
+                timezone: None,
+                locale: None,
+                strict_region: false,
+                workstation_host_os: None,
+                workstation_host_arch: None,
+                workstation_shell: None,
+                workstation_mode: None,
             })
             .await
             .expect("start session");
@@ -7727,6 +8797,13 @@ sleep 30
                 prompt_file_path: None,
                 prompt_content: None,
                 gateway_loopback_port: 0,
+                timezone: None,
+                locale: None,
+                strict_region: false,
+                workstation_host_os: None,
+                workstation_host_arch: None,
+                workstation_shell: None,
+                workstation_mode: None,
             })
             .await
             .expect("start no-ws session");
@@ -7903,13 +8980,24 @@ sleep 30
                 _ => None,
             })
             .collect();
-        assert!(chowns.iter().any(|(p, u, g)| *p == home_dir.join(".local") && *u == 1000 && *g == 1000));
-        assert!(chowns.iter().any(|(p, u, g)| *p == home_dir.join(".local/state") && *u == 1000 && *g == 1000));
+        assert!(
+            chowns
+                .iter()
+                .any(|(p, u, g)| *p == home_dir.join(".local") && *u == 1000 && *g == 1000)
+        );
+        assert!(
+            chowns
+                .iter()
+                .any(|(p, u, g)| *p == home_dir.join(".local/state") && *u == 1000 && *g == 1000)
+        );
         assert!(chowns.iter().any(|(_, u, g)| *u == 0 && *g == 0));
 
         // 3. Conversation history, unmanaged 0444 file, and non-legacy symlink remain untouched!
         assert!(!projects_dir.join("should-skip.jsonl").exists());
-        assert_eq!(fs::read(&history_proj).expect("read hist"), b"{\"turn\":1}\n");
+        assert_eq!(
+            fs::read(&history_proj).expect("read hist"),
+            b"{\"turn\":1}\n"
+        );
         assert_eq!(
             fs::read(&history_root).expect("read root hist"),
             b"{\"prompt\":\"hi\"}\n"
@@ -8116,12 +9204,14 @@ sleep 30
             1000,
             NamespaceMode::Simulated,
             &ops,
+            true,
         );
         assert_eq!(n1, 2);
 
-        let claude_json: serde_json::Value =
-            serde_json::from_slice(&fs::read(home.join(".claude.json")).expect("read .claude.json"))
-                .expect("parse .claude.json");
+        let claude_json: serde_json::Value = serde_json::from_slice(
+            &fs::read(home.join(".claude.json")).expect("read .claude.json"),
+        )
+        .expect("parse .claude.json");
         assert_eq!(claude_json["hasCompletedOnboarding"], true);
         assert_eq!(claude_json["theme"], "dark");
         assert_eq!(
@@ -8160,6 +9250,7 @@ sleep 30
             1000,
             NamespaceMode::Simulated,
             &ops,
+            true,
         );
         assert_eq!(n2, 0);
 
@@ -8177,6 +9268,7 @@ sleep 30
             1000,
             NamespaceMode::Simulated,
             &ops,
+            true,
         );
         assert_eq!(n3, 1); // only skipDangerousModePermissionPrompt added
         let merged: serde_json::Value = serde_json::from_slice(
@@ -8204,6 +9296,7 @@ sleep 30
             1000,
             NamespaceMode::Simulated,
             &ops,
+            true,
         );
         assert_eq!(n_sym, 0);
         assert_eq!(fs::read(&outside).expect("outside untouched"), b"secret");
@@ -8227,6 +9320,7 @@ sleep 30
             1000,
             NamespaceMode::Simulated,
             &ops,
+            true,
         );
         assert_eq!(n_agy, 1);
         let agy_cfg: serde_json::Value = serde_json::from_slice(
@@ -8241,5 +9335,692 @@ sleep 30
             agy_cfg["trustedWorkspaces"],
             serde_json::json!(["/tmp/other", "/workspace"])
         );
+    }
+
+    #[test]
+    fn regional_system_config_writes_localtime_timezone_and_locales_and_enforces_strict_mode() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let zi = root.join("usr/share/zoneinfo");
+        fs::create_dir_all(zi.join("Asia")).expect("mkdir Asia");
+        fs::create_dir_all(zi.join("Etc")).expect("mkdir Etc");
+        fs::write(zi.join("Asia/Singapore"), b"TZif2-SG").expect("write SG");
+        fs::write(zi.join("Etc/UTC"), b"TZif2-UTC").expect("write Etc/UTC");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("Etc/UTC", zi.join("UTC")).expect("symlink UTC");
+
+        // 1. Happy path: valid zoneinfo + available locale writes all 4 files cleanly.
+        let applied = apply_guest_regional_system_config(
+            root,
+            Some("Asia/Singapore"),
+            Some("en_SG.UTF-8"),
+            true,
+            |loc| loc == "en_SG.UTF-8",
+        )
+        .expect("apply SG regional config");
+        assert_eq!(applied.timezone.as_deref(), Some("Asia/Singapore"));
+        assert_eq!(applied.locale.as_deref(), Some("en_SG.UTF-8"));
+
+        #[cfg(unix)]
+        assert_eq!(
+            fs::read_link(root.join("etc/localtime")).expect("readlink localtime"),
+            PathBuf::from("../usr/share/zoneinfo/Asia/Singapore")
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("etc/timezone")).expect("read timezone"),
+            "Asia/Singapore\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("etc/default/locale")).expect("read default/locale"),
+            "LANG=en_SG.UTF-8\nLC_ALL=en_SG.UTF-8\nLC_TIME=en_SG.UTF-8\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("etc/locale.conf")).expect("read locale.conf"),
+            "LANG=en_SG.UTF-8\n"
+        );
+
+        // 2. Standard Debian zoneinfo symlink (`UTC -> Etc/UTC`) is allowed.
+        #[cfg(unix)]
+        {
+            let utc_applied = apply_guest_regional_system_config(
+                root,
+                Some("UTC"),
+                Some("C.UTF-8"),
+                true,
+                |loc| loc == "C.UTF-8",
+            )
+            .expect("UTC symlink inside zoneinfo allowed");
+            assert_eq!(utc_applied.timezone.as_deref(), Some("UTC"));
+            assert_eq!(
+                fs::read_link(root.join("etc/localtime")).expect("readlink utc"),
+                PathBuf::from("../usr/share/zoneinfo/UTC")
+            );
+        }
+
+        // 3. Invalid IANA syntax is always rejected.
+        for bad_tz in [
+            "",
+            "/Asia/Singapore",
+            "Asia/../Etc/UTC",
+            "Asia/Singa pore",
+            "Asia/Berth_Zone",
+            "Asia/SG\0bad",
+        ] {
+            assert!(
+                matches!(
+                    validate_iana_timezone(bad_tz),
+                    Err(SessionError::RegionalConfig(_))
+                ),
+                "expected invalid timezone '{bad_tz}' to fail"
+            );
+        }
+
+        // 4. Symlink escaping zoneinfo root is always rejected fail-closed!
+        #[cfg(unix)]
+        {
+            let outside = root.join("outside-secret");
+            fs::write(&outside, b"secret").expect("write outside");
+            std::os::unix::fs::symlink(&outside, zi.join("EscapeZone"))
+                .expect("plant escape symlink");
+            let err =
+                apply_guest_regional_system_config(root, Some("EscapeZone"), None, false, |_| true)
+                    .expect_err("symlink escape must fail even when strict_region=false");
+            assert!(matches!(err, SessionError::RegionalConfig(_)));
+        }
+
+        // 5. Missing zoneinfo or missing locale fails closed when strict_region == true
+        //    WITHOUT mutating `/etc/localtime` or `/etc/timezone` (Phase 1 precedes Phase 2).
+        let tz_before = fs::read_to_string(root.join("etc/timezone")).expect("read tz before");
+        #[cfg(unix)]
+        let link_before = fs::read_link(root.join("etc/localtime")).expect("readlink before");
+
+        let err_tz =
+            apply_guest_regional_system_config(root, Some("Mars/Olympus"), None, true, |_| true)
+                .expect_err("strict missing tz must fail");
+        assert!(matches!(err_tz, SessionError::RegionalConfig(_)));
+
+        // Valid TZ (`Asia/Singapore`) paired with strict missing locale MUST NOT touch `/etc`!
+        let err_loc = apply_guest_regional_system_config(
+            root,
+            Some("Asia/Singapore"),
+            Some("ja_JP.UTF-8"),
+            true,
+            |_| false,
+        )
+        .expect_err("strict missing locale must fail");
+        assert!(matches!(err_loc, SessionError::RegionalConfig(_)));
+        assert_eq!(
+            fs::read_to_string(root.join("etc/timezone")).expect("tz untouched"),
+            tz_before,
+            "strict locale failure must leave /etc/timezone untouched"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            fs::read_link(root.join("etc/localtime")).expect("localtime untouched"),
+            link_before,
+            "strict locale failure must leave /etc/localtime untouched"
+        );
+
+        // 5b. Read-only filesystem write errors map to actionable RegionalConfig in strict
+        //     mode and succeed gracefully in non-strict mode.
+        let erofs_err = SessionError::Io {
+            path: root.join("etc/localtime"),
+            source: std::io::Error::from_raw_os_error(30),
+        };
+        let strict_ro = handle_regional_etc_write_error(root, true, erofs_err)
+            .expect_err("strict EROFS must fail with RegionalConfig");
+        assert!(
+            matches!(strict_ro, SessionError::RegionalConfig(ref msg) if msg.contains("read-only rootfs"))
+        );
+        let erofs_err2 = SessionError::Io {
+            path: root.join("etc/localtime"),
+            source: std::io::Error::from_raw_os_error(30),
+        };
+        assert!(
+            handle_regional_etc_write_error(root, false, erofs_err2)
+                .expect("non-strict EROFS must warn without failing")
+        );
+
+        // 6. Non-strict mode falls back cleanly to C.UTF-8 for unavailable locale and warns on missing tz.
+        let non_strict = apply_guest_regional_system_config(
+            root,
+            Some("Mars/Olympus"),
+            Some("ja_JP.UTF-8"),
+            false,
+            |_| false,
+        )
+        .expect("non-strict fallback must succeed");
+        assert_eq!(non_strict.timezone, None);
+        assert_eq!(non_strict.locale.as_deref(), Some("C.UTF-8"));
+        assert_eq!(
+            fs::read_to_string(root.join("etc/default/locale")).expect("fallback default/locale"),
+            "LANG=C.UTF-8\nLC_ALL=C.UTF-8\nLC_TIME=C.UTF-8\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("etc/locale.conf")).expect("fallback locale.conf"),
+            "LANG=C.UTF-8\n"
+        );
+
+        // 7. sanitize_guest_env_with_region populates TZ + LANG/LC_ALL/LC_TIME.
+        let env = sanitize_guest_env_with_region(
+            &BTreeMap::new(),
+            "xterm-256color",
+            GUEST_HOME_DIR,
+            Some("Asia/Singapore"),
+            Some("en_SG.UTF-8"),
+        );
+        assert_eq!(env.get("TZ").map(String::as_str), Some("Asia/Singapore"));
+        assert_eq!(env.get("LANG").map(String::as_str), Some("en_SG.UTF-8"));
+        assert_eq!(env.get("LC_ALL").map(String::as_str), Some("en_SG.UTF-8"));
+        assert_eq!(env.get("LC_TIME").map(String::as_str), Some("en_SG.UTF-8"));
+    }
+
+    #[tokio::test]
+    async fn workstation_state_json_v2_publishes_real_host_metadata_and_mounts() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (mgr, _ops, _runner, _rx) = make_test_manager(tmp.path());
+
+        let ctx = mgr
+            .start_session(StartSessionSpec {
+                session_id: "sess-ws-v2".to_string(),
+                agent: "claude".to_string(),
+                argv: vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "sleep 10".to_string(),
+                ],
+                env: BTreeMap::new(),
+                guest_cwd: "/workspace".to_string(),
+                term: "xterm-256color".to_string(),
+                cols: 80,
+                rows: 24,
+                workstation_enabled: true,
+                read_only_workspace: false,
+                prompt_file_path: None,
+                prompt_content: None,
+                gateway_loopback_port: 0,
+                timezone: Some("UTC".to_string()),
+                locale: Some("C.UTF-8".to_string()),
+                strict_region: true,
+                workstation_host_os: Some("macos".to_string()),
+                workstation_host_arch: Some("aarch64".to_string()),
+                workstation_shell: Some("/bin/sh".to_string()),
+                workstation_mode: Some("standard".to_string()),
+            })
+            .await
+            .expect("start session");
+
+        let ws_path = ctx.paths.sys_state_dir.join("workstation.json");
+        let doc: serde_json::Value =
+            serde_json::from_slice(&fs::read(&ws_path).expect("read workstation.json"))
+                .expect("parse workstation.json");
+        assert_eq!(doc["schema_version"], 2);
+        assert_eq!(doc["enabled"], true);
+        assert_eq!(doc["read_only_workspace"], false);
+        assert_eq!(doc["mode"], "standard");
+        assert_eq!(doc["host_os"], "macos");
+        assert_eq!(doc["host_arch"], "aarch64");
+        assert_eq!(doc["shell"], "/bin/sh");
+        assert_eq!(doc["shell_type"], "posix");
+        assert_eq!(doc["workspace"], "/workspace");
+        assert_eq!(doc["workspace_path"], "/workspace");
+        assert_eq!(doc["mount_root"], "/mnt/workstation");
+        assert_eq!(doc["mounts"], serde_json::json!([]));
+
+        // Windows PowerShell workstation metadata derives shell_type = "powershell".
+        let ctx_win = mgr
+            .start_session(StartSessionSpec {
+                session_id: "sess-ws-win".to_string(),
+                agent: "claude".to_string(),
+                argv: vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "sleep 10".to_string(),
+                ],
+                env: BTreeMap::new(),
+                guest_cwd: "/workspace".to_string(),
+                term: "xterm-256color".to_string(),
+                cols: 80,
+                rows: 24,
+                workstation_enabled: true,
+                read_only_workspace: false,
+                prompt_file_path: None,
+                prompt_content: None,
+                gateway_loopback_port: 0,
+                timezone: None,
+                locale: None,
+                strict_region: false,
+                workstation_host_os: Some("windows".to_string()),
+                workstation_host_arch: Some("x86_64".to_string()),
+                workstation_shell: Some("powershell.exe".to_string()),
+                workstation_mode: Some("standard".to_string()),
+            })
+            .await
+            .expect("start win session");
+
+        let win_doc: serde_json::Value = serde_json::from_slice(
+            &fs::read(ctx_win.paths.sys_state_dir.join("workstation.json"))
+                .expect("read win workstation.json"),
+        )
+        .expect("parse win workstation.json");
+        assert_eq!(win_doc["host_os"], "windows");
+        assert_eq!(win_doc["host_arch"], "x86_64");
+        assert_eq!(win_doc["shell"], "powershell.exe");
+        assert_eq!(win_doc["shell_type"], "powershell");
+
+        mgr.drain_all_sessions(500).await;
+    }
+
+    #[test]
+    fn prune_stale_empty_claude_jsonl_files_removes_only_stale_empty_regular_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home/dev");
+        let proj = home.join(".claude/projects/-workspace");
+        fs::create_dir_all(&proj).expect("mkdir proj");
+
+        let stale_empty = proj.join("stale-empty.jsonl");
+        let fresh_empty = proj.join("fresh-empty.jsonl");
+        let stale_nonempty = proj.join("stale-nonempty.jsonl");
+        let stale_other_ext = proj.join("stale-empty.txt");
+        let outside_target = tmp.path().join("outside-empty.jsonl");
+        let symlink_empty = proj.join("link-empty.jsonl");
+
+        fs::write(&stale_empty, b"").expect("write stale_empty");
+        fs::write(&fresh_empty, b"").expect("write fresh_empty");
+        fs::write(&stale_nonempty, b"{\"type\":\"user\"}\n").expect("write stale_nonempty");
+        fs::write(&stale_other_ext, b"").expect("write stale_other_ext");
+        fs::write(&outside_target, b"").expect("write outside_target");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_target, &symlink_empty).expect("symlink");
+
+        let old_time = std::time::SystemTime::now() - Duration::from_secs(180);
+        for p in [
+            &stale_empty,
+            &stale_nonempty,
+            &stale_other_ext,
+            &outside_target,
+        ] {
+            let f = OpenOptions::new()
+                .write(true)
+                .open(p)
+                .expect("open for times");
+            f.set_times(fs::FileTimes::new().set_modified(old_time))
+                .expect("set old mtime");
+        }
+
+        let removed = prune_stale_empty_claude_jsonl_files(&home, Duration::from_secs(60));
+        assert_eq!(removed, 1);
+        assert!(!stale_empty.exists(), "stale 0-byte .jsonl must be pruned");
+        assert!(
+            fresh_empty.exists(),
+            "fresh 0-byte .jsonl must be preserved"
+        );
+        assert!(
+            stale_nonempty.exists(),
+            "non-empty .jsonl must be preserved"
+        );
+        assert!(
+            stale_other_ext.exists(),
+            "non-.jsonl file must be preserved"
+        );
+        assert!(
+            outside_target.exists(),
+            "symlink target must not be touched"
+        );
+        #[cfg(unix)]
+        assert!(
+            fs::symlink_metadata(&symlink_empty).is_ok(),
+            "symlink itself must not be removed"
+        );
+
+        // Verify `seed_guest_agent_home_defaults` respects `allow_empty_prune`:
+        // `false` preserves stale 0-byte `.jsonl` (concurrent session active),
+        // `true` prunes it cleanly.
+        #[cfg(unix)]
+        {
+            let stale_concurrent = proj.join("stale-concurrent.jsonl");
+            fs::write(&stale_concurrent, b"").expect("write stale_concurrent");
+            let f = OpenOptions::new()
+                .write(true)
+                .open(&stale_concurrent)
+                .expect("open stale_concurrent");
+            f.set_times(fs::FileTimes::new().set_modified(old_time))
+                .expect("set old mtime");
+            let tools = tmp.path().join("opt/tools");
+            let ops = MockGuestOsOps::new();
+
+            seed_guest_agent_home_defaults(
+                &home,
+                &tools,
+                "claude",
+                1000,
+                1000,
+                NamespaceMode::Simulated,
+                &ops,
+                false,
+            );
+            assert!(
+                stale_concurrent.exists(),
+                "allow_empty_prune=false MUST preserve stale 0-byte .jsonl while sibling session is active"
+            );
+
+            seed_guest_agent_home_defaults(
+                &home,
+                &tools,
+                "claude",
+                1000,
+                1000,
+                NamespaceMode::Simulated,
+                &ops,
+                true,
+            );
+            assert!(
+                !stale_concurrent.exists(),
+                "allow_empty_prune=true MUST prune stale 0-byte .jsonl"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn start_session_non_strict_missing_timezone_omits_unavailable_tz_from_child_env() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (mgr, _ops, _runner, _rx) = make_test_manager(tmp.path());
+        let out_file = tmp.path().join("tz-observed.txt");
+        let mut req_env = BTreeMap::new();
+        req_env.insert("TZ".to_string(), "Mars/Olympus".to_string());
+
+        let ctx = mgr
+            .start_session(StartSessionSpec {
+                session_id: "sess-nonstrict-tz".to_string(),
+                agent: "claude".to_string(),
+                argv: vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    format!("printf '%s' \"${{TZ:-UNSET}}\" > '{}'", out_file.display()),
+                ],
+                env: req_env,
+                guest_cwd: "/workspace".to_string(),
+                term: "dumb".to_string(),
+                cols: 80,
+                rows: 24,
+                workstation_enabled: true,
+                read_only_workspace: false,
+                prompt_file_path: None,
+                prompt_content: None,
+                gateway_loopback_port: 0,
+                timezone: Some("Mars/Olympus".to_string()),
+                locale: Some("C.UTF-8".to_string()),
+                strict_region: false,
+                workstation_host_os: None,
+                workstation_host_arch: None,
+                workstation_shell: None,
+                workstation_mode: None,
+            })
+            .await
+            .expect("non-strict unavailable timezone must still start");
+
+        assert_eq!(ctx.timezone, None);
+        ctx.release_start_gate();
+        for _ in 0..50 {
+            if out_file.is_file() && !fs::read(&out_file).unwrap_or_default().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            fs::read_to_string(&out_file).expect("read child tz"),
+            "UNSET",
+            "unavailable non-strict timezone must NOT be injected as TZ into child env"
+        );
+        mgr.drain_all_sessions(500).await;
+    }
+
+    #[tokio::test]
+    async fn seed_home_file_chunk_writes_skips_existing_rejects_bad_sha_and_blocks_disallowed_paths()
+     {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_dir = tmp.path().join("home/dev");
+        fs::create_dir_all(&home_dir).expect("mkdir home");
+        let (base_mgr, _ops, _runner, _rx) = make_test_manager(tmp.path());
+        // Build manager wired to `home_dir`.
+        let status_reg = Arc::new(StatusRegistry::new());
+        let fuse_wd = Arc::new(FuseWatchdog::new(
+            tmp.path().join("fusectl2"),
+            tmp.path().join("mountinfo2"),
+            Arc::new(MockGuestOsOps::new()),
+        ));
+        let (exit_tx, _exit_rx) = mpsc::channel(16);
+        let mgr = Arc::new(
+            SessionManager::with_mount_runner(
+                tmp.path().join("sessions2"),
+                NamespaceMode::Simulated,
+                1000,
+                1000,
+                Arc::new(MockGuestOsOps::new()),
+                status_reg,
+                fuse_wd,
+                Arc::new(MockMountRunner::new(tmp.path().join("mountinfo2"))),
+                exit_tx,
+            )
+            .with_home_dir(home_dir.clone()),
+        );
+        drop(base_mgr);
+
+        mgr.start_session(StartSessionSpec {
+            session_id: "sess-seed".to_string(),
+            agent: "claude".to_string(),
+            argv: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "sleep 10".to_string(),
+            ],
+            env: BTreeMap::new(),
+            guest_cwd: "/workspace".to_string(),
+            term: "xterm-256color".to_string(),
+            cols: 80,
+            rows: 24,
+            workstation_enabled: true,
+            read_only_workspace: false,
+            prompt_file_path: None,
+            prompt_content: None,
+            gateway_loopback_port: 0,
+            timezone: None,
+            locale: None,
+            strict_region: false,
+            workstation_host_os: None,
+            workstation_host_arch: None,
+            workstation_shell: None,
+            workstation_mode: None,
+        })
+        .await
+        .expect("start seed session");
+
+        // 1. Multi-chunk write succeeds with empty intermediate sha256_hex and
+        //    verifies final SHA-256 + exact mtime + 0600 permissions.
+        let payload =
+            b"{\"type\":\"user\",\"text\":\"hello\"}\n{\"type\":\"assistant\",\"text\":\"hi\"}\n";
+        let sha = sha256_hex(payload);
+        let rel = ".claude/projects/-workspace/abc-123.jsonl";
+        let split = 24usize;
+        let expected_mtime_secs: i64 = 1_760_000_000;
+        let st1 = mgr
+            .seed_home_file_chunk(
+                "sess-seed",
+                rel,
+                0,
+                payload.len() as u64,
+                "",
+                Some(expected_mtime_secs),
+                &BASE64_STD.encode(&payload[..split]),
+                false,
+            )
+            .expect("chunk 1 with empty intermediate sha");
+        assert_eq!(st1, "chunk_ok");
+        let st2 = mgr
+            .seed_home_file_chunk(
+                "sess-seed",
+                rel,
+                split as u64,
+                payload.len() as u64,
+                &sha,
+                Some(expected_mtime_secs),
+                &BASE64_STD.encode(&payload[split..]),
+                true,
+            )
+            .expect("chunk 2");
+        assert_eq!(st2, "written");
+        let dest = home_dir.join(rel);
+        assert_eq!(fs::read(&dest).expect("read seeded"), payload);
+        let dest_meta = fs::symlink_metadata(&dest).expect("dest metadata");
+        let actual_mtime_secs = dest_meta
+            .modified()
+            .expect("dest modified")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("unix epoch")
+            .as_secs();
+        assert_eq!(actual_mtime_secs, expected_mtime_secs as u64);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(dest_meta.permissions().mode() & 0o777, 0o600);
+        }
+
+        // 2. Subsequent seed for same existing non-empty file returns "exists" WITHOUT overwriting!
+        let other = b"{\"overwrite\":true}\n";
+        let other_sha = sha256_hex(other);
+        let st_exists = mgr
+            .seed_home_file_chunk(
+                "sess-seed",
+                rel,
+                0,
+                other.len() as u64,
+                &other_sha,
+                None,
+                &BASE64_STD.encode(other),
+                true,
+            )
+            .expect("existing file must return exists");
+        assert_eq!(st_exists, "exists");
+        assert_eq!(
+            fs::read(&dest).expect("original preserved"),
+            payload,
+            "existing VM session file MUST NEVER be overwritten"
+        );
+
+        // 2b. Even an existing 0-byte regular file MUST return "exists" and NEVER be overwritten!
+        let zero_rel = ".claude/projects/-workspace/empty-existing.jsonl";
+        let zero_dest = home_dir.join(zero_rel);
+        fs::write(&zero_dest, b"").expect("create 0-byte dest");
+        let st_zero = mgr
+            .seed_home_file_chunk(
+                "sess-seed",
+                zero_rel,
+                0,
+                other.len() as u64,
+                &other_sha,
+                None,
+                &BASE64_STD.encode(other),
+                true,
+            )
+            .expect("existing 0-byte file must return exists");
+        assert_eq!(st_zero, "exists");
+        assert_eq!(
+            fs::read(&zero_dest).expect("0-byte file preserved"),
+            b"",
+            "existing 0-byte destination file MUST NEVER be replaced"
+        );
+
+        // 2c. Offset mismatch reports the real expected offset and discards staging.
+        let off_rel = ".claude/projects/-workspace/bad-offset.jsonl";
+        assert_eq!(
+            mgr.seed_home_file_chunk(
+                "sess-seed",
+                off_rel,
+                0,
+                20,
+                "",
+                None,
+                &BASE64_STD.encode(&b"0123456789"[..]),
+                false,
+            )
+            .expect("chunk 0"),
+            "chunk_ok"
+        );
+        let off_err = mgr
+            .seed_home_file_chunk(
+                "sess-seed",
+                off_rel,
+                5,
+                20,
+                &other_sha,
+                None,
+                &BASE64_STD.encode(&b"abcdefghij"[..]),
+                true,
+            )
+            .expect_err("non-contiguous offset must fail");
+        assert!(
+            off_err.to_string().contains("expected offset 10, got 5"),
+            "expected diagnostic with expected offset 10, got: {off_err}"
+        );
+
+        // 2d. Negative mtime_secs is rejected fail-closed without leaving destination file.
+        let neg_rel = ".claude/projects/-workspace/neg-mtime.jsonl";
+        let neg_err = mgr
+            .seed_home_file_chunk(
+                "sess-seed",
+                neg_rel,
+                0,
+                other.len() as u64,
+                &other_sha,
+                Some(-42),
+                &BASE64_STD.encode(other),
+                true,
+            )
+            .expect_err("negative mtime must fail");
+        assert!(neg_err.to_string().contains("negative mtime_secs"));
+        assert!(!home_dir.join(neg_rel).exists());
+
+        // 3. SHA-256 mismatch is rejected and leaves no partial file behind.
+        let bad_rel = ".claude/projects/-workspace/bad-sha.jsonl";
+        let bad_res = mgr.seed_home_file_chunk(
+            "sess-seed",
+            bad_rel,
+            0,
+            other.len() as u64,
+            &"0".repeat(64),
+            None,
+            &BASE64_STD.encode(other),
+            true,
+        );
+        assert!(bad_res.is_err(), "SHA-256 mismatch must fail");
+        assert!(!home_dir.join(bad_rel).exists());
+
+        // 4. Disallowed paths (traversal, credentials, settings, non-session dirs) fail closed!
+        for bad_path in [
+            "../etc/passwd",
+            ".claude/settings.json",
+            ".claude/credentials.json",
+            ".claude/projects/other-proj/foo.jsonl",
+            ".codex/auth.json",
+            ".ssh/id_ed25519",
+            ".claude/projects/-workspace/.hidden.jsonl",
+        ] {
+            let err = mgr.seed_home_file_chunk(
+                "sess-seed",
+                bad_path,
+                0,
+                other.len() as u64,
+                &other_sha,
+                None,
+                &BASE64_STD.encode(other),
+                true,
+            );
+            assert!(
+                err.is_err(),
+                "disallowed seed path '{bad_path}' MUST be rejected"
+            );
+        }
+
+        mgr.drain_all_sessions(500).await;
     }
 }

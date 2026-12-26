@@ -137,6 +137,20 @@ pub enum ControlMessage {
         prompt_content: Option<String>,
         gateway_loopback_port: u16,
         session_token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timezone: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locale: Option<String>,
+        #[serde(default)]
+        strict_region: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workstation_host_os: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workstation_host_arch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workstation_shell: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workstation_mode: Option<String>,
     },
     SessionStarted {
         session_id: String,
@@ -233,6 +247,24 @@ pub enum ControlMessage {
         generation: u64,
         files: Vec<SyncedAssetFile>,
     },
+    SeedHomeFileChunk {
+        session_id: String,
+        rel_path: String,
+        offset: u64,
+        total_bytes: u64,
+        sha256_hex: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mtime_secs: Option<i64>,
+        data_b64: String,
+        eof: bool,
+    },
+    SeedHomeFileAck {
+        session_id: String,
+        rel_path: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     SessionSyncRequest {
         account_key: String,
         provider: String,
@@ -305,6 +337,13 @@ impl fmt::Debug for ControlMessage {
                 prompt_content,
                 gateway_loopback_port,
                 session_token: _,
+                timezone,
+                locale,
+                strict_region,
+                workstation_host_os,
+                workstation_host_arch,
+                workstation_shell,
+                workstation_mode,
             } => f
                 .debug_struct("StartSession")
                 .field("session_id", session_id)
@@ -321,6 +360,13 @@ impl fmt::Debug for ControlMessage {
                 .field("prompt_content", prompt_content)
                 .field("gateway_loopback_port", gateway_loopback_port)
                 .field("session_token", &REDACTED)
+                .field("timezone", timezone)
+                .field("locale", locale)
+                .field("strict_region", strict_region)
+                .field("workstation_host_os", workstation_host_os)
+                .field("workstation_host_arch", workstation_host_arch)
+                .field("workstation_shell", workstation_shell)
+                .field("workstation_mode", workstation_mode)
                 .finish(),
             Self::SessionStarted { session_id, pid } => f
                 .debug_struct("SessionStarted")
@@ -499,6 +545,38 @@ impl fmt::Debug for ControlMessage {
                 .field("generation", generation)
                 .field("files", files)
                 .finish(),
+            Self::SeedHomeFileChunk {
+                session_id,
+                rel_path,
+                offset,
+                total_bytes,
+                sha256_hex,
+                mtime_secs,
+                data_b64,
+                eof,
+            } => f
+                .debug_struct("SeedHomeFileChunk")
+                .field("session_id", session_id)
+                .field("rel_path", rel_path)
+                .field("offset", offset)
+                .field("total_bytes", total_bytes)
+                .field("sha256_hex", sha256_hex)
+                .field("mtime_secs", mtime_secs)
+                .field("data_b64", data_b64)
+                .field("eof", eof)
+                .finish(),
+            Self::SeedHomeFileAck {
+                session_id,
+                rel_path,
+                status,
+                error,
+            } => f
+                .debug_struct("SeedHomeFileAck")
+                .field("session_id", session_id)
+                .field("rel_path", rel_path)
+                .field("status", status)
+                .field("error", error)
+                .finish(),
             Self::SessionSyncRequest {
                 account_key,
                 provider,
@@ -596,6 +674,13 @@ mod tests {
                 prompt_content: Some("inspect tests".to_string()),
                 gateway_loopback_port: 18443,
                 session_token: "tok-super-secret-value".to_string(),
+                timezone: Some("Asia/Singapore".to_string()),
+                locale: Some("en_SG.UTF-8".to_string()),
+                strict_region: true,
+                workstation_host_os: Some("macos".to_string()),
+                workstation_host_arch: Some("aarch64".to_string()),
+                workstation_shell: Some("/bin/sh".to_string()),
+                workstation_mode: Some("standard".to_string()),
             },
             ControlMessage::SessionStarted {
                 session_id: "sess-001".to_string(),
@@ -703,6 +788,22 @@ mod tests {
                     data_b64: "IyBTa2lsbA==".to_string(),
                 }],
             },
+            ControlMessage::SeedHomeFileChunk {
+                session_id: "sess-001".to_string(),
+                rel_path: ".claude/projects/-workspace/sess-abc.jsonl".to_string(),
+                offset: 0,
+                total_bytes: 3,
+                sha256_hex: "deadbeef".to_string(),
+                mtime_secs: Some(1_760_000_000),
+                data_b64: "e30K".to_string(),
+                eof: true,
+            },
+            ControlMessage::SeedHomeFileAck {
+                session_id: "sess-001".to_string(),
+                rel_path: ".claude/projects/-workspace/sess-abc.jsonl".to_string(),
+                status: "written".to_string(),
+                error: None,
+            },
             ControlMessage::SessionSyncRequest {
                 account_key: "acct-alpha".to_string(),
                 provider: "claude-code".to_string(),
@@ -775,6 +876,13 @@ mod tests {
                 prompt_content: None,
                 gateway_loopback_port: 9000,
                 session_token: token.to_string(),
+                timezone: Some("America/Los_Angeles".to_string()),
+                locale: Some("en_US.UTF-8".to_string()),
+                strict_region: true,
+                workstation_host_os: None,
+                workstation_host_arch: None,
+                workstation_shell: None,
+                workstation_mode: None,
             },
         );
 
@@ -841,5 +949,71 @@ mod tests {
 
         let err = ControlEnvelope::decode_json_bytes(b"{not-valid-json").unwrap_err();
         assert!(matches!(err, ProtocolError::ControlJson(_)));
+    }
+
+    #[test]
+    fn start_session_v850_fields_roundtrip_and_v840_legacy_json_deserializes_with_defaults() {
+        // 1. Legacy v8.4.0 JSON missing all 7 new regional & workstation fields.
+        let legacy_json = br#"{"id":7,"payload":{"type":"start_session","session_id":"sess-legacy","agent":"claude","argv":["claude"],"env":{},"guest_cwd":"/workspace","term":"xterm-256color","cols":120,"rows":40,"workstation_enabled":true,"read_only_workspace":false,"prompt_file_path":null,"prompt_content":null,"gateway_loopback_port":18443,"session_token":"tok"}}"#;
+        let decoded = ControlEnvelope::decode_json_bytes(legacy_json).expect("decode v8.4.0 json");
+        match decoded.payload {
+            ControlMessage::StartSession {
+                session_id,
+                timezone,
+                locale,
+                strict_region,
+                workstation_host_os,
+                workstation_host_arch,
+                workstation_shell,
+                workstation_mode,
+                ..
+            } => {
+                assert_eq!(session_id, "sess-legacy");
+                assert_eq!(timezone, None);
+                assert_eq!(locale, None);
+                assert!(!strict_region);
+                assert_eq!(workstation_host_os, None);
+                assert_eq!(workstation_host_arch, None);
+                assert_eq!(workstation_shell, None);
+                assert_eq!(workstation_mode, None);
+            }
+            other => panic!("expected StartSession, got {other:?}"),
+        }
+
+        // 2. Full v8.5.0 payload roundtrip preserves all new fields & omits None fields on wire.
+        let full = ControlEnvelope::new(
+            8,
+            ControlMessage::StartSession {
+                session_id: "sess-v850".to_string(),
+                agent: "claude".to_string(),
+                argv: vec!["claude".to_string()],
+                env: BTreeMap::new(),
+                guest_cwd: "/workspace".to_string(),
+                term: "xterm-256color".to_string(),
+                cols: 120,
+                rows: 40,
+                workstation_enabled: true,
+                read_only_workspace: false,
+                prompt_file_path: None,
+                prompt_content: None,
+                gateway_loopback_port: 18443,
+                session_token: "secret-v850-tok".to_string(),
+                timezone: Some("Asia/Tokyo".to_string()),
+                locale: Some("ja_JP.UTF-8".to_string()),
+                strict_region: true,
+                workstation_host_os: Some("linux".to_string()),
+                workstation_host_arch: Some("x86_64".to_string()),
+                workstation_shell: Some("/bin/sh".to_string()),
+                workstation_mode: Some("standard".to_string()),
+            },
+        );
+        let wire = full.encode_json_bytes().expect("encode v8.5.0");
+        let rt = ControlEnvelope::decode_json_bytes(&wire).expect("decode v8.5.0");
+        assert_eq!(rt, full);
+        let debug_str = format!("{full:?}");
+        assert!(debug_str.contains("Asia/Tokyo"));
+        assert!(debug_str.contains("ja_JP.UTF-8"));
+        assert!(debug_str.contains("strict_region: true"));
+        assert!(!debug_str.contains("secret-v850-tok"));
     }
 }

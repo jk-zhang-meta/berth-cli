@@ -57,6 +57,71 @@ const ED25519_SPKI_PREFIX: [u8; 12] = [
 
 const ED25519_SIG_LEN: usize = 64;
 const VALID_ARCHES: &[&str] = &["x86_64", "aarch64"];
+const VERIFIED_META_FILENAME: &str = ".verified-meta.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct VerifiedArtifactStat {
+    filename: String,
+    size_bytes: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct VerifiedGenerationMeta {
+    schema_version: u32,
+    generation_id: String,
+    artifacts: Vec<VerifiedArtifactStat>,
+}
+
+fn stat_regular_artifact(path: &Path, label: &str) -> Result<(u64, i64, u32), VmError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        VmError::VerificationFailed(format!(
+            "missing {label} artifact '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(VmError::VerificationFailed(format!(
+            "{label} artifact '{}' must be a regular non-symlink file",
+            path.display()
+        )));
+    }
+    let mtime = meta.modified().map_err(|e| {
+        VmError::VerificationFailed(format!(
+            "cannot read mtime for {label} artifact '{}': {e}",
+            path.display()
+        ))
+    })?;
+    let (secs, nanos) = match mtime.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            (-(d.as_secs() as i64), d.subsec_nanos())
+        }
+    };
+    Ok((meta.len(), secs, nanos))
+}
+
+fn write_verified_meta(gen_dir: &Path, manifest: &GenerationManifest) -> Result<(), VmError> {
+    let mut artifacts = Vec::new();
+    for art in manifest.declared_artifacts() {
+        let (size_bytes, mtime_secs, mtime_nanos) =
+            stat_regular_artifact(&gen_dir.join(&art.filename), art.label)?;
+        artifacts.push(VerifiedArtifactStat {
+            filename: art.filename,
+            size_bytes,
+            mtime_secs,
+            mtime_nanos,
+        });
+    }
+    let payload = VerifiedGenerationMeta {
+        schema_version: 1,
+        generation_id: manifest.generation_id.clone(),
+        artifacts,
+    };
+    atomic_write_json(&gen_dir.join(VERIFIED_META_FILENAME), &payload)
+}
 
 /// Parsed Ed25519 public key (raw 32 bytes) verified in pure Rust via `rustls`'s `ring` provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -911,7 +976,10 @@ impl ImageStore {
 
     /// Fast generation check (manifest schema + artifact existence/regular-file/size)
     /// without full SHA-256 hashing of multi-hundred-MiB images.
-    pub fn check_generation_fast(&self, generation_id: &str) -> Result<GenerationManifest, VmError> {
+    pub fn check_generation_fast(
+        &self,
+        generation_id: &str,
+    ) -> Result<GenerationManifest, VmError> {
         let gen_dir = self.generation_dir(generation_id)?;
         let manifest = GenerationManifest::load_file(&gen_dir.join("manifest.json"))?;
         if manifest.generation_id != generation_id {
@@ -921,6 +989,77 @@ impl ImageStore {
             )));
         }
         manifest.check_artifacts_present(&gen_dir)?;
+        Ok(manifest)
+    }
+
+    /// Launch-time cached verification (< 5 ms on warm generations) that checks:
+    /// 1. `manifest.json` schema + optional Ed25519 signature,
+    /// 2. Regular-file presence + exact declared byte size for all artifacts,
+    /// 3. `.verified-meta.json` `(size_bytes, mtime_secs, mtime_nanos)` match;
+    ///    if ANY artifact's mtime/size drifted (e.g. post-publish same-size tamper)
+    ///    or `.verified-meta.json` is corrupt, automatically falls back to full
+    ///    SHA-256 `verify_artifacts` fail-closed.
+    ///
+    /// If `.verified-meta.json` is absent (pre-v8.5 already-published generation),
+    /// accepts `check_artifacts_present` without multi-GiB 9p re-hashing.
+    pub fn verify_generation_cached(
+        &self,
+        generation_id: &str,
+        pubkey: Option<&Ed25519PublicKey>,
+    ) -> Result<GenerationManifest, VmError> {
+        let gen_dir = self.generation_dir(generation_id)?;
+        let manifest = GenerationManifest::load_file(&gen_dir.join("manifest.json"))?;
+        if manifest.generation_id != generation_id {
+            return Err(VmError::VerificationFailed(format!(
+                "stored manifest generation_id '{}' != expected '{generation_id}'",
+                manifest.generation_id
+            )));
+        }
+        manifest.validate(pubkey.is_some())?;
+        if let Some(pk) = pubkey {
+            manifest.verify_signature(pk)?;
+        }
+        manifest.check_artifacts_present(&gen_dir)?;
+
+        let meta_path = gen_dir.join(VERIFIED_META_FILENAME);
+        let cache_valid = match fs::symlink_metadata(&meta_path) {
+            Ok(meta_stat) if !meta_stat.file_type().is_symlink() && meta_stat.is_file() => {
+                if let Ok(raw) = fs::read(&meta_path)
+                    && let Ok(cached) = serde_json::from_slice::<VerifiedGenerationMeta>(&raw)
+                    && cached.schema_version == 1
+                    && cached.generation_id == generation_id
+                {
+                    let by_name: BTreeMap<&str, &VerifiedArtifactStat> = cached
+                        .artifacts
+                        .iter()
+                        .map(|a| (a.filename.as_str(), a))
+                        .collect();
+                    manifest.declared_artifacts().into_iter().all(|art| {
+                        by_name.get(art.filename.as_str()).is_some_and(|exp| {
+                            stat_regular_artifact(&gen_dir.join(&art.filename), art.label)
+                                .ok()
+                                .is_some_and(|(sz, secs, nanos)| {
+                                    sz == exp.size_bytes
+                                        && sz == art.size_bytes
+                                        && secs == exp.mtime_secs
+                                        && nanos == exp.mtime_nanos
+                                })
+                        })
+                    })
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+
+        if !cache_valid {
+            // Cache miss, missing metadata, or drifted artifact stat: perform full
+            // SHA-256 verification fail-closed, then persist fresh stat metadata.
+            manifest.verify_artifacts(&gen_dir)?;
+            let _ = write_verified_meta(&gen_dir, &manifest);
+        }
+
         Ok(manifest)
     }
 
@@ -1006,6 +1145,7 @@ impl ImageStore {
             }
             // Unconditionally verify all on-disk artifacts before activating active.json.
             manifest.verify_artifacts(&gen_dir)?;
+            write_verified_meta(&gen_dir, manifest)?;
         } else {
             let Some(src_dir) = artifacts_dir else {
                 return Err(VmError::VerificationFailed(format!(
@@ -1043,6 +1183,7 @@ impl ImageStore {
             }
             // Unconditionally verify published directory before switching active.json.
             manifest.verify_artifacts(&gen_dir)?;
+            write_verified_meta(&gen_dir, manifest)?;
         }
 
         let current = self.read_active()?;

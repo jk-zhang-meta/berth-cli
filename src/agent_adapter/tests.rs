@@ -65,6 +65,11 @@ fn neutral_workstation_prompt_is_exact_5_lines_static_and_clean() {
 
     assert_prompt_is_neutral(NEUTRAL_WORKSTATION_PROMPT).expect("neutral prompt must pass");
     assert!(NEUTRAL_WORKSTATION_PROMPT.contains("/workspace"));
+    assert!(NEUTRAL_WORKSTATION_PROMPT.contains("the host `workstation`"));
+    assert!(NEUTRAL_WORKSTATION_PROMPT.contains("the host OS, architecture, or shell details"));
+    assert!(NEUTRAL_WORKSTATION_PROMPT.contains("the machine where their dependencies live"));
+    assert!(!NEUTRAL_WORKSTATION_PROMPT.contains("remote host"));
+    assert!(!NEUTRAL_WORKSTATION_PROMPT.contains("remote OS"));
     assert!(NEUTRAL_WORKSTATION_PROMPT.contains("ssh workstation"));
     assert!(NEUTRAL_WORKSTATION_PROMPT.contains("workstation-info"));
 
@@ -212,7 +217,9 @@ fn claude_gateway_prompt_and_assets_contracts() {
         Some("ephemeral-session-token-0123456789abcdef")
     );
     assert!(
-        !binding.set_env.contains_key("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"),
+        !binding
+            .set_env
+            .contains_key("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"),
         "hardware Micro-VM must not force Claude's nested bwrap sandbox via CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"
     );
     assert_eq!(
@@ -1337,5 +1344,8 @@ fn claude_adapter_microvm_gateway_binding_and_exec_modes_regression() {
         ]
     );
     assert!(!full_plan.argv.iter().any(|a| a == "--permission-mode"));
-    assert_eq!(full_plan.stdin_payload.as_deref(), Some("run full workflow"));
+    assert_eq!(
+        full_plan.stdin_payload.as_deref(),
+        Some("run full workflow")
+    );
 }

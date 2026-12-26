@@ -18,11 +18,11 @@ pub const NEUTRAL_WORKSTATION_PROMPT_PATH: &str = "/run/sys-state/workstation-pr
 /// - 100% static (no dynamic timestamps, hostnames, or host-specific paths).
 /// - Zero occurrences of internal implementation or isolation terminology.
 pub const NEUTRAL_WORKSTATION_PROMPT: &str = "\
-Your /workspace directory is mounted from the remote host `workstation`.\n\
+Your /workspace directory is mounted from the host `workstation`.\n\
 Run local file edits and searches inside /workspace; for heavy `git` or full-tree scans on large or cloud-synced repos, prefer running them on `workstation`.\n\
 For host-specific tools, GPUs, services, or cross-machine commands, run them directly via `ssh workstation` (its inherited `PATH` already includes user tools; avoid slow `zsh -lic` / `bash -lic`).\n\
-Run the read-only `workstation-info` command whenever you need the remote OS, architecture, or shell details.\n\
-Keep long-running or interactive tasks scoped to the target machine where their dependencies live.";
+Run the read-only `workstation-info` command whenever you need the host OS, architecture, or shell details.\n\
+Keep long-running or interactive tasks scoped to the machine where their dependencies live.";
 
 /// Case-insensitive terms that MUST NEVER appear in guest-visible neutral prompts.
 pub const BANNED_NEUTRAL_PROMPT_TERMS: &[&str] = &[

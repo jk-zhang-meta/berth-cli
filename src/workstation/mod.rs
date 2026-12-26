@@ -29,7 +29,9 @@ pub use sftp_server::{
 pub use ssh_server::{
     DEFAULT_BARRIER_TIMEOUT, DEFAULT_MAX_HOST_CALL_DEPTH, ExecLifecycleEvent,
     ExecLifecycleObserver, HOST_CALL_DEPTH_ENV, POST_SSH_BARRIER_FAILURE_EXIT_CODE,
-    WorkstationMode, WorkstationSshConfig, WorkstationSshError, WorkstationSshHandler,
-    WorkstationSshServer, build_scrubbed_host_env, check_and_increment_host_call_depth,
-    generate_ephemeral_ed25519_keypair,
+    WorkstationMode, WorkstationRegionalEnv, WorkstationSshConfig, WorkstationSshError,
+    WorkstationSshHandler, WorkstationSshServer, build_scrubbed_host_env,
+    build_scrubbed_host_env_with_region, check_and_increment_host_call_depth,
+    detect_workstation_host_metadata, generate_ephemeral_ed25519_keypair,
+    resolve_host_supported_locale,
 };

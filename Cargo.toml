@@ -1,6 +1,6 @@
 [package]
 name = "berth"
-version = "8.4.0"
+version = "8.5.0"
 edition = "2024"
 description = "Berth CLI (bh / berth) — Hardware Micro-VM isolated AI agent launcher and cross-agent session manager"
 license-file = "LICENSE"

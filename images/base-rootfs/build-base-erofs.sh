@@ -14,7 +14,7 @@ SUITE="trixie"
 MIRROR="https://deb.debian.org/debian"
 PACKAGES_FILE="${SCRIPT_DIR}/packages.list"
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1735689600}"
-FSTYPE="erofs"
+FSTYPE="ext4"
 EXT4_HEADROOM_MIB=192
 SEPARATE_VERITY=0
 BUILD_VHDX=0
@@ -26,7 +26,7 @@ Usage: build-base-erofs.sh --arch <x86_64|aarch64> --out-dir <dir> --init-bin <p
 
 Options:
   --arch <x86_64|aarch64>       Target guest architecture (required)
-  --out-dir <dir>               Output directory for base-<digest>.erofs + receipt (required unless --check-tools)
+  --out-dir <dir>               Output directory for base-<digest>.<ext4|erofs> + receipt (required unless --check-tools)
   --init-bin <path>             Compiled guest init binary installed at /sbin/init (required unless --check-tools)
   --sshfs-bin <path>            Compiled sshfs binary installed at /usr/bin/sshfs (required unless --check-tools)
   --rootfs-dir <dir>            Optional pre-bootstrapped Debian 13 Trixie rootfs directory (skips mmdebstrap/debootstrap)
@@ -34,6 +34,7 @@ Options:
   --suite <name>                Debian suite (default: trixie)
   --mirror <url>                Debian APT mirror (default: https://deb.debian.org/debian)
   --source-date-epoch <epoch>   Reproducible timestamp (default: $SOURCE_DATE_EPOCH or 1735689600)
+  --fstype <ext4|erofs>         Output rootfs filesystem format (default: ext4)
   --separate-verity             Emit external .verity file instead of appending hash tree to .erofs
   --vhdx                        Also package raw EROFS (+ appended verity) as deterministic Fixed MS-VHDX
   --check-tools                 Verify required host tools and exit
@@ -155,7 +156,7 @@ esac
 check_prerequisites() {
   local missing=()
   local tool
-  local fs_tools=(veritysetup sha256sum python3 truncate)
+  local fs_tools=(veritysetup sha256sum python3 truncate localedef)
   if [[ "$FSTYPE" == "ext4" ]]; then
     fs_tools+=(mkfs.ext4 e2fsck)
   else
@@ -330,6 +331,141 @@ fi
 if [[ -f "${STAGE_DIR}/etc/passwd" ]] && ! grep -q '^dev:' "${STAGE_DIR}/etc/passwd"; then
   printf 'dev:x:1000:1000:Developer:/home/dev:/bin/bash\n' >> "${STAGE_DIR}/etc/passwd"
 fi
+
+# Compile curated UTF-8 regional locales into glibc locale-archive so guest
+# sessions never fall back silently to C.UTF-8.
+REGIONAL_LOCALES=(
+  "en_US.UTF-8"
+  "en_SG.UTF-8"
+  "ja_JP.UTF-8"
+  "en_AU.UTF-8"
+  "en_GB.UTF-8"
+  "en_HK.UTF-8"
+  "de_DE.UTF-8"
+  "fr_FR.UTF-8"
+  "ko_KR.UTF-8"
+  "zh_TW.UTF-8"
+)
+
+LOCALE_I18NPATH=""
+if [[ -d "${STAGE_DIR}/usr/share/i18n/locales" && -d "${STAGE_DIR}/usr/share/i18n/charmaps" ]]; then
+  LOCALE_I18NPATH="${STAGE_DIR}/usr/share/i18n"
+elif [[ -d "/usr/share/i18n/locales" && -d "/usr/share/i18n/charmaps" ]]; then
+  LOCALE_I18NPATH="/usr/share/i18n"
+else
+  die "missing i18n locale definitions in ${STAGE_DIR}/usr/share/i18n or host /usr/share/i18n"
+fi
+
+mkdir -p "${STAGE_DIR}/usr/lib/locale"
+rm -f "${STAGE_DIR}/usr/lib/locale/locale-archive"
+: > "${STAGE_DIR}/etc/locale.gen"
+for loc in "${REGIONAL_LOCALES[@]}"; do
+  printf '%s UTF-8\n' "$loc" >> "${STAGE_DIR}/etc/locale.gen"
+  loc_base="${loc%%.*}"
+  I18NPATH="${LOCALE_I18NPATH}" localedef \
+    --little-endian \
+    --prefix="${STAGE_DIR}" \
+    -i "${loc_base}" \
+    -f UTF-8 \
+    "${loc}"
+done
+chmod 0644 "${STAGE_DIR}/etc/locale.gen" "${STAGE_DIR}/usr/lib/locale/locale-archive"
+
+# Fail-closed regional data audit: verify compiled glibc locale-archive entries
+# (magic 0xde020109) and key /usr/share/zoneinfo files exist in the staged rootfs.
+python3 - "$STAGE_DIR" "${REGIONAL_LOCALES[@]}" <<'PY'
+import os, struct, sys
+
+stage = sys.argv[1]
+required_locales = sys.argv[2:]
+archive_path = os.path.join(stage, "usr/lib/locale/locale-archive")
+
+if not os.path.isfile(archive_path):
+    sys.stderr.write(f"error: missing compiled locale-archive: {archive_path}\n")
+    sys.exit(1)
+
+with open(archive_path, "rb") as fh:
+    data = fh.read()
+
+if len(data) < 56:
+    sys.stderr.write(f"error: truncated locale-archive ({len(data)} bytes)\n")
+    sys.exit(1)
+
+magic, _serial, nh_off, _nh_used, nh_size, str_off, str_used = struct.unpack_from("<7I", data, 0)
+if magic != 0xDE020109:
+    sys.stderr.write(f"error: invalid locale-archive magic: {hex(magic)} (expected 0xde020109)\n")
+    sys.exit(1)
+
+if nh_size == 0 or nh_off + nh_size * 12 > len(data) or str_off + str_used > len(data):
+    sys.stderr.write("error: corrupt locale-archive header offsets\n")
+    sys.exit(1)
+
+archive_names = set()
+str_end = str_off + str_used
+for idx in range(nh_size):
+    _h, name_off, locrec_off = struct.unpack_from("<3I", data, nh_off + idx * 12)
+    if locrec_off == 0 or name_off < str_off or name_off >= str_end:
+        continue
+    if locrec_off + 64 > len(data):
+        sys.stderr.write(
+            f"error: corrupt locale-archive record offset {locrec_off} exceeds archive size {len(data)}\n"
+        )
+        sys.exit(1)
+    if not any(data[locrec_off : locrec_off + 64]):
+        sys.stderr.write(
+            f"error: empty zero-filled locale-archive record at offset {locrec_off}\n"
+        )
+        sys.exit(1)
+    nul = data.find(b"\x00", name_off, str_end)
+    if nul == -1:
+        nul = str_end
+    archive_names.add(data[name_off:nul].decode("utf-8", errors="replace"))
+
+def normalize_glibc(loc: str) -> str:
+    base, sep, mod = loc.partition("@")
+    if "." in base:
+        lang, codeset = base.split(".", 1)
+        clean = "".join(ch.lower() for ch in codeset if ch.isalnum())
+        base = f"{lang}.{clean}"
+    return f"{base}@{mod}" if sep else base
+
+missing_locales = [
+    loc for loc in required_locales
+    if loc not in archive_names and normalize_glibc(loc) not in archive_names
+]
+if missing_locales:
+    sys.stderr.write(
+        f"error: locale-archive missing required locales: {', '.join(missing_locales)} "
+        f"(present: {sorted(archive_names)})\n"
+    )
+    sys.exit(1)
+
+zoneinfo_root = os.path.realpath(os.path.join(stage, "usr/share/zoneinfo"))
+required_zones = (
+    "UTC",
+    "Etc/UTC",
+    "Asia/Singapore",
+    "America/Los_Angeles",
+    "America/Chicago",
+    "America/New_York",
+    "Asia/Tokyo",
+    "Australia/Sydney",
+    "Europe/London",
+    "Europe/Berlin",
+    "Asia/Hong_Kong",
+    "Asia/Seoul",
+    "Asia/Taipei",
+)
+missing_zones = []
+for tz in required_zones:
+    candidate = os.path.join(stage, "usr/share/zoneinfo", tz)
+    resolved = os.path.realpath(candidate)
+    if not os.path.isfile(candidate) or not (resolved == zoneinfo_root or resolved.startswith(zoneinfo_root + os.sep)):
+        missing_zones.append(tz)
+if missing_zones:
+    sys.stderr.write(f"error: /usr/share/zoneinfo missing required zones: {', '.join(missing_zones)}\n")
+    sys.exit(1)
+PY
 
 # Fail-closed neutrality audit: guarantee ZERO 'berth' path names or env hints inside guest rootfs.
 python3 - "$STAGE_DIR" <<'PY'

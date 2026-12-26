@@ -271,6 +271,14 @@ pub fn build_verity_kernel_cmdline(layers: &LayerDiskSpec, default_cmdline: &str
     cmdline
 }
 
+/// Immutable regional profile bound to a running account Micro-VM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegionalProfile {
+    pub timezone: String,
+    pub locale: String,
+    pub country_code: String,
+}
+
 /// Desired per-account Micro-VM runtime specification passed to [`VmBackend::ensure_vm`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountVmSpec {
@@ -284,6 +292,8 @@ pub struct AccountVmSpec {
     pub extra_vsock_ports: Vec<u32>,
     pub runtime_dir: PathBuf,
     pub idle_timeout: Duration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regional_profile: Option<RegionalProfile>,
 }
 
 impl AccountVmSpec {

@@ -36,7 +36,7 @@ use crate::agent_adapter::{
     AgentRegistry, ExecPlan, ExecRequest, ExecResult, GatewayBinding, GatewayContext,
     GuestConfigFile, PromptInjection, is_forbidden_berth_env_key,
 };
-use crate::vm::backend::{AccountVmSpec, VmError, sha256_bytes_hex};
+use crate::vm::backend::{AccountVmSpec, RegionalProfile, VmError, sha256_bytes_hex};
 use crate::vm::manager::{VmManager, VmSessionLease};
 use crate::vm::transport::GuestTransport;
 
@@ -85,6 +85,13 @@ pub struct CompiledExecInvocation {
     pub host_child_env: BTreeMap<String, String>,
     pub gateway_loopback_port: u16,
     pub session_token: String,
+    pub timezone: Option<String>,
+    pub locale: Option<String>,
+    pub strict_region: bool,
+    pub workstation_host_os: Option<String>,
+    pub workstation_host_arch: Option<String>,
+    pub workstation_shell: Option<String>,
+    pub workstation_mode: Option<String>,
 }
 
 impl CompiledExecInvocation {
@@ -131,6 +138,13 @@ impl CompiledExecInvocation {
             prompt_content: prompt_file.map(|f| f.content.clone()),
             gateway_loopback_port: self.gateway_loopback_port,
             session_token: self.session_token.clone(),
+            timezone: self.timezone.clone(),
+            locale: self.locale.clone(),
+            strict_region: self.strict_region,
+            workstation_host_os: self.workstation_host_os.clone(),
+            workstation_host_arch: self.workstation_host_arch.clone(),
+            workstation_shell: self.workstation_shell.clone(),
+            workstation_mode: self.workstation_mode.clone(),
         }
     }
 
@@ -506,29 +520,61 @@ impl ExecOrchestrator {
         }
         guest_env.remove(HOST_CALL_DEPTH_ENV);
 
+        // Single source of truth for RegionalProfile: derive from GatewayContext
+        // and reject any conflicting pre-set AccountVmSpec.regional_profile fail-closed.
+        let derived_region = RegionalProfile {
+            timezone: params.gateway_ctx.timezone.clone(),
+            locale: params.gateway_ctx.locale.clone(),
+            country_code: params.gateway_ctx.country_code.clone(),
+        };
+        let mut vm_spec = params.vm_spec;
+        if let Some(ref existing) = vm_spec.regional_profile {
+            if existing != &derived_region {
+                return Err(VmError::InvalidConfig(format!(
+                    "AccountVmSpec.regional_profile ({existing:?}) conflicts with GatewayContext regional profile ({derived_region:?})"
+                )));
+            }
+        } else {
+            vm_spec.regional_profile = Some(derived_region);
+        }
+
         // Enforce timeout across VM acquisition as well!
         let remaining_for_acquire = deadline.saturating_duration_since(Instant::now());
         if remaining_for_acquire.is_zero() {
             return Err(VmError::Timeout(format!(
                 "exec timeout budget exhausted before VM acquisition for '{}'",
-                params.vm_spec.account_key
+                vm_spec.account_key
             )));
         }
         let lease = tokio::time::timeout(
             remaining_for_acquire,
             self.vm_manager
-                .acquire_session(&params.vm_spec, format!("exec:{}", adapter.spec().id)),
+                .acquire_session(&vm_spec, format!("exec:{}", adapter.spec().id)),
         )
         .await
         .map_err(|_| {
             VmError::Timeout(format!(
                 "timed out acquiring VM session for '{}' after {:?}",
-                params.vm_spec.account_key, total_timeout
+                vm_spec.account_key, total_timeout
             ))
         })??;
 
         // RAII drop guard guarantees lease release even if this future is cancelled externally.
         let lease_guard = SessionLeaseGuard::new(Arc::clone(&self.vm_manager), &lease);
+
+        let (ws_host_os, ws_host_arch, ws_shell) =
+            crate::workstation::detect_workstation_host_metadata();
+        let ws_mode = if plan.workstation_enabled {
+            "standard"
+        } else if plan.read_only_workspace {
+            "read_only"
+        } else {
+            "off"
+        };
+        let timezone = (!params.gateway_ctx.timezone.trim().is_empty())
+            .then(|| params.gateway_ctx.timezone.clone());
+        let locale = (!params.gateway_ctx.locale.trim().is_empty())
+            .then(|| params.gateway_ctx.locale.clone());
 
         let invocation = CompiledExecInvocation {
             session_id: lease.session_id.clone(),
@@ -549,13 +595,20 @@ impl ExecOrchestrator {
             host_child_env,
             gateway_loopback_port: params.gateway_loopback_port,
             session_token: params.gateway_ctx.session_token.clone(),
+            timezone,
+            locale,
+            strict_region: true,
+            workstation_host_os: Some(ws_host_os),
+            workstation_host_arch: Some(ws_host_arch),
+            workstation_shell: Some(ws_shell),
+            workstation_mode: Some(ws_mode.to_string()),
         };
 
         let remaining_for_exec = deadline.saturating_duration_since(Instant::now());
         let exec_res = if remaining_for_exec.is_zero() {
             Err(VmError::Timeout(format!(
                 "exec timeout budget exhausted before guest launch for '{}'",
-                params.vm_spec.account_key
+                vm_spec.account_key
             )))
         } else {
             self.driver

@@ -85,34 +85,126 @@ def uname_facts() -> dict[str, str | None]:
         }
 
 
-def timezone_name() -> tuple[str | None, str | None]:
-    tz_env = os.environ.get("TZ")
-    if tz_env:
-        configured = tz_env.removeprefix(":")
-        marker = "/zoneinfo/"
-        if marker in configured:
-            return configured.split(marker, 1)[1], "TZ"
-        zoneinfo_roots = (Path("/usr/share/zoneinfo"), Path("/var/db/timezone/zoneinfo"))
-        if configured in {"UTC", "GMT"} or any(
-            (root / configured).is_file() for root in zoneinfo_roots
-        ):
-            return configured, "TZ"
-        return None, "TZ"
+def parse_tz_env_iana(tz_env: str | None) -> str | None:
+    if not tz_env:
+        return None
+    configured = tz_env.removeprefix(":")
+    marker = "/zoneinfo/"
+    if marker in configured:
+        return configured.split(marker, 1)[1]
+    zoneinfo_roots = (Path("/usr/share/zoneinfo"), Path("/var/db/timezone/zoneinfo"))
+    if configured in {"UTC", "GMT"} or any(
+        (root / configured).is_file() for root in zoneinfo_roots
+    ):
+        return configured
+    return None
 
+
+def read_etc_localtime_iana() -> str | None:
     localtime = Path("/etc/localtime")
     try:
         target = str(localtime.resolve(strict=True))
         marker = "/zoneinfo/"
         if marker in target:
-            return target.split(marker, 1)[1], "/etc/localtime"
+            return target.split(marker, 1)[1]
     except OSError:
         pass
+    return None
 
+
+def read_etc_timezone() -> str | None:
     configured = read_text("/etc/timezone", 256)
     if configured:
         name = configured.strip()
         if name and "\n" not in name:
-            return name, "/etc/timezone"
+            return name
+    return None
+
+
+LEGACY_IANA_ALIASES = {
+    "Etc/UTC": "UTC",
+    "Etc/UCT": "UTC",
+    "Etc/GMT": "UTC",
+    "Etc/GMT0": "UTC",
+    "Etc/GMT+0": "UTC",
+    "Etc/GMT-0": "UTC",
+    "GMT": "UTC",
+    "GMT0": "UTC",
+    "GMT+0": "UTC",
+    "GMT-0": "UTC",
+    "UTC": "UTC",
+    "UCT": "UTC",
+    "Universal": "UTC",
+    "Zulu": "UTC",
+    "US/Eastern": "America/New_York",
+    "US/Central": "America/Chicago",
+    "US/Mountain": "America/Denver",
+    "US/Pacific": "America/Los_Angeles",
+    "US/Alaska": "America/Anchorage",
+    "US/Hawaii": "Pacific/Honolulu",
+    "Singapore": "Asia/Singapore",
+    "Japan": "Asia/Tokyo",
+    "Hongkong": "Asia/Hong_Kong",
+    "ROK": "Asia/Seoul",
+    "ROC": "Asia/Taipei",
+    "PRC": "Asia/Shanghai",
+    "GB": "Europe/London",
+    "GB-Eire": "Europe/London",
+}
+
+
+def canonicalize_iana_for_comparison(name: str) -> str:
+    if name in LEGACY_IANA_ALIASES:
+        return LEGACY_IANA_ALIASES[name]
+    zoneinfo_roots = (Path("/usr/share/zoneinfo"), Path("/var/db/timezone/zoneinfo"))
+    for root in zoneinfo_roots:
+        candidate = root / name
+        if candidate.exists():
+            try:
+                resolved = str(candidate.resolve(strict=True))
+                marker = "/zoneinfo/"
+                if marker in resolved:
+                    canon = resolved.split(marker, 1)[1]
+                    return LEGACY_IANA_ALIASES.get(canon, canon)
+            except OSError:
+                pass
+    return name
+
+
+def _zoneinfo_file_bytes(name: str) -> bytes | None:
+    for root in (Path("/usr/share/zoneinfo"), Path("/var/db/timezone/zoneinfo")):
+        candidate = root / name
+        if candidate.is_file():
+            try:
+                return candidate.read_bytes()
+            except OSError:
+                return None
+    return None
+
+
+def _all_zones_equivalent(names: list[str]) -> bool:
+    if not names:
+        return False
+    canonical = [canonicalize_iana_for_comparison(value) for value in names]
+    if len(set(canonical)) == 1:
+        return True
+    # Fall back to exact TZif payload comparison for hardlinked aliases.
+    payloads = [_zoneinfo_file_bytes(value) for value in canonical]
+    return all(blob is not None for blob in payloads) and len(set(payloads)) == 1
+
+
+def timezone_name() -> tuple[str | None, str | None]:
+    tz_env = os.environ.get("TZ")
+    if tz_env:
+        return parse_tz_env_iana(tz_env), "TZ"
+
+    etc_localtime = read_etc_localtime_iana()
+    if etc_localtime is not None:
+        return etc_localtime, "/etc/localtime"
+
+    etc_tz = read_etc_timezone()
+    if etc_tz is not None:
+        return etc_tz, "/etc/timezone"
     return None, None
 
 
@@ -121,10 +213,33 @@ def time_facts() -> dict[str, Any]:
         time.tzset()
     now = dt.datetime.now().astimezone()
     offset = now.utcoffset()
+    tz_env = os.environ.get("TZ")
+    tz_env_iana = parse_tz_env_iana(tz_env)
+    etc_localtime_iana = read_etc_localtime_iana()
+    etc_timezone = read_etc_timezone()
     iana_name, source = timezone_name()
+
+    timezone_consistent: bool | None
+    if etc_localtime_iana is None and etc_timezone is None:
+        timezone_consistent = None
+    elif tz_env is not None and tz_env_iana is None:
+        timezone_consistent = False
+    else:
+        observed = [
+            value
+            for value in (tz_env_iana, etc_localtime_iana, etc_timezone)
+            if value is not None
+        ]
+        timezone_consistent = (
+            _all_zones_equivalent(observed) if len(observed) >= 2 else None
+        )
+
     return {
         "current_utc": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
-        "tz_environment": os.environ.get("TZ"),
+        "tz_environment": tz_env,
+        "etc_localtime_iana": etc_localtime_iana,
+        "etc_timezone": etc_timezone,
+        "timezone_consistent": timezone_consistent,
         "iana_name": iana_name,
         "iana_source": source,
         "local_name": now.tzname(),

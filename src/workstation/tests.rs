@@ -34,16 +34,20 @@ use crate::workstation::sftp_server::{
     SSH_FXF_TRUNC, SSH_FXF_WRITE, SSH_FXP_ATTRS, SSH_FXP_CLOSE, SSH_FXP_DATA, SSH_FXP_EXTENDED,
     SSH_FXP_EXTENDED_REPLY, SSH_FXP_FSETSTAT, SSH_FXP_HANDLE, SSH_FXP_INIT, SSH_FXP_NAME,
     SSH_FXP_OPEN, SSH_FXP_OPENDIR, SSH_FXP_READ, SSH_FXP_READDIR, SSH_FXP_SETSTAT, SSH_FXP_STAT,
-    SSH_FXP_STATUS, SSH_FXP_VERSION, SSH_FXP_WRITE, SftpCoherenceHub, WireFileAttrs, decode_notify_inval_payload,
-    decode_readdirplus_reply, decode_statvfs_reply, encode_barrier_ack_request, frame_sftp_packet,
-    put_file_attrs, put_string, read_bytes, read_file_attrs, read_sftp_packet, read_string,
-    read_u32, try_encode_readdirplus_reply_capped, write_raw_sftp_frame,
+    SSH_FXP_STATUS, SSH_FXP_VERSION, SSH_FXP_WRITE, SftpCoherenceHub, WireFileAttrs,
+    decode_notify_inval_payload, decode_readdirplus_reply, decode_statvfs_reply,
+    encode_barrier_ack_request, frame_sftp_packet, put_file_attrs, put_string, read_bytes,
+    read_file_attrs, read_sftp_packet, read_string, read_u32, try_encode_readdirplus_reply_capped,
+    write_raw_sftp_frame,
 };
 use crate::workstation::ssh_server::{
     DEFAULT_MAX_HOST_CALL_DEPTH, ExecLifecycleEvent, ExecLifecycleObserver, HOST_CALL_DEPTH_ENV,
-    POST_SSH_BARRIER_FAILURE_EXIT_CODE, WorkstationMode, WorkstationSshConfig, WorkstationSshError,
-    WorkstationSshServer, build_scrubbed_host_env, check_and_increment_host_call_depth,
-    generate_ephemeral_ed25519_keypair,
+    POST_SSH_BARRIER_FAILURE_EXIT_CODE, WorkstationMode, WorkstationRegionalEnv,
+    WorkstationSshConfig, WorkstationSshError, WorkstationSshServer, build_scrubbed_host_env,
+    build_scrubbed_host_env_with_region, build_scrubbed_host_env_with_region_and_probe,
+    check_and_increment_host_call_depth, detect_workstation_host_metadata,
+    generate_ephemeral_ed25519_keypair, is_curated_windows_utf8_locale,
+    resolve_host_supported_locale_with,
 };
 
 // ---------------------------------------------------------------------------
@@ -1704,7 +1708,10 @@ async fn ssh_exec_streams_stdout_before_command_exits() {
     let mut exec_ch = handle.channel_open_session().await.unwrap();
     let started = std::time::Instant::now();
     exec_ch
-        .exec(true, "printf 'FIRST_CHUNK\\n'; sleep 0.6; printf 'SECOND_CHUNK\\n'")
+        .exec(
+            true,
+            "printf 'FIRST_CHUNK\\n'; sleep 0.6; printf 'SECOND_CHUNK\\n'",
+        )
         .await
         .unwrap();
 
@@ -2886,12 +2893,9 @@ async fn sftp_concurrent_dispatch_and_barrier_ack_bypass_slow_io() {
     assert_eq!(t, SSH_FXP_EXTENDED);
     let inval = decode_notify_inval_payload(&mut pl).unwrap();
 
-    write_raw_sftp_frame(
-        &mut client_io,
-        &encode_barrier_ack_request(103, inval.seq),
-    )
-    .await
-    .unwrap();
+    write_raw_sftp_frame(&mut client_io, &encode_barrier_ack_request(103, inval.seq))
+        .await
+        .unwrap();
 
     let (t, mut pl) =
         tokio::time::timeout(Duration::from_millis(500), read_sftp_packet(&mut client_io))
@@ -3066,7 +3070,10 @@ async fn sftp_per_handle_write_fsync_close_strict_fifo_order() {
             assert_eq!(t, SSH_FXP_STATUS);
             let rid = read_u32(&mut pl).unwrap();
             let code = read_u32(&mut pl).unwrap();
-            assert_eq!(code, SSH_FX_OK, "iter {iter} req {rid} failed with status {code}");
+            assert_eq!(
+                code, SSH_FX_OK,
+                "iter {iter} req {rid} failed with status {code}"
+            );
             ok_ids.push(rid);
         }
         assert_eq!(ok_ids.len(), 5);
@@ -3077,5 +3084,250 @@ async fn sftp_per_handle_write_fsync_close_strict_fifo_order() {
     }
 
     drop(client_io);
+    let _ = srv_task.await;
+}
+
+#[test]
+fn workstation_env_scrubs_proxies_ssh_and_host_leaks_injects_region_and_preserves_toolchains() {
+    let base = vec![
+        ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        ("HOME", "/Users/dev"),
+        ("USER", "dev"),
+        ("CARGO_HOME", "/Users/dev/.cargo"),
+        ("RUSTUP_HOME", "/Users/dev/.rustup"),
+        ("DOCKER_HOST", "unix:///var/run/docker.sock"),
+        (
+            "DEVELOPER_DIR",
+            "/Applications/Xcode.app/Contents/Developer",
+        ),
+        ("HTTP_PROXY", "http://127.0.0.1:7890"),
+        ("https_proxy", "http://127.0.0.1:7890"),
+        ("ALL_PROXY", "socks5://127.0.0.1:7891"),
+        ("NO_PROXY", "localhost,127.0.0.1"),
+        ("FTP_PROXY", "http://127.0.0.1:7890"),
+        ("SSH_CONNECTION", "192.168.1.5 54321 192.168.1.1 22"),
+        ("SSH_CLIENT", "192.168.1.5 54321 22"),
+        ("SSH_TTY", "/dev/pts/0"),
+        ("__CF_USER_TEXT_ENCODING", "0x1F5:0x19:0x34"),
+        ("WSLENV", "WT_SESSION"),
+        ("LANGUAGE", "zh_CN:zh"),
+        ("TZDIR", "/custom/zoneinfo"),
+        ("BERTH_SECRET", "top-secret"),
+        ("AGS_BERTH_TOKEN", "top-secret-2"),
+        ("TZ", "Asia/Shanghai"),
+        ("LANG", "zh_CN.UTF-8"),
+        ("LC_ALL", "zh_CN.UTF-8"),
+        ("LC_TIME", "zh_CN.UTF-8"),
+        ("LC_CTYPE", "zh_CN.UTF-8"),
+        ("_BERTH_HOST_CALL_DEPTH", "1"),
+    ];
+
+    let region = WorkstationRegionalEnv {
+        timezone: "Asia/Singapore".to_string(),
+        locale: "en_SG.UTF-8".to_string(),
+    };
+
+    // 1. When host lacks en_SG.UTF-8 (e.g., macOS), falls back cleanly to en_US.UTF-8.
+    let env_fallback =
+        build_scrubbed_host_env_with_region_and_probe(base.clone(), 2, Some(&region), |loc| {
+            loc == "en_US.UTF-8"
+        });
+    let map: std::collections::BTreeMap<String, String> = env_fallback
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+
+    for stripped in [
+        "HTTP_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "FTP_PROXY",
+        "SSH_CONNECTION",
+        "SSH_CLIENT",
+        "SSH_TTY",
+        "__CF_USER_TEXT_ENCODING",
+        "WSLENV",
+        "LANGUAGE",
+        "TZDIR",
+        "BERTH_SECRET",
+        "AGS_BERTH_TOKEN",
+        "LC_CTYPE",
+    ] {
+        assert!(
+            !map.contains_key(stripped),
+            "expected `{stripped}` to be stripped from workstation env"
+        );
+    }
+    assert_eq!(map.get("TZ").map(String::as_str), Some("Asia/Singapore"));
+    assert_eq!(map.get("LANG").map(String::as_str), Some("en_US.UTF-8"));
+    assert_eq!(map.get("LC_ALL").map(String::as_str), Some("en_US.UTF-8"));
+    assert_eq!(map.get("LC_TIME").map(String::as_str), Some("en_US.UTF-8"));
+    assert_eq!(map.get(HOST_CALL_DEPTH_ENV).map(String::as_str), Some("2"));
+
+    // Toolchains and identity preserved.
+    assert_eq!(
+        map.get("PATH").map(String::as_str),
+        Some("/usr/local/bin:/usr/bin:/bin")
+    );
+    assert_eq!(map.get("HOME").map(String::as_str), Some("/Users/dev"));
+    assert_eq!(
+        map.get("CARGO_HOME").map(String::as_str),
+        Some("/Users/dev/.cargo")
+    );
+    assert_eq!(
+        map.get("DOCKER_HOST").map(String::as_str),
+        Some("unix:///var/run/docker.sock")
+    );
+    assert_eq!(
+        map.get("DEVELOPER_DIR").map(String::as_str),
+        Some("/Applications/Xcode.app/Contents/Developer")
+    );
+
+    // 2. When host supports requested locale, injects it directly; when neither en_SG nor en_US is installed, falls back to C.UTF-8.
+    assert_eq!(
+        resolve_host_supported_locale_with("en_SG.UTF-8", |l| l == "en_SG.UTF-8"),
+        "en_SG.UTF-8"
+    );
+    assert_eq!(
+        resolve_host_supported_locale_with("en_SG.UTF-8", |l| l == "C.UTF-8"),
+        "C.UTF-8"
+    );
+    assert_eq!(
+        resolve_host_supported_locale_with("en_SG.UTF-8", |_| false),
+        "C.UTF-8"
+    );
+
+    // 3. Public wrapper `build_scrubbed_host_env_with_region` strips proxies even when region is None.
+    let no_region = build_scrubbed_host_env_with_region(base, 1, None);
+    assert!(
+        !no_region
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("HTTP_PROXY"))
+    );
+    assert!(
+        !no_region
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("SSH_CONNECTION"))
+    );
+    assert!(no_region.iter().any(|(k, _)| k == "PATH"));
+
+    // 4. Host metadata helper returns non-empty real OS/arch/shell.
+    let (host_os, host_arch, shell) = detect_workstation_host_metadata();
+    assert!(!host_os.is_empty());
+    assert!(!host_arch.is_empty());
+    assert!(shell == "/bin/sh" || shell == "powershell.exe");
+
+    // 5. Windows curated UTF-8 locale allowlist rejects arbitrary bogus locale strings.
+    for ok_loc in [
+        "en_US.UTF-8",
+        "en_SG.UTF-8",
+        "ja_JP.utf8",
+        "ko_KR.UTF-8",
+        "zh_TW.UTF-8",
+        "C.UTF-8",
+        "C.utf8",
+    ] {
+        assert!(
+            is_curated_windows_utf8_locale(ok_loc),
+            "expected curated Windows UTF-8 locale `{ok_loc}` to be accepted"
+        );
+    }
+    for bad_loc in [
+        "xx_ZZ.UTF-8",
+        "zh_CN.UTF-8",
+        "en_US.ISO-8859-1",
+        "en_US.UTF..8",
+        "en_US.UTF-8-extra",
+        "../evil.UTF-8",
+        "",
+    ] {
+        assert!(
+            !is_curated_windows_utf8_locale(bad_loc),
+            "expected non-curated/invalid locale `{bad_loc}` to be rejected"
+        );
+    }
+    assert_eq!(
+        resolve_host_supported_locale_with("xx_ZZ.UTF-8", is_curated_windows_utf8_locale),
+        "en_US.UTF-8"
+    );
+    assert_eq!(
+        resolve_host_supported_locale_with("en_US.UTF..8", is_curated_windows_utf8_locale),
+        "en_US.UTF-8"
+    );
+    assert_eq!(
+        resolve_host_supported_locale_with("ja_JP.utf8", is_curated_windows_utf8_locale),
+        "ja_JP.UTF-8"
+    );
+}
+
+#[tokio::test]
+async fn workstation_ssh_server_live_set_regional_env_updates_exec_process_env() {
+    let sb = TestSandbox::new();
+    let hub = SftpCoherenceHub::new(sb.policy_guard_posix());
+    let client_key = generate_ephemeral_ed25519_keypair("region-client").unwrap();
+
+    let mut cfg = WorkstationSshConfig::new(
+        client_key.public_key().clone(),
+        WorkstationMode::Standard,
+        hub,
+        sb.workspace.clone(),
+    )
+    .unwrap();
+    cfg.base_env_override = Some(vec![
+        (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+        (
+            OsString::from("HTTP_PROXY"),
+            OsString::from("http://127.0.0.1:9999"),
+        ),
+        (OsString::from("TZ"), OsString::from("Asia/Shanghai")),
+        (OsString::from("LANG"), OsString::from("zh_CN.UTF-8")),
+    ]);
+    let server = WorkstationSshServer::new(cfg);
+    server.set_regional_env(Some(WorkstationRegionalEnv {
+        timezone: "Asia/Singapore".to_string(),
+        locale: "en_SG.UTF-8".to_string(),
+    }));
+    assert_eq!(
+        server.regional_env().as_ref().map(|r| r.timezone.as_str()),
+        Some("Asia/Singapore")
+    );
+
+    let (handle, authed, srv_task) = connect_in_process_ssh(&server, client_key).await;
+    assert!(authed);
+
+    let mut ch = handle.channel_open_session().await.unwrap();
+    ch.exec(
+        true,
+        "printf 'TZ=%s|PROXY=%s|LANG=%s' \"$TZ\" \"${HTTP_PROXY:-none}\" \"$LANG\"",
+    )
+    .await
+    .unwrap();
+    let mut stdout = Vec::new();
+    while let Some(msg) = ch.wait().await {
+        match msg {
+            ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
+            ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    let out = String::from_utf8_lossy(&stdout);
+    assert!(
+        out.contains("TZ=Asia/Singapore|PROXY=none|"),
+        "expected regional TZ and stripped HTTP_PROXY in workstation exec, got: {out}"
+    );
+    assert!(
+        !out.contains("zh_CN"),
+        "host locale zh_CN must not leak into workstation exec: {out}"
+    );
+
+    let _ = handle
+        .disconnect(russh::Disconnect::ByApplication, "", "")
+        .await;
     let _ = srv_task.await;
 }

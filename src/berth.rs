@@ -90,7 +90,9 @@ const ALL_PROVIDER_CREDENTIAL_ENVS: &[&str] = &[
 pub enum BerthError {
     #[error("invalid berth configuration: {0}")]
     InvalidConfig(String),
-    #[error("berth is not configured (run `bh login` or `bh init --url https://berth.itachi.fans --key KEY`)")]
+    #[error(
+        "berth is not configured (run `bh login` or `bh init --url https://berth.itachi.fans --key KEY`)"
+    )]
     NotConfigured,
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
@@ -191,9 +193,13 @@ where
             return PathBuf::from(trimmed);
         }
     }
-    let has_explicit_state_env = ["BERTH_STATE_DIR", "AGENT_SESSION_STATE_DIR", "XDG_STATE_HOME"]
-        .iter()
-        .any(|key| get_env(key).is_some_and(|v| !v.trim().is_empty()));
+    let has_explicit_state_env = [
+        "BERTH_STATE_DIR",
+        "AGENT_SESSION_STATE_DIR",
+        "XDG_STATE_HOME",
+    ]
+    .iter()
+    .any(|key| get_env(key).is_some_and(|v| !v.trim().is_empty()));
     let is_temp_dir = state_dir.starts_with("/tmp") || state_dir.starts_with("/var/tmp");
     let matches_default_home_state = home_dir
         .map(|h| h.join(".local").join("state").join("berth"))
@@ -266,7 +272,8 @@ fn resolve_isolation_backend(
         "macos" => {
             if !apple_silicon {
                 return Err(BerthError::StrictIsolationUnavailable(
-                    "Berth Micro-VM on macOS requires Apple Silicon (Virtualization.framework)".into(),
+                    "Berth Micro-VM on macOS requires Apple Silicon (Virtualization.framework)"
+                        .into(),
                 ));
             }
             if host_arch != "aarch64" {
@@ -311,7 +318,7 @@ pub fn resolve_effective_isolation(
                 store_dir.display()
             )));
         };
-        store.verify_generation(&active.active, None).map_err(|e| {
+        store.verify_generation_cached(&active.active, None).map_err(|e| {
             BerthError::StrictIsolationUnavailable(format!(
                 "Micro-VM active generation `{}` at {} failed verification ({e}); run `berth vm init` or `berth vm rollback`",
                 active.active,
@@ -320,9 +327,7 @@ pub fn resolve_effective_isolation(
         })?;
         let caps = crate::vm::select_host_backend().probe_host();
         if !caps.available {
-            let detail = caps
-                .remediation
-                .unwrap_or_else(|| caps.details.join("; "));
+            let detail = caps.remediation.unwrap_or_else(|| caps.details.join("; "));
             return Err(BerthError::StrictIsolationUnavailable(format!(
                 "Micro-VM host backend `{}` is unavailable ({detail}); run `berth vm status` or `berth vm init`",
                 caps.backend_name
@@ -648,9 +653,9 @@ pub fn validate_timezone_identifier(tz: &str) -> Result<(), BerthError> {
         || trimmed.starts_with('/')
         || trimmed.contains("..")
         || trimmed.contains('\\')
-        || !trimmed.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+' | b'.')
-        })
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+' | b'.'))
     {
         return Err(BerthError::InvalidArgument(format!(
             "invalid IANA timezone `{tz}`"
@@ -662,7 +667,9 @@ pub fn validate_timezone_identifier(tz: &str) -> Result<(), BerthError> {
 fn validate_host_port(raw: &str) -> Result<(), BerthError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
-        || trimmed.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
     {
         return Err(BerthError::InvalidConfig(format!(
             "invalid mgmt_entry `{raw}`"
@@ -674,9 +681,9 @@ fn validate_host_port(raw: &str) -> Result<(), BerthError> {
         )));
     };
     let host_clean = host.trim_start_matches('[').trim_end_matches(']');
-    let port: u16 = port_str.parse().map_err(|_| {
-        BerthError::InvalidConfig(format!("mgmt_entry `{raw}` has invalid port"))
-    })?;
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| BerthError::InvalidConfig(format!("mgmt_entry `{raw}` has invalid port")))?;
     if host_clean.is_empty() || port == 0 {
         return Err(BerthError::InvalidConfig(format!(
             "mgmt_entry `{raw}` must have a non-empty host and non-zero port"
@@ -699,10 +706,7 @@ pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), BerthE
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
     }
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("berth");
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("berth");
     let tmp_path = parent.join(format!(
         ".{file_name}.tmp.{}.{}",
         std::process::id(),
@@ -1065,9 +1069,9 @@ impl ParsedUrl {
             };
             (ipv6_host.to_string(), port)
         } else if let Some((h, port_str)) = authority.rsplit_once(':') {
-            let port = port_str.parse::<u16>().map_err(|_| {
-                BerthError::InvalidConfig(format!("invalid port in URL: `{raw}`"))
-            })?;
+            let port = port_str
+                .parse::<u16>()
+                .map_err(|_| BerthError::InvalidConfig(format!("invalid port in URL: `{raw}`")))?;
             (h.to_string(), port)
         } else {
             (authority.to_string(), default_port)
@@ -1240,7 +1244,10 @@ impl ClientTransport {
     }
 }
 
-pub(crate) fn connect_tcp_with_timeout(addr: &str, timeout: Duration) -> Result<TcpStream, BerthError> {
+pub(crate) fn connect_tcp_with_timeout(
+    addr: &str,
+    timeout: Duration,
+) -> Result<TcpStream, BerthError> {
     let resolved: Vec<SocketAddr> = addr
         .to_socket_addrs()
         .map_err(|e| BerthError::Transport(format!("failed to resolve `{addr}`: {e}")))?
@@ -1298,7 +1305,10 @@ pub fn parse_bhe1_response(line: &str) -> Result<String, BerthError> {
     let trimmed = line.trim_end_matches(['\r', '\n']);
     if let Some(token) = trimmed.strip_prefix("BHE1 ok ") {
         let token = token.trim();
-        if token.is_empty() || token.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        if token.is_empty()
+            || token
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
         {
             return Err(BerthError::Transport(
                 "BHE1 gateway returned an empty or malformed attestation token".into(),
@@ -1523,7 +1533,9 @@ pub fn vault_http_request(
             .read_to_end(&mut buf)
             .map_err(|e| BerthError::Transport(format!("Vault HTTP body read failed: {e}")))?;
         if buf.len() > max_response_bytes {
-            return Err(BerthError::Transport("Vault HTTP response too large".into()));
+            return Err(BerthError::Transport(
+                "Vault HTTP response too large".into(),
+            ));
         }
         buf
     };
@@ -1593,7 +1605,9 @@ fn execute_http_once(
         }
         header_bytes += n;
         if header_bytes > 64 * 1024 {
-            return Err(BerthError::Transport("HTTP response headers too large".into()));
+            return Err(BerthError::Transport(
+                "HTTP response headers too large".into(),
+            ));
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
@@ -1654,7 +1668,10 @@ pub(crate) fn parse_http_status_code(status_line: &str) -> Result<u16, BerthErro
         )));
     }
     code_str.parse::<u16>().map_err(|_| {
-        BerthError::Transport(format!("invalid HTTP status code in `{}`", status_line.trim()))
+        BerthError::Transport(format!(
+            "invalid HTTP status code in `{}`",
+            status_line.trim()
+        ))
     })
 }
 
@@ -1672,12 +1689,7 @@ pub(crate) fn read_chunked_body<R: BufRead>(
         {
             break;
         }
-        let hex_part = size_line
-            .trim()
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
+        let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
         let chunk_size = usize::from_str_radix(hex_part, 16).map_err(|_| {
             BerthError::Transport(format!("invalid chunked encoding size `{hex_part}`"))
         })?;
@@ -1685,9 +1697,9 @@ pub(crate) fn read_chunked_body<R: BufRead>(
             // Drain trailer lines until empty line.
             loop {
                 let mut trailer = String::new();
-                let n = reader
-                    .read_line(&mut trailer)
-                    .map_err(|e| BerthError::Transport(format!("chunk trailer read failed: {e}")))?;
+                let n = reader.read_line(&mut trailer).map_err(|e| {
+                    BerthError::Transport(format!("chunk trailer read failed: {e}"))
+                })?;
                 if n == 0 || trailer.trim().is_empty() {
                     break;
                 }
@@ -1764,8 +1776,7 @@ fn central_http_request_with_token_timeout(
         let attest_timeout = timeout.min(Duration::from_secs(5));
         for entry in &config.mgmt_entries {
             if let Ok(attestation) = bhe1_attest(entry, attest_timeout)
-                && let Ok(stream) =
-                    ClientTransport::connect_via_entry(entry, &central_url, timeout)
+                && let Ok(stream) = ClientTransport::connect_via_entry(entry, &central_url, timeout)
             {
                 let mut entry_headers = base_headers.clone();
                 entry_headers.push(("X-Berth-Entry-Attestation", attestation));
@@ -1959,8 +1970,13 @@ pub fn login_with_password(
         "email": email_trimmed,
         "password": password,
     }))?;
-    let resp =
-        central_http_request_with_token(config, None, "POST", "/api/v1/auth/login", Some(&payload))?;
+    let resp = central_http_request_with_token(
+        config,
+        None,
+        "POST",
+        "/api/v1/auth/login",
+        Some(&payload),
+    )?;
     if !(200..300).contains(&resp.status) {
         return Err(BerthError::ApiStatus {
             status: resp.status,
@@ -2357,7 +2373,10 @@ pub fn execute_edge_probe_204(
     };
 
     let ok = (200..300).contains(&resp.status)
-        && parsed_json.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        && parsed_json
+            .get("ok")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
     let upstream_status = parsed_json
         .get("upstream_status")
         .and_then(|v| v.as_u64())
@@ -2433,13 +2452,18 @@ pub fn run_edge_probe_suite(
             {
                 let needle = f.trim().to_ascii_lowercase();
                 if entry.ingress_node_id.to_string() != needle
-                    && !entry.ingress_node_name.to_ascii_lowercase().contains(&needle)
+                    && !entry
+                        .ingress_node_name
+                        .to_ascii_lowercase()
+                        .contains(&needle)
                 {
                     continue;
                 }
             }
             if let Some(ep) = choose_probe_endpoint(entry, prefer_https)
-                && !unique_ingresses.iter().any(|(id, _, _, _)| *id == entry.ingress_node_id)
+                && !unique_ingresses
+                    .iter()
+                    .any(|(id, _, _, _)| *id == entry.ingress_node_id)
             {
                 unique_ingresses.push((
                     entry.ingress_node_id,
@@ -2455,24 +2479,26 @@ pub fn run_edge_probe_suite(
         let handles: Vec<_> = unique_ingresses
             .iter()
             .map(|(id, name, zone, ep)| {
-                s.spawn(move || match probe_ingress_ping(ep, Duration::from_secs(4)) {
-                    Ok(rtt) => IngressPingSample {
-                        ingress_node_id: *id,
-                        ingress_node_name: name.clone(),
-                        zone_slug: zone.clone(),
-                        endpoint: ep.clone(),
-                        rtt_ms: Some(rtt),
-                        error: None,
+                s.spawn(
+                    move || match probe_ingress_ping(ep, Duration::from_secs(4)) {
+                        Ok(rtt) => IngressPingSample {
+                            ingress_node_id: *id,
+                            ingress_node_name: name.clone(),
+                            zone_slug: zone.clone(),
+                            endpoint: ep.clone(),
+                            rtt_ms: Some(rtt),
+                            error: None,
+                        },
+                        Err(err) => IngressPingSample {
+                            ingress_node_id: *id,
+                            ingress_node_name: name.clone(),
+                            zone_slug: zone.clone(),
+                            endpoint: ep.clone(),
+                            rtt_ms: None,
+                            error: Some(err),
+                        },
                     },
-                    Err(err) => IngressPingSample {
-                        ingress_node_id: *id,
-                        ingress_node_name: name.clone(),
-                        zone_slug: zone.clone(),
-                        endpoint: ep.clone(),
-                        rtt_ms: None,
-                        error: Some(err),
-                    },
-                })
+                )
             })
             .collect();
         handles.into_iter().filter_map(|h| h.join().ok()).collect()
@@ -2481,7 +2507,10 @@ pub fn run_edge_probe_suite(
 
     let ping_map: std::collections::HashMap<i64, (u64, String)> = ingress_pings
         .iter()
-        .filter_map(|p| p.rtt_ms.map(|rtt| (p.ingress_node_id, (rtt, p.endpoint.clone()))))
+        .filter_map(|p| {
+            p.rtt_ms
+                .map(|rtt| (p.ingress_node_id, (rtt, p.endpoint.clone())))
+        })
         .collect();
 
     // Build probe jobs: either every reachable ingress (--all-ingress) or lowest total cost per landing.
@@ -2583,10 +2612,9 @@ fn select_matching_platform_key<'a>(
         return Some((*found, "auto-platform-key"));
     }
     if canonical_agent == "grok"
-        && let Some(found) = active.iter().find(|k| {
-            k.platform()
-                .is_some_and(|p| p.eq_ignore_ascii_case("xai"))
-        })
+        && let Some(found) = active
+            .iter()
+            .find(|k| k.platform().is_some_and(|p| p.eq_ignore_ascii_case("xai")))
     {
         return Some((*found, "auto-platform-key"));
     }
@@ -2635,8 +2663,7 @@ pub fn resolve_auth_for_agent(
             let parsed_id = raw.parse::<i64>().ok();
             if let Some(found) = keys.iter().find(|k| {
                 k.is_active()
-                    && (k.name.eq_ignore_ascii_case(raw)
-                        || parsed_id.is_some_and(|id| k.id == id))
+                    && (k.name.eq_ignore_ascii_case(raw) || parsed_id.is_some_and(|id| k.id == id))
             }) {
                 return Ok(ResolvedAgentAuth {
                     bearer_token: found.key.clone(),
@@ -2824,8 +2851,7 @@ pub fn release_lease_with_token(
 ) -> Result<(), BerthError> {
     let encoded_id = urlencoding::encode(lease_id);
     let path = format!("/api/v1/ags/leases/{encoded_id}");
-    let resp =
-        central_http_request_with_token(config, Some(bearer_token), "DELETE", &path, None)?;
+    let resp = central_http_request_with_token(config, Some(bearer_token), "DELETE", &path, None)?;
     if (200..300).contains(&resp.status) || resp.status == 404 {
         return Ok(());
     }
@@ -3075,7 +3101,7 @@ pub fn evaluate_isolation(
         strict_eligible: true,
         strict_blockers: Vec::new(),
         host_visible_notes: vec![
-            "Micro-VM runs Linux CLIs inside a hardware-isolated Micro-VM (Firecracker / Hyper-V HCS / Apple VZ) with immutable dm-verity EROFS layers, zero virtio-net NICs, userspace smoltcp egress filtering, and SFTP workspace projection".into(),
+            "Micro-VM runs Linux CLIs inside a hardware-isolated Micro-VM (Firecracker / Hyper-V HCS / Apple VZ) with a disposable ext4 rw rootfs cloned from verified immutable layers, zero virtio-net NICs, causal deferred-SYN userspace smoltcp egress filtering, regional /etc/localtime & locale synchronization, and SFTP workspace projection".into(),
         ],
     })
 }
@@ -3301,7 +3327,10 @@ pub fn build_cli_launch_env_with_caps(
         }
         "agy" => {
             set_env.insert("AGY_LLM_GATEWAY_URL".to_string(), base.to_string());
-            set_env.insert("AGY_LLM_GATEWAY_API_KEY".to_string(), shim_token.to_string());
+            set_env.insert(
+                "AGY_LLM_GATEWAY_API_KEY".to_string(),
+                shim_token.to_string(),
+            );
             set_env.insert("GEMINI_API_BASE".to_string(), base.to_string());
             set_env.insert("GOOGLE_GEMINI_BASE_URL".to_string(), base.to_string());
             set_env.insert("GEMINI_API_KEY".to_string(), shim_token.to_string());
@@ -3328,9 +3357,8 @@ pub fn build_cli_launch_env_with_caps(
     unset_env.sort();
     unset_env.dedup();
 
-    let scrubbed_path = scrub_windows_interop_path(
-        current_path.unwrap_or("/usr/local/bin:/usr/bin:/bin"),
-    );
+    let scrubbed_path =
+        scrub_windows_interop_path(current_path.unwrap_or("/usr/local/bin:/usr/bin:/bin"));
 
     Ok(CliLaunchEnv {
         agent: canonical_agent.to_string(),
@@ -3517,8 +3545,11 @@ pub fn merge_codex_overlay_config_toml_str(
         .map_err(|e| BerthError::Io(format!("serialize merged Codex config.toml: {e}")))?;
 
     // Verify by re-parsing before atomic replacement so malformed/hidden tables are impossible.
-    let verified: toml::Table = toml::from_str(&merged)
-        .map_err(|e| BerthError::Io(format!("re-parse verification of Codex config.toml failed: {e}")))?;
+    let verified: toml::Table = toml::from_str(&merged).map_err(|e| {
+        BerthError::Io(format!(
+            "re-parse verification of Codex config.toml failed: {e}"
+        ))
+    })?;
     if let Some(expected_mp) = snip_doc.get("model_provider").and_then(|v| v.as_str()) {
         let got_mp = verified.get("model_provider").and_then(|v| v.as_str());
         if got_mp != Some(expected_mp) {
@@ -3683,7 +3714,10 @@ pub fn write_codex_overlay_config_toml_in_dir_fd(
     )
     .map_err(|e| BerthError::Io(format!("create pinned Codex temp `{tmp_name}`: {e}")))?;
     let mut file = fs::File::from(fd);
-    if let Err(err) = file.write_all(merged.as_bytes()).and_then(|()| file.sync_all()) {
+    if let Err(err) = file
+        .write_all(merged.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
         drop(file);
         let _ = unlinkat(codex_dir_fd, &tmp_name, AtFlags::empty());
         return Err(err.into());
@@ -3874,7 +3908,11 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&paths.config_file).unwrap().permissions().mode() & 0o777;
+            let mode = fs::metadata(&paths.config_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(mode, 0o600);
         }
         let loaded = load_config(&paths).unwrap().unwrap();
@@ -3912,7 +3950,8 @@ mod tests {
         };
         let dirty_path = "/usr/local/bin:/mnt/c/Windows/System32:/usr/bin:/mnt/D/Tools:/bin";
         let shim_url = "http://127.0.0.1:41234";
-        let shim_token = "ags-shim-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let shim_token =
+            "ags-shim-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
         // 1. Codex
         let codex = build_cli_launch_env_with_caps(
@@ -3932,7 +3971,10 @@ mod tests {
         assert_eq!(codex.set_env["LANG"], "ja_JP.UTF-8");
         assert_eq!(codex.set_env["LC_ALL"], "ja_JP.UTF-8");
         assert_eq!(codex.set_env["LC_TIME"], "ja_JP.UTF-8");
-        assert_eq!(codex.set_env["OPENAI_BASE_URL"], "http://127.0.0.1:41234/v1");
+        assert_eq!(
+            codex.set_env["OPENAI_BASE_URL"],
+            "http://127.0.0.1:41234/v1"
+        );
         assert_eq!(codex.set_env["OPENAI_API_KEY"], shim_token);
         assert!(codex.unset_env.iter().any(|k| k == "HTTPS_PROXY"));
         assert!(codex.unset_env.iter().any(|k| k == "http_proxy"));
@@ -3958,7 +4000,12 @@ mod tests {
         assert_eq!(claude.set_env["ANTHROPIC_BASE_URL"], shim_url);
         assert_eq!(claude.set_env["ANTHROPIC_AUTH_TOKEN"], shim_token);
         assert!(claude.unset_env.iter().any(|k| k == "ANTHROPIC_API_KEY"));
-        assert!(claude.unset_env.iter().any(|k| k == "CLAUDE_CODE_OAUTH_TOKEN"));
+        assert!(
+            claude
+                .unset_env
+                .iter()
+                .any(|k| k == "CLAUDE_CODE_OAUTH_TOKEN")
+        );
         assert!(claude.unset_env.iter().any(|k| k == "ALL_PROXY"));
         assert!(claude.codex_shell_env_policy_toml.is_none());
 
@@ -4037,7 +4084,10 @@ mod tests {
         assert_eq!(parsed.auth_mode, "");
         assert_eq!(parsed.fetched_at, 1797986556);
         assert_eq!(parsed.windows["five_hour"].used_percentage, Some(23.0));
-        assert_eq!(parsed.windows["seven_day_fable"].window_minutes, Some(10080));
+        assert_eq!(
+            parsed.windows["seven_day_fable"].window_minutes,
+            Some(10080)
+        );
         assert!(parsed.antigravity_quota.is_empty());
         assert_eq!(parsed.resets.as_ref().unwrap().available_count, Some(2));
 
@@ -4085,14 +4135,18 @@ mod tests {
                 let mut buf = [0u8; 512];
                 let _ = s.read(&mut buf);
                 std::thread::sleep(Duration::from_millis(80));
-                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
             }
         });
         let fast_thread = std::thread::spawn(move || {
             if let Ok((mut s, _)) = fast_listener.accept() {
                 let mut buf = [0u8; 512];
                 let _ = s.read(&mut buf);
-                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
             }
         });
 
@@ -4116,7 +4170,10 @@ mod tests {
                     if line.trim().is_empty() {
                         break;
                     }
-                    if line.to_ascii_lowercase().starts_with("authorization: bearer test-api-key") {
+                    if line
+                        .to_ascii_lowercase()
+                        .starts_with("authorization: bearer test-api-key")
+                    {
                         auth_ok = true;
                     }
                     if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
@@ -4245,7 +4302,9 @@ mod tests {
                 let mut buf = [0u8; 512];
                 let _ = s.read(&mut buf);
                 std::thread::sleep(Duration::from_millis(20));
-                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
             }
         });
         let t2 = std::thread::spawn(move || {
@@ -4253,7 +4312,9 @@ mod tests {
                 let mut buf = [0u8; 512];
                 let _ = s.read(&mut buf);
                 std::thread::sleep(Duration::from_millis(20));
-                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
             }
         });
 
@@ -4280,7 +4341,8 @@ mod tests {
         assert!(selected.probed);
         assert!(selected.rtt_ms.is_some());
         assert!(
-            selected.candidate.node_id == "high-weight" || selected.candidate.node_id == "low-weight"
+            selected.candidate.node_id == "high-weight"
+                || selected.candidate.node_id == "low-weight"
         );
     }
 
@@ -4406,7 +4468,10 @@ mod tests {
         let written2 = write_codex_overlay_config_toml(&regular_home, &snippet).unwrap();
         let regular_text = fs::read_to_string(&written2).unwrap();
         assert!(regular_text.contains("model = \"o3\""));
-        assert!(regular_text.find("model = \"o3\"").unwrap() < regular_text.find("[model_providers.berth]").unwrap());
+        assert!(
+            regular_text.find("model = \"o3\"").unwrap()
+                < regular_text.find("[model_providers.berth]").unwrap()
+        );
         assert!(regular_text.contains("TZ = \"America/Chicago\""));
         assert!(!regular_text.contains("inherit = \"all\""));
     }
@@ -4466,7 +4531,10 @@ mod tests {
     #[test]
     fn login_refresh_list_keys_and_resolve_platform_keys() {
         let dir = TempDir::new().unwrap();
-        let paths = BerthPaths::new(dir.path().join("berth/berth.json"), dir.path().join("state"));
+        let paths = BerthPaths::new(
+            dir.path().join("berth/berth.json"),
+            dir.path().join("state"),
+        );
 
         // Mock Central handling:
         // 1. POST /api/v1/auth/login -> 2FA required
@@ -4612,7 +4680,8 @@ mod tests {
             LoginOutcome::Requires2FA { temp_token, .. } => temp_token,
             _ => panic!("expected Requires2FA"),
         };
-        let mut session = login_with_2fa(&config, "alice@example.com", &temp_token, "123456").unwrap();
+        let mut session =
+            login_with_2fa(&config, "alice@example.com", &temp_token, "123456").unwrap();
         assert_eq!(session.user_id, 42);
         assert!(!format!("{session:?}").contains("jwt_initial_tok"));
 
@@ -4624,7 +4693,10 @@ mod tests {
         let codex_auth = resolve_auth_for_agent(&paths, &mut config, "codex", None).unwrap();
         assert_eq!(codex_auth.bearer_token, "sk-openai-auto");
         assert_eq!(codex_auth.source, "auto-platform-key");
-        assert_eq!(config.user_session.as_ref().unwrap().access_token, "jwt_refreshed_tok");
+        assert_eq!(
+            config.user_session.as_ref().unwrap().access_token,
+            "jwt_refreshed_tok"
+        );
 
         let claude_auth = resolve_auth_for_agent(&paths, &mut config, "claude", None).unwrap();
         assert_eq!(claude_auth.bearer_token, "sk-anthropic-auto");
@@ -4639,7 +4711,9 @@ mod tests {
         assert_eq!(grok_auth.source, "auto-platform-key");
 
         // Pinned local override beats auto resolution without hitting Central.
-        config.platform_keys.insert("codex".into(), "sk-pinned-codex".into());
+        config
+            .platform_keys
+            .insert("codex".into(), "sk-pinned-codex".into());
         let pinned_auth = resolve_auth_for_agent(&paths, &mut config, "codex", None).unwrap();
         assert_eq!(pinned_auth.bearer_token, "sk-pinned-codex");
         assert_eq!(pinned_auth.source, "pinned-platform-key");
@@ -4710,7 +4784,11 @@ mod tests {
                 zone_slug: "overseas".into(),
                 browser_probe_base: String::new(),
                 cli_probe_base: format!("http://127.0.0.1:{port}"),
-                route_hops: vec!["hyonix-hk".into(), "hyonix-la".into(), "houston(zongze)".into()],
+                route_hops: vec![
+                    "hyonix-hk".into(),
+                    "hyonix-la".into(),
+                    "houston(zongze)".into(),
+                ],
                 estimated_rtt_ms: 190,
                 probe_token: "mock-probe-jwt".into(),
                 expires_at: 2_000_000_000,

@@ -10,6 +10,7 @@ fd-find
 git
 iproute2
 jq
+locales
 openssh-client
 procps
 python3

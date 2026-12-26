@@ -38,8 +38,9 @@ use crate::vm::apple_vz::{
 };
 use crate::vm::assets::{AssetDiagnosticKind, AssetProjectionPolicy, WorkflowAssetProjector};
 use crate::vm::backend::{
-    AccountVmSpec, DEFAULT_GUESTD_VSOCK_PORT, LayerDiskSpec, MemoryPolicy, VmBackend, VmError,
-    VmHandle, build_verity_kernel_cmdline, detect_wsl2_from_signals, sha256_bytes_hex,
+    AccountVmSpec, DEFAULT_GUESTD_VSOCK_PORT, LayerDiskSpec, MemoryPolicy, RegionalProfile,
+    VmBackend, VmError, VmHandle, build_verity_kernel_cmdline, detect_wsl2_from_signals,
+    sha256_bytes_hex,
 };
 use crate::vm::downloader::{
     DownloadOptions, MAX_MANIFEST_BYTES, download_and_publish_generation,
@@ -72,9 +73,10 @@ use crate::vm::image_store::{
 use crate::vm::manager::{VmManager, VmManagerConfig, VmSessionLease};
 use crate::vm::net_router::{
     AsyncByteStream, BoxFuture, DEFAULT_MTU, DisabledWorkstationConnector, DropReason,
-    EgressDecision, EgressPolicy, GUEST_IPV4, ROUTER_IPV4, TransportProto, UpstreamEgressConnector,
-    UserspaceNetRouter, WORKSTATION_SSH_IP, WORKSTATION_SSH_PORT, WorkstationConnector,
-    build_ipv4_udp_packet,
+    EgressDecision, EgressPolicy, GUEST_IPV4, MAX_PUBLIC_TCP_FLOWS, MAX_UDP_DNS_REPLY_BYTES,
+    ROUTER_IPV4, TransportProto, UpstreamEgressConnector, UserspaceNetRouter, WORKSTATION_SSH_IP,
+    WORKSTATION_SSH_PORT, WorkstationConnector, build_ipv4_udp_packet, build_truncated_dns_reply,
+    extract_dns_udp_payload_limit, strip_edns_client_subnet,
 };
 use crate::vm::session_sync::{
     MirrorArtifactKind, MirrorChunk, SessionMirror, import_host_session_safe,
@@ -109,6 +111,7 @@ fn sample_spec(dir: &Path, account: &str, vm_id: &str, idle_timeout: Duration) -
         extra_vsock_ports: vec![5001],
         runtime_dir,
         idle_timeout,
+        regional_profile: None,
     }
 }
 
@@ -2881,7 +2884,10 @@ async fn hcs_backend_async_codec_verity_cmdline_and_bridge_timeout_guard() {
     assert!(hcs_spec.kernel_cmd_line.contains(&expected_base_arg));
     assert!(hcs_spec.kernel_cmd_line.contains(&expected_agents_arg));
     assert!(
-        !hcs_spec.kernel_cmd_line.to_ascii_lowercase().contains("berth"),
+        !hcs_spec
+            .kernel_cmd_line
+            .to_ascii_lowercase()
+            .contains("berth"),
         "HCS default kernel cmdline must contain zero 'berth' branding: {}",
         hcs_spec.kernel_cmd_line
     );
@@ -2910,7 +2916,10 @@ async fn hcs_backend_async_codec_verity_cmdline_and_bridge_timeout_guard() {
     assert!(vz_spec.kernel_cmdline.contains(&expected_base_arg));
     assert!(vz_spec.kernel_cmdline.contains(&expected_agents_arg));
     assert!(
-        !vz_spec.kernel_cmdline.to_ascii_lowercase().contains("berth"),
+        !vz_spec
+            .kernel_cmdline
+            .to_ascii_lowercase()
+            .contains("berth"),
         "Apple VZ default kernel cmdline must contain zero 'berth' branding: {}",
         vz_spec.kernel_cmdline
     );
@@ -3635,6 +3644,13 @@ async fn exec_demux_concurrent_sessions_eof_error_cancel_guard_timeout_depth_and
         host_child_env: BTreeMap::from([(HOST_CALL_DEPTH_ENV.to_string(), "1".to_string())]),
         gateway_loopback_port: 18080,
         session_token: "tok".into(),
+        timezone: None,
+        locale: None,
+        strict_region: false,
+        workstation_host_os: None,
+        workstation_host_arch: None,
+        workstation_shell: None,
+        workstation_mode: None,
     };
 
     let driver = GuestTransportExecDriver;
@@ -4062,16 +4078,21 @@ async fn exec_demux_concurrent_sessions_eof_error_cancel_guard_timeout_depth_and
 }
 
 #[tokio::test]
-async fn net_router_allows_router_dns_udp_53_only_and_blocks_all_other_router_or_private_traffic() {
+async fn net_router_allows_router_dns_udp_and_tcp_53_and_blocks_all_other_router_or_private_traffic()
+ {
     let policy = EgressPolicy::default();
 
-    // UDP 10.200.0.1:53 allowed via RouterDns when public egress is enabled.
+    // UDP and TCP 10.200.0.1:53 allowed via RouterDns when public egress is enabled.
     assert_eq!(
         policy.evaluate(TransportProto::Udp, ROUTER_IPV4, 53),
         EgressDecision::RouterDns
     );
+    assert_eq!(
+        policy.evaluate(TransportProto::Tcp, ROUTER_IPV4, 53),
+        EgressDecision::RouterDns
+    );
 
-    // Disabled public egress drops even 10.200.0.1:53 UDP fail-closed.
+    // Disabled public egress drops both UDP and TCP 10.200.0.1:53 fail-closed.
     let no_egress = EgressPolicy {
         workstation_ssh_enabled: true,
         public_egress_enabled: false,
@@ -4080,12 +4101,12 @@ async fn net_router_allows_router_dns_udp_53_only_and_blocks_all_other_router_or
         no_egress.evaluate(TransportProto::Udp, ROUTER_IPV4, 53),
         EgressDecision::Drop(DropReason::DisabledByPolicy)
     );
-
-    // Strictly forbidden targets: TCP 10.200.0.1:53, TCP/UDP 10.200.0.1:80, 10.0.0.1:53, IMDS.
     assert_eq!(
-        policy.evaluate(TransportProto::Tcp, ROUTER_IPV4, 53),
-        EgressDecision::Drop(DropReason::PrivateRfc1918)
+        no_egress.evaluate(TransportProto::Tcp, ROUTER_IPV4, 53),
+        EgressDecision::Drop(DropReason::DisabledByPolicy)
     );
+
+    // Strictly forbidden targets: TCP/UDP 10.200.0.1:80, 10.0.0.1:53, IMDS.
     assert_eq!(
         policy.evaluate(TransportProto::Tcp, ROUTER_IPV4, 80),
         EgressDecision::Drop(DropReason::PrivateRfc1918)
@@ -4112,7 +4133,7 @@ async fn net_router_allows_router_dns_udp_53_only_and_blocks_all_other_router_or
     );
 
     // End-to-end router check: UDP 10.200.0.1:53 dispatches to UpstreamEgressConnector::exchange_udp
-    // and replies back to guest with src=10.200.0.1:53, while TCP 10.200.0.1:53 and UDP 10.200.0.1:80 drop.
+    // and replies back to guest with src=10.200.0.1:53, while TCP/UDP 10.200.0.1:80 and 10.0.0.1:53 drop.
     let udp_hits = Arc::new(AtomicUsize::new(0));
     let tcp_hits = Arc::new(AtomicUsize::new(0));
     let mut router = UserspaceNetRouter::new(
@@ -4125,15 +4146,35 @@ async fn net_router_allows_router_dns_udp_53_only_and_blocks_all_other_router_or
         }),
     );
 
-    let blocked_tcp_53 = build_synthetic_tcp_syn(GUEST_IPV4, 51001, ROUTER_IPV4, 53);
-    assert!(router.inject_guest_packet(&blocked_tcp_53).unwrap().is_empty());
+    let blocked_tcp_80 = build_synthetic_tcp_syn(GUEST_IPV4, 51001, ROUTER_IPV4, 80);
+    assert!(
+        router
+            .inject_guest_packet(&blocked_tcp_80)
+            .unwrap()
+            .is_empty()
+    );
     let blocked_udp_80 =
         build_ipv4_udp_packet(GUEST_IPV4, 51002, ROUTER_IPV4, 80, b"http-udp").unwrap();
-    assert!(router.inject_guest_packet(&blocked_udp_80).unwrap().is_empty());
-    let blocked_other_10 =
-        build_ipv4_udp_packet(GUEST_IPV4, 51003, Ipv4Addr::new(10, 0, 0, 1), 53, b"lan-dns")
-            .unwrap();
-    assert!(router.inject_guest_packet(&blocked_other_10).unwrap().is_empty());
+    assert!(
+        router
+            .inject_guest_packet(&blocked_udp_80)
+            .unwrap()
+            .is_empty()
+    );
+    let blocked_other_10 = build_ipv4_udp_packet(
+        GUEST_IPV4,
+        51003,
+        Ipv4Addr::new(10, 0, 0, 1),
+        53,
+        b"lan-dns",
+    )
+    .unwrap();
+    assert!(
+        router
+            .inject_guest_packet(&blocked_other_10)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(router.metrics().dropped_packets, 3);
     assert_eq!(udp_hits.load(Ordering::SeqCst), 0);
 
@@ -4222,9 +4263,11 @@ async fn guest_transport_gateway_reverse_proxy_roundtrip_and_isolation() {
     gw_b.send_message(Bytes::from_static(br#"{"session_id":"sess-gw-b"}"#))
         .await
         .unwrap();
-    gw_b.send(Bytes::from_static(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"))
-        .await
-        .unwrap();
+    gw_b.send(Bytes::from_static(
+        b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    ))
+    .await
+    .unwrap();
     gw_b.finish().await.unwrap();
 
     let mut resp_b = Vec::new();
@@ -4419,8 +4462,18 @@ fn verity_kernel_cmdline_omitted_without_initrd_and_emitted_with_initrd() {
     );
 
     let fc_no_initrd = build_firecracker_plan(&spec).unwrap();
-    assert!(!fc_no_initrd.boot_source.boot_args.contains("sys.base_verity="));
-    assert!(!fc_no_initrd.boot_source.boot_args.contains("sys.agents_verity="));
+    assert!(
+        !fc_no_initrd
+            .boot_source
+            .boot_args
+            .contains("sys.base_verity=")
+    );
+    assert!(
+        !fc_no_initrd
+            .boot_source
+            .boot_args
+            .contains("sys.agents_verity=")
+    );
 
     let hcs_no_initrd =
         build_hcs_vm_spec(&spec, "berth-vmhost", DEFAULT_HCS_HVSOCKET_SDDL).unwrap();
@@ -4441,8 +4494,18 @@ fn verity_kernel_cmdline_omitted_without_initrd_and_emitted_with_initrd() {
     assert!(direct_with_initrd.contains(&expected_agents));
 
     let fc_with_initrd = build_firecracker_plan(&spec).unwrap();
-    assert!(fc_with_initrd.boot_source.boot_args.contains(&expected_base));
-    assert!(fc_with_initrd.boot_source.boot_args.contains(&expected_agents));
+    assert!(
+        fc_with_initrd
+            .boot_source
+            .boot_args
+            .contains(&expected_base)
+    );
+    assert!(
+        fc_with_initrd
+            .boot_source
+            .boot_args
+            .contains(&expected_agents)
+    );
 
     let hcs_with_initrd =
         build_hcs_vm_spec(&spec, "berth-vmhost", DEFAULT_HCS_HVSOCKET_SDDL).unwrap();
@@ -4556,9 +4619,8 @@ impl MockReleaseServer {
                                     }
                                     let _ = stream.write_all(b"0\r\n\r\n");
                                 } else {
-                                    let cl = r
-                                        .content_length_override
-                                        .unwrap_or(r.body.len() as u64);
+                                    let cl =
+                                        r.content_length_override.unwrap_or(r.body.len() as u64);
                                     let hdr = format!(
                                         "HTTP/1.1 {} OK\r\nContent-Length: {cl}\r\nConnection: close\r\n\r\n",
                                         r.status
@@ -4695,10 +4757,7 @@ fn downloader_default_pubkey_and_independent_release_url_enforcement() {
         Ed25519PublicKey::from_spki_pem(DEFAULT_VM_IMAGE_SIGNING_PUBKEY_PEM).unwrap(),
         compiled_pk
     );
-    assert_eq!(
-        resolve_release_base_url(None),
-        DEFAULT_VM_IMAGE_RELEASE_URL
-    );
+    assert_eq!(resolve_release_base_url(None), DEFAULT_VM_IMAGE_RELEASE_URL);
     assert_eq!(
         resolve_release_base_url(Some("   ")),
         DEFAULT_VM_IMAGE_RELEASE_URL
@@ -4720,14 +4779,9 @@ fn downloader_default_pubkey_and_independent_release_url_enforcement() {
     serve_signed_generation(&server, "x86_64", &stage, &manifest);
 
     let store = ImageStore::open(tmp.path().join("store"));
-    let err = download_and_publish_generation(
-        &store,
-        &server.base_url,
-        &compiled_pk,
-        "x86_64",
-        false,
-    )
-    .unwrap_err();
+    let err =
+        download_and_publish_generation(&store, &server.base_url, &compiled_pk, "x86_64", false)
+            .unwrap_err();
     assert!(
         matches!(err, VmError::VerificationFailed(_)),
         "expected VerificationFailed when mirror is signed with wrong key, got: {err:?}"
@@ -4754,8 +4808,9 @@ fn downloader_signed_publish_idempotent_and_incremental_artifact_reuse() {
     kp.sign(tmp.path(), &mut m1);
     serve_signed_generation(&server, "x86_64", &stage1, &m1);
 
-    let res1 = download_and_publish_generation(&store, &server.base_url, &kp.pubkey, "x86_64", false)
-        .expect("signed generation download & publish must succeed");
+    let res1 =
+        download_and_publish_generation(&store, &server.base_url, &kp.pubkey, "x86_64", false)
+            .expect("signed generation download & publish must succeed");
     assert!(!res1.already_up_to_date);
     assert!(res1.reused_artifacts.is_empty());
     assert_eq!(res1.downloaded_artifacts.len(), 7);
@@ -4805,8 +4860,9 @@ fn downloader_signed_publish_idempotent_and_incremental_artifact_reuse() {
     kp.sign(tmp.path(), &mut m2);
     serve_signed_generation(&server, "x86_64", &stage2, &m2);
 
-    let res2 = download_and_publish_generation(&store, &server.base_url, &kp.pubkey, "x86_64", false)
-        .expect("incremental update must succeed");
+    let res2 =
+        download_and_publish_generation(&store, &server.base_url, &kp.pubkey, "x86_64", false)
+            .expect("incremental update must succeed");
     assert!(!res2.already_up_to_date);
     assert_eq!(res2.active_state.active, "gen-200");
     assert_eq!(res2.active_state.previous.as_deref(), Some("gen-100"));
@@ -4818,9 +4874,21 @@ fn downloader_signed_publish_idempotent_and_incremental_artifact_reuse() {
             "agents.vhdx".to_string()
         ]
     );
-    assert!(!res2.downloaded_artifacts.contains(&"agents.erofs".to_string()));
-    assert!(!res2.downloaded_artifacts.contains(&"agents.verity".to_string()));
-    assert!(!res2.downloaded_artifacts.contains(&"agents.vhdx".to_string()));
+    assert!(
+        !res2
+            .downloaded_artifacts
+            .contains(&"agents.erofs".to_string())
+    );
+    assert!(
+        !res2
+            .downloaded_artifacts
+            .contains(&"agents.verity".to_string())
+    );
+    assert!(
+        !res2
+            .downloaded_artifacts
+            .contains(&"agents.vhdx".to_string())
+    );
 
     let reqs = server.take_requests();
     for reused in [
@@ -5068,7 +5136,10 @@ fn wsl2_profile_path_conversion_live_store_resolution_and_vhdx_ro_acls() {
     // 3. VHDX RO ACL auto-apply & fail-closed verification.
     let stage_vhdx = tmp.path().join("stage-vhdx");
     let manifest_vhdx = create_test_generation(&stage_vhdx, "gen-vhdx", true);
-    assert_eq!(collect_manifest_vhdx_paths(&stage_vhdx, &manifest_vhdx).len(), 2);
+    assert_eq!(
+        collect_manifest_vhdx_paths(&stage_vhdx, &manifest_vhdx).len(),
+        2
+    );
 
     // Unsupported host (native Linux/macOS): clean no-op
     let noop = apply_hcs_vhdx_ro_acls(
@@ -5125,7 +5196,8 @@ fn wsl2_profile_path_conversion_live_store_resolution_and_vhdx_ro_acls() {
         assert!(matches!(non_win_err, VmError::InvalidConfig(_)));
 
         // Simulated /mnt/c/... Windows path succeeds and passes exact --apply-disk-acl --path <WIN> --read-only
-        let fake_win_gen = PathBuf::from("/mnt/c/Users/Test/.local/state/berth/vm/images/generations/gen-vhdx");
+        let fake_win_gen =
+            PathBuf::from("/mnt/c/Users/Test/.local/state/berth/vm/images/generations/gen-vhdx");
         let applied = apply_hcs_vhdx_ro_acls(
             &fake_win_gen,
             &manifest_vhdx,
@@ -5146,7 +5218,11 @@ fn wsl2_profile_path_conversion_live_store_resolution_and_vhdx_ro_acls() {
 
         // Failing exit code fails closed
         let fail_script = tmp.path().join("mock-vmhost-fail.sh");
-        fs::write(&fail_script, "#!/bin/sh\necho 'access denied' >&2\nexit 1\n").unwrap();
+        fs::write(
+            &fail_script,
+            "#!/bin/sh\necho 'access denied' >&2\nexit 1\n",
+        )
+        .unwrap();
         fs::set_permissions(&fail_script, fs::Permissions::from_mode(0o755)).unwrap();
         let err_exit = apply_hcs_vhdx_ro_acls(
             &fake_win_gen,
@@ -5205,7 +5281,12 @@ fn wsl2_profile_path_conversion_live_store_resolution_and_vhdx_ro_acls() {
 #[test]
 fn backends_ext4_writable_specs_and_validation_reject_invalid_combos() {
     let tmp = TempDir::new().unwrap();
-    let mut spec = sample_spec(tmp.path(), "acct-ext4", "vm-ext4-1", Duration::from_secs(60));
+    let mut spec = sample_spec(
+        tmp.path(),
+        "acct-ext4",
+        "vm-ext4-1",
+        Duration::from_secs(60),
+    );
     spec.layers.initrd_path = None;
     spec.layers.base_layer_path = tmp.path().join("root-rw.ext4");
     spec.layers.base_fs_format = Some("ext4".to_string());
@@ -5219,7 +5300,11 @@ fn backends_ext4_writable_specs_and_validation_reject_invalid_combos() {
     assert_eq!(vz.block_devices[0].tag, "layer1_base");
     assert!(vz.kernel_cmdline.contains("rootfstype=ext4 rw"));
     assert!(!vz.kernel_cmdline.contains("erofs"));
-    assert!(vz.block_devices.iter().all(|d| d.tag != "layer1_base_verity"));
+    assert!(
+        vz.block_devices
+            .iter()
+            .all(|d| d.tag != "layer1_base_verity")
+    );
 
     // Firecracker: layer1_base writable + rootfstype=ext4 rw.
     let fc = build_firecracker_plan(&spec).unwrap();
@@ -5249,11 +5334,17 @@ fn backends_ext4_writable_specs_and_validation_reject_invalid_combos() {
     // Reject invalid combinations: writable + verity, writable + erofs, unknown fs_format.
     let mut bad_verity = spec.clone();
     bad_verity.layers.base_verity_path = Some(tmp.path().join("base.ext4.verity"));
-    assert!(matches!(bad_verity.validate(), Err(VmError::InvalidConfig(_))));
+    assert!(matches!(
+        bad_verity.validate(),
+        Err(VmError::InvalidConfig(_))
+    ));
 
     let mut bad_erofs = spec.clone();
     bad_erofs.layers.base_fs_format = Some("erofs".to_string());
-    assert!(matches!(bad_erofs.validate(), Err(VmError::InvalidConfig(_))));
+    assert!(matches!(
+        bad_erofs.validate(),
+        Err(VmError::InvalidConfig(_))
+    ));
 
     let mut bad_fmt = spec.clone();
     bad_fmt.layers.base_writable = false;
@@ -5297,7 +5388,10 @@ async fn vm_manager_clones_and_cleans_up_disposable_ext4_root_disk() {
         expected_clone.is_file(),
         "disposable per-home root-rw.ext4 clone must exist while VM runs"
     );
-    assert_eq!(fs::read(&expected_clone).unwrap(), b"golden-ext4-image-bytes");
+    assert_eq!(
+        fs::read(&expected_clone).unwrap(),
+        b"golden-ext4-image-bytes"
+    );
 
     // Second distinct account sharing the SAME homes/ parent directory gets its own
     // non-colliding clone and cannot clobber or delete account 1's clone.
@@ -5324,7 +5418,10 @@ async fn vm_manager_clones_and_cleans_up_disposable_ext4_root_disk() {
     // Mutate disposable clone 1 to verify golden base & clone 2 remain untouched and clones are removed on shutdown.
     fs::write(&expected_clone, b"dirty-session-overlay-bytes").unwrap();
     assert_eq!(fs::read(&golden_base).unwrap(), b"golden-ext4-image-bytes");
-    assert_eq!(fs::read(&expected_clone2).unwrap(), b"golden-ext4-image-bytes");
+    assert_eq!(
+        fs::read(&expected_clone2).unwrap(),
+        b"golden-ext4-image-bytes"
+    );
 
     manager
         .release_session(&lease.account_key, &lease.session_id)
@@ -5412,4 +5509,921 @@ impl std::io::Write for ChannelWriter {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+// =========================================================================
+// v8.5.0 Geo / Deferred-SYN TCP / DNS TCP Fallback / ECS / Regional Affinity Tests
+// =========================================================================
+
+fn build_synthetic_tcp_rst(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    seq: i32,
+) -> Vec<u8> {
+    let tcp_repr = TcpRepr {
+        src_port,
+        dst_port,
+        control: smoltcp::wire::TcpControl::Rst,
+        seq_number: smoltcp::wire::TcpSeqNumber(seq),
+        ack_number: None,
+        window_len: 0,
+        window_scale: None,
+        max_seg_size: None,
+        sack_permitted: false,
+        sack_ranges: [None, None, None],
+        timestamp: None,
+        payload: &[],
+    };
+    let tcp_len = tcp_repr.buffer_len();
+    let mut buf = vec![0u8; 20 + tcp_len];
+    let caps = ChecksumCapabilities::default();
+    let ip_repr = Ipv4Repr {
+        src_addr: src_ip,
+        dst_addr: dst_ip,
+        next_header: IpProtocol::Tcp,
+        payload_len: tcp_len,
+        hop_limit: 64,
+    };
+    let mut ip_pkt = Ipv4Packet::new_unchecked(&mut buf[..]);
+    ip_repr.emit(&mut ip_pkt, &caps);
+    let mut tcp_pkt = TcpPacket::new_unchecked(ip_pkt.payload_mut());
+    tcp_repr.emit(
+        &mut tcp_pkt,
+        &IpAddress::Ipv4(src_ip),
+        &IpAddress::Ipv4(dst_ip),
+        &caps,
+    );
+    buf
+}
+
+fn build_dns_query_with_edns_options(txid: u16, edns_options: &[(u16, &[u8])]) -> Vec<u8> {
+    let mut msg = Vec::new();
+    // Header: ID, Flags=0x0100 (RD), QDCOUNT=1, ANCOUNT=0, NSCOUNT=0, ARCOUNT=(0 or 1)
+    msg.extend_from_slice(&txid.to_be_bytes());
+    msg.extend_from_slice(&0x0100u16.to_be_bytes());
+    msg.extend_from_slice(&1u16.to_be_bytes());
+    msg.extend_from_slice(&0u16.to_be_bytes());
+    msg.extend_from_slice(&0u16.to_be_bytes());
+    let arcount: u16 = if edns_options.is_empty() { 0 } else { 1 };
+    msg.extend_from_slice(&arcount.to_be_bytes());
+    // Question: example.com IN A
+    msg.extend_from_slice(&[7]);
+    msg.extend_from_slice(b"example");
+    msg.extend_from_slice(&[3]);
+    msg.extend_from_slice(b"com");
+    msg.push(0);
+    msg.extend_from_slice(&1u16.to_be_bytes()); // QTYPE = A
+    msg.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
+
+    if !edns_options.is_empty() {
+        let mut rdata = Vec::new();
+        for (code, data) in edns_options {
+            rdata.extend_from_slice(&code.to_be_bytes());
+            rdata.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            rdata.extend_from_slice(data);
+        }
+        msg.push(0); // root owner name
+        msg.extend_from_slice(&41u16.to_be_bytes()); // TYPE = OPT
+        msg.extend_from_slice(&1232u16.to_be_bytes()); // UDP payload size
+        msg.extend_from_slice(&0u32.to_be_bytes()); // ext RCODE / flags
+        msg.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        msg.extend_from_slice(&rdata);
+    }
+    msg
+}
+
+#[tokio::test]
+async fn net_router_deferred_syn_delays_syn_ack_until_upstream_connect_succeeds() {
+    struct DelayedEchoUpstream {
+        delay: Duration,
+        connect_calls: Arc<AtomicUsize>,
+    }
+
+    impl UpstreamEgressConnector for DelayedEchoUpstream {
+        fn connect_tcp(
+            &self,
+            _dst: SocketAddrV4,
+        ) -> BoxFuture<'static, Result<Box<dyn AsyncByteStream>, VmError>> {
+            let delay = self.delay;
+            let calls = Arc::clone(&self.connect_calls);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(delay).await;
+                let (client, mut server) = tokio::io::duplex(16 * 1024);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    if let Ok(n) = server.read(&mut buf).await
+                        && n > 0
+                    {
+                        let _ = server.write_all(&buf[..n]).await;
+                    }
+                    let _ = server.shutdown().await;
+                });
+                Ok(Box::new(client) as Box<dyn AsyncByteStream>)
+            })
+        }
+
+        fn exchange_udp(
+            &self,
+            _dst: SocketAddrV4,
+            _payload: Bytes,
+        ) -> BoxFuture<'static, Result<Option<Bytes>, VmError>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let delay = Duration::from_millis(120);
+    let mut router = UserspaceNetRouter::new(
+        "sess-deferred-delay",
+        EgressPolicy::default(),
+        Arc::new(DisabledWorkstationConnector),
+        Arc::new(DelayedEchoUpstream {
+            delay,
+            connect_calls: Arc::clone(&calls),
+        }),
+    );
+
+    let dst_ip = Ipv4Addr::new(93, 184, 216, 34);
+    let syn = build_synthetic_tcp_syn(GUEST_IPV4, 52001, dst_ip, 443);
+    let started = Instant::now();
+
+    // Immediately after injecting SYN: ZERO SYN-ACK packets may be emitted!
+    let immediate = router.inject_guest_packet(&syn).unwrap();
+    assert!(
+        immediate.is_empty(),
+        "deferred-SYN router must NEVER emit SYN-ACK before upstream connect completes"
+    );
+
+    // Mid-flight (35ms < 120ms): still ZERO packets!
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    assert!(
+        router.poll_once().is_empty(),
+        "must not emit SYN-ACK while upstream TCP connect is still in flight"
+    );
+
+    // Wait until SYN-ACK arrives and verify causal RTT >= delay (minus small timer jitter).
+    let mut syn_ack_at: Option<Duration> = None;
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        for pkt in router.poll_once() {
+            let ip = Ipv4Packet::new_checked(&pkt).unwrap();
+            let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+            if tcp.syn() && tcp.ack() {
+                syn_ack_at = Some(started.elapsed());
+                break;
+            }
+        }
+        if syn_ack_at.is_some() {
+            break;
+        }
+    }
+    let elapsed = syn_ack_at.expect("expected SYN-ACK once upstream connect succeeded");
+    assert!(
+        elapsed >= Duration::from_millis(100),
+        "SYN-ACK elapsed ({elapsed:?}) must reflect real upstream connect delay ({delay:?})"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn net_router_deferred_syn_refused_upstream_emits_valid_rst_ack() {
+    struct RefusingUpstream;
+
+    impl UpstreamEgressConnector for RefusingUpstream {
+        fn connect_tcp(
+            &self,
+            dst: SocketAddrV4,
+        ) -> BoxFuture<'static, Result<Box<dyn AsyncByteStream>, VmError>> {
+            Box::pin(async move {
+                Err(VmError::Network(format!(
+                    "connection refused by destination {dst}"
+                )))
+            })
+        }
+
+        fn exchange_udp(
+            &self,
+            _dst: SocketAddrV4,
+            _payload: Bytes,
+        ) -> BoxFuture<'static, Result<Option<Bytes>, VmError>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    let mut router = UserspaceNetRouter::new(
+        "sess-refused",
+        EgressPolicy::default(),
+        Arc::new(DisabledWorkstationConnector),
+        Arc::new(RefusingUpstream),
+    );
+
+    let dst_ip = Ipv4Addr::new(93, 184, 216, 34);
+    let syn = build_synthetic_tcp_syn(GUEST_IPV4, 52002, dst_ip, 8443);
+    assert!(router.inject_guest_packet(&syn).unwrap().is_empty());
+
+    let mut rst_pkt = None;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        if let Some(pkt) = router.poll_once().into_iter().next() {
+            rst_pkt = Some(pkt);
+            break;
+        }
+    }
+    let raw = rst_pkt.expect("expected synthetic RST|ACK on upstream refusal");
+    let ip = Ipv4Packet::new_checked(&raw).unwrap();
+    assert!(ip.verify_checksum(), "IPv4 checksum must be valid");
+    assert_eq!(ip.src_addr(), dst_ip);
+    assert_eq!(ip.dst_addr(), GUEST_IPV4);
+    let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+    assert!(
+        tcp.verify_checksum(&IpAddress::Ipv4(dst_ip), &IpAddress::Ipv4(GUEST_IPV4)),
+        "TCP checksum must be valid"
+    );
+    assert!(tcp.rst(), "expected RST flag");
+    assert!(tcp.ack(), "expected ACK flag");
+    assert!(!tcp.syn(), "refused connect must NEVER emit SYN");
+    assert_eq!(tcp.src_port(), 8443);
+    assert_eq!(tcp.dst_port(), 52002);
+    assert_eq!(tcp.seq_number(), smoltcp::wire::TcpSeqNumber(0));
+    // build_synthetic_tcp_syn uses seq_number = 1000 -> expected ack = 1001
+    assert_eq!(tcp.ack_number(), smoltcp::wire::TcpSeqNumber(1001));
+    assert_eq!(router.metrics().public_tcp_flows, 0);
+}
+
+#[tokio::test]
+async fn net_router_deferred_syn_coalesces_duplicate_syns_and_cancels_on_rst() {
+    use tokio::sync::Notify;
+
+    struct GatedUpstream {
+        gate: Arc<Notify>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl UpstreamEgressConnector for GatedUpstream {
+        fn connect_tcp(
+            &self,
+            _dst: SocketAddrV4,
+        ) -> BoxFuture<'static, Result<Box<dyn AsyncByteStream>, VmError>> {
+            let gate = Arc::clone(&self.gate);
+            let calls = Arc::clone(&self.calls);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                gate.notified().await;
+                let (client, _server) = tokio::io::duplex(4096);
+                Ok(Box::new(client) as Box<dyn AsyncByteStream>)
+            })
+        }
+
+        fn exchange_udp(
+            &self,
+            _dst: SocketAddrV4,
+            _payload: Bytes,
+        ) -> BoxFuture<'static, Result<Option<Bytes>, VmError>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    let gate = Arc::new(Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut router = UserspaceNetRouter::new(
+        "sess-dup-syn",
+        EgressPolicy::default(),
+        Arc::new(DisabledWorkstationConnector),
+        Arc::new(GatedUpstream {
+            gate: Arc::clone(&gate),
+            calls: Arc::clone(&calls),
+        }),
+    );
+
+    let dst_ip = Ipv4Addr::new(93, 184, 216, 34);
+    let syn = build_synthetic_tcp_syn(GUEST_IPV4, 52003, dst_ip, 443);
+
+    // Inject initial SYN + 2 retransmissions while upstream is still pending.
+    for _ in 0..3 {
+        assert!(router.inject_guest_packet(&syn).unwrap().is_empty());
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "duplicate SYN retransmits MUST coalesce onto 1 in-flight upstream connect"
+    );
+
+    // Guest sends RST -> cancels pending connect cleanly; releasing gate must NOT emit SYN-ACK.
+    let rst = build_synthetic_tcp_rst(GUEST_IPV4, 52003, dst_ip, 443, 1001);
+    assert!(router.inject_guest_packet(&rst).unwrap().is_empty());
+    gate.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(router.poll_once().is_empty());
+    assert_eq!(router.metrics().public_tcp_flows, 0);
+}
+
+#[tokio::test]
+async fn net_router_deferred_syn_timeout_drops_cleanly_without_syn_ack_or_rst() {
+    struct HangingUpstream;
+
+    impl UpstreamEgressConnector for HangingUpstream {
+        fn connect_tcp(
+            &self,
+            _dst: SocketAddrV4,
+        ) -> BoxFuture<'static, Result<Box<dyn AsyncByteStream>, VmError>> {
+            Box::pin(async move { std::future::pending().await })
+        }
+
+        fn exchange_udp(
+            &self,
+            _dst: SocketAddrV4,
+            _payload: Bytes,
+        ) -> BoxFuture<'static, Result<Option<Bytes>, VmError>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    let mut router = UserspaceNetRouter::new(
+        "sess-timeout",
+        EgressPolicy::default(),
+        Arc::new(DisabledWorkstationConnector),
+        Arc::new(HangingUpstream),
+    )
+    .with_tcp_connect_timeout(Duration::from_millis(75));
+
+    let dst_ip = Ipv4Addr::new(93, 184, 216, 34);
+    let syn = build_synthetic_tcp_syn(GUEST_IPV4, 52004, dst_ip, 443);
+    assert!(router.inject_guest_packet(&syn).unwrap().is_empty());
+
+    // Poll past connect timeout -> zero packets emitted (no SYN-ACK, no RST).
+    for _ in 0..15 {
+        tokio::time::sleep(Duration::from_millis(12)).await;
+        assert!(
+            router.poll_once().is_empty(),
+            "connect timeout must drop cleanly without SYN-ACK or RST"
+        );
+    }
+    assert_eq!(router.metrics().public_tcp_flows, 0);
+}
+
+#[tokio::test]
+async fn net_router_public_flow_cap_does_not_starve_workstation_ssh() {
+    struct HangingUpstream;
+
+    impl UpstreamEgressConnector for HangingUpstream {
+        fn connect_tcp(
+            &self,
+            _dst: SocketAddrV4,
+        ) -> BoxFuture<'static, Result<Box<dyn AsyncByteStream>, VmError>> {
+            Box::pin(async move { std::future::pending().await })
+        }
+
+        fn exchange_udp(
+            &self,
+            _dst: SocketAddrV4,
+            _payload: Bytes,
+        ) -> BoxFuture<'static, Result<Option<Bytes>, VmError>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    let ws_hits = Arc::new(AtomicUsize::new(0));
+    let mut router = UserspaceNetRouter::new(
+        "sess-cap-iso",
+        EgressPolicy::default(),
+        Arc::new(MockWorkstationEcho {
+            connections: Arc::clone(&ws_hits),
+        }),
+        Arc::new(HangingUpstream),
+    );
+
+    let dst_ip = Ipv4Addr::new(93, 184, 216, 34);
+    for i in 0..MAX_PUBLIC_TCP_FLOWS {
+        let syn = build_synthetic_tcp_syn(GUEST_IPV4, 30000 + i as u16, dst_ip, 443);
+        assert!(router.inject_guest_packet(&syn).unwrap().is_empty());
+    }
+    assert_eq!(
+        router
+            .metrics()
+            .drop_reasons
+            .get(&DropReason::FlowLimitReached)
+            .copied()
+            .unwrap_or(0),
+        0
+    );
+
+    // 257th public SYN hits MAX_PUBLIC_TCP_FLOWS cap and drops.
+    let overflow_syn = build_synthetic_tcp_syn(GUEST_IPV4, 49999, dst_ip, 443);
+    assert!(
+        router
+            .inject_guest_packet(&overflow_syn)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        router
+            .metrics()
+            .drop_reasons
+            .get(&DropReason::FlowLimitReached)
+            .copied()
+            .unwrap_or(0),
+        1
+    );
+
+    // Workstation SSH (10.200.0.10:22) MUST STILL succeed immediately on its reserved pool!
+    let ws_syn =
+        build_synthetic_tcp_syn(GUEST_IPV4, 52010, WORKSTATION_SSH_IP, WORKSTATION_SSH_PORT);
+    let replies = router.inject_guest_packet(&ws_syn).unwrap();
+    assert!(
+        replies.iter().any(|pkt| {
+            Ipv4Packet::new_checked(pkt)
+                .ok()
+                .and_then(|ip| TcpPacket::new_checked(ip.payload()).ok())
+                .is_some_and(|tcp| tcp.syn() && tcp.ack())
+        }),
+        "WorkstationSsh MUST NOT be starved when public TCP flows hit MAX_PUBLIC_TCP_FLOWS"
+    );
+    assert_eq!(router.metrics().workstation_tcp_flows, 1);
+}
+
+#[tokio::test]
+async fn net_router_tcp_dns_fallback_and_udp_truncation_and_ecs_strip() {
+    // 1. Direct unit test of strip_edns_client_subnet: strips option 8, preserves option 10.
+    let ecs_payload = [0x00, 0x01, 24, 0, 203, 0, 113]; // IPv4 203.0.113.0/24
+    let cookie_payload = [1u8, 2, 3, 4, 5, 6, 7, 8];
+    let query_with_ecs =
+        build_dns_query_with_edns_options(0x4242, &[(8, &ecs_payload), (10, &cookie_payload)]);
+    let stripped = strip_edns_client_subnet(&query_with_ecs);
+    let expected_no_ecs = build_dns_query_with_edns_options(0x4242, &[(10, &cookie_payload)]);
+    assert_eq!(
+        stripped, expected_no_ecs,
+        "strip_edns_client_subnet must remove option 8 while preserving option 10"
+    );
+    // Query without ECS passes through identical; malformed short slice passes through safely.
+    assert_eq!(strip_edns_client_subnet(&expected_no_ecs), expected_no_ecs);
+    assert_eq!(strip_edns_client_subnet(b"short"), b"short");
+
+    // 2. Direct unit test of build_truncated_dns_reply: sets TC=1 and keeps Question section.
+    let mut huge_reply = build_dns_query_with_edns_options(0x55AA, &[]);
+    huge_reply[2] = 0x81; // QR=1, RD=1
+    huge_reply[3] = 0x80; // RA=1
+    huge_reply[6..8].copy_from_slice(&1u16.to_be_bytes()); // ANCOUNT = 1
+    huge_reply.extend_from_slice(&vec![0xAB; 1500]);
+    let truncated = build_truncated_dns_reply(&huge_reply);
+    assert_eq!(truncated[0..2], [0x55, 0xAA]);
+    assert_ne!(truncated[2] & 0x02, 0, "TC bit must be set");
+    assert_eq!(u16::from_be_bytes([truncated[4], truncated[5]]), 1);
+    assert_eq!(u16::from_be_bytes([truncated[6], truncated[7]]), 0);
+    assert_eq!(u16::from_be_bytes([truncated[8], truncated[9]]), 0);
+    assert_eq!(u16::from_be_bytes([truncated[10], truncated[11]]), 0);
+    assert!(truncated.len() < MAX_UDP_DNS_REPLY_BYTES);
+    assert_eq!(
+        &truncated[12..],
+        &huge_reply[12..12 + (1 + 7 + 1 + 3 + 1 + 4)]
+    );
+
+    // 3. End-to-end router test: UDP reply > 1232 bytes returns TC=1, and TCP 10.200.0.1:53
+    //    fallback returns full > 1232 byte DNS reply while stripping ECS from the query!
+    struct LargeDnsUpstream {
+        seen_queries: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        full_reply: Bytes,
+    }
+
+    impl UpstreamEgressConnector for LargeDnsUpstream {
+        fn connect_tcp(
+            &self,
+            dst: SocketAddrV4,
+        ) -> BoxFuture<'static, Result<Box<dyn AsyncByteStream>, VmError>> {
+            Box::pin(async move { Err(VmError::Network(format!("unexpected connect_tcp {dst}"))) })
+        }
+
+        fn exchange_udp(
+            &self,
+            _dst: SocketAddrV4,
+            payload: Bytes,
+        ) -> BoxFuture<'static, Result<Option<Bytes>, VmError>> {
+            let seen = Arc::clone(&self.seen_queries);
+            let reply = self.full_reply.clone();
+            Box::pin(async move {
+                seen.lock().unwrap().push(payload.to_vec());
+                Ok(Some(reply))
+            })
+        }
+    }
+
+    let seen_queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut router = UserspaceNetRouter::new(
+        "sess-dns-tcp",
+        EgressPolicy::default(),
+        Arc::new(DisabledWorkstationConnector),
+        Arc::new(LargeDnsUpstream {
+            seen_queries: Arc::clone(&seen_queries),
+            full_reply: Bytes::from(huge_reply.clone()),
+        }),
+    );
+
+    // 3a. UDP query with ECS -> upstream sees stripped query, guest receives TC=1 truncated reply!
+    let udp_query =
+        build_ipv4_udp_packet(GUEST_IPV4, 54001, ROUTER_IPV4, 53, &query_with_ecs).unwrap();
+    let _ = router.inject_guest_packet(&udp_query).unwrap();
+    let mut udp_reply = None;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        if let Some(pkt) = router.poll_once().into_iter().next() {
+            udp_reply = Some(pkt);
+            break;
+        }
+    }
+    let raw_udp = udp_reply.expect("expected truncated UDP DNS reply");
+    let ip = Ipv4Packet::new_checked(&raw_udp).unwrap();
+    let udp = smoltcp::wire::UdpPacket::new_checked(ip.payload()).unwrap();
+    assert_eq!(udp.payload(), truncated.as_slice());
+
+    // 3b. TCP fallback to 10.200.0.1:53 -> receives full 2-byte BE length-prefixed reply!
+    let mut guest_dev = TestGuestIpDevice {
+        rx: std::collections::VecDeque::new(),
+        tx: std::collections::VecDeque::new(),
+    };
+    let mut cfg = SmolConfig::new(HardwareAddress::Ip);
+    cfg.random_seed = 5353;
+    let mut guest_iface = SmolInterface::new(cfg, &mut guest_dev, SmolInstant::from_millis(0));
+    guest_iface.update_ip_addrs(|a| {
+        let _ = a.push(IpCidr::new(IpAddress::Ipv4(GUEST_IPV4), 24));
+    });
+    let _ = guest_iface.routes_mut().add_default_ipv4_route(ROUTER_IPV4);
+    let mut guest_sockets = SmolSocketSet::new(vec![]);
+    let handle = guest_sockets.add(SmolTcpSocket::new(
+        SmolTcpSocketBuffer::new(vec![0u8; 16 * 1024]),
+        SmolTcpSocketBuffer::new(vec![0u8; 16 * 1024]),
+    ));
+    guest_sockets
+        .get_mut::<SmolTcpSocket>(handle)
+        .connect(
+            guest_iface.context(),
+            IpEndpoint::new(IpAddress::Ipv4(ROUTER_IPV4), 53),
+            54002,
+        )
+        .unwrap();
+
+    let mut tcp_frame = Vec::with_capacity(2 + query_with_ecs.len());
+    tcp_frame.extend_from_slice(&(query_with_ecs.len() as u16).to_be_bytes());
+    tcp_frame.extend_from_slice(&query_with_ecs);
+
+    let mut sent = false;
+    let mut recv_buf = Vec::new();
+    let expected_total = 2 + huge_reply.len();
+    for step in 0..120 {
+        let _ = guest_iface.poll(
+            SmolInstant::from_millis(step * 10),
+            &mut guest_dev,
+            &mut guest_sockets,
+        );
+        while let Some(pkt) = guest_dev.tx.pop_front() {
+            for r in router.inject_guest_packet(&pkt).unwrap() {
+                guest_dev.rx.push_back(r);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(4)).await;
+        for r in router.poll_once() {
+            guest_dev.rx.push_back(r);
+        }
+        let _ = guest_iface.poll(
+            SmolInstant::from_millis(step * 10 + 5),
+            &mut guest_dev,
+            &mut guest_sockets,
+        );
+        let gs = guest_sockets.get_mut::<SmolTcpSocket>(handle);
+        if !sent && gs.can_send() {
+            gs.send_slice(&tcp_frame).unwrap();
+            sent = true;
+        }
+        if gs.can_recv() {
+            let mut tmp = [0u8; 4096];
+            let n = gs.recv_slice(&mut tmp).unwrap();
+            recv_buf.extend_from_slice(&tmp[..n]);
+        }
+        if recv_buf.len() >= expected_total {
+            break;
+        }
+    }
+    assert_eq!(recv_buf.len(), expected_total);
+    let reply_len = u16::from_be_bytes([recv_buf[0], recv_buf[1]]) as usize;
+    assert_eq!(reply_len, huge_reply.len());
+    assert_eq!(&recv_buf[2..], huge_reply.as_slice());
+
+    // Both UDP and TCP upstream queries had EDNS0 Client Subnet stripped!
+    let captured = seen_queries.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0], expected_no_ecs);
+    assert_eq!(captured[1], expected_no_ecs);
+}
+
+#[tokio::test]
+async fn vm_manager_regional_profile_affinity_retires_idle_and_rejects_active_conflict() {
+    let tmp = TempDir::new().unwrap();
+    let fake = Arc::new(FakeVmBackend::new());
+    let mgr = VmManager::new(
+        Arc::clone(&fake) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    );
+
+    let mut sg_spec = sample_spec(tmp.path(), "acct-geo", "vm-geo", Duration::from_secs(600));
+    sg_spec.regional_profile = Some(RegionalProfile {
+        timezone: "Asia/Singapore".to_string(),
+        locale: "en_SG.UTF-8".to_string(),
+        country_code: "SG".to_string(),
+    });
+    let mut jp_spec = sg_spec.clone();
+    jp_spec.regional_profile = Some(RegionalProfile {
+        timezone: "Asia/Tokyo".to_string(),
+        locale: "ja_JP.UTF-8".to_string(),
+        country_code: "JP".to_string(),
+    });
+
+    // 1. Boot VM with Singapore profile; 2nd matching session reuses the exact same VM.
+    let lease1 = mgr.acquire_session(&sg_spec, "s1").await.unwrap();
+    let lease2 = mgr.acquire_session(&sg_spec, "s2").await.unwrap();
+    assert_eq!(lease1.handle.runtime_id, lease2.handle.runtime_id);
+
+    // 2. Concurrent session with conflicting Tokyo profile MUST fail closed!
+    let conflict = mgr.acquire_session(&jp_spec, "s-jp-conflict").await;
+    assert!(
+        matches!(conflict, Err(VmError::InvalidConfig(_))),
+        "conflicting concurrent regional profile must fail closed, got: {conflict:?}"
+    );
+
+    // 3. Release all Singapore sessions -> VM is now idle.
+    assert!(mgr.release_session("acct-geo", &lease1.session_id).await);
+    assert!(mgr.release_session("acct-geo", &lease2.session_id).await);
+
+    // 4. Acquiring Tokyo profile on idle VM retires the old Singapore VM and cold-boots fresh VM!
+    let lease3 = mgr.acquire_session(&jp_spec, "s-jp-fresh").await.unwrap();
+    assert_ne!(
+        lease3.handle.runtime_id, lease1.handle.runtime_id,
+        "idle VM with different regional profile must be retired and replaced with a cold boot"
+    );
+
+    mgr.shutdown_all(false).await.unwrap();
+}
+
+#[test]
+fn image_store_verify_generation_cached_detects_same_size_tamper_and_handles_legacy() {
+    let tmp = TempDir::new().unwrap();
+    let store = ImageStore::open(tmp.path().join("store"));
+    let stage = tmp.path().join("stage-cached");
+    let manifest = create_test_generation(&stage, "gen-cache-1", false);
+    store
+        .publish(&manifest, Some(&stage), None)
+        .expect("publish generation");
+
+    let gen_dir = store.generation_dir("gen-cache-1").unwrap();
+    let meta_path = gen_dir.join(".verified-meta.json");
+    assert!(
+        meta_path.is_file(),
+        "publish must write .verified-meta.json stat cache"
+    );
+
+    // 1. Clean warm cache succeeds quickly.
+    let verified = store
+        .verify_generation_cached("gen-cache-1", None)
+        .expect("warm verify_generation_cached must pass");
+    assert_eq!(verified.generation_id, "gen-cache-1");
+
+    // 2. Post-publish SAME-SIZE overwrite (updating mtime) MUST trigger SHA-256
+    //    fallback and fail closed with VerificationFailed!
+    let base_path = gen_dir.join(&manifest.base_layer.filename);
+    let orig_bytes = fs::read(&base_path).unwrap();
+    let mut tampered = orig_bytes.clone();
+    tampered[0] ^= 0xFF;
+    assert_eq!(tampered.len(), orig_bytes.len());
+    fs::write(&base_path, &tampered).unwrap();
+    let future_mtime = std::time::SystemTime::now() + Duration::from_secs(5);
+    let f = fs::OpenOptions::new().write(true).open(&base_path).unwrap();
+    f.set_times(fs::FileTimes::new().set_modified(future_mtime))
+        .unwrap();
+
+    let err = store
+        .verify_generation_cached("gen-cache-1", None)
+        .expect_err("same-size post-publish tamper must fail closed");
+    assert!(
+        matches!(err, VmError::VerificationFailed(_)),
+        "expected VerificationFailed, got: {err:?}"
+    );
+
+    // 3. Restoring original bytes passes (SHA-256 fallback validates authentic bytes),
+    //    and missing `.verified-meta.json` triggers one-time full SHA-256 backfill
+    //    (catching corruption when missing, and re-populating `.verified-meta.json` when clean).
+    fs::write(&base_path, &orig_bytes).unwrap();
+    store
+        .verify_generation_cached("gen-cache-1", None)
+        .expect("restored authentic bytes must pass SHA-256 fallback");
+    fs::remove_file(&meta_path).unwrap();
+    store
+        .verify_generation_cached("gen-cache-1", None)
+        .expect("missing .verified-meta.json with authentic bytes must verify & backfill");
+    assert!(
+        meta_path.is_file(),
+        "verify_generation_cached must backfill .verified-meta.json after clean SHA-256 verification"
+    );
+    fs::remove_file(&meta_path).unwrap();
+    fs::write(&base_path, &tampered).unwrap();
+    let missing_meta_tamper = store
+        .verify_generation_cached("gen-cache-1", None)
+        .expect_err("missing .verified-meta.json MUST catch same-size tamper via SHA-256");
+    assert!(matches!(
+        missing_meta_tamper,
+        VmError::VerificationFailed(_)
+    ));
+}
+
+#[tokio::test]
+async fn exec_orchestrator_derives_and_enforces_single_source_regional_profile() {
+    let tmp = TempDir::new().unwrap();
+    let registry = Arc::new(AgentRegistry::builtin());
+    let fake = Arc::new(FakeVmBackend::new());
+    let mgr = Arc::new(VmManager::new(
+        Arc::clone(&fake) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    ));
+    let orch = ExecOrchestrator::with_driver(
+        Arc::clone(&registry),
+        Arc::clone(&mgr),
+        Arc::new(RecordingExecDriver {
+            delay: Duration::from_millis(10),
+            active_count: Arc::new(AtomicUsize::new(0)),
+            max_concurrent: Arc::new(AtomicUsize::new(0)),
+            barrier: None,
+        }),
+    );
+
+    // 1. Mismatched pre-set vm_spec.regional_profile vs gateway_ctx fails closed BEFORE booting VM!
+    let mut bad_spec = sample_spec(
+        tmp.path(),
+        "acct-orch-geo",
+        "vm-orch-geo",
+        Duration::from_secs(60),
+    );
+    bad_spec.regional_profile = Some(RegionalProfile {
+        timezone: "Asia/Tokyo".into(),
+        locale: "ja_JP.UTF-8".into(),
+        country_code: "JP".into(),
+    });
+    let sg_ctx = GatewayContext::new(
+        "http://127.0.0.1:18080",
+        "tok",
+        "Asia/Singapore",
+        "en_SG.UTF-8",
+        "SG",
+    );
+    let err = orch
+        .execute(OrchestratedExecParams {
+            agent: "claude".into(),
+            vm_spec: bad_spec,
+            gateway_ctx: sg_ctx.clone(),
+            gateway_loopback_port: 18080,
+            guest_cwd: "/workspace".into(),
+            request: ExecRequest::new("mismatch"),
+            timeout_override: Some(Duration::from_secs(5)),
+            host_call_depth_override: Some(0),
+        })
+        .await
+        .expect_err("conflicting vm_spec.regional_profile and gateway_ctx must fail closed");
+    assert!(matches!(err, VmError::InvalidConfig(_)));
+    assert!(
+        !fake.is_running("vm-orch-geo"),
+        "mismatched regional_profile must fail BEFORE booting any VM"
+    );
+
+    // 2. When vm_spec.regional_profile is None, ExecOrchestrator derives it from gateway_ctx!
+    let mut none_spec = sample_spec(
+        tmp.path(),
+        "acct-orch-geo",
+        "vm-orch-geo",
+        Duration::from_secs(60),
+    );
+    none_spec.regional_profile = None;
+    let ok_res = orch
+        .execute(OrchestratedExecParams {
+            agent: "claude".into(),
+            vm_spec: none_spec.clone(),
+            gateway_ctx: sg_ctx,
+            gateway_loopback_port: 18080,
+            guest_cwd: "/workspace".into(),
+            request: ExecRequest::new("derive-sg"),
+            timeout_override: Some(Duration::from_secs(5)),
+            host_call_depth_override: Some(0),
+        })
+        .await
+        .expect("exec with derived regional_profile must succeed");
+    assert!(!ok_res.answer.is_empty());
+
+    // 3. Subsequent exec with a DIFFERENT gateway_ctx on the now-idle VM retires the
+    //    Singapore VM and cold-boots a fresh VM for Tokyo!
+    let jp_ctx = GatewayContext::new(
+        "http://127.0.0.1:18080",
+        "tok",
+        "Asia/Tokyo",
+        "ja_JP.UTF-8",
+        "JP",
+    );
+    orch.execute(OrchestratedExecParams {
+        agent: "claude".into(),
+        vm_spec: none_spec,
+        gateway_ctx: jp_ctx,
+        gateway_loopback_port: 18080,
+        guest_cwd: "/workspace".into(),
+        request: ExecRequest::new("derive-jp"),
+        timeout_override: Some(Duration::from_secs(5)),
+        host_call_depth_override: Some(0),
+    })
+    .await
+    .expect("idle VM must retire and cold-boot for new derived regional profile");
+    assert!(
+        !fake.shutdown_records().is_empty(),
+        "previous Singapore VM must have been shut down when Tokyo exec arrived"
+    );
+
+    mgr.shutdown_all(false).await.unwrap();
+}
+
+#[tokio::test]
+async fn net_router_udp_dns_honors_client_edns_payload_limit() {
+    // 1. Direct parser checks.
+    let no_edns_query = build_dns_query_with_edns_options(0x1111, &[]);
+    assert_eq!(extract_dns_udp_payload_limit(&no_edns_query), 512);
+
+    let edns_1232_query = build_dns_query_with_edns_options(0x2222, &[(10, &[1, 2, 3, 4])]);
+    assert_eq!(extract_dns_udp_payload_limit(&edns_1232_query), 1232);
+
+    // 850-byte DNS reply: exceeds 512 (non-EDNS) but fits within 1232 (EDNS0)!
+    let mut medium_reply = build_dns_query_with_edns_options(0x3333, &[]);
+    medium_reply[2] = 0x81;
+    medium_reply[3] = 0x80;
+    medium_reply[6..8].copy_from_slice(&1u16.to_be_bytes());
+    medium_reply.resize(850, 0xCD);
+
+    struct FixedReplyDnsUpstream(Bytes);
+    impl UpstreamEgressConnector for FixedReplyDnsUpstream {
+        fn connect_tcp(
+            &self,
+            dst: SocketAddrV4,
+        ) -> BoxFuture<'static, Result<Box<dyn AsyncByteStream>, VmError>> {
+            Box::pin(async move { Err(VmError::Network(format!("unexpected tcp {dst}"))) })
+        }
+        fn exchange_udp(
+            &self,
+            _dst: SocketAddrV4,
+            _payload: Bytes,
+        ) -> BoxFuture<'static, Result<Option<Bytes>, VmError>> {
+            let reply = self.0.clone();
+            Box::pin(async move { Ok(Some(reply)) })
+        }
+    }
+
+    let mut router = UserspaceNetRouter::new(
+        "sess-dns-edns-limit",
+        EgressPolicy::default(),
+        Arc::new(DisabledWorkstationConnector),
+        Arc::new(FixedReplyDnsUpstream(Bytes::from(medium_reply.clone()))),
+    );
+
+    // Non-EDNS query -> 850 > 512 -> truncated with TC=1!
+    let udp_no_edns =
+        build_ipv4_udp_packet(GUEST_IPV4, 54101, ROUTER_IPV4, 53, &no_edns_query).unwrap();
+    let _ = router.inject_guest_packet(&udp_no_edns).unwrap();
+    let mut resp_no_edns = None;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        if let Some(pkt) = router.poll_once().into_iter().next() {
+            resp_no_edns = Some(pkt);
+            break;
+        }
+    }
+    let ip1 = Ipv4Packet::new_checked(resp_no_edns.as_deref().expect("non-edns reply")).unwrap();
+    let udp1 = smoltcp::wire::UdpPacket::new_checked(ip1.payload()).unwrap();
+    assert_ne!(
+        udp1.payload()[2] & 0x02,
+        0,
+        "non-EDNS query with 850B reply must get TC=1"
+    );
+    assert!(udp1.payload().len() <= 512);
+
+    // EDNS(1232) query -> 850 <= 1232 -> full 850B reply delivered intact!
+    let udp_edns =
+        build_ipv4_udp_packet(GUEST_IPV4, 54102, ROUTER_IPV4, 53, &edns_1232_query).unwrap();
+    let _ = router.inject_guest_packet(&udp_edns).unwrap();
+    let mut resp_edns = None;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        if let Some(pkt) = router.poll_once().into_iter().next() {
+            resp_edns = Some(pkt);
+            break;
+        }
+    }
+    let ip2 = Ipv4Packet::new_checked(resp_edns.as_deref().expect("edns reply")).unwrap();
+    let udp2 = smoltcp::wire::UdpPacket::new_checked(ip2.payload()).unwrap();
+    assert_eq!(
+        udp2.payload(),
+        medium_reply.as_slice(),
+        "EDNS(1232) query must receive 850B reply intact without truncation"
+    );
 }
