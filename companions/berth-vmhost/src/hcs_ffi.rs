@@ -637,6 +637,29 @@ pub fn parse_enumerate_compute_systems(raw: &str) -> Result<Vec<HcsComputeSystem
     serde_json::from_str(trimmed).map_err(|e| HcsError::ParseError(e.to_string()))
 }
 
+/// Strictly parses `HcsEnumerateComputeSystems` JSON for shutdown confirmation:
+/// requires an explicit JSON array (`[...]`) where every entry carries a non-blank
+/// `Id`, failing closed on empty/`null`/non-array/malformed output.
+pub fn parse_enumerate_compute_systems_strict(
+    raw: &str,
+) -> Result<Vec<HcsComputeSystemInfo>, HcsError> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('[') {
+        return Err(HcsError::ParseError(format!(
+            "expected JSON array from HcsEnumerateComputeSystems, got '{}'",
+            trimmed.chars().take(32).collect::<String>()
+        )));
+    }
+    let systems: Vec<HcsComputeSystemInfo> =
+        serde_json::from_str(trimmed).map_err(|e| HcsError::ParseError(e.to_string()))?;
+    if systems.iter().any(|s| s.id.trim().is_empty()) {
+        return Err(HcsError::ParseError(
+            "HcsEnumerateComputeSystems entry is missing non-blank Id".into(),
+        ));
+    }
+    Ok(systems)
+}
+
 /// Parse JSON returned by `HcsGetComputeSystemProperties`.
 pub fn parse_compute_system_properties(raw: &str) -> Result<HcsComputeSystemInfo, HcsError> {
     serde_json::from_str(raw).map_err(|e| HcsError::ParseError(e.to_string()))
@@ -664,7 +687,8 @@ pub fn probe_hcs() -> HcsProbeReport {
 mod win_imp {
     use super::{
         HcsComputeSystemInfo, HcsError, HcsProbeReport, parse_compute_system_properties,
-        parse_enumerate_compute_systems, parse_service_properties_json,
+        parse_enumerate_compute_systems, parse_enumerate_compute_systems_strict,
+        parse_service_properties_json,
     };
     use std::ffi::c_void;
     use std::mem::{transmute, zeroed};
@@ -1180,6 +1204,32 @@ mod win_imp {
                 .wait("HcsEnumerateComputeSystems", timeout_ms)?
                 .unwrap_or_default();
             parse_enumerate_compute_systems(&doc)
+        }
+
+        /// Enumerate compute systems strictly (requires an explicit JSON array document,
+        /// failing closed if HCS returns NULL/empty/non-array output).
+        pub fn enumerate_compute_systems_strict(
+            &self,
+            timeout_ms: u32,
+        ) -> Result<Vec<HcsComputeSystemInfo>, HcsError> {
+            let op = HcsOperation::create(self)?;
+            // SAFETY: NULL query enumerates all compute systems; `op.handle` is valid.
+            let hr = unsafe { (self.hcs_enumerate_compute_systems)(null(), op.handle) };
+            if hr < 0 {
+                return Err(HcsError::HcsCallFailed {
+                    api: "HcsEnumerateComputeSystems",
+                    hr: hr as u32,
+                    details: None,
+                });
+            }
+            let doc = op
+                .wait("HcsEnumerateComputeSystems", timeout_ms)?
+                .ok_or_else(|| {
+                    HcsError::ParseError(
+                        "HcsEnumerateComputeSystems returned empty document".into(),
+                    )
+                })?;
+            parse_enumerate_compute_systems_strict(&doc)
         }
 
         /// Create a new HCS compute system from a Schema v2 JSON document.

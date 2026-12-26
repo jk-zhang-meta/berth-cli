@@ -221,8 +221,8 @@ mod server_win {
     };
     use berth_vmhost::{
         ControlRequest, ControlResponse, LiveVmCheck, ManagedVmMetadata, ReconcileDecision,
-        VmRegistry, read_control_frame, reconcile_existing_vm, relay_bidirectional,
-        write_control_frame,
+        VmRegistry, is_hcs_terminal_state, is_vm_absent_or_stopped_in_enum, read_control_frame,
+        reconcile_existing_vm, relay_bidirectional, write_control_frame,
     };
 
     use anyhow::{Context, Result, bail};
@@ -560,6 +560,7 @@ mod server_win {
 
         let hcs_api = ComputeCoreApi::load().ok();
         let registry = Arc::new(Mutex::new(VmRegistry::default()));
+        let vm_locks: VmLifecycleLocks = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
 
         let mut first = true;
         loop {
@@ -580,6 +581,7 @@ mod server_win {
             let pipe_path_clone = pipe_path.clone();
             let reg_clone = Arc::clone(&registry);
             let api_clone = hcs_api.clone();
+            let locks_clone = Arc::clone(&vm_locks);
 
             std::thread::spawn(move || {
                 if let Err(err) = handle_client(
@@ -589,11 +591,20 @@ mod server_win {
                     auth_key.as_ref(),
                     reg_clone,
                     api_clone,
+                    locks_clone,
                 ) {
                     warn!(error = %err, "client session ended with error");
                 }
             });
         }
+    }
+
+    type VmLifecycleLocks = Arc<Mutex<std::collections::BTreeMap<String, Arc<Mutex<()>>>>>;
+
+    fn vm_lifecycle_lock(locks: &VmLifecycleLocks, vm_id: &str) -> Arc<Mutex<()>> {
+        let key = vm_id.to_ascii_lowercase();
+        let mut map = locks.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
     }
 
     fn handle_client(
@@ -603,6 +614,7 @@ mod server_win {
         auth_key: Option<&[u8; 32]>,
         registry: Arc<Mutex<VmRegistry>>,
         hcs_api: Option<Arc<ComputeCoreApi>>,
+        vm_locks: VmLifecycleLocks,
     ) -> Result<()> {
         let caller_sid = pipe.verify_client_sid(&[owner_sid])?;
         if let Some(key) = auth_key {
@@ -635,13 +647,17 @@ mod server_win {
                     write_control_frame(&mut writer, &resp)?;
                 }
                 ControlRequest::EnsureVm { vm_id, spec } => {
+                    let vm_lock = vm_lifecycle_lock(&vm_locks, &vm_id);
+                    let _vm_guard = vm_lock.lock().unwrap_or_else(|e| e.into_inner());
                     let resp =
                         handle_ensure_vm(&vm_id, &spec, owner_sid, &registry, hcs_api.as_ref());
                     let mut writer = PipeIoAdapter(&pipe);
                     write_control_frame(&mut writer, &resp)?;
                 }
                 ControlRequest::ShutdownVm { vm_id, force } => {
-                    let resp = handle_shutdown_vm(&vm_id, force, &registry);
+                    let vm_lock = vm_lifecycle_lock(&vm_locks, &vm_id);
+                    let _vm_guard = vm_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let resp = handle_shutdown_vm(&vm_id, force, &registry, hcs_api.as_ref());
                     let mut writer = PipeIoAdapter(&pipe);
                     write_control_frame(&mut writer, &resp)?;
                 }
@@ -938,29 +954,70 @@ mod server_win {
         }
     }
 
-    fn is_vm_explicitly_terminated(sys: &berth_vmhost::hcs_ffi::HcsComputeSystem) -> bool {
-        // Explicit Microsoft Windows SDK (`winerror.h`) terminal/not-found HRESULTs:
+    fn is_vm_explicitly_terminated(
+        vm_id: &str,
+        sys: &berth_vmhost::hcs_ffi::HcsComputeSystem,
+        hcs_api: Option<&Arc<ComputeCoreApi>>,
+    ) -> bool {
+        // Explicit Microsoft Windows SDK (`winerror.h`) terminal/not-found/invalid-state HRESULTs:
         // - 0x80370107: HCS_E_TERMINATED
         // - 0x8037010E: HCS_E_SYSTEM_NOT_FOUND
         // - 0x80070490: HRESULT_FROM_WIN32(ERROR_NOT_FOUND)
+        // - 0x80370110: HCS_E_INVALID_STATE (returned on an open HCS_SYSTEM handle after a
+        //               StopOnReset LinuxKernelDirect VM self-exits; MUST be cross-checked
+        //               against strict `HcsEnumerateComputeSystems` so Paused/Created never
+        //               false-positive).
         const HCS_E_TERMINATED: u32 = 0x8037_0107;
         const HCS_E_SYSTEM_NOT_FOUND: u32 = 0x8037_010E;
         const ERROR_NOT_FOUND_HR: u32 = 0x8007_0490;
+        const HCS_E_INVALID_STATE: u32 = 0x8037_0110;
 
         match sys.get_properties(3_000) {
-            Ok(props) => {
-                props.state.eq_ignore_ascii_case("Stopped")
-                    || props.state.eq_ignore_ascii_case("Off")
-                    || props.state.eq_ignore_ascii_case("Terminated")
-                    || props.state.eq_ignore_ascii_case("Exited")
-            }
-            Err(berth_vmhost::hcs_ffi::HcsError::HcsCallFailed { hr, .. }) => {
-                matches!(
-                    hr,
-                    HCS_E_TERMINATED | HCS_E_SYSTEM_NOT_FOUND | ERROR_NOT_FOUND_HR
-                )
+            Ok(props) => is_hcs_terminal_state(&props.state),
+            Err(berth_vmhost::hcs_ffi::HcsError::HcsCallFailed {
+                hr: HCS_E_TERMINATED | HCS_E_SYSTEM_NOT_FOUND | ERROR_NOT_FOUND_HR,
+                ..
+            }) => true,
+            Err(berth_vmhost::hcs_ffi::HcsError::HcsCallFailed {
+                hr: HCS_E_INVALID_STATE,
+                ..
+            }) => {
+                if let Some(api) = hcs_api
+                    && let Ok(systems) = api.enumerate_compute_systems_strict(3_000)
+                {
+                    return is_vm_absent_or_stopped_in_enum(vm_id, &systems);
+                }
+                false
             }
             Err(_) => false,
+        }
+    }
+
+    fn confirm_vm_stopped_and_remove(
+        vm_id: &str,
+        runtime_id: &str,
+        sys: Arc<berth_vmhost::hcs_ffi::HcsComputeSystem>,
+        registry: &Arc<Mutex<VmRegistry>>,
+    ) -> ControlResponse {
+        let removed = registry
+            .lock()
+            .ok()
+            .and_then(|mut reg| reg.remove_if_runtime_matches(vm_id, runtime_id));
+        let was_removed = removed.is_some();
+        // Drop both handles synchronously BEFORE writing `VmStopped` so
+        // `HcsCloseComputeSystem` releases VHDX handles before the caller cleans up.
+        drop(removed);
+        drop(sys);
+        if was_removed {
+            ControlResponse::VmStopped {
+                vm_id: vm_id.to_string(),
+            }
+        } else {
+            ControlResponse::Error {
+                message: format!(
+                    "VM '{vm_id}' runtime changed concurrently during shutdown; refusing to confirm VmStopped"
+                ),
+            }
         }
     }
 
@@ -968,6 +1025,7 @@ mod server_win {
         vm_id: &str,
         force: bool,
         registry: &Arc<Mutex<VmRegistry>>,
+        hcs_api: Option<&Arc<ComputeCoreApi>>,
     ) -> ControlResponse {
         // Clone the handle without removing it from `VmRegistry` until
         // termination is explicitly confirmed, so a failed shutdown leaves
@@ -978,27 +1036,19 @@ mod server_win {
                 message: format!("VM '{vm_id}' is not managed by this daemon"),
             };
         };
-        let remove_confirmed = || {
-            if let Ok(mut reg) = registry.lock() {
-                reg.remove_if_runtime_matches(vm_id, &meta.runtime_id);
-            }
-        };
         if !force {
             // Give `berth-guestd`'s `LINUX_REBOOT_CMD_POWER_OFF` a short window
             // to transition the HCS VM cleanly to an explicit terminal state
             // before falling back to `HcsShutDownComputeSystem` / `HcsTerminateComputeSystem`.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
             loop {
-                if is_vm_explicitly_terminated(&sys) {
-                    remove_confirmed();
-                    return ControlResponse::VmStopped {
-                        vm_id: vm_id.to_string(),
-                    };
+                if is_vm_explicitly_terminated(vm_id, &sys, hcs_api) {
+                    return confirm_vm_stopped_and_remove(vm_id, &meta.runtime_id, sys, registry);
                 }
                 if std::time::Instant::now() >= deadline {
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
         let res = if force {
@@ -1007,17 +1057,18 @@ mod server_win {
             sys.shutdown(5_000).or_else(|_| sys.terminate(15_000))
         };
         match res {
-            Ok(()) => {
-                remove_confirmed();
-                ControlResponse::VmStopped {
-                    vm_id: vm_id.to_string(),
-                }
+            Ok(()) => confirm_vm_stopped_and_remove(vm_id, &meta.runtime_id, sys, registry),
+            Err(berth_vmhost::hcs_ffi::HcsError::HcsCallFailed {
+                hr: 0x8037_0110,
+                ..
+            }) if hcs_api
+                .and_then(|api| api.enumerate_compute_systems_strict(3_000).ok())
+                .is_some_and(|systems| is_vm_absent_or_stopped_in_enum(vm_id, &systems)) =>
+            {
+                confirm_vm_stopped_and_remove(vm_id, &meta.runtime_id, sys, registry)
             }
-            Err(_) if is_vm_explicitly_terminated(&sys) => {
-                remove_confirmed();
-                ControlResponse::VmStopped {
-                    vm_id: vm_id.to_string(),
-                }
+            Err(_) if is_vm_explicitly_terminated(vm_id, &sys, hcs_api) => {
+                confirm_vm_stopped_and_remove(vm_id, &meta.runtime_id, sys, registry)
             }
             Err(err) => ControlResponse::Error {
                 message: err.to_string(),

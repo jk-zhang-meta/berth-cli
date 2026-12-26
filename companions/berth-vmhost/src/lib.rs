@@ -122,6 +122,31 @@ pub enum ReconcileDecision {
     },
 }
 
+/// Returns true when an HCS compute-system `State` string explicitly denotes a
+/// stopped/terminated compute system.
+pub fn is_hcs_terminal_state(state: &str) -> bool {
+    state.eq_ignore_ascii_case("Stopped")
+        || state.eq_ignore_ascii_case("Off")
+        || state.eq_ignore_ascii_case("Terminated")
+        || state.eq_ignore_ascii_case("Exited")
+}
+
+/// Returns true when live `HcsEnumerateComputeSystems` results confirm that
+/// no active compute system with `vm_id` remains running (either absent from
+/// HCS enumeration — e.g. after guest `LINUX_REBOOT_CMD_POWER_OFF` with
+/// `StopOnReset` — or every matching entry is in an explicit terminal state).
+pub fn is_vm_absent_or_stopped_in_enum(
+    vm_id: &str,
+    systems: &[HcsComputeSystemInfo],
+) -> bool {
+    for sys in systems {
+        if sys.id.eq_ignore_ascii_case(vm_id) && !is_hcs_terminal_state(&sys.state) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Reconcile cached VM metadata against live HCS properties and the requested
 /// normalized VM spec digest. Never trusts stale metadata blindly.
 pub fn reconcile_existing_vm(
@@ -681,5 +706,106 @@ mod tests {
         assert!(pipe_like.cancelled.load(Ordering::Acquire));
         assert!(hv_like.cancelled.load(Ordering::Acquire));
         assert!(pipe_like.cancel_calls.load(Ordering::Acquire) >= 1);
+    }
+
+    #[test]
+    fn hcs_enum_termination_check_confirms_absent_and_stopped_and_fails_closed_when_live() {
+        let rid = Uuid::new_v4().to_string();
+        let other_rid = Uuid::new_v4().to_string();
+        let wsl_only = vec![HcsComputeSystemInfo {
+            id: "A06782B7-F1C7-456E-B968-842BB27BBD15".into(),
+            system_type: "VirtualMachine".into(),
+            owner: "WSL".into(),
+            state: "Running".into(),
+            runtime_id: Some(other_rid.clone()),
+        }];
+
+        // Self-powered-off LinuxKernelDirect VM disappears from HCS enumeration.
+        assert!(is_vm_absent_or_stopped_in_enum("vm-acct-26", &wsl_only));
+
+        // Still running with matching RuntimeId -> NOT terminated.
+        let mut with_running = wsl_only.clone();
+        with_running.push(HcsComputeSystemInfo {
+            id: "vm-acct-26".into(),
+            system_type: "VirtualMachine".into(),
+            owner: "berth-vmhost".into(),
+            state: "Running".into(),
+            runtime_id: Some(rid.clone()),
+        });
+        assert!(!is_vm_absent_or_stopped_in_enum(
+            "vm-acct-26",
+            &with_running
+        ));
+
+        // Paused / unknown / empty state -> fail closed (NOT terminated).
+        for state in ["Paused", "Stopping", ""] {
+            let entries = vec![HcsComputeSystemInfo {
+                id: "vm-acct-26".into(),
+                system_type: "VirtualMachine".into(),
+                owner: "berth-vmhost".into(),
+                state: state.into(),
+                runtime_id: Some(rid.clone()),
+            }];
+            assert!(
+                !is_vm_absent_or_stopped_in_enum("vm-acct-26", &entries),
+                "state={state:?} must fail closed"
+            );
+        }
+
+        // Explicit terminal states -> terminated.
+        for state in ["Stopped", "Off", "Terminated", "Exited"] {
+            let entries = vec![HcsComputeSystemInfo {
+                id: "vm-acct-26".into(),
+                system_type: "VirtualMachine".into(),
+                owner: "berth-vmhost".into(),
+                state: state.into(),
+                runtime_id: Some(rid.clone()),
+            }];
+            assert!(
+                is_vm_absent_or_stopped_in_enum("vm-acct-26", &entries),
+                "state={state:?} should be terminal"
+            );
+        }
+
+        // Concurrent replacement with a different RuntimeId still Running -> fail closed!
+        let replaced = vec![HcsComputeSystemInfo {
+            id: "vm-acct-26".into(),
+            system_type: "VirtualMachine".into(),
+            owner: "berth-vmhost".into(),
+            state: "Running".into(),
+            runtime_id: Some(other_rid),
+        }];
+        assert!(!is_vm_absent_or_stopped_in_enum("vm-acct-26", &replaced));
+
+        // Running entry with missing RuntimeId -> fail closed.
+        let missing_rid = vec![HcsComputeSystemInfo {
+            id: "vm-acct-26".into(),
+            system_type: "VirtualMachine".into(),
+            owner: "berth-vmhost".into(),
+            state: "Running".into(),
+            runtime_id: None,
+        }];
+        assert!(!is_vm_absent_or_stopped_in_enum(
+            "vm-acct-26",
+            &missing_rid
+        ));
+
+        // Strict enumeration parser rejects empty / null / non-array / missing-Id documents.
+        assert!(crate::hcs_ffi::parse_enumerate_compute_systems_strict("").is_err());
+        assert!(crate::hcs_ffi::parse_enumerate_compute_systems_strict("null").is_err());
+        assert!(crate::hcs_ffi::parse_enumerate_compute_systems_strict("{}").is_err());
+        assert!(crate::hcs_ffi::parse_enumerate_compute_systems_strict("[{}]").is_err());
+        assert!(
+            crate::hcs_ffi::parse_enumerate_compute_systems_strict(r#"[{"State":"Running"}]"#)
+                .is_err()
+        );
+        assert!(
+            crate::hcs_ffi::parse_enumerate_compute_systems_strict(r#"[{"Id":"   "}]"#).is_err()
+        );
+        assert!(
+            crate::hcs_ffi::parse_enumerate_compute_systems_strict("[]")
+                .unwrap()
+                .is_empty()
+        );
     }
 }
