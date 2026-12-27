@@ -415,7 +415,13 @@ struct RetainedUnconfirmedVm {
     account_key: String,
     handle: VmHandle,
     resources: VmResourceLease,
+    /// When `Some`, teardown was refused to avoid destroying unpreserved
+    /// volatile phantom session data; `retry_retained_for_account` MUST NOT
+    /// escalate to `force_kill` while set!
+    protected_unpreserved_reason: Option<String>,
 }
+
+type InFlightHandlesMap = HashMap<String, (VmHandle, Option<GuestTransport>)>;
 
 /// Platform-agnostic Micro-VM lifecycle orchestrator managing 1 shared VM per `account_key`.
 pub struct VmManager {
@@ -425,7 +431,7 @@ pub struct VmManager {
     account_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     vms: Arc<StdMutex<HashMap<String, ManagedAccountVm>>>,
     retained_unconfirmed: Arc<StdMutex<HashMap<String, RetainedUnconfirmedVm>>>,
-    in_flight_handles: Arc<StdMutex<HashMap<String, VmHandle>>>,
+    in_flight_handles: Arc<StdMutex<InFlightHandlesMap>>,
     pending_acquires: Arc<StdMutex<HashMap<u64, tokio::sync::watch::Receiver<bool>>>>,
     next_acquire_id: std::sync::atomic::AtomicU64,
 }
@@ -452,6 +458,42 @@ impl VmManager {
 
     pub fn backend(&self) -> &Arc<dyn VmBackend> {
         &self.backend
+    }
+
+    /// Returns `true` if any live, in-flight, or retained VM currently holds
+    /// an unresolved projection drain/recovery or explicit unpreserved-data
+    /// shutdown refusal (must NOT be escalated to forced termination!).
+    pub fn has_unresolved_projection(&self) -> bool {
+        if self
+            .vms
+            .lock()
+            .expect("vms lock poisoned")
+            .values()
+            .any(|v| {
+                v.transport.projection_unresolved()
+                    || v.transport.unpreserved_data_refusal().is_some()
+            })
+        {
+            return true;
+        }
+        if self
+            .in_flight_handles
+            .lock()
+            .expect("in_flight_handles lock poisoned")
+            .values()
+            .any(|(_, tr)| {
+                tr.as_ref().is_some_and(|t| {
+                    t.projection_unresolved() || t.unpreserved_data_refusal().is_some()
+                })
+            })
+        {
+            return true;
+        }
+        self.retained_unconfirmed
+            .lock()
+            .expect("retained_unconfirmed lock poisoned")
+            .values()
+            .any(|r| r.protected_unpreserved_reason.is_some())
     }
 
     /// Number of VMs whose termination has not yet been confirmed and whose
@@ -1086,14 +1128,34 @@ impl VmManager {
     pub async fn force_shutdown_all(&self) -> Result<usize, VmError> {
         let mut count = 0usize;
         let mut first_err: Option<VmError> = None;
-        let in_flight: Vec<VmHandle> = self
+        let in_flight: Vec<(VmHandle, Option<GuestTransport>)> = self
             .in_flight_handles
             .lock()
             .expect("in_flight_handles lock poisoned")
             .values()
             .cloned()
             .collect();
-        for handle in in_flight {
+        for (handle, opt_transport) in in_flight {
+            if let Some(ref tr) = opt_transport {
+                if let Some(reason) = tr.unpreserved_data_refusal() {
+                    if first_err.is_none() {
+                        first_err = Some(VmError::SessionSync(format!(
+                            "refusing force_kill for VM '{}' while unpreserved session data remains in volatile guest tmpfs ({reason})",
+                            handle.vm_id
+                        )));
+                    }
+                    continue;
+                }
+                if tr.projection_unresolved() {
+                    if first_err.is_none() {
+                        first_err = Some(VmError::SessionSync(format!(
+                            "refusing force_kill for VM '{}' while session projection drain/recovery is still unresolved",
+                            handle.vm_id
+                        )));
+                    }
+                    continue;
+                }
+            }
             let b = Arc::clone(&self.backend);
             match tokio::task::spawn_blocking(move || b.force_kill(&handle)).await {
                 Ok(Ok(())) => count += 1,
@@ -1145,7 +1207,10 @@ impl VmManager {
                 self.in_flight_handles
                     .lock()
                     .expect("in_flight_handles lock poisoned")
-                    .insert(vm_id.clone(), entry.handle.clone());
+                    .insert(
+                        vm_id.clone(),
+                        (entry.handle.clone(), Some(entry.transport.clone())),
+                    );
                 let res = terminate_and_release_or_retain(
                     &self.backend,
                     &entry.handle,
@@ -1206,7 +1271,10 @@ impl VmManager {
         in_flight
             .lock()
             .expect("in_flight_handles lock poisoned")
-            .insert(vm_id.clone(), entry.handle.clone());
+            .insert(
+                vm_id.clone(),
+                (entry.handle.clone(), Some(entry.transport.clone())),
+            );
 
         // Cancellation-safe detached teardown supervisor: even if the caller drops
         // this future mid-shutdown, the supervisor holds `acct_guard`, `HomeDiskLock`,
@@ -1252,12 +1320,28 @@ async fn terminate_vm_confirmed(
     grace: Duration,
     force_only: bool,
 ) -> Result<(), VmError> {
+    if let Some(tr) = transport {
+        if let Some(reason) = tr.unpreserved_data_refusal() {
+            return Err(VmError::SessionSync(format!(
+                "refusing to terminate VM '{}' while unpreserved session data remains in volatile guest tmpfs ({reason}); VM kept alive for manual recovery",
+                handle.vm_id
+            )));
+        }
+        if force_only && tr.projection_unresolved() && !tr.shutdown_confirmed_ready() {
+            return Err(VmError::SessionSync(format!(
+                "refusing force_kill for VM '{}' while session projection drain/recovery is unresolved; VM kept alive to protect volatile tmpfs",
+                handle.vm_id
+            )));
+        }
+    }
     if let Some(tr) = transport
         && !tr.is_closed()
     {
         if !force_only {
-            // Coordinate deadlines so host wait_for_closed ALWAYS outlasts guest
-            // session draining + final sync + fstrim + /home/dev unmount + mux.close().
+            // Coordinate deadlines so host wait ALWAYS outlasts guest session
+            // draining (6s) + phantom reaper barrier (13s) + recovery I/O
+            // + fstrim + /home/dev unmount + explicit `__shutdown_ready__`.
+            let unresolved_proj = tr.projection_unresolved() && !tr.shutdown_confirmed_ready();
             let guest_grace = grace.min(Duration::from_secs(6));
             let grace_ms = u64::try_from(guest_grace.as_millis()).unwrap_or(u64::MAX);
             let notify_timeout = guest_grace.min(Duration::from_secs(2));
@@ -1268,21 +1352,75 @@ async fn terminate_vm_confirmed(
             .await
             .is_ok_and(|res| res.is_ok());
             if sent {
-                let drain_wait = if backend.name() == "fake" {
+                let drain_wait = if unresolved_proj {
+                    if backend.name() == "fake" {
+                        guest_grace.min(Duration::from_millis(500))
+                    } else {
+                        guest_grace.saturating_add(Duration::from_secs(24))
+                    }
+                } else if backend.name() == "fake" {
                     guest_grace.min(Duration::from_millis(150))
                 } else {
                     guest_grace.saturating_add(Duration::from_secs(3))
                 };
-                if !tr.wait_for_closed(drain_wait).await {
-                    tracing::warn!(
-                        vm_id = %handle.vm_id,
-                        wait_ms = drain_wait.as_millis() as u64,
-                        "guest did not close control transport before shutdown drain deadline; closing transport"
-                    );
+                if unresolved_proj {
+                    // Require EXPLICIT affirmative `__shutdown_ready__` confirmation!
+                    // Unexpected EOF, transport error, refusal, or timeout ALL fail closed!
+                    match tr.wait_for_shutdown_confirmed_or_refused(drain_wait).await {
+                        Ok(()) => {
+                            let post_confirm_wait = if backend.name() == "fake" {
+                                Duration::from_millis(150)
+                            } else {
+                                Duration::from_secs(3)
+                            };
+                            let _ = tr.wait_for_closed(post_confirm_wait).await;
+                        }
+                        Err(reason) => {
+                            return Err(VmError::SessionSync(format!(
+                                "refusing to terminate VM '{}' while session projection recovery is unresolved ({reason}); VM kept alive to protect volatile tmpfs",
+                                handle.vm_id
+                            )));
+                        }
+                    }
+                } else {
+                    match tr.wait_for_closed_or_shutdown_refused(drain_wait).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            tracing::warn!(
+                                vm_id = %handle.vm_id,
+                                wait_ms = drain_wait.as_millis() as u64,
+                                "guest did not close control transport before shutdown drain deadline; closing transport"
+                            );
+                        }
+                        Err(reason) => {
+                            return Err(VmError::SessionSync(format!(
+                                "guest refused Shutdown for VM '{}' to protect unpreserved volatile session data ({reason}); VM kept alive for manual recovery",
+                                handle.vm_id
+                            )));
+                        }
+                    }
                 }
+            } else if unresolved_proj {
+                return Err(VmError::SessionSync(format!(
+                    "failed delivering Shutdown to VM '{}' while session projection recovery is unresolved; keeping VM alive to protect volatile tmpfs",
+                    handle.vm_id
+                )));
             }
         }
         tr.close().await;
+    }
+
+    // Ironclad final invariant immediately before ANY backend shutdown or
+    // force_kill: independently of transport closure races, unresolved
+    // projections REQUIRE explicit guest `__shutdown_ready__` confirmation!
+    if let Some(tr) = transport
+        && (tr.unpreserved_data_refusal().is_some()
+            || (tr.projection_unresolved() && !tr.shutdown_confirmed_ready()))
+    {
+        return Err(VmError::SessionSync(format!(
+            "refusing backend termination of VM '{}' because unresolved session projection has not received explicit guest shutdown confirmation; VM kept alive to protect volatile tmpfs",
+            handle.vm_id
+        )));
     }
 
     let mut graceful_err: Option<VmError> = None;
@@ -1350,6 +1488,10 @@ async fn terminate_and_release_or_retain(
             Ok(())
         }
         Err(err) => {
+            let protected_unpreserved_reason = match &err {
+                VmError::SessionSync(msg) => Some(msg.clone()),
+                _ => None,
+            };
             retained
                 .lock()
                 .expect("retained_unconfirmed lock poisoned")
@@ -1359,6 +1501,7 @@ async fn terminate_and_release_or_retain(
                         account_key: handle.account_key.clone(),
                         handle: handle.clone(),
                         resources,
+                        protected_unpreserved_reason,
                     },
                 );
             Err(err)
@@ -1457,6 +1600,17 @@ async fn retry_retained_for_account(
 
     let mut first_err: Option<VmError> = None;
     for item in items {
+        if let Some(ref reason) = item.protected_unpreserved_reason {
+            let reason_owned = reason.clone();
+            retained
+                .lock()
+                .expect("retained_unconfirmed lock poisoned")
+                .insert(item.handle.vm_id.clone(), item);
+            if first_err.is_none() {
+                first_err = Some(VmError::SessionSync(reason_owned));
+            }
+            continue;
+        }
         if let Err(err) = terminate_and_release_or_retain(
             backend,
             &item.handle,

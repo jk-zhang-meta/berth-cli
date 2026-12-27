@@ -39,7 +39,7 @@ use crate::init::{
     InitError, ManagedPidRegistry, MountFlags, MountSpec, PROC_MOUNTINFO_PATH,
     contains_forbidden_guest_brand, global_pid_registry,
 };
-use crate::session_sync::sha256_hex;
+use crate::session_sync::{PhantomSeedBaseline, sha256_hex};
 use crate::status::{
     StatusError, StatusRegistry, publish_workstation_metadata, publish_workstation_prompt,
 };
@@ -193,6 +193,12 @@ pub struct SessionPaths {
     pub workspace_dir: PathBuf,
     pub workstation_dir: PathBuf,
     pub workflow_dir: PathBuf,
+    /// Per-session ephemeral `tmpfs` backing directory for host-authoritative
+    /// session projection (`session-projection-v1`), bind-mounted onto
+    /// `/home/dev/<session_phantom_mount_relpath>` inside `CLONE_NEWNS`.
+    pub session_phantom_dir: Option<PathBuf>,
+    /// Allowlisted `/home/dev`-relative target mount path (e.g. `.claude/projects`).
+    pub session_phantom_mount_relpath: Option<String>,
 }
 
 /// Inputs for starting an isolated session (mirrors `ControlMessage::StartSession`).
@@ -218,6 +224,7 @@ pub struct StartSessionSpec {
     pub workstation_host_arch: Option<String>,
     pub workstation_shell: Option<String>,
     pub workstation_mode: Option<String>,
+    pub ephemeral_session_mount_relpath: Option<String>,
 }
 
 /// Effective guest regional settings applied to the session's rootfs and environment.
@@ -233,6 +240,10 @@ pub struct SessionExitEvent {
     pub session_id: String,
     pub exit_code: i32,
     pub signal: Option<i32>,
+    /// Populated when BOTH host projection write-back AND durable guest
+    /// `/home/dev` recovery failed, meaning volatile `tmpfs` still holds
+    /// unpreserved user data and VM shutdown MUST be refused until recovered.
+    pub recovery_failed_reason: Option<String>,
 }
 
 /// Active mount metadata published inside a session's neutral `workstation.json`.
@@ -1377,6 +1388,44 @@ pub(crate) fn spawn_gateway_proxy_task(
     }))
 }
 
+/// Terminal status delivered from `handle_session_projection_watch` to the
+/// session exit reaper.
+#[derive(Debug, Clone)]
+pub enum PhantomDrainOutcome {
+    /// Every eligible phantom file was verified cleanly synced & durably ACKed.
+    Clean,
+    /// Drain failed, timed out, or saw scan/write errors. The reaper reconciles
+    /// the FINAL post-exit filesystem contents against `committed_digests` (and
+    /// seeded baselines), treating `failed_paths` as supplementary dirty hints.
+    Incomplete {
+        committed_digests: BTreeMap<String, crate::session_sync::CommittedFileDigest>,
+        failed_paths: BTreeSet<String>,
+    },
+}
+
+/// Retained volatile phantom mount whose unreplicated files could NOT be
+/// durably preserved into `/home/dev` and therefore block VM shutdown until
+/// durably recovered (by retry or host emergency pull).
+#[derive(Debug, Clone)]
+pub struct UnpreservedPhantom {
+    pub session_id: String,
+    pub paths: SessionPaths,
+    pub phantom_dir: PathBuf,
+    pub mount_relpath: String,
+    pub pending_rel_paths: BTreeSet<PathBuf>,
+    /// `true` ONLY once `pending_rel_paths` holds a verified complete inventory
+    /// from post-exit reconciliation. While `false`, cleanup is strictly barred!
+    pub pending_known: bool,
+}
+
+struct PhantomDrainCoord {
+    /// Carries `Some(drain_deadline)` once the guest child exits so the live
+    /// watcher shares the EXACT same monotonic drain deadline as cleanup.
+    child_exited_tx: tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
+    /// Receives explicit drain completion or the exact list of pending files.
+    drained_rx: Option<tokio::sync::oneshot::Receiver<PhantomDrainOutcome>>,
+}
+
 /// Active isolated session context managed by [`SessionManager`].
 pub struct SessionContext {
     pub session_id: String,
@@ -1413,6 +1462,8 @@ pub struct SessionContext {
     mounted_handles: Mutex<BTreeMap<String, MountedSshfsHandle>>,
     last_workflow_generation: Mutex<Option<u64>>,
     barrier_seq: Mutex<u64>,
+    phantom_baselines: Mutex<BTreeMap<String, PhantomSeedBaseline>>,
+    phantom_drain: Mutex<Option<PhantomDrainCoord>>,
     exited: Mutex<bool>,
 }
 
@@ -2088,8 +2139,102 @@ impl SessionContext {
         *seq
     }
 
+    /// Records a seeded baseline for a file written into this session's ephemeral
+    /// phantom directory so live write-back never replays pre-seeded host bytes.
+    pub fn record_phantom_baseline(&self, rel_path: String, baseline: PhantomSeedBaseline) {
+        self.phantom_baselines
+            .lock()
+            .expect("phantom baselines lock")
+            .insert(rel_path, baseline);
+    }
+
+    /// Returns a snapshot of all seeded phantom file baselines for this session.
+    #[must_use]
+    pub fn snapshot_phantom_baselines(&self) -> BTreeMap<String, PhantomSeedBaseline> {
+        self.phantom_baselines
+            .lock()
+            .expect("phantom baselines lock")
+            .clone()
+    }
+
+    /// Attaches a live `SessionProjectionWatch` stream to this session's clean-exit
+    /// drain barrier. Returns `(child_exited_rx, drained_tx)` using a level-triggered
+    /// `watch::Receiver<Option<Instant>>` carrying the shared drain deadline.
+    pub fn attach_phantom_watcher(
+        &self,
+    ) -> (
+        tokio::sync::watch::Receiver<Option<tokio::time::Instant>>,
+        tokio::sync::oneshot::Sender<PhantomDrainOutcome>,
+    ) {
+        let exited_guard = self.exited.lock().expect("exited lock");
+        let initial_deadline =
+            (*exited_guard).then(|| tokio::time::Instant::now() + Duration::from_secs(12));
+        let (child_exited_tx, child_exited_rx) = tokio::sync::watch::channel(initial_deadline);
+        let (drained_tx, drained_rx) = tokio::sync::oneshot::channel();
+        *self.phantom_drain.lock().expect("phantom drain lock") = Some(PhantomDrainCoord {
+            child_exited_tx,
+            drained_rx: Some(drained_rx),
+        });
+        drop(exited_guard);
+        (child_exited_rx, drained_tx)
+    }
+
+    fn notify_phantom_child_exited(&self, drain_budget: Duration) {
+        if let Some(ref coord) = *self.phantom_drain.lock().expect("phantom drain lock") {
+            let deadline = tokio::time::Instant::now() + drain_budget;
+            let _ = coord.child_exited_tx.send(Some(deadline));
+        }
+    }
+
+    /// Signals any attached live `SessionProjectionWatch` stream with a shared
+    /// `drain_budget` deadline and awaits explicit drain completion BEFORE
+    /// phantom `tmpfs` staging is unmounted and `SessionExited` fires.
+    pub async fn trigger_and_wait_phantom_drain(
+        &self,
+        drain_budget: Duration,
+    ) -> PhantomDrainOutcome {
+        let deadline = tokio::time::Instant::now() + drain_budget;
+        let rx_opt = {
+            let mut guard = self.phantom_drain.lock().expect("phantom drain lock");
+            if let Some(ref mut coord) = *guard {
+                let _ = coord.child_exited_tx.send(Some(deadline));
+                coord.drained_rx.take()
+            } else {
+                None
+            }
+        };
+        let Some(rx) = rx_opt else {
+            return PhantomDrainOutcome::Clean;
+        };
+        // Wait up to `drain_budget + 1s` so the watcher observing `deadline` has
+        // time to emit `E_PROJECTION_DRAIN_INCOMPLETE` + FIN before cleanup runs.
+        match tokio::time::timeout(drain_budget + Duration::from_secs(1), rx).await {
+            Ok(Ok(outcome)) => {
+                if !matches!(outcome, PhantomDrainOutcome::Clean) {
+                    warn!(
+                        session_id = %self.session_id,
+                        "live phantom session projection reported incomplete drain"
+                    );
+                }
+                outcome
+            }
+            Ok(Err(_)) | Err(_) => {
+                warn!(
+                    session_id = %self.session_id,
+                    timeout_ms = drain_budget.as_millis() as u64,
+                    "timed out waiting for live phantom session projection drain before cleanup"
+                );
+                PhantomDrainOutcome::Incomplete {
+                    committed_digests: BTreeMap::new(),
+                    failed_paths: BTreeSet::new(),
+                }
+            }
+        }
+    }
+
     fn mark_exited(&self) {
         *self.exited.lock().expect("exited lock") = true;
+        self.notify_phantom_child_exited(Duration::from_secs(12));
         self.abort_start_gate();
         self.net_router.shutdown();
         if let Some(task) = self.tun_pump_task.lock().expect("tun pump lock").take() {
@@ -2136,6 +2281,7 @@ pub struct SessionManager {
     sessions: Mutex<BTreeMap<String, Arc<SessionContext>>>,
     starting_sessions: Mutex<BTreeSet<String>>,
     seed_staging: Mutex<BTreeMap<(String, String), SeedFileStagingState>>,
+    unpreserved_phantoms: Mutex<BTreeMap<String, UnpreservedPhantom>>,
 }
 
 impl SessionManager {
@@ -2197,6 +2343,7 @@ impl SessionManager {
             sessions: Mutex::new(BTreeMap::new()),
             starting_sessions: Mutex::new(BTreeSet::new()),
             seed_staging: Mutex::new(BTreeMap::new()),
+            unpreserved_phantoms: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -2263,9 +2410,9 @@ impl SessionManager {
         data_b64: &str,
         eof: bool,
     ) -> Result<String, SessionError> {
-        if self.get(session_id).is_none() {
+        let Some(ctx) = self.get(session_id) else {
             return Err(SessionError::UnknownSession(session_id.to_string()));
-        }
+        };
         let clean_rel = validate_seed_home_session_rel_path(rel_path)?;
         if total_bytes == 0 || total_bytes > MAX_HOME_SEED_FILE_BYTES {
             return Err(SessionError::WorkflowAssetRejected {
@@ -2284,9 +2431,34 @@ impl SessionManager {
             });
         }
 
-        // Refuse symlink traversal anywhere under `<home_dir>/<clean_rel>`.
-        ensure_seed_path_no_symlinks(&self.home_dir, &clean_rel, rel_path)?;
-        let dest = self.home_dir.join(&clean_rel);
+        // Route writes into this session's ephemeral phantom `tmpfs` when active
+        // (leaving legacy files in `self.home_dir` 100% untouched and avoiding
+        // cross-device `EXDEV` by staging under `<phantom_dir>/.seed-tmp`).
+        let (target_root, target_rel, stage_rel, is_phantom_target) =
+            if let (Some(phantom_dir), Some(mount_rel)) = (
+                ctx.paths.session_phantom_dir.as_ref(),
+                ctx.paths.session_phantom_mount_relpath.as_deref(),
+            ) && let Ok(stripped) = clean_rel.strip_prefix(mount_rel)
+                && !stripped.as_os_str().is_empty()
+            {
+                (
+                    phantom_dir.clone(),
+                    stripped.to_path_buf(),
+                    PathBuf::from(".seed-tmp"),
+                    true,
+                )
+            } else {
+                (
+                    self.home_dir.clone(),
+                    clean_rel.clone(),
+                    PathBuf::from(SYNC_MANIFEST_REL_DIR).join(".seed-tmp"),
+                    false,
+                )
+            };
+
+        // Refuse symlink traversal anywhere under `<target_root>/<target_rel>`.
+        ensure_seed_path_no_symlinks(&target_root, &target_rel, rel_path)?;
+        let dest = target_root.join(&target_rel);
 
         // If the destination file already exists (even if currently 0 bytes),
         // NEVER overwrite it!
@@ -2322,11 +2494,10 @@ impl SessionManager {
             });
         }
 
-        let stage_rel = PathBuf::from(SYNC_MANIFEST_REL_DIR).join(".seed-tmp");
-        ensure_seed_path_no_symlinks(&self.home_dir, &stage_rel, ".local/state/.seed-tmp")?;
-        let stage_dir = self.home_dir.join(&stage_rel);
+        ensure_seed_path_no_symlinks(&target_root, &stage_rel, ".seed-tmp")?;
+        let stage_dir = target_root.join(&stage_rel);
         create_dirs_owned(
-            &self.home_dir,
+            &target_root,
             &stage_rel,
             self.namespace_mode,
             self.dev_uid,
@@ -2526,11 +2697,11 @@ impl SessionManager {
             })?;
             drop(f);
 
-            if let Some(parent_rel) = clean_rel.parent()
+            if let Some(parent_rel) = target_rel.parent()
                 && !parent_rel.as_os_str().is_empty()
             {
                 create_dirs_owned(
-                    &self.home_dir,
+                    &target_root,
                     parent_rel,
                     self.namespace_mode,
                     self.dev_uid,
@@ -2539,7 +2710,7 @@ impl SessionManager {
                 )?;
             }
 
-            ensure_seed_path_no_symlinks(&self.home_dir, &clean_rel, rel_path)?;
+            ensure_seed_path_no_symlinks(&target_root, &target_rel, rel_path)?;
             if let Ok(meta) = fs::symlink_metadata(&dest) {
                 if meta.file_type().is_symlink() || !meta.is_file() {
                     return Err(SessionError::WorkflowAssetRejected {
@@ -2554,28 +2725,42 @@ impl SessionManager {
             match fs::hard_link(&state.tmp_path, &dest) {
                 Ok(()) => {
                     let _ = fs::remove_file(&state.tmp_path);
-                    if let Some(dest_parent) = dest.parent() {
-                        let dir_f =
-                            fs::File::open(dest_parent).map_err(|source| SessionError::Io {
-                                path: dest_parent.to_path_buf(),
-                                source,
-                            })?;
-                        dir_f.sync_all().map_err(|source| SessionError::Io {
-                            path: dest_parent.to_path_buf(),
-                            source,
-                        })?;
-                    }
-                    Ok("written".to_string())
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                     let _ = fs::remove_file(&state.tmp_path);
-                    Ok("exists".to_string())
+                    return Ok("exists".to_string());
                 }
-                Err(source) => Err(SessionError::Io {
-                    path: dest.clone(),
-                    source,
-                }),
+                Err(source) => {
+                    return Err(SessionError::Io {
+                        path: dest.clone(),
+                        source,
+                    });
+                }
             }
+            if let Some(dest_parent) = dest.parent() {
+                let dir_f = fs::File::open(dest_parent).map_err(|source| SessionError::Io {
+                    path: dest_parent.to_path_buf(),
+                    source,
+                })?;
+                dir_f.sync_all().map_err(|source| SessionError::Io {
+                    path: dest_parent.to_path_buf(),
+                    source,
+                })?;
+            }
+            if is_phantom_target && let Ok(meta) = fs::symlink_metadata(&dest) {
+                let (dev, inode) = seed_file_dev_ino(&meta);
+                ctx.record_phantom_baseline(
+                    rel_path.to_string(),
+                    PhantomSeedBaseline {
+                        dev,
+                        inode,
+                        seeded_bytes: meta.len(),
+                        sha256_hex: actual_sha,
+                        committed_sha256: Some(crate::session_sync::sha256_raw(&raw)),
+                    },
+                );
+            }
+            Ok("written".to_string())
         })();
 
         if finalize_res.is_err() {
@@ -2652,7 +2837,11 @@ impl SessionManager {
             sid: spec.session_id.clone(),
         };
 
-        let paths = self.prepare_session_dirs(&spec.session_id)?;
+        let validated_ephemeral_mount = match spec.ephemeral_session_mount_relpath.as_deref() {
+            Some(raw) => Some(validate_ephemeral_session_mount_relpath(raw)?),
+            None => None,
+        };
+        let paths = self.prepare_session_dirs(&spec.session_id, validated_ephemeral_mount)?;
 
         // Register per-session atomic status publisher pointing at THIS session's
         // isolated sys-state directory (never shared with sibling sessions!).
@@ -2979,6 +3168,8 @@ impl SessionManager {
             mounted_handles: Mutex::new(BTreeMap::new()),
             last_workflow_generation: Mutex::new(None),
             barrier_seq: Mutex::new(0),
+            phantom_baselines: Mutex::new(BTreeMap::new()),
+            phantom_drain: Mutex::new(None),
             exited: Mutex::new(false),
         });
         if let Err(err) = ctx.publish_workstation_state() {
@@ -3032,12 +3223,72 @@ impl SessionManager {
                 c.wait_for_exec_attach_if_pending().await;
             }
 
-            let remaining_handles = if let Some(c) = ctx_weak.upgrade() {
+            let (remaining_handles, drain_outcome, baselines) = if let Some(c) = ctx_weak.upgrade()
+            {
                 c.mark_exited();
-                c.take_all_mounted_handles()
+                // Drain any live ephemeral phantom write-back stream under a
+                // shared 12s deadline BEFORE unmounting `session_phantom_dir`
+                // or emitting `SessionExited`!
+                let outcome = c
+                    .trigger_and_wait_phantom_drain(Duration::from_secs(12))
+                    .await;
+                let base = c.snapshot_phantom_baselines();
+                (c.take_all_mounted_handles(), outcome, base)
             } else {
-                Vec::new()
+                (Vec::new(), PhantomDrainOutcome::Clean, BTreeMap::new())
             };
+            let mut keep_phantom_on_cleanup = false;
+            let mut recovery_failed_reason: Option<String> = None;
+            if let PhantomDrainOutcome::Incomplete {
+                committed_digests,
+                failed_paths,
+            } = drain_outcome
+                && let Some(ref phantom_dir) = paths.session_phantom_dir
+            {
+                let mount_rel = paths.session_phantom_mount_relpath.as_deref().unwrap_or("");
+                let (preserved, remaining_rel_paths, err_note) =
+                    preserve_unreplicated_phantom_files(
+                        phantom_dir,
+                        mount_rel,
+                        &mgr.home_dir,
+                        &sid,
+                        &committed_digests,
+                        &baselines,
+                        &failed_paths,
+                    );
+                if !preserved {
+                    keep_phantom_on_cleanup = true;
+                    let reason = format!(
+                        "session '{sid}' failed both host projection write-back and durable guest /home/dev recovery ({}); retaining volatile phantom mount at {} and blocking automatic VM shutdown",
+                        err_note
+                            .as_deref()
+                            .unwrap_or("I/O error during recovery copy"),
+                        phantom_dir.display()
+                    );
+                    recovery_failed_reason = Some(reason);
+                    // Register BEFORE removing from `mgr.sessions` so there is
+                    // ZERO window where `Shutdown` could miss unpreserved data!
+                    mgr.unpreserved_phantoms
+                        .lock()
+                        .expect("unpreserved_phantoms lock")
+                        .insert(
+                            sid.clone(),
+                            UnpreservedPhantom {
+                                session_id: sid.clone(),
+                                paths: paths.clone(),
+                                phantom_dir: phantom_dir.clone(),
+                                mount_relpath: mount_rel.to_string(),
+                                pending_known: !remaining_rel_paths.is_empty(),
+                                pending_rel_paths: remaining_rel_paths,
+                            },
+                        );
+                    warn!(
+                        session_id = %sid,
+                        phantom_dir = %phantom_dir.display(),
+                        "durable phantom recovery failed; preserving phantom mount intact and blocking VM shutdown until recovered"
+                    );
+                }
+            }
             let _ = mgr.fuse_watchdog.abort_session_mounts(&sid);
             if !remaining_handles.is_empty() {
                 let runner = Arc::clone(&mgr.mount_runner);
@@ -3054,13 +3305,14 @@ impl SessionManager {
             }
             mgr.discard_all_seed_staging_for_session(&sid);
             mgr.status_registry.unregister_session(&sid);
-            mgr.cleanup_session_staging(&paths);
+            mgr.cleanup_session_staging_with_options(&paths, !keep_phantom_on_cleanup);
             mgr.sessions.lock().expect("sessions lock").remove(&sid);
             let _ = exit_tx
                 .send(SessionExitEvent {
                     session_id: sid.clone(),
                     exit_code,
                     signal,
+                    recovery_failed_reason,
                 })
                 .await;
             info!(session_id = %sid, exit_code, ?signal, "session exited");
@@ -3091,7 +3343,14 @@ impl SessionManager {
     }
 
     fn cleanup_session_staging(&self, paths: &SessionPaths) {
+        self.cleanup_session_staging_with_options(paths, true);
+    }
+
+    fn cleanup_session_staging_with_options(&self, paths: &SessionPaths, cleanup_phantom: bool) {
         if self.namespace_mode == NamespaceMode::LinuxKernel {
+            if cleanup_phantom && let Some(ref phantom) = paths.session_phantom_dir {
+                let _ = self.os_ops.umount(phantom, true, false);
+            }
             for dir in [
                 &paths.sys_state_dir,
                 &paths.inbox_dir,
@@ -3099,10 +3358,282 @@ impl SessionManager {
             ] {
                 let _ = self.os_ops.umount(dir, true, false);
             }
-            let _ = fs::remove_dir_all(&paths.root);
+            if cleanup_phantom {
+                let _ = fs::remove_dir_all(&paths.root);
+            }
+        }
+    }
+}
+
+/// Durably preserves every pending/unreplicated file from an ephemeral phantom
+/// tmpfs (full 256 MiB capacity) into `<home_dir>/.local/state/berth-recovery/<sid>/`
+/// by reconciling the FINAL post-exit filesystem contents against committed digests.
+///
+/// Returns `(all_ok, remaining_failed_rel_paths, err_note)`. `all_ok` is `true`
+/// ONLY when post-exit reconciliation succeeded AND EVERY dirty file was copied,
+/// byte-length verified, and synced (`sync_all` + parent dir `fsync`).
+fn preserve_unreplicated_phantom_files(
+    phantom_dir: &Path,
+    mount_relpath: &str,
+    home_dir: &Path,
+    session_id: &str,
+    committed_digests: &BTreeMap<String, crate::session_sync::CommittedFileDigest>,
+    baselines: &BTreeMap<String, PhantomSeedBaseline>,
+    supplementary_failed_paths: &BTreeSet<String>,
+) -> (bool, BTreeSet<PathBuf>, Option<String>) {
+    let targets =
+        match crate::session_sync::PhantomSessionReplicator::reconcile_unreplicated_phantom_files(
+            phantom_dir,
+            mount_relpath,
+            committed_digests,
+            baselines,
+            supplementary_failed_paths,
+        ) {
+            Ok(t) => t,
+            Err(msg) => return (false, BTreeSet::new(), Some(msg)),
+        };
+
+    if targets.is_empty() {
+        return (true, BTreeSet::new(), None);
+    }
+
+    copy_phantom_targets_to_home_recovery(phantom_dir, home_dir, session_id, &targets)
+}
+
+fn copy_phantom_targets_to_home_recovery(
+    phantom_dir: &Path,
+    home_dir: &Path,
+    session_id: &str,
+    targets: &[PathBuf],
+) -> (bool, BTreeSet<PathBuf>, Option<String>) {
+    let recovery_root = home_dir
+        .join(".local")
+        .join("state")
+        .join("berth-recovery")
+        .join(session_id);
+    let mut copied_bytes = 0u64;
+    let mut failed_targets = BTreeSet::new();
+    let mut first_err: Option<String> = None;
+
+    for rel in targets {
+        let src = phantom_dir.join(rel);
+        let meta = match fs::symlink_metadata(&src) {
+            Ok(m) => m,
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(format!("stat '{}': {e}", src.display()));
+                }
+                failed_targets.insert(rel.clone());
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let dest = recovery_root.join(rel);
+        let Some(parent) = dest.parent() else {
+            if first_err.is_none() {
+                first_err = Some(format!("no parent for '{}'", dest.display()));
+            }
+            failed_targets.insert(rel.clone());
+            continue;
+        };
+        if let Err(e) = fs::create_dir_all(parent) {
+            if first_err.is_none() {
+                first_err = Some(format!("create_dir_all '{}': {e}", parent.display()));
+            }
+            failed_targets.insert(rel.clone());
+            continue;
+        }
+        match fs::copy(&src, &dest) {
+            Ok(n) => {
+                let synced_file = fs::File::open(&dest).and_then(|f| f.sync_all()).is_ok();
+                let synced_dir = fs::File::open(parent).and_then(|d| d.sync_all()).is_ok();
+                if synced_file && synced_dir && n == meta.len() {
+                    copied_bytes = copied_bytes.saturating_add(n);
+                } else {
+                    if first_err.is_none() {
+                        first_err = Some(format!(
+                            "sync/length verification failed for '{}'",
+                            dest.display()
+                        ));
+                    }
+                    failed_targets.insert(rel.clone());
+                }
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(format!(
+                        "copy '{}' -> '{}': {e}",
+                        src.display(),
+                        dest.display()
+                    ));
+                }
+                failed_targets.insert(rel.clone());
+            }
+        }
+    }
+    let all_ok = failed_targets.is_empty();
+    if copied_bytes > 0 {
+        warn!(
+            session_id = %session_id,
+            recovery_dir = %recovery_root.display(),
+            copied_bytes,
+            all_ok,
+            "preserved unreplicated phantom session files into durable recovery directory"
+        );
+    }
+    (all_ok, failed_targets, first_err)
+}
+
+impl SessionManager {
+    /// Returns `true` if any exited session retains unpreserved files in a
+    /// volatile phantom `tmpfs` mount (must block automatic VM shutdown!).
+    #[must_use]
+    pub fn has_unpreserved_phantoms(&self) -> bool {
+        !self
+            .unpreserved_phantoms
+            .lock()
+            .expect("unpreserved_phantoms lock")
+            .is_empty()
+    }
+
+    /// Returns `true` if any active session with an ephemeral phantom mount is
+    /// still running or completing its exit drain / recovery barrier.
+    #[must_use]
+    pub fn has_active_phantom_sessions(&self) -> bool {
+        self.sessions
+            .lock()
+            .expect("sessions lock")
+            .values()
+            .any(|ctx| ctx.paths.session_phantom_dir.is_some())
+    }
+
+    /// Atomically checks BOTH `sessions` (FIRST) and `unpreserved_phantoms`
+    /// (SECOND) under held locks so a reaper transitioning from active session
+    /// -> `unpreserved_phantoms.insert()` -> `sessions.remove()` can NEVER
+    /// slip between the two checks!
+    #[must_use]
+    pub fn has_active_or_unpreserved_phantoms(&self) -> bool {
+        let sessions = self.sessions.lock().expect("sessions lock");
+        let unpreserved = self
+            .unpreserved_phantoms
+            .lock()
+            .expect("unpreserved_phantoms lock");
+        sessions
+            .values()
+            .any(|ctx| ctx.paths.session_phantom_dir.is_some())
+            || !unpreserved.is_empty()
+    }
+
+    /// Snapshots all retained unpreserved phantom mounts for emergency recovery.
+    #[must_use]
+    pub fn snapshot_unpreserved_phantoms(&self) -> Vec<UnpreservedPhantom> {
+        self.unpreserved_phantoms
+            .lock()
+            .expect("unpreserved_phantoms lock")
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Retries copying retained unpreserved phantom files into durable guest
+    /// `/home/dev/.local/state/berth-recovery/<sid>/`. Any session whose files
+    /// are now completely preserved is unmounted and removed from the blocklist.
+    pub fn retry_preserve_unpreserved_phantoms(&self) {
+        let entries = self.snapshot_unpreserved_phantoms();
+        for entry in entries {
+            let targets: Vec<PathBuf> = if !entry.pending_rel_paths.is_empty() {
+                entry.pending_rel_paths.iter().cloned().collect()
+            } else {
+                match crate::session_sync::PhantomSessionReplicator::reconcile_unreplicated_phantom_files(
+                    &entry.phantom_dir,
+                    &entry.mount_relpath,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    &BTreeSet::new(),
+                ) {
+                    Ok(t) => t,
+                    Err(_) => continue,
+                }
+            };
+            let (all_ok, remaining, _) = copy_phantom_targets_to_home_recovery(
+                &entry.phantom_dir,
+                &self.home_dir,
+                &entry.session_id,
+                &targets,
+            );
+            if all_ok {
+                let removed = self
+                    .unpreserved_phantoms
+                    .lock()
+                    .expect("unpreserved_phantoms lock")
+                    .remove(&entry.session_id);
+                if let Some(removed_entry) = removed {
+                    self.cleanup_session_staging_with_options(&removed_entry.paths, true);
+                }
+            } else if let Some(slot) = self
+                .unpreserved_phantoms
+                .lock()
+                .expect("unpreserved_phantoms lock")
+                .get_mut(&entry.session_id)
+            {
+                slot.pending_known = !remaining.is_empty();
+                slot.pending_rel_paths = remaining;
+            }
         }
     }
 
+    /// Registers a verified complete rescanned pending inventory for an
+    /// unpreserved phantom session BEFORE streaming recovery chunks so the
+    /// first ACK can NEVER trigger premature cleanup of subsequent files.
+    /// If `paths` is empty (verified zero dirty files on clean rescan),
+    /// unmounts and releases the entry immediately.
+    pub fn set_unpreserved_pending_paths(&self, session_id: &str, paths: BTreeSet<PathBuf>) {
+        let mut completed_paths: Option<SessionPaths> = None;
+        {
+            let mut guard = self
+                .unpreserved_phantoms
+                .lock()
+                .expect("unpreserved_phantoms lock");
+            if let Some(entry) = guard.get_mut(session_id) {
+                entry.pending_rel_paths = paths;
+                entry.pending_known = true;
+                if entry.pending_rel_paths.is_empty() {
+                    completed_paths = Some(entry.paths.clone());
+                    guard.remove(session_id);
+                }
+            }
+        }
+        if let Some(paths) = completed_paths {
+            self.cleanup_session_staging_with_options(&paths, true);
+        }
+    }
+
+    /// Marks one file in a retained unpreserved phantom as durably recovered by
+    /// the host. Cleanup is permitted ONLY when `pending_known == true`, the
+    /// exact file was removed from `pending_rel_paths`, and it was the final
+    /// remaining pending file!
+    pub fn mark_unpreserved_file_recovered(&self, session_id: &str, rel_path: &Path) {
+        let mut completed_paths: Option<SessionPaths> = None;
+        {
+            let mut guard = self
+                .unpreserved_phantoms
+                .lock()
+                .expect("unpreserved_phantoms lock");
+            if let Some(entry) = guard.get_mut(session_id)
+                && entry.pending_known
+                && entry.pending_rel_paths.remove(rel_path)
+                && entry.pending_rel_paths.is_empty()
+            {
+                completed_paths = Some(entry.paths.clone());
+                guard.remove(session_id);
+            }
+        }
+        if let Some(paths) = completed_paths {
+            self.cleanup_session_staging_with_options(&paths, true);
+        }
+    }
     /// Looks up an active session by ID.
     #[must_use]
     pub fn get(&self, session_id: &str) -> Option<Arc<SessionContext>> {
@@ -3379,13 +3910,18 @@ impl SessionManager {
         initial_count
     }
 
-    fn prepare_session_dirs(&self, session_id: &str) -> Result<SessionPaths, SessionError> {
+    fn prepare_session_dirs(
+        &self,
+        session_id: &str,
+        ephemeral_mount_relpath: Option<&'static str>,
+    ) -> Result<SessionPaths, SessionError> {
         let root = self.sessions_base_dir.join(session_id);
         let sys_state_dir = root.join("sys-state");
         let inbox_dir = root.join("inbox");
         let workspace_dir = root.join("workspace");
         let workstation_dir = root.join("workstation");
         let workflow_dir = sys_state_dir.join("workflow");
+        let session_phantom_dir = ephemeral_mount_relpath.map(|_| root.join("session-phantom"));
 
         for (dir, mode) in [
             (&root, 0o700),
@@ -3410,6 +3946,22 @@ impl SessionManager {
             }
             #[cfg(not(unix))]
             let _ = mode;
+        }
+        if let Some(ref phantom_dir) = session_phantom_dir {
+            fs::create_dir_all(phantom_dir).map_err(|source| SessionError::Io {
+                path: phantom_dir.clone(),
+                source,
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(phantom_dir, fs::Permissions::from_mode(0o700)).map_err(
+                    |source| SessionError::Io {
+                        path: phantom_dir.clone(),
+                        source,
+                    },
+                )?;
+            }
         }
 
         // RAII guard ensures any partial tmpfs mounts or staging directories are
@@ -3438,10 +3990,8 @@ impl SessionManager {
         };
 
         // In LinuxKernel mode, mount dedicated bounded per-session tmpfs instances
-        // on `sys-state`, `inbox`, and `workstation` BEFORE creating subdirectories
-        // or setting ownership. When bind-mounted into the session's private mount
-        // namespace (followed by `umount2("/run/.rt", MNT_DETACH)`), their mount root
-        // in `/proc/self/mountinfo` is cleanly `/` with ZERO staging/session-ID path leakage.
+        // on `sys-state`, `inbox`, `workstation`, and optional `session-phantom`
+        // BEFORE creating subdirectories or setting ownership.
         if self.namespace_mode == NamespaceMode::LinuxKernel {
             let mounts: [(&Path, &str); 3] = [
                 // Bounded to accommodate two atomic generations of up to 256 workflow
@@ -3459,6 +4009,29 @@ impl SessionManager {
                     options: Some(opts.to_string()),
                 })?;
                 cleanup_guard.mounted.push(target);
+            }
+            if let (Some(phantom_dir), Some(mount_rel)) =
+                (session_phantom_dir.as_ref(), ephemeral_mount_relpath)
+            {
+                self.os_ops.mount(&MountSpec {
+                    source: "tmpfs".to_string(),
+                    target: phantom_dir.clone(),
+                    fstype: Some("tmpfs".to_string()),
+                    flags: MountFlags::NOSUID | MountFlags::NODEV,
+                    options: Some("mode=0700,size=256M,nr_inodes=4096".to_string()),
+                })?;
+                cleanup_guard.mounted.push(phantom_dir.as_path());
+                self.os_ops.chown(phantom_dir, self.dev_uid, self.dev_gid)?;
+                // Ensure the mountpoint directory exists under `home_dir` without
+                // touching any legacy files underneath it.
+                create_dirs_owned(
+                    &self.home_dir,
+                    Path::new(mount_rel),
+                    self.namespace_mode,
+                    self.dev_uid,
+                    self.dev_gid,
+                    self.os_ops.as_ref(),
+                )?;
             }
         }
 
@@ -3495,6 +4068,8 @@ impl SessionManager {
             workspace_dir,
             workstation_dir,
             workflow_dir,
+            session_phantom_dir,
+            session_phantom_mount_relpath: ephemeral_mount_relpath.map(str::to_string),
         })
     }
 
@@ -3535,6 +4110,18 @@ impl SessionManager {
             flags: MountFlags::BIND | MountFlags::NOSUID | MountFlags::NODEV,
             options: None,
         })?;
+        if let (Some(phantom_dir), Some(mount_rel)) = (
+            paths.session_phantom_dir.as_ref(),
+            paths.session_phantom_mount_relpath.as_deref(),
+        ) {
+            self.os_ops.mount(&MountSpec {
+                source: phantom_dir.display().to_string(),
+                target: PathBuf::from(GUEST_HOME_DIR).join(mount_rel),
+                fstype: None,
+                flags: MountFlags::BIND | MountFlags::NOSUID | MountFlags::NODEV,
+                options: None,
+            })?;
+        }
         Ok(())
     }
 
@@ -5112,6 +5699,17 @@ pub fn validate_seed_home_session_rel_path(rel_path: &str) -> Result<PathBuf, Se
 
     let allowed = match parts.as_slice() {
         [".claude", "projects", "-workspace", file] => file.ends_with(".jsonl"),
+        [".claude", "projects", "-workspace", sid, "subagents", file] => {
+            is_safe_session_dir_segment(sid) && file.ends_with(".jsonl")
+        }
+        [
+            ".claude",
+            "projects",
+            "-workspace",
+            sid,
+            "tool-results",
+            file,
+        ] => is_safe_session_dir_segment(sid) && !file.is_empty() && !file.starts_with('.'),
         [".codex", "sessions", rest @ ..] if !rest.is_empty() => filename.ends_with(".jsonl"),
         [".grok", "sessions", rest @ ..] if !rest.is_empty() => {
             filename.ends_with(".json") || filename.ends_with(".jsonl")
@@ -5130,6 +5728,40 @@ pub fn validate_seed_home_session_rel_path(rel_path: &str) -> Result<PathBuf, Se
         clean.push(seg);
     }
     Ok(clean)
+}
+
+fn is_safe_session_dir_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= 128
+        && !seg.starts_with('.')
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Validates an optional `StartSession.ephemeral_session_mount_relpath` against
+/// the strict allowlist of host-authoritative agent session roots.
+pub fn validate_ephemeral_session_mount_relpath(raw: &str) -> Result<&'static str, SessionError> {
+    match raw.trim() {
+        ".claude/projects" => Ok(".claude/projects"),
+        ".codex/sessions" => Ok(".codex/sessions"),
+        ".grok/sessions" => Ok(".grok/sessions"),
+        other => Err(SessionError::InvalidGuestPath {
+            path: other.to_string(),
+            reason: "ephemeral_session_mount_relpath is outside allowed session roots".to_string(),
+        }),
+    }
+}
+
+#[cfg(unix)]
+fn seed_file_dev_ino(meta: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(not(unix))]
+fn seed_file_dev_ino(_meta: &fs::Metadata) -> (u64, u64) {
+    (0, 0)
 }
 
 fn ensure_seed_path_no_symlinks(
@@ -6821,26 +7453,38 @@ mod pty_unix {
             // NOTE: Do NOT bind-mount `/workspace` here — `berth-sshfs` mounts FUSE
             // directly onto `/workspace` inside this session's private `CLONE_NEWNS`
             // so `/proc/self/mountinfo` never shows an underlying tmpfs/staging path.
+            let mut binds = vec![
+                PreExecNsBind {
+                    source: mk_c(&paths.sys_state_dir)?,
+                    target: CString::new(GUEST_SYS_STATE_DIR).expect("valid cstr"),
+                    read_only: true,
+                },
+                PreExecNsBind {
+                    source: mk_c(&paths.inbox_dir)?,
+                    target: CString::new(GUEST_INBOX_DIR).expect("valid cstr"),
+                    read_only: false,
+                },
+                PreExecNsBind {
+                    source: mk_c(&paths.workstation_dir)?,
+                    target: CString::new(GUEST_WORKSTATION_MNT_DIR).expect("valid cstr"),
+                    read_only: false,
+                },
+            ];
+            if let (Some(phantom_dir), Some(mount_rel)) = (
+                paths.session_phantom_dir.as_ref(),
+                paths.session_phantom_mount_relpath.as_deref(),
+            ) {
+                let target_path = PathBuf::from(super::GUEST_HOME_DIR).join(mount_rel);
+                binds.push(PreExecNsBind {
+                    source: mk_c(phantom_dir)?,
+                    target: mk_c(&target_path)?,
+                    read_only: false,
+                });
+            }
             let ns = PreExecLinuxNs {
                 root_c: CString::new("/").expect("valid cstr"),
                 staging_root_c: mk_c(sessions_base_dir)?,
-                binds: vec![
-                    PreExecNsBind {
-                        source: mk_c(&paths.sys_state_dir)?,
-                        target: CString::new(GUEST_SYS_STATE_DIR).expect("valid cstr"),
-                        read_only: true,
-                    },
-                    PreExecNsBind {
-                        source: mk_c(&paths.inbox_dir)?,
-                        target: CString::new(GUEST_INBOX_DIR).expect("valid cstr"),
-                        read_only: false,
-                    },
-                    PreExecNsBind {
-                        source: mk_c(&paths.workstation_dir)?,
-                        target: CString::new(GUEST_WORKSTATION_MNT_DIR).expect("valid cstr"),
-                        read_only: false,
-                    },
-                ],
+                binds,
             };
             let (gate_rd, gate_wr) = open_cloexec_pipe().map_err(|e| {
                 SessionError::Spawn(format!("failed to create start-gate pipe: {e}"))
@@ -8028,6 +8672,7 @@ mod tests {
                 workstation_host_arch: None,
                 workstation_shell: None,
                 workstation_mode: None,
+                ephemeral_session_mount_relpath: None,
             })
             .await
             .expect("start session");
@@ -8217,6 +8862,7 @@ mod tests {
                 workstation_host_arch: None,
                 workstation_shell: None,
                 workstation_mode: None,
+                ephemeral_session_mount_relpath: None,
             })
             .await
             .expect("start session");
@@ -8506,6 +9152,7 @@ sleep 30
                 workstation_host_arch: None,
                 workstation_shell: None,
                 workstation_mode: None,
+                ephemeral_session_mount_relpath: None,
             })
             .await
             .err()
@@ -8539,6 +9186,7 @@ sleep 30
                 workstation_host_arch: None,
                 workstation_shell: None,
                 workstation_mode: None,
+                ephemeral_session_mount_relpath: None,
             })
             .await
             .expect("start chdir session");
@@ -8640,6 +9288,7 @@ sleep 30
                 workstation_host_arch: None,
                 workstation_shell: None,
                 workstation_mode: None,
+                ephemeral_session_mount_relpath: None,
             })
             .await
             .expect("start session");
@@ -8712,6 +9361,7 @@ sleep 30
                 workstation_host_arch: None,
                 workstation_shell: None,
                 workstation_mode: None,
+                ephemeral_session_mount_relpath: None,
             })
             .await
             .expect("start session");
@@ -8823,6 +9473,7 @@ sleep 30
                 workstation_host_arch: None,
                 workstation_shell: None,
                 workstation_mode: None,
+                ephemeral_session_mount_relpath: None,
             })
             .await
             .expect("start no-ws session");
@@ -9565,6 +10216,7 @@ sleep 30
                 workstation_host_arch: Some("aarch64".to_string()),
                 workstation_shell: Some("/bin/sh".to_string()),
                 workstation_mode: Some("standard".to_string()),
+                ephemeral_session_mount_relpath: None,
             })
             .await
             .expect("start session");
@@ -9613,6 +10265,7 @@ sleep 30
                 workstation_host_arch: Some("x86_64".to_string()),
                 workstation_shell: Some("powershell.exe".to_string()),
                 workstation_mode: Some("standard".to_string()),
+                ephemeral_session_mount_relpath: None,
             })
             .await
             .expect("start win session");
@@ -9774,6 +10427,7 @@ sleep 30
                 workstation_host_arch: None,
                 workstation_shell: None,
                 workstation_mode: None,
+                ephemeral_session_mount_relpath: None,
             })
             .await
             .expect("non-strict unavailable timezone must still start");
@@ -9850,6 +10504,7 @@ sleep 30
             workstation_host_arch: None,
             workstation_shell: None,
             workstation_mode: None,
+            ephemeral_session_mount_relpath: None,
         })
         .await
         .expect("start seed session");
@@ -10086,5 +10741,74 @@ sleep 30
             "fresh 0-byte crash debris must be pruned before seeding/launching when no siblings exist"
         );
         assert!(live_jsonl.exists(), "non-empty session must be preserved");
+    }
+
+    #[test]
+    fn unpreserved_phantom_unknown_inventory_never_cleans_up_on_first_ack() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sessions_base = tmp.path().join("sessions");
+        let ops = Arc::new(MockGuestOsOps::new());
+        let status_reg = Arc::new(StatusRegistry::new());
+        let watchdog = Arc::new(FuseWatchdog::new(
+            tmp.path().join("fusectl"),
+            tmp.path().join("mountinfo"),
+            Arc::clone(&ops) as Arc<dyn GuestOsOps>,
+        ));
+        let (exit_tx, _exit_rx) = mpsc::channel(4);
+        let mgr = SessionManager::new(
+            sessions_base.clone(),
+            NamespaceMode::Simulated,
+            1000,
+            1000,
+            ops,
+            status_reg,
+            watchdog,
+            exit_tx,
+        );
+
+        let paths = mgr
+            .prepare_session_dirs("sess-unknown-inv", Some(".claude/projects"))
+            .expect("dirs");
+        let phantom_dir = paths.session_phantom_dir.clone().expect("phantom dir");
+        let file1 = PathBuf::from("-workspace/a.jsonl");
+        let file2 = PathBuf::from("-workspace/b.jsonl");
+
+        // Simulate failed initial reconciliation (`pending_known = false`, empty set).
+        mgr.unpreserved_phantoms.lock().expect("lock").insert(
+            "sess-unknown-inv".to_string(),
+            UnpreservedPhantom {
+                session_id: "sess-unknown-inv".to_string(),
+                paths,
+                phantom_dir,
+                mount_relpath: ".claude/projects".to_string(),
+                pending_rel_paths: BTreeSet::new(),
+                pending_known: false,
+            },
+        );
+
+        // ACKing a file while `pending_known == false` MUST NOT remove or clean up the entry!
+        mgr.mark_unpreserved_file_recovered("sess-unknown-inv", &file1);
+        assert!(
+            mgr.has_unpreserved_phantoms(),
+            "unknown inventory MUST NOT clean up on first ACK"
+        );
+
+        // Registering the full rescanned inventory enables staged cleanup ONLY after the FINAL file!
+        let mut full = BTreeSet::new();
+        full.insert(file1.clone());
+        full.insert(file2.clone());
+        mgr.set_unpreserved_pending_paths("sess-unknown-inv", full);
+
+        mgr.mark_unpreserved_file_recovered("sess-unknown-inv", &file1);
+        assert!(
+            mgr.has_unpreserved_phantoms(),
+            "phantom MUST stay retained while file2 is still pending"
+        );
+
+        mgr.mark_unpreserved_file_recovered("sess-unknown-inv", &file2);
+        assert!(
+            !mgr.has_unpreserved_phantoms(),
+            "phantom MUST release once the final known pending file is durably ACKed"
+        );
     }
 }

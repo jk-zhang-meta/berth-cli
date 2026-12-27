@@ -2976,8 +2976,12 @@ async fn gate4_disk_lock_sqlite_backup_and_atomic_image_rollback() {
 
     let store_spec = SessionStoreSpec {
         kind: SessionStoreKind::Jsonl,
+        persistence: berth::agent_adapter::SessionPersistenceMode::HostAuthoritativePhantom,
         guest_root_relpath: ".claude/projects",
         path_rewrite_json_keys: &["cwd", "projectPath", "workspace"],
+        nested_workspace_paths: &[],
+        strip_record_types: &["session-owner"],
+        same_sid_max_bytes: berth::agent_adapter::DEFAULT_SAME_SID_MAX_BYTES,
     };
     assert!(
         import_host_session_safe(&src_host, &src_host, &host_ws, "/workspace", &store_spec)
@@ -3032,8 +3036,12 @@ const GATE5_FIFTH_ASSETS: WorkflowAssetSpec = WorkflowAssetSpec {
 
 const GATE5_FIFTH_STORE: SessionStoreSpec = SessionStoreSpec {
     kind: SessionStoreKind::Jsonl,
+    persistence: berth::agent_adapter::SessionPersistenceMode::HostAuthoritativePhantom,
     guest_root_relpath: ".gemini/sessions",
     path_rewrite_json_keys: &["cwd"],
+    nested_workspace_paths: &[],
+    strip_record_types: &[],
+    same_sid_max_bytes: berth::agent_adapter::DEFAULT_SAME_SID_MAX_BYTES,
 };
 
 struct Gate5FifthAdapter;

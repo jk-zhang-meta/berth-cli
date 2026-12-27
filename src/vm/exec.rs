@@ -93,6 +93,7 @@ pub struct CompiledExecInvocation {
     pub workstation_host_arch: Option<String>,
     pub workstation_shell: Option<String>,
     pub workstation_mode: Option<String>,
+    pub ephemeral_session_mount_relpath: Option<String>,
 }
 
 impl CompiledExecInvocation {
@@ -158,6 +159,7 @@ impl CompiledExecInvocation {
             workstation_host_arch: self.workstation_host_arch.clone(),
             workstation_shell: self.workstation_shell.clone(),
             workstation_mode: self.workstation_mode.clone(),
+            ephemeral_session_mount_relpath: self.ephemeral_session_mount_relpath.clone(),
         }
     }
 
@@ -599,6 +601,11 @@ impl ExecOrchestrator {
         let locale = (!params.gateway_ctx.locale.trim().is_empty())
             .then(|| params.gateway_ctx.locale.clone());
 
+        // Capability-gated by `WorkspaceBoundExecDriver` AFTER `Hello` -> `HelloAck`
+        // confirms `session-projection-v1`; keep `None` by default so legacy guest
+        // images never receive an unsupported ephemeral phantom mount field.
+        let ephemeral_session_mount_relpath = None;
+
         let invocation = CompiledExecInvocation {
             session_id: lease.session_id.clone(),
             agent_id: adapter.spec().id.to_string(),
@@ -625,6 +632,7 @@ impl ExecOrchestrator {
             workstation_host_arch: Some(ws_host_arch),
             workstation_shell: Some(ws_shell),
             workstation_mode: Some(ws_mode.to_string()),
+            ephemeral_session_mount_relpath,
         };
 
         let remaining_for_exec = deadline.saturating_duration_since(Instant::now());

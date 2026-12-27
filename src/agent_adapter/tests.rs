@@ -746,8 +746,12 @@ impl AgentAdapter for MockOpenCodeAdapter {
     fn session_store(&self) -> SessionStoreSpec {
         SessionStoreSpec {
             kind: SessionStoreKind::SqliteOnlineBackup,
+            persistence: SessionPersistenceMode::GuestAuthoritativeMirror,
             guest_root_relpath: ".local/share/opencode",
             path_rewrite_json_keys: &["cwd", "directory"],
+            nested_workspace_paths: &[],
+            strip_record_types: &[],
+            same_sid_max_bytes: DEFAULT_SAME_SID_MAX_BYTES,
         }
     }
 }
@@ -1014,8 +1018,12 @@ impl AgentAdapter for StubAdapter {
     fn session_store(&self) -> SessionStoreSpec {
         SessionStoreSpec {
             kind: SessionStoreKind::Jsonl,
+            persistence: SessionPersistenceMode::HostAuthoritativePhantom,
             guest_root_relpath: ".stub/sessions",
             path_rewrite_json_keys: &[],
+            nested_workspace_paths: &[],
+            strip_record_types: &[],
+            same_sid_max_bytes: DEFAULT_SAME_SID_MAX_BYTES,
         }
     }
 }

@@ -299,7 +299,13 @@ pub fn publish_new_file_atomically_under_cage_dir(
         }
         drop(file);
 
-        let link_res = linkat(&stage_dir_fd, &tmp_name, &dir_fd, filename, AtFlags::empty());
+        let link_res = linkat(
+            &stage_dir_fd,
+            &tmp_name,
+            &dir_fd,
+            filename,
+            AtFlags::empty(),
+        );
         let _ = unlinkat(&stage_dir_fd, &tmp_name, AtFlags::empty());
         match link_res {
             Ok(()) => {
@@ -717,10 +723,7 @@ pub fn remove_empty_dir_under_cage_dir(
             return Ok(());
         };
         match unlinkat(&dir_fd, dirname, AtFlags::REMOVEDIR) {
-            Ok(())
-            | Err(Errno::NOENT)
-            | Err(Errno::NOTEMPTY)
-            | Err(Errno::EXIST)
+            Ok(()) | Err(Errno::NOENT) | Err(Errno::NOTEMPTY) | Err(Errno::EXIST)
             | Err(Errno::NOTDIR) => Ok(()),
             Err(e) => Err(anyhow::anyhow!(
                 "unlinkat(REMOVEDIR) optional cage dir `{dirname}` under {}: {e}",
@@ -920,7 +923,10 @@ pub fn open_optional_regular_file_under_anchor(
         }
     }
     let Some((filename, rel_dirs)) = comps.split_last() else {
-        anyhow::bail!("refusing to open directory anchor {} as file", anchor_dir.display());
+        anyhow::bail!(
+            "refusing to open directory anchor {} as file",
+            anchor_dir.display()
+        );
     };
 
     #[cfg(unix)]
@@ -1037,7 +1043,10 @@ pub fn read_regular_file_under_anchor(
     }
 }
 
-fn ensure_dir_no_symlink_under(base: &Path, rel_components: &[&str]) -> Result<PathBuf, BerthError> {
+fn ensure_dir_no_symlink_under(
+    base: &Path,
+    rel_components: &[&str],
+) -> Result<PathBuf, BerthError> {
     #[cfg(unix)]
     {
         let _fd = open_dir_fd_no_symlink_under(base, rel_components, true)?;
@@ -1177,6 +1186,340 @@ pub fn prepare_account_cage_home(
         root_dir,
         home_dir,
     })
+}
+
+/// Appends `data` durably to an existing regular, single-link (`nlink == 1`) file
+/// strictly beneath `anchor_dir` without following symlinks at any component.
+///
+/// Refuses symlinks, non-regular files, and hard-linked files (`nlink > 1`) so a
+/// malicious guest can never redirect host write-back onto another file.
+pub fn append_regular_file_under_anchor(
+    anchor_dir: &Path,
+    rel_dirs: &[&str],
+    filename: &str,
+    data: &[u8],
+) -> anyhow::Result<u64> {
+    use std::io::Write as _;
+
+    for seg in rel_dirs {
+        validate_rel_segment(seg).map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    validate_rel_segment(filename).map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    #[cfg(unix)]
+    {
+        use rustix::fs::{CWD, Mode, OFlags, fstat, openat};
+
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut dir_fd = openat(CWD, anchor_dir, dir_flags, Mode::empty()).map_err(|e| {
+            anyhow::anyhow!(
+                "open anchor dir {} without symlinks: {e}",
+                anchor_dir.display()
+            )
+        })?;
+        for seg in rel_dirs {
+            dir_fd = openat(&dir_fd, *seg, dir_flags, Mode::empty()).map_err(|e| {
+                anyhow::anyhow!(
+                    "refusing symlinked or non-directory component `{seg}` under {}: {e}",
+                    anchor_dir.display()
+                )
+            })?;
+        }
+        let file_fd = openat(
+            &dir_fd,
+            filename,
+            OFlags::WRONLY | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "open `{filename}` for anchored append under {}: {e}",
+                anchor_dir.display()
+            )
+        })?;
+        let st = fstat(&file_fd).map_err(|e| anyhow::anyhow!("fstat `{filename}`: {e}"))?;
+        const S_IFMT: u32 = 0o170000;
+        const S_IFREG: u32 = 0o100000;
+        if (st.st_mode as u32 & S_IFMT) != S_IFREG {
+            anyhow::bail!("refusing append to non-regular file `{filename}`");
+        }
+        if st.st_nlink > 1 {
+            anyhow::bail!(
+                "refusing append to hard-linked file `{filename}` (nlink={})",
+                st.st_nlink
+            );
+        }
+        let mut file = fs::File::from(file_fd);
+        file.write_all(data)?;
+        file.sync_all()?;
+        let after = file.metadata()?.len();
+        Ok(after)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let mut cur = anchor_dir.to_path_buf();
+        for seg in rel_dirs {
+            cur.push(seg);
+            let meta = fs::symlink_metadata(&cur)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                anyhow::bail!("refusing symlinked component {}", cur.display());
+            }
+        }
+        cur.push(filename);
+        let meta = fs::symlink_metadata(&cur)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            anyhow::bail!("refusing append to symlinked/non-regular {}", cur.display());
+        }
+        let mut file = fs::OpenOptions::new().append(true).open(&cur)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(file.metadata()?.len())
+    }
+}
+
+#[cfg(test)]
+static FAIL_NEXT_DIR_SYNC_DIRS: std::sync::LazyLock<std::sync::Mutex<Vec<PathBuf>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+#[cfg(test)]
+pub fn inject_next_dir_sync_failure_for_dir(target_dir: &Path) {
+    FAIL_NEXT_DIR_SYNC_DIRS
+        .lock()
+        .expect("dir sync injector lock")
+        .push(target_dir.to_path_buf());
+}
+
+#[cfg(unix)]
+fn sync_dir_file_checked(
+    dir_file: &fs::File,
+    target_dir: &Path,
+    action: &str,
+) -> anyhow::Result<()> {
+    #[cfg(test)]
+    {
+        let should_fail = {
+            let mut guard = FAIL_NEXT_DIR_SYNC_DIRS
+                .lock()
+                .expect("dir sync injector lock");
+            if let Some(pos) = guard.iter().position(|p| p == target_dir) {
+                guard.remove(pos);
+                true
+            } else {
+                false
+            }
+        };
+        if should_fail {
+            anyhow::bail!(
+                "injected test fsync failure on parent directory `{}` ({action})",
+                target_dir.display()
+            );
+        }
+    }
+    dir_file.sync_all().map_err(|e| {
+        anyhow::anyhow!(
+            "fsync parent directory `{}` ({action}): {e}",
+            target_dir.display()
+        )
+    })
+}
+
+/// Opens an existing anchored subdirectory without following symlinks and
+/// durably flushes its directory entries via `fsync`.
+pub fn sync_parent_dir_under_anchor(anchor_dir: &Path, rel_dirs: &[&str]) -> anyhow::Result<()> {
+    for seg in rel_dirs {
+        validate_rel_segment(seg).map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    #[cfg(unix)]
+    {
+        use rustix::fs::{CWD, Mode, OFlags, openat};
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut dir_fd = openat(CWD, anchor_dir, dir_flags, Mode::empty()).map_err(|e| {
+            anyhow::anyhow!(
+                "open anchor dir {} without symlinks: {e}",
+                anchor_dir.display()
+            )
+        })?;
+        let mut target_dir = anchor_dir.to_path_buf();
+        for seg in rel_dirs {
+            dir_fd = openat(&dir_fd, *seg, dir_flags, Mode::empty()).map_err(|e| {
+                anyhow::anyhow!(
+                    "open anchored dir `{seg}` under {}: {e}",
+                    target_dir.display()
+                )
+            })?;
+            target_dir.push(seg);
+        }
+        let dir_file = fs::File::from(dir_fd);
+        sync_dir_file_checked(&dir_file, &target_dir, "retry parent sync")
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (anchor_dir, rel_dirs);
+        Ok(())
+    }
+}
+
+/// Atomically creates (or replaces when `create_new_only == false`) a private (`0600`)
+/// regular file strictly beneath `anchor_dir`, creating missing intermediate
+/// directories without following symlinks and `fsync`ing both the file and parent dir.
+pub fn write_regular_file_under_anchor(
+    anchor_dir: &Path,
+    rel_dirs: &[&str],
+    filename: &str,
+    data: &[u8],
+    create_new_only: bool,
+) -> anyhow::Result<PathBuf> {
+    use std::io::Write as _;
+
+    for seg in rel_dirs {
+        validate_rel_segment(seg).map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    validate_rel_segment(filename).map_err(|e| anyhow::anyhow!("{e}"))?;
+    ensure_dir_no_symlink(anchor_dir)?;
+    ensure_dir_no_symlink_under(anchor_dir, rel_dirs)?;
+
+    let mut target_dir = anchor_dir.to_path_buf();
+    for seg in rel_dirs {
+        target_dir.push(seg);
+    }
+    let final_path = target_dir.join(filename);
+
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, CWD, Mode, OFlags, fstat, mkdirat, openat, renameat, unlinkat};
+        use rustix::io::Errno;
+
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut dir_fd = openat(CWD, anchor_dir, dir_flags, Mode::empty()).map_err(|e| {
+            anyhow::anyhow!(
+                "open anchor dir {} without symlinks: {e}",
+                anchor_dir.display()
+            )
+        })?;
+        for seg in rel_dirs {
+            match openat(&dir_fd, *seg, dir_flags, Mode::empty()) {
+                Ok(next) => dir_fd = next,
+                Err(Errno::NOENT) => {
+                    let _ = mkdirat(&dir_fd, *seg, Mode::from_raw_mode(0o700));
+                    dir_fd = openat(&dir_fd, *seg, dir_flags, Mode::empty()).map_err(|e| {
+                        anyhow::anyhow!("open newly created dir `{seg}` without symlinks: {e}")
+                    })?;
+                }
+                Err(e) => {
+                    anyhow::bail!(
+                        "refusing symlinked or non-directory component `{seg}` under {}: {e}",
+                        anchor_dir.display()
+                    );
+                }
+            }
+        }
+
+        if create_new_only {
+            let file_fd = openat(
+                &dir_fd,
+                filename,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )
+            .map_err(|e| {
+                let io_err = std::io::Error::from(e);
+                anyhow::Error::new(io_err).context(format!(
+                    "create exclusive `{filename}` under {}",
+                    target_dir.display()
+                ))
+            })?;
+            let mut file = fs::File::from(file_fd);
+            if let Err(err) = file.write_all(data).and_then(|()| file.sync_all()) {
+                drop(file);
+                let _ = unlinkat(&dir_fd, filename, AtFlags::empty());
+                return Err(err.into());
+            }
+            drop(file);
+            let dir_file = fs::File::from(dir_fd);
+            sync_dir_file_checked(
+                &dir_file,
+                &target_dir,
+                &format!("after creating `{filename}`"),
+            )?;
+            return Ok(final_path);
+        }
+
+        // If replacing an existing file, verify it is a regular single-link file first.
+        if let Ok(existing_fd) = openat(
+            &dir_fd,
+            filename,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) {
+            let st = fstat(&existing_fd).map_err(|e| anyhow::anyhow!("fstat `{filename}`: {e}"))?;
+            const S_IFMT: u32 = 0o170000;
+            const S_IFREG: u32 = 0o100000;
+            if (st.st_mode as u32 & S_IFMT) != S_IFREG || st.st_nlink > 1 {
+                anyhow::bail!("refusing to replace non-regular or hard-linked file `{filename}`");
+            }
+        }
+
+        let tmp_name = format!(".{filename}.{}.tmp", uuid::Uuid::new_v4().simple());
+        let tmp_fd = openat(
+            &dir_fd,
+            tmp_name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+        .map_err(|e| anyhow::anyhow!("create temp file `{tmp_name}`: {e}"))?;
+        let mut tmp_file = fs::File::from(tmp_fd);
+        if let Err(err) = tmp_file.write_all(data).and_then(|()| tmp_file.sync_all()) {
+            drop(tmp_file);
+            let _ = unlinkat(&dir_fd, tmp_name.as_str(), AtFlags::empty());
+            return Err(err.into());
+        }
+        drop(tmp_file);
+        if let Err(err) = renameat(&dir_fd, tmp_name.as_str(), &dir_fd, filename) {
+            let _ = unlinkat(&dir_fd, tmp_name.as_str(), AtFlags::empty());
+            anyhow::bail!("atomic rename `{tmp_name}` -> `{filename}` failed: {err}");
+        }
+        let dir_file = fs::File::from(dir_fd);
+        sync_dir_file_checked(
+            &dir_file,
+            &target_dir,
+            &format!("after committing `{filename}`"),
+        )?;
+        Ok(final_path)
+    }
+
+    #[cfg(not(unix))]
+    {
+        if create_new_only {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&final_path)?;
+            if let Err(err) = file.write_all(data).and_then(|()| file.sync_all()) {
+                drop(file);
+                let _ = fs::remove_file(&final_path);
+                return Err(err.into());
+            }
+            return Ok(final_path);
+        }
+        let tmp_path =
+            target_dir.join(format!(".{filename}.{}.tmp", uuid::Uuid::new_v4().simple()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        if let Err(err) = file.write_all(data).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        drop(file);
+        if let Err(err) = fs::rename(&tmp_path, &final_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        Ok(final_path)
+    }
 }
 
 #[cfg(test)]

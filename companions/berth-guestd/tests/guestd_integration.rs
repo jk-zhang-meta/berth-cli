@@ -65,6 +65,7 @@ fn start_session_msg(session_id: &str, argv: Vec<&str>, prompt: Option<&str>) ->
         workstation_host_arch: Some("x86_64".to_string()),
         workstation_shell: Some("/bin/sh".to_string()),
         workstation_mode: Some("standard".to_string()),
+        ephemeral_session_mount_relpath: None,
     }
 }
 
@@ -1895,4 +1896,624 @@ fn exec_trampoline_waits_for_gate_then_chdirs_into_late_mounted_dir_and_execs() 
     );
     assert_eq!(lines[1], "TRAMPOLINE_OK");
     assert!(marker_file.exists());
+}
+
+#[tokio::test]
+async fn ephemeral_phantom_projection_preserves_legacy_home_skips_seeded_baseline_and_drains_before_exit()
+ {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STD;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg = make_daemon_config(tmp.path());
+    let legacy_dir = cfg.home_dir.join(".claude/projects/-workspace");
+    fs::create_dir_all(&legacy_dir).expect("mkdir legacy");
+    let legacy_file = legacy_dir.join("legacy-pre-v870.jsonl");
+    fs::write(&legacy_file, b"{\"legacy\":true}\n").expect("write legacy");
+
+    let mock_ops = Arc::new(MockGuestOsOps::new());
+    let daemon = GuestDaemon::new(cfg.clone(), mock_ops);
+
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let client_mux = Arc::new(StreamMux::new_client(client_io));
+    let server_mux = Arc::new(StreamMux::new_server(server_io));
+    let daemon_task = tokio::spawn({
+        let d = Arc::clone(&daemon);
+        let m = Arc::clone(&server_mux);
+        async move { d.serve_mux(m).await }
+    });
+
+    let ctrl = client_mux
+        .open_stream(ChannelKind::Control)
+        .await
+        .expect("open control");
+
+    // 1. Hello advertises `session-projection-v1`.
+    ctrl.send_control(&ControlEnvelope::new(
+        1,
+        ControlMessage::Hello {
+            protocol_version: berth_protocol::PROTOCOL_VERSION,
+            vm_epoch: 1,
+            account_key: "acct-v870".to_string(),
+            client_nonce: "nonce".to_string(),
+        },
+    ))
+    .await
+    .expect("send hello");
+    let hello_ack = ctrl.recv_control().await.expect("recv").expect("hello ack");
+    match hello_ack.payload {
+        ControlMessage::HelloAck { capabilities, .. } => {
+            assert!(
+                capabilities.iter().any(|c| c == "session-projection-v1"),
+                "expected session-projection-v1 in {capabilities:?}"
+            );
+        }
+        other => panic!("expected HelloAck, got {other:?}"),
+    }
+
+    // 2. Start session with ephemeral `.claude/projects` phantom mount.
+    // The shell sleeps briefly so we can seed, attach live watcher, append new
+    // lines into the phantom backing dir, and verify final drain happens BEFORE exit.
+    let mut start_msg = start_session_msg("sess-phantom", vec!["/bin/sh", "-c", "sleep 0.6"], None);
+    if let ControlMessage::StartSession {
+        ref mut ephemeral_session_mount_relpath,
+        ..
+    } = start_msg
+    {
+        *ephemeral_session_mount_relpath = Some(".claude/projects".to_string());
+    }
+    ctrl.send_control(&ControlEnvelope::new(2, start_msg))
+        .await
+        .expect("send start");
+    let started = ctrl.recv_control().await.expect("recv").expect("started");
+    assert!(matches!(
+        started.payload,
+        ControlMessage::SessionStarted { .. }
+    ));
+
+    // 3. Seed an existing host session into the phantom directory.
+    let seeded_rel = ".claude/projects/-workspace/11111111-1111-4111-8111-111111111111.jsonl";
+    let seeded_bytes = b"{\"type\":\"user\",\"cwd\":\"/workspace\",\"text\":\"seed\"}\n";
+    let seeded_sha = berth_guestd::session_sync::sha256_hex(seeded_bytes);
+    ctrl.send_control(&ControlEnvelope::new(
+        3,
+        ControlMessage::SeedHomeFileChunk {
+            session_id: "sess-phantom".to_string(),
+            rel_path: seeded_rel.to_string(),
+            offset: 0,
+            total_bytes: seeded_bytes.len() as u64,
+            sha256_hex: seeded_sha,
+            mtime_secs: None,
+            data_b64: BASE64_STD.encode(seeded_bytes),
+            eof: true,
+        },
+    ))
+    .await
+    .expect("send seed");
+    let seed_ack = ctrl.recv_control().await.expect("recv").expect("seed ack");
+    assert!(matches!(
+        seed_ack.payload,
+        ControlMessage::SeedHomeFileAck { ref status, .. } if status == "written"
+    ));
+
+    // Legacy home_dir MUST NOT contain the seeded phantom file AND MUST still hold legacy_file!
+    assert!(!cfg.home_dir.join(seeded_rel).exists());
+    assert_eq!(
+        fs::read(&legacy_file).expect("legacy"),
+        b"{\"legacy\":true}\n"
+    );
+
+    // 4. Open bidirectional `ChannelKind::SessionSync` live watcher.
+    let sync_stream = client_mux
+        .open_stream(ChannelKind::SessionSync)
+        .await
+        .expect("open sync");
+    let (sync_rd, sync_wr) = sync_stream.split();
+    sync_wr
+        .send_control(&ControlEnvelope::new(
+            10,
+            ControlMessage::SessionProjectionWatch {
+                session_id: "sess-phantom".to_string(),
+                account_key: "acct-v870".to_string(),
+                provider: "claude".to_string(),
+            },
+        ))
+        .await
+        .expect("send watch");
+    let ready = sync_rd.recv_control().await.expect("recv").expect("ready");
+    assert!(matches!(
+        ready.payload,
+        ControlMessage::SessionProjectionReady {
+            baseline_files: 1,
+            ..
+        }
+    ));
+
+    // 5. Append a new turn to the seeded file AND create a brand-new session inside phantom dir.
+    let phantom_root = cfg.sessions_base_dir.join("sess-phantom/session-phantom");
+    let appended_line = b"{\"type\":\"assistant\",\"cwd\":\"/workspace\",\"text\":\"new_turn\"}\n";
+    {
+        use std::io::Write as _;
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(phantom_root.join("-workspace/11111111-1111-4111-8111-111111111111.jsonl"))
+            .expect("open phantom seeded");
+        f.write_all(appended_line).expect("append");
+    }
+    let brand_new_line = b"{\"type\":\"user\",\"cwd\":\"/workspace\",\"text\":\"brand_new\"}\n";
+    fs::write(
+        phantom_root.join("-workspace/22222222-2222-4222-8222-222222222222.jsonl"),
+        brand_new_line,
+    )
+    .expect("write brand new");
+
+    // 6. Receive deltas, ACK them durably, and assert `SessionProjectionDrained` arrives
+    // cleanly without ever replaying the seeded prefix!
+    let mut received: std::collections::BTreeMap<String, Vec<(u64, Vec<u8>)>> =
+        std::collections::BTreeMap::new();
+    let mut saw_drained = false;
+    while let Ok(Some(env)) = sync_rd.recv_control().await {
+        match env.payload {
+            ControlMessage::SessionSyncChunk {
+                rel_path,
+                generation,
+                offset,
+                total_bytes,
+                data_b64,
+                eof,
+                ..
+            } => {
+                let raw = BASE64_STD.decode(data_b64).expect("b64");
+                received.entry(rel_path).or_default().push((offset, raw));
+                if eof {
+                    sync_wr
+                        .send_control(&ControlEnvelope::new(
+                            env.id,
+                            ControlMessage::SessionSyncAck {
+                                generation,
+                                offset: total_bytes.unwrap_or(offset),
+                                durable: true,
+                            },
+                        ))
+                        .await
+                        .expect("send durable ack");
+                }
+            }
+            ControlMessage::SessionProjectionDrained {
+                synced_files,
+                synced_chunks,
+                ..
+            } => {
+                assert_eq!(synced_files, 2);
+                assert!(synced_chunks >= 2);
+                saw_drained = true;
+                let _ = sync_wr.finish().await;
+                break;
+            }
+            other => panic!("unexpected SessionSync message: {other:?}"),
+        }
+    }
+    assert!(
+        saw_drained,
+        "expected SessionProjectionDrained on clean exit"
+    );
+
+    // Verify seeded file ONLY sent the newly appended bytes starting at seeded_bytes.len()!
+    let seeded_deltas = received.get(seeded_rel).expect("seeded file delta");
+    assert_eq!(seeded_deltas.len(), 1);
+    assert_eq!(seeded_deltas[0].0, seeded_bytes.len() as u64);
+    assert_eq!(seeded_deltas[0].1.as_slice(), appended_line);
+
+    // Verify brand-new file streamed from offset 0.
+    let new_rel = ".claude/projects/-workspace/22222222-2222-4222-8222-222222222222.jsonl";
+    let new_deltas = received.get(new_rel).expect("brand new file delta");
+    assert_eq!(new_deltas[0].0, 0);
+    assert_eq!(new_deltas[0].1.as_slice(), brand_new_line);
+
+    // Verify SessionExited arrives cleanly after drain.
+    let exited = ctrl.recv_control().await.expect("recv").expect("exited");
+    assert!(matches!(
+        exited.payload,
+        ControlMessage::SessionExited { exit_code: 0, .. }
+    ));
+
+    // Legacy home file STILL untouched!
+    assert_eq!(
+        fs::read(&legacy_file).expect("legacy"),
+        b"{\"legacy\":true}\n"
+    );
+
+    client_mux.close().await;
+    let _ = daemon_task.await;
+}
+
+#[tokio::test]
+async fn ephemeral_phantom_nack_emits_incomplete_error_while_still_draining_healthy_files() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg = make_daemon_config(tmp.path());
+    let sessions_base = cfg.sessions_base_dir.clone();
+    let mock_ops = Arc::new(MockGuestOsOps::new());
+    let daemon = GuestDaemon::new(cfg.clone(), mock_ops);
+
+    let (client_io, server_io) = tokio::io::duplex(512 * 1024);
+    let client_mux = Arc::new(StreamMux::new_client(client_io));
+    let server_mux = Arc::new(StreamMux::new_server(server_io));
+    let daemon_task = tokio::spawn({
+        let d = Arc::clone(&daemon);
+        let m = Arc::clone(&server_mux);
+        async move { d.serve_mux(m).await }
+    });
+
+    let ctrl = client_mux
+        .open_stream(ChannelKind::Control)
+        .await
+        .expect("open control");
+
+    let sid = "sess-phantom-nack-1";
+    let mut start_msg = start_session_msg(sid, vec!["/bin/sh", "-c", "sleep 0.1"], None);
+    if let ControlMessage::StartSession {
+        ref mut ephemeral_session_mount_relpath,
+        ..
+    } = start_msg
+    {
+        *ephemeral_session_mount_relpath = Some(".claude/projects".to_string());
+    }
+    ctrl.send_control(&ControlEnvelope::new(1, start_msg))
+        .await
+        .expect("send start");
+    let started = ctrl.recv_control().await.expect("recv").expect("started");
+    assert!(matches!(
+        started.payload,
+        ControlMessage::SessionStarted { .. }
+    ));
+
+    let phantom_ws = sessions_base
+        .join(sid)
+        .join("session-phantom")
+        .join("-workspace");
+    fs::create_dir_all(&phantom_ws).expect("mkdir phantom ws");
+
+    let sync_stream = client_mux
+        .open_stream(ChannelKind::SessionSync)
+        .await
+        .expect("open sync");
+    let (sync_rd, sync_wr) = sync_stream.split();
+    sync_wr
+        .send_control(&ControlEnvelope::new(
+            2,
+            ControlMessage::SessionProjectionWatch {
+                session_id: sid.to_string(),
+                account_key: "acct-nack".to_string(),
+                provider: "claude".to_string(),
+            },
+        ))
+        .await
+        .expect("send watch");
+    let ready = sync_rd.recv_control().await.expect("recv").expect("ready");
+    assert!(matches!(
+        ready.payload,
+        ControlMessage::SessionProjectionReady { .. }
+    ));
+
+    // Write one bad file (that host will NACK) and one good file (that host will ACK).
+    fs::write(
+        phantom_ws.join("aaaa1111-1111-4111-8111-111111111111.jsonl"),
+        b"{\"bad\":true}\n",
+    )
+    .expect("write bad");
+    fs::write(
+        phantom_ws.join("bbbb2222-2222-4222-8222-222222222222.jsonl"),
+        b"{\"good\":true}\n",
+    )
+    .expect("write good");
+
+    // Release start_gate via Pty so child runs and exits.
+    let pty = client_mux
+        .open_stream(ChannelKind::Pty)
+        .await
+        .expect("open pty");
+    pty.send_message(bytes::Bytes::from(
+        serde_json::to_vec(&serde_json::json!({ "session_id": sid })).unwrap(),
+    ))
+    .await
+    .expect("bind pty");
+
+    let mut acked_good = false;
+    let mut saw_incomplete_err = false;
+    while let Ok(Some(env)) = sync_rd.recv_control().await {
+        match env.payload {
+            ControlMessage::SessionSyncChunk {
+                rel_path,
+                generation,
+                offset,
+                total_bytes,
+                eof,
+                ..
+            } => {
+                if eof {
+                    let is_good = rel_path.contains("bbbb2222");
+                    if is_good {
+                        acked_good = true;
+                    }
+                    sync_wr
+                        .send_control(&ControlEnvelope::new(
+                            env.id,
+                            ControlMessage::SessionSyncAck {
+                                generation,
+                                offset: total_bytes.unwrap_or(offset),
+                                durable: is_good,
+                            },
+                        ))
+                        .await
+                        .expect("send ack/nack");
+                }
+            }
+            ControlMessage::Error { code, .. } if code == "E_PROJECTION_DRAIN_INCOMPLETE" => {
+                saw_incomplete_err = true;
+                let _ = sync_wr.finish().await;
+                break;
+            }
+            ControlMessage::SessionProjectionDrained { .. } => {
+                panic!("MUST NOT emit SessionProjectionDrained after unrecovered host NACK!");
+            }
+            other => panic!("unexpected SessionSync message: {other:?}"),
+        }
+    }
+    assert!(
+        acked_good,
+        "healthy sibling file MUST still drain despite NACK on bad file"
+    );
+    assert!(
+        saw_incomplete_err,
+        "must emit E_PROJECTION_DRAIN_INCOMPLETE instead of Drained on unrecovered NACK"
+    );
+
+    let exited = ctrl.recv_control().await.expect("recv").expect("exited");
+    assert!(matches!(
+        exited.payload,
+        ControlMessage::SessionExited { exit_code: 0, .. }
+    ));
+
+    client_mux.close().await;
+    let _ = daemon_task.await;
+}
+
+#[tokio::test]
+async fn phantom_double_fault_refuses_shutdown_until_emergency_recovery_acks() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg = make_daemon_config(tmp.path());
+    // Block guest `/home/dev/.local` by placing a regular file where the
+    // durable recovery directory would be created -> forces double fault!
+    fs::create_dir_all(&cfg.home_dir).expect("mkdir home");
+    fs::write(cfg.home_dir.join(".local"), b"block-recovery-dir").expect("block .local");
+    let sessions_base = cfg.sessions_base_dir.clone();
+
+    let mock_ops = Arc::new(MockGuestOsOps::new());
+    let daemon = GuestDaemon::new(cfg, mock_ops);
+
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let client_mux = Arc::new(StreamMux::new_client(client_io));
+    let server_mux = Arc::new(StreamMux::new_server(server_io));
+    let daemon_task = tokio::spawn({
+        let d = Arc::clone(&daemon);
+        let m = Arc::clone(&server_mux);
+        async move { d.serve_mux(m).await }
+    });
+
+    let ctrl = client_mux
+        .open_stream(ChannelKind::Control)
+        .await
+        .expect("open ctrl");
+
+    ctrl.send_control(&ControlEnvelope::new(
+        1,
+        ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            vm_epoch: 1,
+            account_key: "acct-df".to_string(),
+            client_nonce: "nonce-df".to_string(),
+        },
+    ))
+    .await
+    .expect("hello");
+    let _ = ctrl.recv_control().await.expect("recv").expect("hello ack");
+
+    let sid = "sess-phantom-df";
+    let mut start = start_session_msg(sid, vec!["/bin/sh", "-c", "sleep 0.1"], None);
+    if let ControlMessage::StartSession {
+        ref mut ephemeral_session_mount_relpath,
+        ..
+    } = start
+    {
+        *ephemeral_session_mount_relpath = Some(".claude/projects".to_string());
+    }
+    ctrl.send_control(&ControlEnvelope::new(2, start))
+        .await
+        .expect("start");
+    let _ = ctrl.recv_control().await.expect("recv").expect("started");
+
+    let phantom_ws = sessions_base
+        .join(sid)
+        .join("session-phantom")
+        .join("-workspace");
+    fs::create_dir_all(&phantom_ws).expect("mkdir phantom ws");
+    let payload = b"{\"msg\":\"MUST_SURVIVE_DOUBLE_FAULT\"}\n";
+    fs::write(
+        phantom_ws.join("dddd4444-4444-4444-8444-444444444444.jsonl"),
+        payload,
+    )
+    .expect("write transcript");
+
+    let sync = client_mux
+        .open_stream(ChannelKind::SessionSync)
+        .await
+        .expect("open sync");
+    let (sync_rd, sync_wr) = sync.split();
+    sync_wr
+        .send_control(&ControlEnvelope::new(
+            3,
+            ControlMessage::SessionProjectionWatch {
+                session_id: sid.to_string(),
+                account_key: "acct-df".to_string(),
+                provider: "claude".to_string(),
+            },
+        ))
+        .await
+        .expect("watch");
+    let _ = sync_rd.recv_control().await.expect("recv").expect("ready");
+
+    // Release child via PTY.
+    let pty = client_mux
+        .open_stream(ChannelKind::Pty)
+        .await
+        .expect("open pty");
+    pty.send_message(bytes::Bytes::from(
+        serde_json::to_vec(&serde_json::json!({ "session_id": sid })).unwrap(),
+    ))
+    .await
+    .expect("bind pty");
+
+    // Host NACKs the chunk -> forces guest into durable `/home/dev` recovery,
+    // which ALSO fails because `.local` is a file!
+    while let Ok(Some(env)) = sync_rd.recv_control().await {
+        match env.payload {
+            ControlMessage::SessionSyncChunk {
+                generation,
+                offset,
+                total_bytes,
+                eof,
+                ..
+            } => {
+                if eof {
+                    sync_wr
+                        .send_control(&ControlEnvelope::new(
+                            env.id,
+                            ControlMessage::SessionSyncAck {
+                                generation,
+                                offset: total_bytes.unwrap_or(offset),
+                                durable: false,
+                            },
+                        ))
+                        .await
+                        .expect("nack");
+                }
+            }
+            ControlMessage::Error { code, .. } if code == "E_PROJECTION_DRAIN_INCOMPLETE" => {
+                let _ = sync_wr.finish().await;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    // Control stream MUST emit E_PHANTOM_RECOVERY_FAILED immediately before SessionExited!
+    let recovery_err = ctrl.recv_control().await.expect("recv").expect("rec err");
+    assert!(
+        matches!(
+            recovery_err.payload,
+            ControlMessage::Error { ref code, .. } if code == "E_PHANTOM_RECOVERY_FAILED"
+        ),
+        "expected E_PHANTOM_RECOVERY_FAILED before SessionExited, got {:?}",
+        recovery_err.payload
+    );
+    let exited = ctrl.recv_control().await.expect("recv").expect("exited");
+    assert!(matches!(
+        exited.payload,
+        ControlMessage::SessionExited { exit_code: 0, .. }
+    ));
+
+    // Attempt Shutdown while volatile phantom is STILL unpreserved -> MUST BE REFUSED!
+    ctrl.send_control(&ControlEnvelope::new(
+        10,
+        ControlMessage::Shutdown {
+            grace_ms: 500,
+            fstrim: false,
+        },
+    ))
+    .await
+    .expect("send refused shutdown");
+    let refused = ctrl.recv_control().await.expect("recv").expect("refused");
+    assert_eq!(refused.id, 10);
+    assert!(
+        matches!(
+            refused.payload,
+            ControlMessage::Error { ref code, .. } if code == "E_SHUTDOWN_REFUSED_UNPRESERVED_DATA"
+        ),
+        "Shutdown MUST be refused while volatile phantom holds unpreserved data, got {:?}",
+        refused.payload
+    );
+
+    // Host performs emergency `__phantom_recovery__` pull and ACKs durably!
+    let rec = client_mux
+        .open_stream(ChannelKind::SessionSync)
+        .await
+        .expect("open rec sync");
+    let (rec_rd, rec_wr) = rec.split();
+    rec_wr
+        .send_control(&ControlEnvelope::new(
+            11,
+            ControlMessage::SessionSyncRequest {
+                account_key: "acct-df".to_string(),
+                provider: "__phantom_recovery__".to_string(),
+                since_generation: 0,
+            },
+        ))
+        .await
+        .expect("req rec");
+
+    let mut recovered_bytes = Vec::new();
+    let mut rec_drained = false;
+    while let Ok(Some(env)) = rec_rd.recv_control().await {
+        match env.payload {
+            ControlMessage::SessionSyncChunk {
+                generation,
+                data_b64,
+                total_bytes,
+                eof,
+                ..
+            } => {
+                use base64::Engine as _;
+                let chunk = base64::engine::general_purpose::STANDARD
+                    .decode(data_b64.as_bytes())
+                    .expect("b64");
+                recovered_bytes.extend_from_slice(&chunk);
+                if eof {
+                    rec_wr
+                        .send_control(&ControlEnvelope::new(
+                            env.id,
+                            ControlMessage::SessionSyncAck {
+                                generation,
+                                offset: total_bytes.unwrap_or(recovered_bytes.len() as u64),
+                                durable: true,
+                            },
+                        ))
+                        .await
+                        .expect("rec ack");
+                }
+            }
+            ControlMessage::SessionProjectionDrained { session_id, .. }
+                if session_id == "__phantom_recovery__" =>
+            {
+                rec_drained = true;
+                let _ = rec_wr.finish().await;
+                break;
+            }
+            other => panic!("unexpected recovery msg: {other:?}"),
+        }
+    }
+    assert!(rec_drained, "emergency recovery MUST complete cleanly");
+    assert_eq!(recovered_bytes, payload);
+
+    // NOW Shutdown MUST succeed cleanly!
+    ctrl.send_control(&ControlEnvelope::new(
+        12,
+        ControlMessage::Shutdown {
+            grace_ms: 500,
+            fstrim: false,
+        },
+    ))
+    .await
+    .expect("send final shutdown");
+    let report = daemon_task.await.expect("join").expect("ok");
+    assert!(report.graceful);
 }

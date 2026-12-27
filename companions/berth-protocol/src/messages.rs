@@ -151,6 +151,12 @@ pub enum ControlMessage {
         workstation_shell: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workstation_mode: Option<String>,
+        /// Relative directory under `/home/dev` (allowlisted by guestd, e.g.
+        /// `.claude/projects`, `.codex/sessions`, `.grok/sessions`) backed by a
+        /// per-session ephemeral `tmpfs` mount for host-authoritative session
+        /// projection (`session-projection-v1`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ephemeral_session_mount_relpath: Option<String>,
     },
     SessionStarted {
         session_id: String,
@@ -287,6 +293,25 @@ pub enum ControlMessage {
         offset: u64,
         durable: bool,
     },
+    /// Opens a live per-session phantom write-back watcher on
+    /// `ChannelKind::SessionSync` (`session-projection-v1`).
+    SessionProjectionWatch {
+        session_id: String,
+        account_key: String,
+        provider: String,
+    },
+    /// Confirms the guest live watcher is armed and seeded baselines are active.
+    SessionProjectionReady {
+        session_id: String,
+        baseline_files: u32,
+    },
+    /// Confirms final post-exit scan, delta transfer, and host durable ACKs
+    /// completed before phantom staging cleanup and `SessionExited`.
+    SessionProjectionDrained {
+        session_id: String,
+        synced_chunks: u64,
+        synced_files: u32,
+    },
     Shutdown {
         grace_ms: u64,
         fstrim: bool,
@@ -344,6 +369,7 @@ impl fmt::Debug for ControlMessage {
                 workstation_host_arch,
                 workstation_shell,
                 workstation_mode,
+                ephemeral_session_mount_relpath,
             } => f
                 .debug_struct("StartSession")
                 .field("session_id", session_id)
@@ -367,6 +393,10 @@ impl fmt::Debug for ControlMessage {
                 .field("workstation_host_arch", workstation_host_arch)
                 .field("workstation_shell", workstation_shell)
                 .field("workstation_mode", workstation_mode)
+                .field(
+                    "ephemeral_session_mount_relpath",
+                    ephemeral_session_mount_relpath,
+                )
                 .finish(),
             Self::SessionStarted { session_id, pid } => f
                 .debug_struct("SessionStarted")
@@ -621,6 +651,34 @@ impl fmt::Debug for ControlMessage {
                 .field("offset", offset)
                 .field("durable", durable)
                 .finish(),
+            Self::SessionProjectionWatch {
+                session_id,
+                account_key,
+                provider,
+            } => f
+                .debug_struct("SessionProjectionWatch")
+                .field("session_id", session_id)
+                .field("account_key", account_key)
+                .field("provider", provider)
+                .finish(),
+            Self::SessionProjectionReady {
+                session_id,
+                baseline_files,
+            } => f
+                .debug_struct("SessionProjectionReady")
+                .field("session_id", session_id)
+                .field("baseline_files", baseline_files)
+                .finish(),
+            Self::SessionProjectionDrained {
+                session_id,
+                synced_chunks,
+                synced_files,
+            } => f
+                .debug_struct("SessionProjectionDrained")
+                .field("session_id", session_id)
+                .field("synced_chunks", synced_chunks)
+                .field("synced_files", synced_files)
+                .finish(),
             Self::Shutdown { grace_ms, fstrim } => f
                 .debug_struct("Shutdown")
                 .field("grace_ms", grace_ms)
@@ -681,6 +739,7 @@ mod tests {
                 workstation_host_arch: Some("aarch64".to_string()),
                 workstation_shell: Some("/bin/sh".to_string()),
                 workstation_mode: Some("standard".to_string()),
+                ephemeral_session_mount_relpath: Some(".claude/projects".to_string()),
             },
             ControlMessage::SessionStarted {
                 session_id: "sess-001".to_string(),
@@ -826,6 +885,20 @@ mod tests {
                 offset: 128,
                 durable: true,
             },
+            ControlMessage::SessionProjectionWatch {
+                session_id: "sess-001".to_string(),
+                account_key: "acct-alpha".to_string(),
+                provider: "claude".to_string(),
+            },
+            ControlMessage::SessionProjectionReady {
+                session_id: "sess-001".to_string(),
+                baseline_files: 3,
+            },
+            ControlMessage::SessionProjectionDrained {
+                session_id: "sess-001".to_string(),
+                synced_chunks: 12,
+                synced_files: 2,
+            },
             ControlMessage::Shutdown {
                 grace_ms: 5000,
                 fstrim: true,
@@ -883,6 +956,7 @@ mod tests {
                 workstation_host_arch: None,
                 workstation_shell: None,
                 workstation_mode: None,
+                ephemeral_session_mount_relpath: None,
             },
         );
 
@@ -1005,6 +1079,7 @@ mod tests {
                 workstation_host_arch: Some("x86_64".to_string()),
                 workstation_shell: Some("/bin/sh".to_string()),
                 workstation_mode: Some("standard".to_string()),
+                ephemeral_session_mount_relpath: Some(".claude/projects".to_string()),
             },
         );
         let wire = full.encode_json_bytes().expect("encode v8.5.0");

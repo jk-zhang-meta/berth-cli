@@ -324,6 +324,47 @@ pub fn discover_unified_sessions(
         }
     }
 
+    // Deduplicate Cage / vm-mirror entries ONLY for `HostAuthoritativePhantom`
+    // providers (`claude`, `codex`, `grok`) when an authoritative Host session
+    // with the exact same `(canonical_provider, session_id)` exists.
+    // `GuestAuthoritativeMirror` providers (such as `agy`) retain their VM mirror
+    // rows even if a host copy exists with the same ID!
+    let adapter_registry = crate::agent_adapter::AgentRegistry::builtin();
+    let is_host_authoritative_provider = |provider: &str| -> bool {
+        canonical_agent_name(provider)
+            .ok()
+            .and_then(|canon| adapter_registry.resolve(canon))
+            .is_some_and(|a| {
+                a.session_store().persistence
+                    == crate::agent_adapter::SessionPersistenceMode::HostAuthoritativePhantom
+            })
+    };
+    let host_keys: std::collections::HashSet<(String, String)> = rows
+        .iter()
+        .filter(|r| {
+            matches!(r.origin, SessionOrigin::Host) && is_host_authoritative_provider(&r.provider)
+        })
+        .map(|r| {
+            let p = canonical_agent_name(&r.provider)
+                .map(str::to_string)
+                .unwrap_or_else(|_| r.provider.clone());
+            (p, r.session_id.clone())
+        })
+        .collect();
+    if !host_keys.is_empty() {
+        rows.retain(|r| {
+            if !matches!(r.origin, SessionOrigin::Cage(_))
+                || !is_host_authoritative_provider(&r.provider)
+            {
+                return true;
+            }
+            let p = canonical_agent_name(&r.provider)
+                .map(str::to_string)
+                .unwrap_or_else(|_| r.provider.clone());
+            !host_keys.contains(&(p, r.session_id.clone()))
+        });
+    }
+
     // 4. Include local vault cache records across all registered store caches.
     let mut existing_vids: std::collections::HashSet<String> =
         rows.iter().filter_map(|r| r.vault_id.clone()).collect();
@@ -1676,6 +1717,99 @@ pub fn materialize_session_into_cage(
     canonical.workspace = Some(target_workspace.to_path_buf());
 
     write_canonical_into_cage(&canonical, target_agent, target_workspace, target_cage_home)
+}
+
+/// Materializes (or directly reuses) a unified session in native host storage
+/// (`real_home`) anchored at `target_workspace` for host-authoritative agents
+/// (`claude`, `codex`, `grok`).
+///
+/// - Same-provider Host sessions already residing in `target_workspace` are
+///   reused zero-copy under their exact native `session_id`.
+/// - Cross-provider conversions (`--to codex`/`claude`/`grok`), Cloud Vault /
+///   Local Store restores, legacy Cage sessions, or Host sessions moving into a
+///   different workspace are written directly into native host storage so both
+///   Berth's ephemeral VM phantom and local native CLIs can resume them.
+pub fn materialize_session_into_host(
+    paths: &BerthPaths,
+    row: &UnifiedSessionRow,
+    target_agent: &'static str,
+    target_workspace: &Path,
+    real_home: &Path,
+    decryption: &BundleDecryption,
+) -> Result<PreparedResume> {
+    let target_canon =
+        fs::canonicalize(target_workspace).unwrap_or_else(|_| target_workspace.to_path_buf());
+
+    if matches!(row.origin, SessionOrigin::Host)
+        && canonical_agent_name(&row.provider).ok() == Some(target_agent)
+        && let Some(ref src) = row.source_path
+        && src.is_file()
+    {
+        let same_ws = !row.workspace.trim().is_empty() && {
+            let row_ws = fs::canonicalize(&row.workspace)
+                .unwrap_or_else(|_| PathBuf::from(&row.workspace));
+            row_ws == target_canon
+        };
+        if same_ws {
+            return Ok(PreparedResume {
+                target_agent,
+                target_session_id: row.session_id.clone(),
+                native_resume_args: native_resume_args_for(target_agent, &row.session_id),
+                target_workspace: target_canon,
+                written_paths: vec![src.clone()],
+                warnings: Vec::new(),
+            });
+        }
+    }
+
+    let mut canonical = load_canonical_session(paths, row, decryption)?;
+    if canonical.messages.is_empty() {
+        bail!(
+            "refusing to materialize empty session `{}` ({} -> {}): source transcript yielded 0 conversational messages",
+            row.session_id,
+            row.provider,
+            target_agent
+        );
+    }
+    canonical.workspace = Some(target_canon.clone());
+
+    let opts = WriteOptions { force: false };
+    let written = match target_agent {
+        "claude" => ClaudeCode.write_session_to_cage_home(real_home, &canonical, &opts)?,
+        "codex" => {
+            let host_provider =
+                crate::vm::host_session_store::detect_host_codex_model_provider(real_home);
+            let w = Codex.write_session_to_cage_home_with_provider(
+                real_home,
+                &canonical,
+                &host_provider,
+            )?;
+            if let Some(rollout) = w.paths.first() {
+                let _ = crate::providers::codex::register_host_thread_if_missing(
+                    real_home,
+                    &w.session_id,
+                    rollout,
+                    &target_canon,
+                );
+            }
+            w
+        }
+        "grok" => Grok.write_session_to_cage_home(real_home, &canonical, &opts)?,
+        other => {
+            bail!(
+                "host-authoritative session materialization is not supported for target agent `{other}`"
+            );
+        }
+    };
+
+    Ok(PreparedResume {
+        target_agent,
+        target_session_id: written.session_id.clone(),
+        native_resume_args: native_resume_args_for(target_agent, &written.session_id),
+        target_workspace: target_canon,
+        written_paths: written.paths,
+        warnings: written.warnings,
+    })
 }
 
 // ---------------------------------------------------------------------------

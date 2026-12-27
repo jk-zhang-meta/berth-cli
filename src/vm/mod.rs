@@ -11,6 +11,7 @@ pub mod exec;
 pub mod fake_backend;
 pub mod firecracker;
 pub mod hcs_backend;
+pub mod host_session_store;
 pub mod image_store;
 pub mod manager;
 pub mod net_router;
@@ -62,6 +63,9 @@ pub use hcs_backend::{
     read_hcs_control_frame_async, resolve_wsl2_windows_profile_mnt, to_windows_path,
     validate_local_pipe_path, windows_path_to_wsl_mnt, write_hcs_control_frame,
     write_hcs_control_frame_async,
+};
+pub use host_session_store::{
+    HostSessionProjection, ProjectedSeedFile, ProjectionApplyOutcome, ProjectionPrepareParams,
 };
 pub use image_store::{
     ActiveGenerationState, AgentManifestEntry, AgentsLayerArtifact, BaseLayerArtifact,

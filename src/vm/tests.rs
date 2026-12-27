@@ -1766,8 +1766,12 @@ fn session_mirror_jsonl_checksum_sqlite_atomic_and_safe_import() {
 
     let store_spec = SessionStoreSpec {
         kind: SessionStoreKind::Jsonl,
+        persistence: crate::agent_adapter::SessionPersistenceMode::HostAuthoritativePhantom,
         guest_root_relpath: ".claude/projects",
         path_rewrite_json_keys: &["cwd", "projectPath", "workspace"],
+        nested_workspace_paths: &[],
+        strip_record_types: &["session-owner"],
+        same_sid_max_bytes: crate::agent_adapter::DEFAULT_SAME_SID_MAX_BYTES,
     };
 
     // In-place overwrite refused
@@ -1834,8 +1838,12 @@ const MOCK_FIFTH_ASSETS: WorkflowAssetSpec = WorkflowAssetSpec {
 
 const MOCK_FIFTH_STORE: SessionStoreSpec = SessionStoreSpec {
     kind: SessionStoreKind::Jsonl,
+    persistence: crate::agent_adapter::SessionPersistenceMode::HostAuthoritativePhantom,
     guest_root_relpath: ".opencode/sessions",
     path_rewrite_json_keys: &["cwd"],
+    nested_workspace_paths: &[],
+    strip_record_types: &[],
+    same_sid_max_bytes: crate::agent_adapter::DEFAULT_SAME_SID_MAX_BYTES,
 };
 
 struct MockFifthAdapter;
@@ -3493,8 +3501,12 @@ fn session_mirror_nonzero_initial_offset_persisted_gen_sqlite_total_and_import_s
     fs::write(&src, format!("{{\"cwd\":\"{}\"}}\n", host_ws.display())).unwrap();
     let store_spec = SessionStoreSpec {
         kind: SessionStoreKind::Jsonl,
+        persistence: crate::agent_adapter::SessionPersistenceMode::HostAuthoritativePhantom,
         guest_root_relpath: ".claude/projects",
         path_rewrite_json_keys: &["cwd"],
+        nested_workspace_paths: &[],
+        strip_record_types: &[],
+        same_sid_max_bytes: crate::agent_adapter::DEFAULT_SAME_SID_MAX_BYTES,
     };
 
     let src_clone = src.clone();
@@ -3654,6 +3666,7 @@ async fn exec_demux_concurrent_sessions_eof_error_cancel_guard_timeout_depth_and
         workstation_host_arch: None,
         workstation_shell: None,
         workstation_mode: None,
+        ephemeral_session_mount_relpath: None,
     };
 
     let driver = GuestTransportExecDriver;
@@ -6491,6 +6504,7 @@ fn exec_compilation_uses_local_only_prompt_when_workstation_disabled() {
         workstation_host_arch: None,
         workstation_shell: None,
         workstation_mode: None,
+        ephemeral_session_mount_relpath: None,
     };
 
     let ro = build_inv(ExecMode::ReadOnly, "sess-ro");
@@ -6654,4 +6668,249 @@ fn session_mirror_max_persisted_generation_enables_cold_restart_rebasing() {
         left_tmps.is_empty(),
         "dropping SessionMirror must clean up uncommitted staged temp files: {left_tmps:?}"
     );
+}
+
+#[tokio::test]
+async fn vm_manager_refuses_shutdown_and_force_kill_when_unpreserved_data_blocks_teardown() {
+    let tmp = TempDir::new().unwrap();
+    let fake = Arc::new(FakeVmBackend::new());
+    let mgr = VmManager::new(
+        Arc::clone(&fake) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    );
+
+    let spec = sample_spec(
+        tmp.path(),
+        "acct-protect",
+        "vm-protect",
+        Duration::from_secs(600),
+    );
+    let lease = mgr.acquire_session(&spec, "s-protect").await.unwrap();
+    lease.transport.record_unpreserved_data_refusal(
+        "E_PHANTOM_RECOVERY_FAILED: volatile tmpfs holds unpreserved session data".into(),
+    );
+
+    let err_graceful = mgr
+        .shutdown_all(true)
+        .await
+        .expect_err("shutdown_all MUST refuse teardown when unpreserved volatile data exists");
+    assert!(
+        matches!(err_graceful, VmError::SessionSync(_)),
+        "expected VmError::SessionSync refusal, got: {err_graceful:?}"
+    );
+
+    // Even escalating to force_shutdown_all MUST NOT force-kill the protected VM!
+    let err_force = mgr.force_shutdown_all().await.expect_err(
+        "force_shutdown_all MUST also refuse killing a VM with unpreserved volatile data",
+    );
+    assert!(
+        matches!(err_force, VmError::SessionSync(_)),
+        "expected VmError::SessionSync refusal on force_shutdown_all, got: {err_force:?}"
+    );
+
+    // Verify VM handle is STILL alive on the fake backend (NOT destroyed!).
+    assert!(
+        fake.is_running(&lease.handle.vm_id),
+        "protected VM MUST remain running so volatile tmpfs is NOT destroyed"
+    );
+}
+
+#[tokio::test]
+async fn vm_manager_fails_closed_on_delayed_refusal_and_unresolved_projection_timeout() {
+    let tmp = TempDir::new().unwrap();
+    let fake = Arc::new(FakeVmBackend::new());
+    let mgr = VmManager::new(
+        Arc::clone(&fake) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    );
+
+    // 1. Delayed guest refusal arriving AFTER host sends ControlMessage::Shutdown
+    //    (NOT pre-injected!) MUST abort shutdown and keep VM alive!
+    let spec1 = sample_spec(
+        tmp.path(),
+        "acct-delay",
+        "vm-delay",
+        Duration::from_secs(600),
+    );
+    let lease1 = mgr.acquire_session(&spec1, "s-delay").await.unwrap();
+    lease1.transport.mark_projection_unresolved("s-delay");
+    // Concurrent session tracking: resolving one sibling MUST NOT clear another!
+    lease1.transport.mark_projection_unresolved("s-sibling");
+    lease1.transport.mark_projection_resolved("s-sibling");
+    assert!(
+        lease1.transport.projection_unresolved(),
+        "resolving s-sibling MUST keep projection_unresolved true while s-delay is unresolved"
+    );
+    let _sub1 = lease1
+        .transport
+        .subscribe_session_control("s-delay")
+        .await
+        .unwrap();
+    let guest_tr1 = fake.take_guest_transport(&lease1.handle.vm_id).unwrap();
+    let guest_task1 = tokio::spawn(async move {
+        let ctrl = guest_tr1.accept_channel().await.expect("ctrl");
+        while let Ok(Some(env)) = ctrl.recv_control().await {
+            if matches!(env.payload, berth_protocol::ControlMessage::Shutdown { .. }) {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                ctrl.send_control(&berth_protocol::ControlEnvelope::new(
+                    env.id,
+                    berth_protocol::ControlMessage::Error {
+                        code: "E_SHUTDOWN_REFUSED_UNPRESERVED_DATA".to_string(),
+                        message: "delayed guest refusal after reaper check".to_string(),
+                    },
+                ))
+                .await
+                .unwrap();
+                // Real `berth-guestd` keeps the control stream open after refusing
+                // Shutdown so the host can perform emergency recovery!
+            }
+        }
+    });
+
+    let err1 = mgr
+        .shutdown_all(true)
+        .await
+        .expect_err("delayed guest refusal MUST block shutdown");
+    assert!(matches!(err1, VmError::SessionSync(_)), "got: {err1:?}");
+    assert!(
+        fake.is_running(&lease1.handle.vm_id),
+        "VM with delayed guest refusal MUST stay running"
+    );
+    assert!(mgr.has_unresolved_projection());
+    guest_task1.abort();
+
+    // 2. Unresponsive guest with `projection_unresolved == true` (timeout without
+    //    affirmative confirmation) MUST fail closed instead of terminating the VM!
+    let fake2 = Arc::new(FakeVmBackend::new());
+    let mgr2 = VmManager::new(
+        Arc::clone(&fake2) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    );
+    let spec2 = sample_spec(
+        tmp.path(),
+        "acct-timeout",
+        "vm-timeout",
+        Duration::from_secs(600),
+    );
+    let lease2 = mgr2.acquire_session(&spec2, "s-timeout").await.unwrap();
+    lease2.transport.mark_projection_unresolved("s-timeout");
+    let _sub2 = lease2
+        .transport
+        .subscribe_session_control("s-timeout")
+        .await
+        .unwrap();
+    let guest_tr2 = fake2.take_guest_transport(&lease2.handle.vm_id).unwrap();
+    let _guest_silent = tokio::spawn(async move {
+        let _ctrl = guest_tr2.accept_channel().await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let err2 = mgr2
+        .shutdown_all(true)
+        .await
+        .expect_err("unresolved projection timeout MUST fail closed without tearing down VM");
+    assert!(matches!(err2, VmError::SessionSync(_)), "got: {err2:?}");
+    assert!(
+        fake2.is_running(&lease2.handle.vm_id),
+        "VM with unresolved projection timeout MUST remain alive"
+    );
+
+    // 3. Abrupt mid-shutdown transport disconnect WITHOUT explicit `__shutdown_ready__`
+    //    MUST fail closed and keep VM alive!
+    let fake3 = Arc::new(FakeVmBackend::new());
+    let mgr3 = VmManager::new(
+        Arc::clone(&fake3) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    );
+    let spec3 = sample_spec(tmp.path(), "acct-disc", "vm-disc", Duration::from_secs(600));
+    let lease3 = mgr3.acquire_session(&spec3, "s-disc").await.unwrap();
+    lease3.transport.mark_projection_unresolved("s-disc");
+    let _sub3 = lease3
+        .transport
+        .subscribe_session_control("s-disc")
+        .await
+        .unwrap();
+    let guest_tr3 = fake3.take_guest_transport(&lease3.handle.vm_id).unwrap();
+    let guest_drop = tokio::spawn(async move {
+        let ctrl = guest_tr3.accept_channel().await.expect("ctrl");
+        if let Ok(Some(_)) = ctrl.recv_control().await {
+            drop(ctrl);
+            guest_tr3.close().await;
+        }
+    });
+    let err3 = mgr3
+        .shutdown_all(true)
+        .await
+        .expect_err("abrupt disconnect without __shutdown_ready__ MUST fail closed");
+    assert!(matches!(err3, VmError::SessionSync(_)), "got: {err3:?}");
+    assert!(
+        fake3.is_running(&lease3.handle.vm_id),
+        "VM with abrupt disconnect during unresolved projection MUST remain alive"
+    );
+    let _ = guest_drop.await;
+
+    // 4. Already-closed transport BEFORE Shutdown with unresolved projection MUST fail closed!
+    let fake4 = Arc::new(FakeVmBackend::new());
+    let mgr4 = VmManager::new(
+        Arc::clone(&fake4) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    );
+    let spec4 = sample_spec(
+        tmp.path(),
+        "acct-closed",
+        "vm-closed",
+        Duration::from_secs(600),
+    );
+    let lease4 = mgr4.acquire_session(&spec4, "s-closed").await.unwrap();
+    lease4.transport.mark_projection_unresolved("s-closed");
+    lease4.transport.close().await;
+    let err4 = mgr4
+        .shutdown_all(true)
+        .await
+        .expect_err("already-closed transport with unresolved projection MUST fail closed");
+    assert!(matches!(err4, VmError::SessionSync(_)), "got: {err4:?}");
+    assert!(
+        fake4.is_running(&lease4.handle.vm_id),
+        "VM with already-closed transport and unresolved projection MUST remain alive"
+    );
+
+    // 5. Explicit guest `__shutdown_ready__` confirmation followed by close SUCCEEDS cleanly!
+    let fake5 = Arc::new(FakeVmBackend::new());
+    let mgr5 = VmManager::new(
+        Arc::clone(&fake5) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    );
+    let spec5 = sample_spec(tmp.path(), "acct-ok", "vm-ok", Duration::from_secs(600));
+    let lease5 = mgr5.acquire_session(&spec5, "s-ok").await.unwrap();
+    lease5.transport.mark_projection_unresolved("s-ok");
+    let _sub5 = lease5
+        .transport
+        .subscribe_session_control("s-ok")
+        .await
+        .unwrap();
+    let guest_tr5 = fake5.take_guest_transport(&lease5.handle.vm_id).unwrap();
+    let guest_ok = tokio::spawn(async move {
+        let ctrl = guest_tr5.accept_channel().await.expect("ctrl");
+        while let Ok(Some(env)) = ctrl.recv_control().await {
+            if matches!(env.payload, berth_protocol::ControlMessage::Shutdown { .. }) {
+                ctrl.send_control(&berth_protocol::ControlEnvelope::new(
+                    env.id,
+                    berth_protocol::ControlMessage::SessionProjectionDrained {
+                        session_id: "__shutdown_ready__".to_string(),
+                        synced_chunks: 0,
+                        synced_files: 0,
+                    },
+                ))
+                .await
+                .unwrap();
+                guest_tr5.close().await;
+                break;
+            }
+        }
+    });
+    mgr5.shutdown_all(true)
+        .await
+        .expect("explicit __shutdown_ready__ confirmation MUST allow clean VM shutdown");
+    assert!(!fake5.is_running(&lease5.handle.vm_id));
+    let _ = guest_ok.await;
 }

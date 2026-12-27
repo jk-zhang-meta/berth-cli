@@ -31,6 +31,14 @@ use tracing::warn;
 /// safely beneath `MAX_CONTROL_JSON_BYTES` = 256 KiB).
 pub const DEFAULT_SYNC_CHUNK_BYTES: usize = 64 * 1024;
 
+/// Target upper bound per JSONL poll batch (4 MiB) so multi-megabyte bursts
+/// stream across bounded batches instead of allocating the entire delta at once.
+const MAX_JSONL_POLL_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// Hard upper bound for a single gigantic JSONL line (48 MiB) and snapshot sidecars (4 MiB).
+const MAX_SINGLE_JSONL_RECORD_BYTES: usize = 48 * 1024 * 1024;
+const MAX_PHANTOM_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Standard agent session artifact roots under `home_dir` auto-discovered by
 /// `berth-guestd` at startup and during sync cycles.
 pub const DEFAULT_AGENT_SESSION_DIRS: &[(&str, &str)] = &[
@@ -116,6 +124,138 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Computes raw 32-byte SHA-256 digest of `bytes`.
+#[must_use]
+pub fn sha256_raw(bytes: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Decodes a 64-character hex SHA-256 string into raw 32 bytes.
+#[must_use]
+pub fn hex_to_sha256_raw(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (idx, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
+        let hi = (chunk[0] as char).to_digit(16)?;
+        let lo = (chunk[1] as char).to_digit(16)?;
+        out[idx] = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
+}
+
+/// Streams an entire file on disk and returns `(byte_len, raw_sha256)`.
+pub fn hash_file_full(path: &Path) -> Result<(u64, [u8; 32]), SyncError> {
+    let mut file = File::open(path).map_err(|source| SyncError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|source| SyncError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Ok((total, out))
+}
+
+/// Exact committed byte length and SHA-256 digest of a phantom file as last
+/// durably acknowledged by the host (or pre-seeded from host baseline).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommittedFileDigest {
+    pub committed_len: u64,
+    pub committed_sha256: [u8; 32],
+}
+
+fn hash_open_file_prefix(file: &mut File, len: u64) -> Result<[u8; 32], SyncError> {
+    let mut hasher = Sha256::new();
+    let mut remaining = len;
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let n = read_up_to(file, &mut buf[..want]).map_err(|source| SyncError::Io {
+            path: PathBuf::new(),
+            source,
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Ok(out)
+}
+
+fn hash_open_file_prefix_with_hasher(
+    file: &mut File,
+    len: u64,
+    path: &Path,
+) -> Result<(Sha256, [u8; 32]), SyncError> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|source| SyncError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mut hasher = Sha256::new();
+    let mut remaining = len;
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let n = read_up_to(file, &mut buf[..want]).map_err(|source| SyncError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if n == 0 {
+            return Err(SyncError::ChunkIntegrity(format!(
+                "concurrent truncation while hashing prefix of '{}'",
+                path.display()
+            )));
+        }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    let digest = hasher.clone().finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Ok((hasher, out))
+}
+
+fn hash_file_prefix(path: &Path, len: u64) -> Result<[u8; 32], SyncError> {
+    let mut f = File::open(path).map_err(|source| SyncError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    hash_open_file_prefix(&mut f, len).map_err(|_| SyncError::Io {
+        path: path.to_path_buf(),
+        source: std::io::Error::other("hash prefix io error"),
+    })
+}
+
+fn file_mtime_pair(meta: &fs::Metadata) -> Option<(i64, u32)> {
+    let t = meta.modified().ok()?;
+    let d = t.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((i64::try_from(d.as_secs()).ok()?, d.subsec_nanos()))
+}
+
 /// Durable checkpoint for a tracked JSONL file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JsonlCheckpoint {
@@ -125,15 +265,21 @@ pub struct JsonlCheckpoint {
     pub acked_offset: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingJsonlBatch {
     generation: u64,
+    start_offset: u64,
     end_offset: u64,
+    chunks: Vec<ControlMessage>,
+    committed_sha256: Option<[u8; 32]>,
+    mtime: Option<(i64, u32)>,
 }
 
 #[derive(Debug, Clone)]
 struct TrackedJsonlFile {
     checkpoint: JsonlCheckpoint,
+    committed_sha256: Option<[u8; 32]>,
+    last_mtime: Option<(i64, u32)>,
     in_flight: Option<PendingJsonlBatch>,
 }
 
@@ -145,6 +291,9 @@ pub struct JsonlPollResult {
     pub start_offset: u64,
     pub end_offset: u64,
     pub chunks: Vec<ControlMessage>,
+    /// Uncommitted trailing bytes remaining past `end_offset` without a `\n`
+    /// terminator (used by final post-exit drain to detect truncated/partial records).
+    pub uncommitted_trailing_bytes: u64,
 }
 
 /// Incremental, newline-safe JSONL replicator with durable-ACK checkpointing.
@@ -204,18 +353,79 @@ impl JsonlReplicator {
         self.files.get(rel_path).map(|f| f.checkpoint)
     }
 
+    /// Snapshots exact `(acked_offset, committed_sha256)` for every tracked
+    /// JSONL file with a known committed digest so post-exit recovery can
+    /// cryptographically reconcile the final filesystem state.
+    #[must_use]
+    pub fn committed_digests(&self) -> BTreeMap<String, CommittedFileDigest> {
+        let mut out = BTreeMap::new();
+        for (rel, entry) in &self.files {
+            if let Some(sha) = entry.committed_sha256 {
+                out.insert(
+                    rel.clone(),
+                    CommittedFileDigest {
+                        committed_len: entry.checkpoint.acked_offset,
+                        committed_sha256: sha,
+                    },
+                );
+            }
+        }
+        out
+    }
+
+    /// Pre-initializes a tracked file's durable checkpoint from a freshly seeded
+    /// phantom file baseline so already-projected host bytes are NEVER echoed back.
+    pub fn seed_baseline(
+        &mut self,
+        rel_path: &str,
+        dev: u64,
+        inode: u64,
+        seeded_bytes: u64,
+        committed_sha256: Option<[u8; 32]>,
+    ) {
+        let generation = self.allocate_generation(None);
+        self.files.insert(
+            rel_path.to_string(),
+            TrackedJsonlFile {
+                checkpoint: JsonlCheckpoint {
+                    dev,
+                    inode,
+                    generation,
+                    acked_offset: seeded_bytes,
+                },
+                committed_sha256,
+                last_mtime: None,
+                in_flight: None,
+            },
+        );
+    }
+
     /// Reads newly completed (`\n`-terminated) JSONL bytes from `abs_path` and
     /// produces [`ControlMessage::SessionSyncChunk`] messages without advancing
     /// the durable checkpoint.
     ///
     /// Incomplete trailing lines (not ending in `\n`) are held back until the
-    /// writer finishes them. File rotation (different `(dev, inode)`) or
-    /// truncation (`len < acked_offset`) increments `generation` and restarts
-    /// cleanly from offset `0`.
+    /// writer finishes them. File rotation (different `(dev, inode)`), truncation
+    /// (`len < acked_offset`), or ANY same-inode rewrite of previously committed
+    /// bytes (full `[0..acked_offset]` SHA-256 mismatch) increments `generation`
+    /// and restarts cleanly from offset `0`. Unacknowledged retries re-emit the
+    /// exact immutable in-flight batch.
     pub fn poll_file(
         &mut self,
         rel_path: &str,
         abs_path: &Path,
+    ) -> Result<JsonlPollResult, SyncError> {
+        self.poll_file_with_options(rel_path, abs_path, false)
+    }
+
+    /// Variant of [`Self::poll_file`] allowing `verify_prefix_always` during
+    /// post-exit `final_drain` so even same-length, same-timestamp-tick
+    /// rewrites are detected against the full committed SHA-256 digest.
+    pub fn poll_file_with_options(
+        &mut self,
+        rel_path: &str,
+        abs_path: &Path,
+        verify_prefix_always: bool,
     ) -> Result<JsonlPollResult, SyncError> {
         let meta = fs::metadata(abs_path).map_err(|source| SyncError::Io {
             path: abs_path.to_path_buf(),
@@ -223,13 +433,27 @@ impl JsonlReplicator {
         })?;
         let (dev, inode) = file_dev_ino(&meta);
         let file_len = meta.len();
+        let mtime = file_mtime_pair(&meta);
 
         let mut rotated_or_truncated = false;
         let next_gen = if let Some(existing) = self.files.get(rel_path) {
-            if existing.checkpoint.dev != dev
+            let mut changed = existing.checkpoint.dev != dev
                 || existing.checkpoint.inode != inode
-                || file_len < existing.checkpoint.acked_offset
+                || file_len < existing.checkpoint.acked_offset;
+            if !changed
+                && existing.checkpoint.acked_offset > 0
+                && let Some(expected_sha) = existing.committed_sha256
+                && (verify_prefix_always
+                    || file_len != existing.checkpoint.acked_offset
+                    || existing.last_mtime.is_none()
+                    || existing.last_mtime != mtime)
             {
+                let live_sha = hash_file_prefix(abs_path, existing.checkpoint.acked_offset)?;
+                if live_sha != expected_sha {
+                    changed = true;
+                }
+            }
+            if changed {
                 rotated_or_truncated = true;
                 Some(self.allocate_generation(Some(existing.checkpoint.generation)))
             } else {
@@ -248,7 +472,13 @@ impl JsonlReplicator {
                         generation: new_gen,
                         acked_offset: 0,
                     };
+                    existing.committed_sha256 = None;
+                    existing.last_mtime = None;
                     existing.in_flight = None;
+                } else if existing.last_mtime.is_none()
+                    && file_len == existing.checkpoint.acked_offset
+                {
+                    existing.last_mtime = mtime;
                 }
                 existing
             }
@@ -262,12 +492,28 @@ impl JsonlReplicator {
                         generation: next_gen.unwrap_or(1),
                         acked_offset: 0,
                     },
+                    committed_sha256: None,
+                    last_mtime: None,
                     in_flight: None,
                 }),
         };
 
+        // If a previous batch is still awaiting durable ACK and the file was NOT
+        // rotated/truncated, re-emit the exact immutable in-flight batch!
+        if !rotated_or_truncated && let Some(ref pending) = entry.in_flight {
+            return Ok(JsonlPollResult {
+                generation: pending.generation,
+                rotated_or_truncated: false,
+                start_offset: pending.start_offset,
+                end_offset: pending.end_offset,
+                chunks: pending.chunks.clone(),
+                uncommitted_trailing_bytes: file_len.saturating_sub(pending.end_offset),
+            });
+        }
+
         let generation = entry.checkpoint.generation;
         let start_offset = entry.checkpoint.acked_offset;
+        let expected_sha = entry.committed_sha256;
         if file_len <= start_offset {
             return Ok(JsonlPollResult {
                 generation,
@@ -275,6 +521,7 @@ impl JsonlReplicator {
                 start_offset,
                 end_offset: start_offset,
                 chunks: Vec::new(),
+                uncommitted_trailing_bytes: 0,
             });
         }
 
@@ -282,33 +529,117 @@ impl JsonlReplicator {
             path: abs_path.to_path_buf(),
             source,
         })?;
-        file.seek(SeekFrom::Start(start_offset))
-            .map_err(|source| SyncError::Io {
-                path: abs_path.to_path_buf(),
-                source,
-            })?;
+        // For non-zero offsets, compute the running SHA-256 hasher over the exact
+        // `[0..start_offset]` prefix on THIS open file descriptor and verify it
+        // matches `committed_sha256` BEFORE reading the delta so the checkpoint
+        // digest is cryptographically bound to the exact transmitted bytes!
+        let mut prefix_hasher = if start_offset > 0 {
+            let (h, pre_sha) =
+                hash_open_file_prefix_with_hasher(&mut file, start_offset, abs_path)?;
+            if let Some(exp_sha) = expected_sha
+                && pre_sha != exp_sha
+            {
+                let new_gen = self.allocate_generation(Some(generation));
+                if let Some(e) = self.files.get_mut(rel_path) {
+                    e.checkpoint = JsonlCheckpoint {
+                        dev,
+                        inode,
+                        generation: new_gen,
+                        acked_offset: 0,
+                    };
+                    e.committed_sha256 = None;
+                    e.last_mtime = None;
+                    e.in_flight = None;
+                }
+                return self.poll_file(rel_path, abs_path);
+            }
+            h
+        } else {
+            Sha256::new()
+        };
 
-        let to_read = usize::try_from(file_len - start_offset).unwrap_or(usize::MAX);
-        let mut buf = vec![0u8; to_read];
+        let avail = usize::try_from(file_len - start_offset).unwrap_or(usize::MAX);
+        let initial_cap = avail.min(MAX_JSONL_POLL_BATCH_BYTES);
+        let mut buf = vec![0u8; initial_cap];
         let n = read_up_to(&mut file, &mut buf).map_err(|source| SyncError::Io {
             path: abs_path.to_path_buf(),
             source,
         })?;
         buf.truncate(n);
 
+        // If a single JSONL record exceeds `MAX_JSONL_POLL_BATCH_BYTES` (for
+        // example a multi-megabyte tool result), keep reading in bounded steps
+        // until the terminating newline or `MAX_SINGLE_JSONL_RECORD_BYTES`.
+        while !buf.contains(&b'\n')
+            && buf.len() < avail
+            && buf.len() < MAX_SINGLE_JSONL_RECORD_BYTES
+        {
+            let step = (avail - buf.len())
+                .min(MAX_SINGLE_JSONL_RECORD_BYTES - buf.len())
+                .min(512 * 1024);
+            let old_len = buf.len();
+            buf.resize(old_len + step, 0);
+            let got =
+                read_up_to(&mut file, &mut buf[old_len..]).map_err(|source| SyncError::Io {
+                    path: abs_path.to_path_buf(),
+                    source,
+                })?;
+            buf.truncate(old_len + got);
+            if got == 0 {
+                break;
+            }
+        }
+
         // Emit ONLY complete newline-terminated JSONL records!
         let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else {
+            if buf.len() >= MAX_SINGLE_JSONL_RECORD_BYTES {
+                return Err(SyncError::ChunkIntegrity(format!(
+                    "JSONL record in '{rel_path}' exceeds {MAX_SINGLE_JSONL_RECORD_BYTES} byte limit without newline"
+                )));
+            }
             return Ok(JsonlPollResult {
                 generation,
                 rotated_or_truncated,
                 start_offset,
                 end_offset: start_offset,
                 chunks: Vec::new(),
+                uncommitted_trailing_bytes: buf.len() as u64,
             });
         };
 
         let complete = &buf[..=last_nl];
         let end_offset = start_offset + complete.len() as u64;
+        // Re-verify `[0..start_offset]` on the same open descriptor AFTER reading
+        // `complete` so a concurrent in-place rewrite during the read is caught
+        // before accepting the batch!
+        if start_offset > 0
+            && let Some(exp_sha) = expected_sha
+        {
+            let (_, post_sha) =
+                hash_open_file_prefix_with_hasher(&mut file, start_offset, abs_path)?;
+            if post_sha != exp_sha {
+                let new_gen = self.allocate_generation(Some(generation));
+                if let Some(e) = self.files.get_mut(rel_path) {
+                    e.checkpoint = JsonlCheckpoint {
+                        dev,
+                        inode,
+                        generation: new_gen,
+                        acked_offset: 0,
+                    };
+                    e.committed_sha256 = None;
+                    e.last_mtime = None;
+                    e.in_flight = None;
+                }
+                return self.poll_file(rel_path, abs_path);
+            }
+        }
+        // Bind `committed_sha` strictly to `exact_committed_prefix || exact_transmitted_complete`!
+        prefix_hasher.update(complete);
+        let digest = prefix_hasher.finalize();
+        let mut committed_sha_bytes = [0u8; 32];
+        committed_sha_bytes.copy_from_slice(&digest);
+        let committed_sha = Some(committed_sha_bytes);
+
         let chunks = slice_jsonl_into_chunks(
             &self.account_key,
             &self.provider,
@@ -320,10 +651,16 @@ impl JsonlReplicator {
             self.chunk_size,
         );
 
-        entry.in_flight = Some(PendingJsonlBatch {
-            generation,
-            end_offset,
-        });
+        if let Some(e) = self.files.get_mut(rel_path) {
+            e.in_flight = Some(PendingJsonlBatch {
+                generation,
+                start_offset,
+                end_offset,
+                chunks: chunks.clone(),
+                committed_sha256: committed_sha,
+                mtime,
+            });
+        }
 
         Ok(JsonlPollResult {
             generation,
@@ -331,6 +668,7 @@ impl JsonlReplicator {
             start_offset,
             end_offset,
             chunks,
+            uncommitted_trailing_bytes: file_len.saturating_sub(end_offset),
         })
     }
 
@@ -359,7 +697,7 @@ impl JsonlReplicator {
             return Ok(false);
         }
 
-        let Some(pending) = entry.in_flight else {
+        let Some(ref pending) = entry.in_flight else {
             return Err(SyncError::AckOffsetOutOfBounds {
                 ack_offset: offset,
                 in_flight_end: entry.checkpoint.acked_offset,
@@ -372,8 +710,13 @@ impl JsonlReplicator {
             });
         }
 
+        let pending_end = pending.end_offset;
+        let pending_sha = pending.committed_sha256;
+        let pending_mtime = pending.mtime;
         entry.checkpoint.acked_offset = offset;
-        if offset == pending.end_offset {
+        if offset == pending_end {
+            entry.committed_sha256 = pending_sha;
+            entry.last_mtime = pending_mtime;
             entry.in_flight = None;
         }
         Ok(true)
@@ -1159,6 +1502,537 @@ pub fn reassemble_sync_chunks(chunks: &[ControlMessage]) -> Result<(Vec<u8>, Str
     Ok((out, whole_sha))
 }
 
+/// Seeded baseline state for a file pre-projected into a session's ephemeral
+/// phantom directory so [`PhantomSessionReplicator`] never echoes host-seeded
+/// bytes back to the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhantomSeedBaseline {
+    pub dev: u64,
+    pub inode: u64,
+    pub seeded_bytes: u64,
+    pub sha256_hex: String,
+    pub committed_sha256: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PhantomFileKind {
+    Jsonl,
+    MetadataSnapshot,
+    AttachmentSnapshot,
+}
+
+#[derive(Debug, Clone)]
+struct PhantomDiscoveredFile {
+    rel_path: String,
+    abs_path: PathBuf,
+    kind: PhantomFileKind,
+}
+
+#[derive(Debug, Clone)]
+struct PendingSnapshotBatch {
+    generation: u64,
+    len: u64,
+    sha256_hex: String,
+    dev: u64,
+    inode: u64,
+    chunks: Vec<ControlMessage>,
+}
+
+#[derive(Debug, Clone)]
+struct TrackedSnapshotState {
+    dev: u64,
+    inode: u64,
+    len: u64,
+    sha256_hex: String,
+    in_flight: Option<PendingSnapshotBatch>,
+}
+
+/// Single file batch produced by [`PhantomSessionReplicator::poll_next_batch`].
+#[derive(Debug, Clone)]
+pub struct PhantomPollBatch {
+    pub rel_path: String,
+    pub generation: u64,
+    pub end_offset: u64,
+    pub chunks: Vec<ControlMessage>,
+    pub is_jsonl: bool,
+}
+
+/// Outcome of scanning an ephemeral phantom directory for the next batch.
+/// Distinguishes a verified clean scan (`Clean`) from an I/O / discovery /
+/// validation error (`Error`) so failed final scans NEVER report `Drained`.
+#[derive(Debug, Clone)]
+pub enum PhantomPollOutcome {
+    Batch(PhantomPollBatch),
+    Error { rel_path: String, message: String },
+    Clean,
+}
+
+/// Session-scoped live replicator watching an ephemeral phantom directory
+/// (`session_root/session-phantom`), skipping pre-seeded host baselines and
+/// emitting one bounded file batch at a time for durable host acknowledgement.
+pub struct PhantomSessionReplicator {
+    account_key: String,
+    provider: String,
+    chunk_size: usize,
+    next_generation: Arc<AtomicU64>,
+    jsonl: JsonlReplicator,
+    snapshots: BTreeMap<String, TrackedSnapshotState>,
+}
+
+impl PhantomSessionReplicator {
+    #[must_use]
+    pub fn new(
+        account_key: impl Into<String>,
+        provider: impl Into<String>,
+        baselines: &BTreeMap<String, PhantomSeedBaseline>,
+    ) -> Self {
+        let acct = account_key.into();
+        let prov = provider.into();
+        let next_generation = Arc::new(AtomicU64::new(1));
+        let mut jsonl = JsonlReplicator::new(acct.clone(), prov.clone())
+            .with_generation_allocator(Arc::clone(&next_generation));
+        let mut snapshots = BTreeMap::new();
+
+        for (rel_path, base) in baselines {
+            if rel_path.ends_with(".jsonl") {
+                jsonl.seed_baseline(
+                    rel_path,
+                    base.dev,
+                    base.inode,
+                    base.seeded_bytes,
+                    base.committed_sha256,
+                );
+            } else {
+                snapshots.insert(
+                    rel_path.clone(),
+                    TrackedSnapshotState {
+                        dev: base.dev,
+                        inode: base.inode,
+                        len: base.seeded_bytes,
+                        sha256_hex: base.sha256_hex.clone(),
+                        in_flight: None,
+                    },
+                );
+            }
+        }
+
+        Self {
+            account_key: acct,
+            provider: prov,
+            chunk_size: DEFAULT_SYNC_CHUNK_BYTES,
+            next_generation,
+            jsonl,
+            snapshots,
+        }
+    }
+
+    /// Scans `phantom_dir` and returns the next dirty file batch, a propagated
+    /// discovery/read/oversized/uncommitted-tail error, or `Clean` when all
+    /// eligible files are verified synced.
+    pub fn poll_next_batch(
+        &mut self,
+        phantom_dir: &Path,
+        mount_relpath: &str,
+        skip_paths: &std::collections::BTreeSet<String>,
+        final_drain: bool,
+    ) -> PhantomPollOutcome {
+        let files = match discover_phantom_files(phantom_dir, mount_relpath) {
+            Ok(f) => f,
+            Err(message) => {
+                return PhantomPollOutcome::Error {
+                    rel_path: mount_relpath.to_string(),
+                    message,
+                };
+            }
+        };
+        for file in files {
+            if skip_paths.contains(&file.rel_path) {
+                continue;
+            }
+            match file.kind {
+                PhantomFileKind::Jsonl => {
+                    match self.jsonl.poll_file_with_options(
+                        &file.rel_path,
+                        &file.abs_path,
+                        final_drain,
+                    ) {
+                        Ok(res) if !res.chunks.is_empty() => {
+                            return PhantomPollOutcome::Batch(PhantomPollBatch {
+                                rel_path: file.rel_path,
+                                generation: res.generation,
+                                end_offset: res.end_offset,
+                                chunks: res.chunks,
+                                is_jsonl: true,
+                            });
+                        }
+                        Ok(res) if final_drain && res.uncommitted_trailing_bytes > 0 => {
+                            return PhantomPollOutcome::Error {
+                                rel_path: file.rel_path,
+                                message: format!(
+                                    "file still has {} uncommitted trailing byte(s) without newline at final drain",
+                                    res.uncommitted_trailing_bytes
+                                ),
+                            };
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(rel_path = %file.rel_path, error = %err, "phantom JSONL poll failed");
+                            return PhantomPollOutcome::Error {
+                                rel_path: file.rel_path,
+                                message: err.to_string(),
+                            };
+                        }
+                    }
+                }
+                PhantomFileKind::MetadataSnapshot | PhantomFileKind::AttachmentSnapshot => {
+                    let artifact_kind = if file.kind == PhantomFileKind::MetadataSnapshot {
+                        SyncArtifactKind::Metadata
+                    } else {
+                        SyncArtifactKind::Attachment
+                    };
+                    match self.poll_snapshot(&file.rel_path, &file.abs_path, artifact_kind) {
+                        Ok(Some(batch)) => return PhantomPollOutcome::Batch(batch),
+                        Ok(None) => {}
+                        Err(message) => {
+                            warn!(rel_path = %file.rel_path, error = %message, "phantom snapshot poll failed");
+                            return PhantomPollOutcome::Error {
+                                rel_path: file.rel_path,
+                                message,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        PhantomPollOutcome::Clean
+    }
+
+    /// Snapshots exact committed `(length, sha256)` digests for every JSONL and
+    /// snapshot file acknowledged by the host (or seeded as baseline) so the
+    /// session reaper can reconcile the FINAL post-exit filesystem contents
+    /// cryptographically instead of relying on a potentially stale pre-exit scan.
+    #[must_use]
+    pub fn snapshot_committed_digests(&self) -> BTreeMap<String, CommittedFileDigest> {
+        let mut out = self.jsonl.committed_digests();
+        for (rel, st) in &self.snapshots {
+            if st.in_flight.is_none()
+                && let Some(sha) = hex_to_sha256_raw(&st.sha256_hex)
+            {
+                out.insert(
+                    rel.clone(),
+                    CommittedFileDigest {
+                        committed_len: st.len,
+                        committed_sha256: sha,
+                    },
+                );
+            }
+        }
+        out
+    }
+
+    /// Reconciles the FINAL post-exit phantom filesystem against committed
+    /// digests (and seeded baselines), treating `supplementary_failed_paths` as
+    /// supplementary force-dirty hints. Catches same-length rewrites, partial
+    /// writes, and any writes occurring after an early sync-stream disconnect.
+    pub fn reconcile_unreplicated_phantom_files(
+        phantom_dir: &Path,
+        mount_relpath: &str,
+        committed_digests: &BTreeMap<String, CommittedFileDigest>,
+        baselines: &BTreeMap<String, PhantomSeedBaseline>,
+        supplementary_failed_paths: &std::collections::BTreeSet<String>,
+    ) -> Result<Vec<PathBuf>, String> {
+        let prefix = mount_relpath.trim_matches('/');
+        let files = discover_phantom_files(phantom_dir, mount_relpath)?;
+        let mut pending = std::collections::BTreeSet::new();
+
+        for file in files {
+            let meta = fs::symlink_metadata(&file.abs_path).map_err(|e| {
+                format!(
+                    "stat '{}' during post-exit reconciliation: {e}",
+                    file.rel_path
+                )
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+                continue;
+            }
+            let force_dirty = supplementary_failed_paths.contains(&file.rel_path);
+            let is_clean = if force_dirty {
+                false
+            } else {
+                let (live_len, live_sha) = hash_file_full(&file.abs_path).map_err(|e| {
+                    format!(
+                        "hash '{}' during post-exit reconciliation: {e}",
+                        file.rel_path
+                    )
+                })?;
+                if let Some(committed) = committed_digests.get(&file.rel_path) {
+                    live_len == committed.committed_len && live_sha == committed.committed_sha256
+                } else if let Some(base) = baselines.get(&file.rel_path) {
+                    let base_sha = base
+                        .committed_sha256
+                        .or_else(|| hex_to_sha256_raw(&base.sha256_hex));
+                    base_sha.is_some_and(|sha| live_len == base.seeded_bytes && live_sha == sha)
+                } else {
+                    false
+                }
+            };
+            if !is_clean
+                && let Some(sub) = file
+                    .rel_path
+                    .strip_prefix(prefix)
+                    .map(|s| s.trim_start_matches('/'))
+                && !sub.is_empty()
+            {
+                pending.insert(PathBuf::from(sub));
+            }
+        }
+
+        // Also retain any concrete regular file named in `supplementary_failed_paths`
+        // (e.g., an oversized snapshot or attachment skipped by discovery).
+        for failed_rel in supplementary_failed_paths {
+            let Some(sub) = failed_rel
+                .strip_prefix(prefix)
+                .map(|s| s.trim_start_matches('/'))
+            else {
+                continue;
+            };
+            if sub.is_empty() || sub.contains("..") {
+                continue;
+            }
+            let candidate = phantom_dir.join(sub);
+            if let Ok(meta) = fs::symlink_metadata(&candidate)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+                && meta.len() > 0
+            {
+                pending.insert(PathBuf::from(sub));
+            }
+        }
+
+        Ok(pending.into_iter().collect())
+    }
+
+    fn poll_snapshot(
+        &mut self,
+        rel_path: &str,
+        abs_path: &Path,
+        artifact_kind: SyncArtifactKind,
+    ) -> Result<Option<PhantomPollBatch>, String> {
+        let meta = fs::symlink_metadata(abs_path)
+            .map_err(|e| format!("stat snapshot '{rel_path}': {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Ok(None);
+        }
+        let len = meta.len();
+        if len == 0 {
+            return Ok(None);
+        }
+        if len > MAX_PHANTOM_SNAPSHOT_BYTES {
+            return Err(format!(
+                "snapshot '{rel_path}' ({len} bytes) exceeds {MAX_PHANTOM_SNAPSHOT_BYTES} byte limit"
+            ));
+        }
+        let (dev, inode) = file_dev_ino(&meta);
+        let bytes = fs::read(abs_path).map_err(|e| format!("read snapshot '{rel_path}': {e}"))?;
+        if bytes.len() as u64 != len {
+            return Err(format!(
+                "snapshot '{rel_path}' size changed concurrently during read"
+            ));
+        }
+        let digest = sha256_hex(&bytes);
+        if let Some(existing) = self.snapshots.get(rel_path) {
+            if existing.sha256_hex.eq_ignore_ascii_case(&digest) {
+                return Ok(None);
+            }
+            // Preserve immutable in-flight snapshot generation & chunks across retries!
+            if let Some(ref pending) = existing.in_flight
+                && pending.sha256_hex.eq_ignore_ascii_case(&digest)
+                && pending.len == len
+            {
+                return Ok(Some(PhantomPollBatch {
+                    rel_path: rel_path.to_string(),
+                    generation: pending.generation,
+                    end_offset: pending.len,
+                    chunks: pending.chunks.clone(),
+                    is_jsonl: false,
+                }));
+            }
+        }
+
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        let mut chunks = Vec::new();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let end = (pos + self.chunk_size).min(bytes.len());
+            let slice = &bytes[pos..end];
+            let chunk_off = pos as u64;
+            pos = end;
+            let eof = pos == bytes.len();
+            chunks.push(ControlMessage::SessionSyncChunk {
+                account_key: self.account_key.clone(),
+                provider: self.provider.clone(),
+                kind: artifact_kind,
+                rel_path: rel_path.to_string(),
+                generation,
+                offset: chunk_off,
+                total_bytes: Some(len),
+                sha256_hex: sha256_hex(slice),
+                data_b64: BASE64_STD.encode(slice),
+                eof,
+            });
+        }
+
+        let entry = self
+            .snapshots
+            .entry(rel_path.to_string())
+            .or_insert_with(|| TrackedSnapshotState {
+                dev: 0,
+                inode: 0,
+                len: 0,
+                sha256_hex: String::new(),
+                in_flight: None,
+            });
+        entry.in_flight = Some(PendingSnapshotBatch {
+            generation,
+            len,
+            sha256_hex: digest,
+            dev,
+            inode,
+            chunks: chunks.clone(),
+        });
+
+        Ok(Some(PhantomPollBatch {
+            rel_path: rel_path.to_string(),
+            generation,
+            end_offset: len,
+            chunks,
+            is_jsonl: false,
+        }))
+    }
+
+    /// Commits durable host acknowledgement for the active batch.
+    pub fn apply_ack(
+        &mut self,
+        rel_path: &str,
+        is_jsonl: bool,
+        generation: u64,
+        offset: u64,
+        durable: bool,
+    ) -> Result<bool, SyncError> {
+        if is_jsonl {
+            return self.jsonl.apply_ack(rel_path, generation, offset, durable);
+        }
+        if !durable {
+            return Ok(false);
+        }
+        let Some(entry) = self.snapshots.get_mut(rel_path) else {
+            return Err(SyncError::UnknownTrackedPath(rel_path.to_string()));
+        };
+        let Some(ref pending) = entry.in_flight else {
+            return Ok(false);
+        };
+        if pending.generation == generation && offset == pending.len {
+            let committed = entry.in_flight.take().expect("checked Some");
+            entry.dev = committed.dev;
+            entry.inode = committed.inode;
+            entry.len = committed.len;
+            entry.sha256_hex = committed.sha256_hex;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+fn discover_phantom_files(
+    phantom_dir: &Path,
+    mount_relpath: &str,
+) -> Result<Vec<PhantomDiscoveredFile>, String> {
+    let mut out = Vec::new();
+    let root_meta = match fs::symlink_metadata(phantom_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => {
+            return Err(format!(
+                "stat phantom root '{}': {e}",
+                phantom_dir.display()
+            ));
+        }
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(format!(
+            "phantom root '{}' is not a real directory",
+            phantom_dir.display()
+        ));
+    }
+
+    let prefix = mount_relpath.trim_matches('/');
+    let mut stack: Vec<(PathBuf, usize)> = vec![(phantom_dir.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > MAX_DISCOVERY_DEPTH {
+            continue;
+        }
+        let entries =
+            fs::read_dir(&dir).map_err(|e| format!("read_dir phantom '{}': {e}", dir.display()))?;
+        for entry_res in entries {
+            let entry =
+                entry_res.map_err(|e| format!("read_dir entry under '{}': {e}", dir.display()))?;
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("stat '{}': {e}", path.display())),
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if depth < MAX_DISCOVERY_DEPTH {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            if !meta.is_file() || is_sqlite_aux_file(&path) {
+                continue;
+            }
+            let Ok(sub_rel) = path.strip_prefix(phantom_dir) else {
+                continue;
+            };
+            let sub_posix = sub_rel
+                .components()
+                .filter_map(|c| c.as_os_str().to_str())
+                .collect::<Vec<_>>()
+                .join("/");
+            if sub_posix.is_empty() {
+                continue;
+            }
+            let rel_path = format!("{prefix}/{sub_posix}");
+            let kind = if name_str.ends_with(".jsonl") {
+                PhantomFileKind::Jsonl
+            } else if name_str == "summary.json" && prefix == ".grok/sessions" {
+                PhantomFileKind::MetadataSnapshot
+            } else if prefix == ".claude/projects" && sub_posix.contains("/tool-results/") {
+                PhantomFileKind::AttachmentSnapshot
+            } else {
+                continue;
+            };
+            out.push(PhantomDiscoveredFile {
+                rel_path,
+                abs_path: path,
+                kind,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(out)
+}
+
 fn is_sqlite_aux_file(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
@@ -1623,6 +2497,159 @@ mod tests {
                 ),
                 ("grok", ".grok/sessions/g1.jsonl", SyncSourceKind::Jsonl),
             ]
+        );
+    }
+
+    #[test]
+    fn jsonl_replicator_preserves_immutable_inflight_batch_on_lost_ack_and_detects_same_inode_rewrite()
+     {
+        use std::io::Write as _;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("s1.jsonl");
+        fs::write(&path, b"{\"line\":1}\n").expect("write line 1");
+
+        let mut rep = JsonlReplicator::new("acct-1", "claude");
+        let first = rep.poll_file("s1.jsonl", &path).expect("poll 1");
+        assert_eq!(first.start_offset, 0);
+        assert_eq!(first.end_offset, 11);
+
+        // Simulate lost ACK followed by another append before retry!
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(b"{\"line\":2}\n").unwrap();
+        }
+        let retry = rep.poll_file("s1.jsonl", &path).expect("poll retry");
+        assert_eq!(
+            retry.generation, first.generation,
+            "lost-ACK retry MUST keep exact in-flight generation"
+        );
+        assert_eq!(
+            retry.end_offset, first.end_offset,
+            "lost-ACK retry MUST preserve exact in-flight end_offset despite newer append"
+        );
+        assert_eq!(retry.chunks, first.chunks);
+
+        // Once first batch is ACKed, next poll advances to line 2!
+        assert!(
+            rep.apply_ack("s1.jsonl", first.generation, first.end_offset, true)
+                .unwrap()
+        );
+        let second = rep.poll_file("s1.jsonl", &path).expect("poll 2");
+        assert_eq!(second.start_offset, 11);
+        assert_eq!(second.end_offset, 22);
+        assert!(
+            rep.apply_ack("s1.jsonl", second.generation, second.end_offset, true)
+                .unwrap()
+        );
+
+        // Simulate same-inode truncate-and-regrow that PRESERVES the first 4096 bytes
+        // and mutates bytes beyond 4096 while keeping length >= acked_offset!
+        let large_prefix = format!("{{\"pad\":\"{}\"}}\n", "A".repeat(4500));
+        let large_tail = "{\"tail\":\"v1\"}\n";
+        let path2 = tmp.path().join("s2.jsonl");
+        fs::write(&path2, format!("{large_prefix}{large_tail}")).unwrap();
+        let p2_first = rep.poll_file("s2.jsonl", &path2).unwrap();
+        assert!(
+            rep.apply_ack("s2.jsonl", p2_first.generation, p2_first.end_offset, true)
+                .unwrap()
+        );
+        {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&path2)
+                .unwrap();
+            f.write_all(format!("{large_prefix}{{\"tail\":\"v2-mutated\"}}\n").as_bytes())
+                .unwrap();
+        }
+        let after_mid_rewrite = rep.poll_file("s2.jsonl", &path2).expect("poll mid rewrite");
+        assert!(
+            after_mid_rewrite.rotated_or_truncated,
+            "same-inode rewrite preserving first 4096 bytes MUST still be detected via full committed SHA-256"
+        );
+        assert!(after_mid_rewrite.generation > p2_first.generation);
+        assert_eq!(after_mid_rewrite.start_offset, 0);
+    }
+
+    #[test]
+    fn reconcile_unreplicated_phantom_files_catches_same_length_rewrite_and_post_disconnect_writes()
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let phantom_dir = tmp.path().join("phantom");
+        let ws_dir = phantom_dir.join("-workspace");
+        fs::create_dir_all(&ws_dir).unwrap();
+
+        let untouched_path = ws_dir.join("seeded-untouched.jsonl");
+        let untouched_bytes = b"{\"k\":\"seed0\"}\n";
+        fs::write(&untouched_path, untouched_bytes).unwrap();
+        let untouched_meta = fs::metadata(&untouched_path).unwrap();
+        let (u_dev, u_ino) = file_dev_ino(&untouched_meta);
+
+        let same_len_path = ws_dir.join("same-len.jsonl");
+        fs::write(&same_len_path, b"{\"k\":\"AAAA\"}\n").unwrap();
+
+        let mut baselines = BTreeMap::new();
+        baselines.insert(
+            ".claude/projects/-workspace/seeded-untouched.jsonl".to_string(),
+            PhantomSeedBaseline {
+                dev: u_dev,
+                inode: u_ino,
+                seeded_bytes: untouched_bytes.len() as u64,
+                sha256_hex: sha256_hex(untouched_bytes),
+                committed_sha256: Some(sha256_raw(untouched_bytes)),
+            },
+        );
+
+        let mut rep = PhantomSessionReplicator::new("acct-1", "claude", &baselines);
+        let batch = match rep.poll_next_batch(
+            &phantom_dir,
+            ".claude/projects",
+            &std::collections::BTreeSet::new(),
+            false,
+        ) {
+            PhantomPollOutcome::Batch(b) => b,
+            other => panic!("expected batch for same-len.jsonl, got {other:?}"),
+        };
+        assert!(
+            rep.apply_ack(
+                &batch.rel_path,
+                batch.is_jsonl,
+                batch.generation,
+                batch.end_offset,
+                true
+            )
+            .unwrap()
+        );
+
+        // Snapshot committed digests as if sync stream disconnected BEFORE child exit!
+        let committed = rep.snapshot_committed_digests();
+
+        // After disconnect: child performs a SAME-LENGTH rewrite of `same-len.jsonl`
+        // AND writes a brand-new `late-turn.jsonl`.
+        fs::write(&same_len_path, b"{\"k\":\"BBBB\"}\n").unwrap();
+        fs::write(ws_dir.join("late-turn.jsonl"), b"{\"k\":\"LATE\"}\n").unwrap();
+
+        let dirty = PhantomSessionReplicator::reconcile_unreplicated_phantom_files(
+            &phantom_dir,
+            ".claude/projects",
+            &committed,
+            &baselines,
+            &std::collections::BTreeSet::new(),
+        )
+        .expect("reconcile ok");
+
+        assert!(
+            dirty.contains(&PathBuf::from("-workspace/same-len.jsonl")),
+            "same-length rewrite MUST be caught by full digest reconciliation: {dirty:?}"
+        );
+        assert!(
+            dirty.contains(&PathBuf::from("-workspace/late-turn.jsonl")),
+            "post-disconnect write MUST be caught by post-exit reconciliation: {dirty:?}"
+        );
+        assert!(
+            !dirty.contains(&PathBuf::from("-workspace/seeded-untouched.jsonl")),
+            "unmodified seeded baseline MUST NOT be redundantly copied: {dirty:?}"
         );
     }
 }

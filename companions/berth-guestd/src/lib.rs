@@ -26,7 +26,7 @@ pub mod session_sync;
 pub mod status;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -50,8 +50,8 @@ use crate::session::{
     SessionExitEvent, SessionManager, StartSessionSpec, StreamBind,
 };
 pub use crate::session_sync::{
-    PendingSyncBatch, SessionSyncCoordinator, SyncSourceConfig, SyncSourceKind,
-    discover_default_sync_sources,
+    PendingSyncBatch, PhantomPollBatch, PhantomSeedBaseline, PhantomSessionReplicator,
+    SessionSyncCoordinator, SyncSourceConfig, SyncSourceKind, discover_default_sync_sources,
 };
 use crate::status::{StatusRegistry, StatusSnapshotInput, now_unix_secs};
 
@@ -130,6 +130,7 @@ pub struct GuestDaemon {
     active_account_key: Mutex<String>,
     next_event_id: AtomicU64,
     control_writer: Mutex<Option<Arc<MuxStreamWriter>>>,
+    pre_drained_sessions: AtomicUsize,
     shutdown_requested: AtomicBool,
     shutdown_params: Mutex<Option<ShutdownTrigger>>,
     shutdown_notify: Notify,
@@ -208,6 +209,7 @@ impl GuestDaemon {
             active_account_key: Mutex::new(active_account_key),
             next_event_id: AtomicU64::new(1_000_000),
             control_writer: Mutex::new(None),
+            pre_drained_sessions: AtomicUsize::new(0),
             shutdown_requested: AtomicBool::new(false),
             shutdown_params: Mutex::new(None),
             shutdown_notify: Notify::new(),
@@ -303,11 +305,13 @@ impl GuestDaemon {
                     fstrim: false,
                 });
 
-            // 1. Drain active sessions cleanly within grace window.
-            let sessions_drained = self
-                .session_manager
-                .drain_all_sessions(params.grace_ms)
-                .await;
+            // 1. Drain active sessions cleanly within grace window (plus any
+            //    already drained inside `ControlMessage::Shutdown` pre-check).
+            let sessions_drained = self.pre_drained_sessions.swap(0, Ordering::SeqCst)
+                + self
+                    .session_manager
+                    .drain_all_sessions(params.grace_ms)
+                    .await;
 
             // 2. Replicate final session deltas over the control stream (if open).
             let final_sync_chunks_sent = self.replicate_final_deltas().await;
@@ -360,6 +364,26 @@ impl GuestDaemon {
                 }
             } else {
                 self.os_ops.sync_fs();
+            }
+
+            // Emit affirmative shutdown-ready confirmation BEFORE closing `mux`
+            // so the host distinguishes an explicit safe guest shutdown from an
+            // unexpected mid-recovery transport disconnect!
+            let ctrl_writer = self
+                .control_writer
+                .lock()
+                .expect("control writer lock")
+                .clone();
+            if let Some(w) = ctrl_writer {
+                let ready_env = ControlEnvelope::new(
+                    self.next_event_id.fetch_add(1, Ordering::Relaxed),
+                    ControlMessage::SessionProjectionDrained {
+                        session_id: "__shutdown_ready__".to_string(),
+                        synced_chunks: 0,
+                        synced_files: 0,
+                    },
+                );
+                let _ = w.send_control(&ready_env).await;
             }
 
             mux.close().await;
@@ -421,6 +445,17 @@ impl GuestDaemon {
                     .expect("control writer lock")
                     .clone();
                 if let Some(w) = writer {
+                    if let Some(reason) = ev.recovery_failed_reason {
+                        let err_id = daemon.next_event_id.fetch_add(1, Ordering::Relaxed);
+                        let err_env = ControlEnvelope::new(
+                            err_id,
+                            ControlMessage::Error {
+                                code: "E_PHANTOM_RECOVERY_FAILED".to_string(),
+                                message: reason,
+                            },
+                        );
+                        let _ = w.send_control(&err_env).await;
+                    }
                     let id = daemon.next_event_id.fetch_add(1, Ordering::Relaxed);
                     let env = ControlEnvelope::new(
                         id,
@@ -536,6 +571,7 @@ impl GuestDaemon {
                         "fstrim".to_string(),
                         "regional-fs-sync".to_string(),
                         "home-session-seed".to_string(),
+                        "session-projection-v1".to_string(),
                     ],
                 })
             }
@@ -562,6 +598,7 @@ impl GuestDaemon {
                 workstation_host_arch,
                 workstation_shell,
                 workstation_mode,
+                ephemeral_session_mount_relpath,
             } => {
                 let spec = StartSessionSpec {
                     session_id: session_id.clone(),
@@ -584,6 +621,7 @@ impl GuestDaemon {
                     workstation_host_arch,
                     workstation_shell,
                     workstation_mode,
+                    ephemeral_session_mount_relpath,
                 };
                 match self.session_manager.start_session(spec).await {
                     Ok(ctx) => Some(ControlMessage::SessionStarted {
@@ -908,8 +946,39 @@ impl GuestDaemon {
             },
 
             ControlMessage::Shutdown { grace_ms, fstrim } => {
+                // Drain active sessions and wait for any active phantom drain/recovery
+                // barrier BEFORE accepting Shutdown so unpreserved volatile tmpfs data
+                // can NEVER be silently destroyed by VM teardown.
+                let drained = self.session_manager.drain_all_sessions(grace_ms).await;
+                self.pre_drained_sessions
+                    .fetch_add(drained, Ordering::SeqCst);
+                if self.session_manager.has_active_phantom_sessions() {
+                    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(13);
+                    while self.session_manager.has_active_phantom_sessions()
+                        && tokio::time::Instant::now() < wait_deadline
+                    {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+                if self.session_manager.has_unpreserved_phantoms() {
+                    self.session_manager.retry_preserve_unpreserved_phantoms();
+                }
+                if self.session_manager.has_active_or_unpreserved_phantoms() {
+                    let retained = self.session_manager.snapshot_unpreserved_phantoms();
+                    let sids: Vec<&str> = retained.iter().map(|e| e.session_id.as_str()).collect();
+                    return Some(ControlMessage::Error {
+                        code: "E_SHUTDOWN_REFUSED_UNPRESERVED_DATA".to_string(),
+                        message: format!(
+                            "refusing Shutdown: unpreserved session data remains in volatile phantom tmpfs (sessions: [{}]); recover via __phantom_recovery__ or free /home/dev before terminating VM",
+                            sids.join(", ")
+                        ),
+                    });
+                }
                 *self.shutdown_params.lock().expect("shutdown params lock") =
-                    Some(ShutdownTrigger { grace_ms, fstrim });
+                    Some(ShutdownTrigger {
+                        grace_ms: 0,
+                        fstrim,
+                    });
                 self.shutdown_requested.store(true, Ordering::SeqCst);
                 self.shutdown_notify.notify_waiters();
                 None
@@ -1098,6 +1167,11 @@ impl GuestDaemon {
                     provider,
                     since_generation,
                 } => {
+                    if provider == "__phantom_recovery__" {
+                        self.run_phantom_recovery_stream(req_id, &account_key, &reader, &writer)
+                            .await;
+                        break;
+                    }
                     let chunks = self.collect_sync_chunks(
                         Some(&account_key),
                         Some(&provider),
@@ -1128,10 +1202,493 @@ impl GuestDaemon {
                         }
                     }
                 }
+                ControlMessage::SessionProjectionWatch {
+                    session_id,
+                    account_key,
+                    provider,
+                } => {
+                    self.run_live_phantom_projection_watch(
+                        req_id,
+                        &session_id,
+                        &account_key,
+                        &provider,
+                        &reader,
+                        &writer,
+                    )
+                    .await;
+                    break;
+                }
                 _ => {}
             }
         }
         let _ = writer.finish().await;
+    }
+
+    async fn run_live_phantom_projection_watch(
+        self: &Arc<Self>,
+        req_id: u64,
+        session_id: &str,
+        account_key: &str,
+        provider: &str,
+        reader: &berth_protocol::MuxStreamReader,
+        writer: &berth_protocol::MuxStreamWriter,
+    ) {
+        let Some(ctx) = self.session_manager.get(session_id) else {
+            let _ = writer
+                .send_control(&ControlEnvelope::new(
+                    req_id,
+                    ControlMessage::Error {
+                        code: "E_UNKNOWN_SESSION".to_string(),
+                        message: format!("unknown session '{session_id}' for projection watch"),
+                    },
+                ))
+                .await;
+            return;
+        };
+        let (Some(phantom_dir), Some(mount_rel)) = (
+            ctx.paths.session_phantom_dir.clone(),
+            ctx.paths.session_phantom_mount_relpath.clone(),
+        ) else {
+            let _ = writer
+                .send_control(&ControlEnvelope::new(
+                    req_id,
+                    ControlMessage::Error {
+                        code: "E_NO_PHANTOM".to_string(),
+                        message: format!(
+                            "session '{session_id}' does not have an ephemeral phantom mount"
+                        ),
+                    },
+                ))
+                .await;
+            return;
+        };
+
+        let (mut child_exited_rx, drained_tx) = ctx.attach_phantom_watcher();
+        let baselines = ctx.snapshot_phantom_baselines();
+        let baseline_count = u32::try_from(baselines.len()).unwrap_or(u32::MAX);
+        let mut replicator = PhantomSessionReplicator::new(account_key, provider, &baselines);
+
+        if writer
+            .send_control(&ControlEnvelope::new(
+                req_id,
+                ControlMessage::SessionProjectionReady {
+                    session_id: session_id.to_string(),
+                    baseline_files: baseline_count,
+                },
+            ))
+            .await
+            .is_err()
+        {
+            let _ = drained_tx.send(crate::session::PhantomDrainOutcome::Incomplete {
+                committed_digests: replicator.snapshot_committed_digests(),
+                failed_paths: std::collections::BTreeSet::new(),
+            });
+            return;
+        }
+
+        let mut total_chunks = 0u64;
+        let mut synced_files: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        let mut failed_paths: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        let mut host_closed = false;
+        let mut deadline_exceeded = false;
+
+        loop {
+            // Sample shared exit deadline BEFORE scanning so a final write
+            // immediately preceding child exit can NEVER slip between an empty
+            // scan and the exit check.
+            let exited_before_scan = *child_exited_rx.borrow();
+            let mut did_work = false;
+            let mut had_scan_error = false;
+            loop {
+                // Re-sample live deadline inside the inner loop so an exit that
+                // fires mid-pass immediately bounds every subsequent chunk send
+                // and ACK wait to the shared drain deadline.
+                let active_deadline = exited_before_scan.or_else(|| *child_exited_rx.borrow());
+                if let Some(deadline) = active_deadline
+                    && tokio::time::Instant::now() >= deadline
+                {
+                    deadline_exceeded = true;
+                    break;
+                }
+                let batch = match replicator.poll_next_batch(
+                    &phantom_dir,
+                    &mount_rel,
+                    &failed_paths,
+                    exited_before_scan.is_some(),
+                ) {
+                    crate::session_sync::PhantomPollOutcome::Batch(b) => b,
+                    crate::session_sync::PhantomPollOutcome::Error { rel_path, message } => {
+                        warn!(
+                            session_id = %session_id,
+                            rel_path = %rel_path,
+                            error = %message,
+                            "phantom scan/poll failed"
+                        );
+                        failed_paths.insert(rel_path);
+                        had_scan_error = true;
+                        if active_deadline.is_some() {
+                            if failed_paths.contains(&mount_rel) {
+                                break;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                    crate::session_sync::PhantomPollOutcome::Clean => break,
+                };
+                did_work = true;
+                let batch_len = batch.chunks.len() as u64;
+                for chunk in batch.chunks {
+                    let env = ControlEnvelope::new(
+                        self.next_event_id.fetch_add(1, Ordering::Relaxed),
+                        chunk,
+                    );
+                    let send_timeout =
+                        match exited_before_scan.or_else(|| *child_exited_rx.borrow()) {
+                            Some(deadline) => {
+                                let rem =
+                                    deadline.saturating_duration_since(tokio::time::Instant::now());
+                                if rem.is_zero() {
+                                    deadline_exceeded = true;
+                                    failed_paths.insert(batch.rel_path.clone());
+                                    break;
+                                }
+                                rem.min(std::time::Duration::from_secs(8))
+                            }
+                            None => std::time::Duration::from_secs(8),
+                        };
+                    match tokio::time::timeout(send_timeout, writer.send_control(&env)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => {
+                            host_closed = true;
+                            break;
+                        }
+                        Err(_) => {
+                            if exited_before_scan
+                                .or_else(|| *child_exited_rx.borrow())
+                                .is_some_and(|d| tokio::time::Instant::now() >= d)
+                            {
+                                deadline_exceeded = true;
+                            }
+                            failed_paths.insert(batch.rel_path.clone());
+                            break;
+                        }
+                    }
+                }
+                if host_closed || deadline_exceeded || failed_paths.contains(&batch.rel_path) {
+                    if host_closed || deadline_exceeded {
+                        break;
+                    }
+                    continue;
+                }
+                // Coordinate per-batch ACK timeout with the live shared deadline
+                // so multiple slow batches NEVER overrun staging cleanup.
+                let live_deadline = exited_before_scan.or_else(|| *child_exited_rx.borrow());
+                let ack_timeout = match live_deadline {
+                    Some(deadline) => {
+                        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if rem.is_zero() {
+                            deadline_exceeded = true;
+                            failed_paths.insert(batch.rel_path);
+                            break;
+                        }
+                        rem.min(std::time::Duration::from_secs(8))
+                    }
+                    None => std::time::Duration::from_secs(8),
+                };
+                let ack_res = tokio::time::timeout(ack_timeout, reader.recv_control()).await;
+                match ack_res {
+                    Ok(Ok(Some(ack_env))) => match ack_env.payload {
+                        ControlMessage::SessionSyncAck {
+                            generation,
+                            offset,
+                            durable,
+                        } => {
+                            let applied = replicator.apply_ack(
+                                &batch.rel_path,
+                                batch.is_jsonl,
+                                generation,
+                                offset,
+                                durable,
+                            );
+                            if matches!(applied, Ok(true)) {
+                                total_chunks = total_chunks.saturating_add(batch_len);
+                                failed_paths.remove(&batch.rel_path);
+                                synced_files.insert(batch.rel_path);
+                            } else {
+                                failed_paths.insert(batch.rel_path);
+                            }
+                        }
+                        _ => {
+                            failed_paths.insert(batch.rel_path);
+                        }
+                    },
+                    Ok(Ok(None)) | Ok(Err(_)) => {
+                        host_closed = true;
+                        break;
+                    }
+                    Err(_) => {
+                        warn!(
+                            session_id = %session_id,
+                            rel_path = %batch.rel_path,
+                            "timed out waiting for host durable SessionSyncAck during phantom watch"
+                        );
+                        if exited_before_scan
+                            .or_else(|| *child_exited_rx.borrow())
+                            .is_some_and(|d| tokio::time::Instant::now() >= d)
+                        {
+                            deadline_exceeded = true;
+                        }
+                        failed_paths.insert(batch.rel_path);
+                    }
+                }
+            }
+
+            if host_closed || deadline_exceeded {
+                break;
+            }
+            if exited_before_scan.is_some() {
+                // Only exit once a complete scan initiated AFTER observing child
+                // exit found zero remaining eligible dirty batches and no errors.
+                if did_work && failed_paths.is_empty() && !had_scan_error {
+                    continue;
+                }
+                break;
+            }
+            // Retry transiently failed paths on subsequent live ticks while the
+            // child is still running, after backing off for one poll interval.
+            let had_pass_failures = !failed_paths.is_empty() || had_scan_error;
+            if !failed_paths.is_empty() {
+                failed_paths.clear();
+            }
+            if did_work && !had_pass_failures {
+                tokio::task::yield_now().await;
+                continue;
+            }
+
+            let wait_dur = std::time::Duration::from_millis(250);
+            tokio::select! {
+                _ = child_exited_rx.changed() => {}
+                _ = tokio::time::sleep(wait_dur) => {}
+            }
+        }
+
+        let drain_clean = !host_closed && !deadline_exceeded && failed_paths.is_empty();
+        if !host_closed {
+            let terminal_msg = if !drain_clean {
+                let reason = if deadline_exceeded {
+                    format!(
+                        "phantom session drain barrier expired for '{session_id}' ({} file(s) incomplete)",
+                        failed_paths.len()
+                    )
+                } else {
+                    format!(
+                        "phantom session drain incomplete for '{session_id}': {} file(s) failed, rejected, or timed out",
+                        failed_paths.len()
+                    )
+                };
+                ControlMessage::Error {
+                    code: "E_PROJECTION_DRAIN_INCOMPLETE".to_string(),
+                    message: reason,
+                }
+            } else {
+                ControlMessage::SessionProjectionDrained {
+                    session_id: session_id.to_string(),
+                    synced_chunks: total_chunks,
+                    synced_files: u32::try_from(synced_files.len()).unwrap_or(u32::MAX),
+                }
+            };
+            let _ = writer
+                .send_control(&ControlEnvelope::new(
+                    self.next_event_id.fetch_add(1, Ordering::Relaxed),
+                    terminal_msg,
+                ))
+                .await;
+            let _ = writer.finish().await;
+            // Wait briefly for the host to finish reading the terminal frame
+            // and close its write half (`FIN`) so dropping `StreamHandle` does not
+            // emit an urgent `CANCEL`/`RST` that discards the buffered final frame.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while let Ok(Some(_)) = reader.recv().await {}
+            })
+            .await;
+        }
+        let outcome = if drain_clean {
+            crate::session::PhantomDrainOutcome::Clean
+        } else {
+            let committed_digests = replicator.snapshot_committed_digests();
+            crate::session::PhantomDrainOutcome::Incomplete {
+                committed_digests,
+                failed_paths,
+            }
+        };
+        let _ = drained_tx.send(outcome);
+    }
+
+    async fn run_phantom_recovery_stream(
+        self: &Arc<Self>,
+        req_id: u64,
+        account_key: &str,
+        reader: &berth_protocol::MuxStreamReader,
+        writer: &berth_protocol::MuxStreamWriter,
+    ) {
+        use base64::Engine as _;
+        use std::io::Read as _;
+
+        let entries = self.session_manager.snapshot_unpreserved_phantoms();
+        let mut total_chunks = 0u64;
+        let mut recovered_files = 0u32;
+        let mut had_error = false;
+
+        'entries: for entry in entries {
+            let targets: Vec<PathBuf> =
+                if entry.pending_known && !entry.pending_rel_paths.is_empty() {
+                    entry.pending_rel_paths.iter().cloned().collect()
+                } else {
+                    match PhantomSessionReplicator::reconcile_unreplicated_phantom_files(
+                        &entry.phantom_dir,
+                        &entry.mount_relpath,
+                        &std::collections::BTreeMap::new(),
+                        &std::collections::BTreeMap::new(),
+                        &std::collections::BTreeSet::new(),
+                    ) {
+                        Ok(t) => {
+                            // Register the FULL verified rescanned inventory BEFORE
+                            // streaming file #1 so the first ACK can NEVER clean up
+                            // the phantom mount before remaining files are sent!
+                            let pending_set: std::collections::BTreeSet<PathBuf> =
+                                t.iter().cloned().collect();
+                            self.session_manager
+                                .set_unpreserved_pending_paths(&entry.session_id, pending_set);
+                            t
+                        }
+                        Err(_) => {
+                            had_error = true;
+                            continue;
+                        }
+                    }
+                };
+
+            for rel in targets {
+                let abs = entry.phantom_dir.join(&rel);
+                let Ok(meta) = std::fs::symlink_metadata(&abs) else {
+                    had_error = true;
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    self.session_manager
+                        .mark_unpreserved_file_recovered(&entry.session_id, &rel);
+                    continue;
+                }
+                let total_bytes = meta.len();
+                let Ok(mut file) = std::fs::File::open(&abs) else {
+                    had_error = true;
+                    continue;
+                };
+                let rel_posix = rel
+                    .components()
+                    .filter_map(|c| c.as_os_str().to_str())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if rel_posix.is_empty() {
+                    continue;
+                }
+                let wire_rel = format!("{}/{}", entry.session_id, rel_posix);
+                let generation = self.next_event_id.fetch_add(1, Ordering::Relaxed);
+                let mut offset = 0u64;
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut send_ok = true;
+                loop {
+                    let n = match file.read(&mut buf) {
+                        Ok(n) => n,
+                        Err(_) => {
+                            send_ok = false;
+                            break;
+                        }
+                    };
+                    if n == 0 && offset > 0 {
+                        break;
+                    }
+                    let slice = &buf[..n];
+                    let next_off = offset.saturating_add(n as u64);
+                    let eof = next_off >= total_bytes || n == 0;
+                    let chunk_msg = ControlMessage::SessionSyncChunk {
+                        account_key: account_key.to_string(),
+                        provider: "__phantom_recovery__".to_string(),
+                        rel_path: wire_rel.clone(),
+                        generation,
+                        offset,
+                        data_b64: base64::engine::general_purpose::STANDARD.encode(slice),
+                        sha256_hex: crate::session_sync::sha256_hex(slice),
+                        kind: berth_protocol::SyncArtifactKind::Transcript,
+                        total_bytes: Some(total_bytes),
+                        eof,
+                    };
+                    let env = ControlEnvelope::new(
+                        self.next_event_id.fetch_add(1, Ordering::Relaxed),
+                        chunk_msg,
+                    );
+                    if writer.send_control(&env).await.is_err() {
+                        had_error = true;
+                        break 'entries;
+                    }
+                    total_chunks = total_chunks.saturating_add(1);
+                    offset = next_off;
+                    if eof {
+                        break;
+                    }
+                }
+                if !send_ok {
+                    had_error = true;
+                    continue;
+                }
+                let ack = tokio::time::timeout(Duration::from_secs(8), reader.recv_control()).await;
+                match ack {
+                    Ok(Ok(Some(env))) => match env.payload {
+                        ControlMessage::SessionSyncAck {
+                            generation: ack_gen,
+                            offset: ack_off,
+                            durable: true,
+                        } if ack_gen == generation && ack_off == offset => {
+                            self.session_manager
+                                .mark_unpreserved_file_recovered(&entry.session_id, &rel);
+                            recovered_files = recovered_files.saturating_add(1);
+                        }
+                        _ => {
+                            had_error = true;
+                        }
+                    },
+                    _ => {
+                        had_error = true;
+                        break 'entries;
+                    }
+                }
+            }
+        }
+
+        let terminal = if !had_error && !self.session_manager.has_unpreserved_phantoms() {
+            ControlMessage::SessionProjectionDrained {
+                session_id: "__phantom_recovery__".to_string(),
+                synced_chunks: total_chunks,
+                synced_files: recovered_files,
+            }
+        } else {
+            ControlMessage::Error {
+                code: "E_PHANTOM_RECOVERY_FAILED".to_string(),
+                message: "one or more unpreserved phantom files were not durably acknowledged"
+                    .to_string(),
+            }
+        };
+        let _ = writer
+            .send_control(&ControlEnvelope::new(req_id, terminal))
+            .await;
+        let _ = writer.finish().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(Some(_)) = reader.recv().await {}
+        })
+        .await;
     }
 
     fn collect_sync_chunks(

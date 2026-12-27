@@ -5,11 +5,12 @@ use std::collections::BTreeMap;
 use crate::berth::CLAUDE_PRIVACY_ENV_VARS;
 
 use super::{
-    AgentAdapter, AgentSpec, DEFAULT_FORBIDDEN_SECRET_NAMES, ExecMode, ExecPlan, ExecRequest,
-    ExecResult, GatewayBinding, GatewayContext, GuestConfigFile, NEUTRAL_WORKSTATION_PROMPT,
-    NEUTRAL_WORKSTATION_PROMPT_PATH, PromptInjection, SessionStoreKind, SessionStoreSpec,
-    WorkflowAssetSpec, base_gateway_env, compute_unset_env, extract_text_blocks,
-    first_non_empty_str, parse_json_events, prompt_to_stdin, trimmed_non_empty,
+    AgentAdapter, AgentSpec, DEFAULT_FORBIDDEN_SECRET_NAMES, DEFAULT_SAME_SID_MAX_BYTES, ExecMode,
+    ExecPlan, ExecRequest, ExecResult, GatewayBinding, GatewayContext, GuestConfigFile,
+    NEUTRAL_WORKSTATION_PROMPT, NEUTRAL_WORKSTATION_PROMPT_PATH, PromptInjection,
+    SessionPersistenceMode, SessionStoreKind, SessionStoreSpec, WorkflowAssetSpec,
+    base_gateway_env, compute_unset_env, extract_text_blocks, first_non_empty_str,
+    parse_json_events, prompt_to_stdin, trimmed_non_empty,
 };
 
 const CLAUDE_SPEC: AgentSpec = AgentSpec {
@@ -38,8 +39,12 @@ const CLAUDE_WORKFLOW_ASSETS: WorkflowAssetSpec = WorkflowAssetSpec {
 
 const CLAUDE_SESSION_STORE: SessionStoreSpec = SessionStoreSpec {
     kind: SessionStoreKind::Jsonl,
+    persistence: SessionPersistenceMode::HostAuthoritativePhantom,
     guest_root_relpath: ".claude/projects",
     path_rewrite_json_keys: &["cwd", "projectPath", "workspace"],
+    nested_workspace_paths: &[],
+    strip_record_types: &["session-owner"],
+    same_sid_max_bytes: DEFAULT_SAME_SID_MAX_BYTES,
 };
 
 /// Adapter for Anthropic's official Claude Code CLI (`claude`).

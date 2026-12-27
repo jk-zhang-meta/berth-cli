@@ -3,11 +3,11 @@
 use std::collections::BTreeMap;
 
 use super::{
-    AgentAdapter, AgentSpec, DEFAULT_FORBIDDEN_SECRET_NAMES, ExecMode, ExecPlan, ExecRequest,
-    ExecResult, GatewayBinding, GatewayContext, GuestConfigFile, NEUTRAL_WORKSTATION_PROMPT,
-    PromptInjection, SessionStoreKind, SessionStoreSpec, WorkflowAssetSpec, base_gateway_env,
-    compute_unset_env, extract_text_blocks, first_non_empty_str, parse_json_events,
-    prompt_to_stdin, trimmed_non_empty,
+    AgentAdapter, AgentSpec, DEFAULT_FORBIDDEN_SECRET_NAMES, DEFAULT_SAME_SID_MAX_BYTES, ExecMode,
+    ExecPlan, ExecRequest, ExecResult, GatewayBinding, GatewayContext, GuestConfigFile,
+    NEUTRAL_WORKSTATION_PROMPT, PromptInjection, SessionPersistenceMode, SessionStoreKind,
+    SessionStoreSpec, WorkflowAssetSpec, base_gateway_env, compute_unset_env, extract_text_blocks,
+    first_non_empty_str, parse_json_events, prompt_to_stdin, trimmed_non_empty,
 };
 
 const AGY_SPEC: AgentSpec = AgentSpec {
@@ -45,8 +45,12 @@ const AGY_WORKFLOW_ASSETS: WorkflowAssetSpec = WorkflowAssetSpec {
 
 const AGY_SESSION_STORE: SessionStoreSpec = SessionStoreSpec {
     kind: SessionStoreKind::SqliteOnlineBackup,
+    persistence: SessionPersistenceMode::GuestAuthoritativeMirror,
     guest_root_relpath: ".gemini/antigravity-cli",
     path_rewrite_json_keys: &["workspace", "workspace_path", "cwd"],
+    nested_workspace_paths: &[],
+    strip_record_types: &[],
+    same_sid_max_bytes: DEFAULT_SAME_SID_MAX_BYTES,
 };
 
 /// Adapter for Google's Antigravity CLI (`agy`).

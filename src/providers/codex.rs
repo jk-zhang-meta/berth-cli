@@ -1148,6 +1148,85 @@ pub fn register_restored_thread(
     )
 }
 
+/// Safely inserts a newly created host-authoritative Codex rollout into the
+/// host's live `state_*.sqlite` thread index ONLY if no row with `session_id`
+/// exists (`ON CONFLICT(id) DO NOTHING`), so existing host thread metadata,
+/// sandbox modes, and approval policies are NEVER clobbered.
+///
+/// Returns `Ok(false)` cleanly when the host has no Codex `state_*.sqlite` DB
+/// yet or when the thread row already exists.
+pub fn register_host_thread_if_missing(
+    host_home: &Path,
+    session_id: &str,
+    rollout_path: &Path,
+    cwd: &Path,
+) -> anyhow::Result<bool> {
+    let codex_home = host_home.join(".codex");
+    let Some(db_path) = Codex::latest_state_db_in_home(&codex_home) else {
+        return Ok(false);
+    };
+    let sessions_dir = codex_home.join("sessions");
+    let sessions_dir = sessions_dir
+        .canonicalize()
+        .with_context(|| format!("resolve Codex sessions root {}", sessions_dir.display()))?;
+    let rollout_canon = rollout_path
+        .canonicalize()
+        .with_context(|| format!("resolve host rollout {}", rollout_path.display()))?;
+    anyhow::ensure!(
+        rollout_canon.starts_with(&sessions_dir),
+        "host rollout is outside host Codex sessions root"
+    );
+
+    let session = <Codex as Provider>::read_session(&Codex, &rollout_canon)?;
+    anyhow::ensure!(
+        session.session_id == session_id,
+        "host rollout identity does not match {session_id}"
+    );
+    let first_user = session
+        .messages
+        .iter()
+        .find(|message| message.role == MessageRole::User)
+        .map(|message| message.content.as_str())
+        .unwrap_or("");
+    let title = session
+        .title
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| {
+            let t = truncate_title(first_user, 100);
+            if t.is_empty() {
+                "Codex session".to_string()
+            } else {
+                t
+            }
+        });
+    let preview = if first_user.trim().is_empty() {
+        title.as_str()
+    } else {
+        first_user
+    };
+    let model_provider = session_meta_payload(&rollout_canon)
+        .and_then(|payload| {
+            payload
+                .get("model_provider")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "openai".to_string());
+
+    register_thread_in_db_mode(
+        &db_path,
+        session_id,
+        &rollout_canon,
+        &cwd.to_string_lossy(),
+        &title,
+        first_user,
+        preview,
+        &chrono::Utc::now(),
+        Some(&model_provider),
+        true,
+    )
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "mirrors the Codex thread row fields passed to the schema-aware writer"
@@ -1330,6 +1409,37 @@ fn register_thread_in_db(
     now: &chrono::DateTime<chrono::Utc>,
     model_provider: Option<&str>,
 ) -> anyhow::Result<()> {
+    let _ = register_thread_in_db_mode(
+        db_path,
+        session_id,
+        rollout_path,
+        cwd,
+        title,
+        first_user_message,
+        preview,
+        now,
+        model_provider,
+        false,
+    )?;
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "maps the several thread columns Codex needs; a struct would not add clarity"
+)]
+fn register_thread_in_db_mode(
+    db_path: &Path,
+    session_id: &str,
+    rollout_path: &Path,
+    cwd: &str,
+    title: &str,
+    first_user_message: &str,
+    preview: &str,
+    now: &chrono::DateTime<chrono::Utc>,
+    model_provider: Option<&str>,
+    insert_only: bool,
+) -> anyhow::Result<bool> {
     let mut conn = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1428,7 +1538,7 @@ fn register_thread_in_db(
         .filter(|c| !matches!(**c, "id" | "created_at" | "created_at_ms"))
         .map(|c| format!("{c} = excluded.{c}"))
         .collect();
-    let conflict = if update_set.is_empty() {
+    let conflict = if insert_only || update_set.is_empty() {
         "ON CONFLICT(id) DO NOTHING".to_string()
     } else {
         format!("ON CONFLICT(id) DO UPDATE SET {}", update_set.join(", "))
@@ -1442,9 +1552,14 @@ fn register_thread_in_db(
     let params: Vec<Value> = present.into_iter().map(|(_, v)| v).collect();
 
     let tx = conn.transaction().context("begin transaction")?;
-    tx.execute(&sql, rusqlite::params_from_iter(params.iter()))
+    let changed = tx
+        .execute(&sql, rusqlite::params_from_iter(params.iter()))
         .context("insert thread row")?;
     tx.commit().context("commit thread row")?;
+
+    if insert_only {
+        return Ok(changed > 0);
+    }
 
     // Verify the row landed and points at our rollout file.
     let ok = conn
@@ -1459,7 +1574,7 @@ fn register_thread_in_db(
     if !ok {
         anyhow::bail!("post-write verification failed: thread row not found for {session_id}");
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Build the Codex JSONL event(s) for one canonical message.

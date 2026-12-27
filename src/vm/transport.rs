@@ -1,9 +1,9 @@
 //! Ergonomic typed wrapper around [`berth_protocol::StreamMux`] for host<->guest
 //! Micro-VM communication, with a session-aware control event demultiplexer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -270,7 +270,10 @@ pub fn control_message_session_id(msg: &ControlMessage) -> Option<&str> {
         | ControlMessage::InboxPurge { session_id }
         | ControlMessage::WorkflowAssetSync { session_id, .. }
         | ControlMessage::SeedHomeFileChunk { session_id, .. }
-        | ControlMessage::SeedHomeFileAck { session_id, .. } => Some(session_id.as_str()),
+        | ControlMessage::SeedHomeFileAck { session_id, .. }
+        | ControlMessage::SessionProjectionWatch { session_id, .. }
+        | ControlMessage::SessionProjectionReady { session_id, .. }
+        | ControlMessage::SessionProjectionDrained { session_id, .. } => Some(session_id.as_str()),
         ControlMessage::Hello { .. }
         | ControlMessage::HelloAck { .. }
         | ControlMessage::SessionSyncRequest { .. }
@@ -370,6 +373,11 @@ pub struct GuestTransport {
     inbox_stream: Arc<AsyncMutex<Option<Arc<MuxStream>>>>,
     demux: Arc<StdMutex<ControlDemuxState>>,
     eof_notify: Arc<Notify>,
+    shutdown_refused_reason: Arc<StdMutex<Option<String>>>,
+    shutdown_refused_notify: Arc<Notify>,
+    shutdown_confirmed_ready: Arc<AtomicBool>,
+    shutdown_confirmed_notify: Arc<Notify>,
+    unresolved_projection_sessions: Arc<StdMutex<HashSet<String>>>,
     guest_capabilities: Arc<StdMutex<Option<Vec<String>>>>,
     gateway_dispatcher: Arc<StdMutex<GatewayDispatcherState>>,
     unscoped_rx: Arc<AsyncMutex<mpsc::UnboundedReceiver<ControlEventResult>>>,
@@ -399,6 +407,11 @@ impl GuestTransport {
                 reader_task: None,
             })),
             eof_notify: Arc::new(Notify::new()),
+            shutdown_refused_reason: Arc::new(StdMutex::new(None)),
+            shutdown_refused_notify: Arc::new(Notify::new()),
+            shutdown_confirmed_ready: Arc::new(AtomicBool::new(false)),
+            shutdown_confirmed_notify: Arc::new(Notify::new()),
+            unresolved_projection_sessions: Arc::new(StdMutex::new(HashSet::new())),
             guest_capabilities: Arc::new(StdMutex::new(None)),
             gateway_dispatcher: Arc::new(StdMutex::new(GatewayDispatcherState {
                 routes: HashMap::new(),
@@ -475,6 +488,69 @@ impl GuestTransport {
             .expect("guest_capabilities lock poisoned") = Some(capabilities);
     }
 
+    /// Returns the guest-reported refusal reason if unpreserved session data
+    /// remains in volatile guest tmpfs and blocks VM termination.
+    pub fn unpreserved_data_refusal(&self) -> Option<String> {
+        self.shutdown_refused_reason
+            .lock()
+            .expect("shutdown_refused_reason lock poisoned")
+            .clone()
+    }
+
+    /// Records an unpreserved-data shutdown refusal reason and wakes any
+    /// shutdown waiter immediately.
+    pub fn record_unpreserved_data_refusal(&self, reason: String) {
+        *self
+            .shutdown_refused_reason
+            .lock()
+            .expect("shutdown_refused_reason lock poisoned") = Some(reason);
+        self.shutdown_refused_notify.notify_waiters();
+    }
+
+    /// Clears the unpreserved-data shutdown refusal flag once host-side
+    /// emergency recovery has durably persisted and ACKed all pending files.
+    pub fn clear_unpreserved_data_refusal(&self) {
+        *self
+            .shutdown_refused_reason
+            .lock()
+            .expect("shutdown_refused_reason lock poisoned") = None;
+    }
+
+    /// Registers `session_id` as having an active, unresolved
+    /// `session-projection-v1` lifecycle on this shared VM transport.
+    pub fn mark_projection_unresolved(&self, session_id: impl Into<String>) {
+        self.unresolved_projection_sessions
+            .lock()
+            .expect("unresolved_projection_sessions lock poisoned")
+            .insert(session_id.into());
+    }
+
+    /// Marks `session_id`'s projection lifecycle cleanly drained. VM-wide
+    /// readiness becomes clean ONLY once EVERY concurrent session on this
+    /// transport has resolved!
+    pub fn mark_projection_resolved(&self, session_id: &str) {
+        self.unresolved_projection_sessions
+            .lock()
+            .expect("unresolved_projection_sessions lock poisoned")
+            .remove(session_id);
+    }
+
+    /// Returns `true` while one or more `session-projection-v1` sessions on
+    /// this transport have not yet confirmed `SessionProjectionDrained`.
+    pub fn projection_unresolved(&self) -> bool {
+        !self
+            .unresolved_projection_sessions
+            .lock()
+            .expect("unresolved_projection_sessions lock poisoned")
+            .is_empty()
+    }
+
+    /// Returns `true` once the guest has affirmatively confirmed safe shutdown
+    /// readiness (`SessionProjectionDrained { session_id: "__shutdown_ready__" }`).
+    pub fn shutdown_confirmed_ready(&self) -> bool {
+        self.shutdown_confirmed_ready.load(Ordering::SeqCst)
+    }
+
     /// Binds an already-accepted [`ChannelKind::Control`] stream (typically used
     /// on the guest/server side after calling [`accept_channel`](Self::accept_channel)).
     pub async fn attach_control_stream(&self, stream: MuxStream) -> Result<(), VmError> {
@@ -533,6 +609,10 @@ impl GuestTransport {
 
         let demux = Arc::clone(&self.demux);
         let eof_notify = Arc::clone(&self.eof_notify);
+        let shutdown_refused_reason = Arc::clone(&self.shutdown_refused_reason);
+        let shutdown_refused_notify = Arc::clone(&self.shutdown_refused_notify);
+        let shutdown_confirmed_ready = Arc::clone(&self.shutdown_confirmed_ready);
+        let shutdown_confirmed_notify = Arc::clone(&self.shutdown_confirmed_notify);
         let guest_capabilities = Arc::clone(&self.guest_capabilities);
         let control_received = Arc::clone(&self.control_received);
         let task = tokio::spawn(async move {
@@ -548,6 +628,26 @@ impl GuestTransport {
                                 .lock()
                                 .expect("guest_capabilities lock poisoned") =
                                 Some(capabilities.clone());
+                        } else if let ControlMessage::SessionProjectionDrained {
+                            ref session_id,
+                            ..
+                        } = env.payload
+                            && session_id == "__shutdown_ready__"
+                        {
+                            shutdown_confirmed_ready.store(true, Ordering::SeqCst);
+                            shutdown_confirmed_notify.notify_waiters();
+                        } else if let ControlMessage::Error {
+                            ref code,
+                            ref message,
+                        } = env.payload
+                            && (code == "E_PHANTOM_RECOVERY_FAILED"
+                                || code == "E_SHUTDOWN_REFUSED_UNPRESERVED_DATA")
+                        {
+                            *shutdown_refused_reason
+                                .lock()
+                                .expect("shutdown_refused_reason lock poisoned") =
+                                Some(format!("{code}: {message}"));
+                            shutdown_refused_notify.notify_waiters();
                         }
                         let mut st = demux.lock().expect("control demux lock poisoned");
                         let sid_from_msg =
@@ -875,10 +975,88 @@ impl GuestTransport {
         }
     }
 
+    /// Waits up to `timeout` for EXPLICIT affirmative guest confirmation that
+    /// safe shutdown is ready (`__shutdown_ready__`) while projection recovery
+    /// is unresolved.
+    ///
+    /// Unlike [`Self::wait_for_closed_or_shutdown_refused`], unexpected EOF,
+    /// mux closure, terminal transport errors, or timeouts WITHOUT affirmative
+    /// confirmation ALL return `Err(...)` so an abrupt disconnect can NEVER be
+    /// mistaken for safe shutdown readiness!
+    pub async fn wait_for_shutdown_confirmed_or_refused(
+        &self,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let _ = self.ensure_control_demux_started().await;
+        let check_state = || -> Option<Result<(), String>> {
+            if let Some(reason) = self.unpreserved_data_refusal() {
+                return Some(Err(reason));
+            }
+            if self.shutdown_confirmed_ready() {
+                return Some(Ok(()));
+            }
+            let st = self.demux.lock().expect("control demux lock poisoned");
+            // Re-check confirmation AFTER acquiring demux lock so a buffered
+            // `__shutdown_ready__` frame processed right before EOF is NEVER
+            // mistaken for a disconnect!
+            if self.shutdown_confirmed_ready() {
+                return Some(Ok(()));
+            }
+            if let Some(ref err) = st.terminal_error {
+                return Some(Err(format!(
+                    "transport error before guest confirmed safe Shutdown: {err}"
+                )));
+            }
+            // Wait for the control demuxer to drain all buffered frames and hit
+            // `st.eof` rather than reacting early to `self.mux.is_closed()`,
+            // unless the demuxer was never started on an already-closed mux!
+            if st.eof || (!st.reader_started && self.mux.is_closed()) {
+                return Some(Err(
+                    "transport disconnected before guest confirmed safe Shutdown".to_string(),
+                ));
+            }
+            None
+        };
+
+        if let Some(res) = check_state() {
+            return res;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let confirmed = self.shutdown_confirmed_notify.notified();
+            let refused = self.shutdown_refused_notify.notified();
+            let eof = self.eof_notify.notified();
+            if let Some(res) = check_state() {
+                return res;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(format!(
+                    "timed out after {}ms waiting for guest affirmative Shutdown confirmation",
+                    timeout.as_millis()
+                ));
+            }
+            let step = (deadline - now).min(Duration::from_millis(20));
+            tokio::select! {
+                _ = confirmed => {}
+                _ = refused => {}
+                _ = eof => {}
+                _ = tokio::time::sleep(step) => {}
+            }
+        }
+    }
+
     /// Waits up to `timeout` for the guest peer to close the multiplexer or
-    /// reach control-stream EOF (used after sending `ControlMessage::Shutdown`
-    /// so the guest can finish draining, syncing, and unmounting `/home/dev`).
-    pub async fn wait_for_closed(&self, timeout: Duration) -> bool {
+    /// reach control-stream EOF, returning `Err(reason)` immediately if the
+    /// guest refused Shutdown due to unpreserved volatile session data.
+    pub async fn wait_for_closed_or_shutdown_refused(
+        &self,
+        timeout: Duration,
+    ) -> Result<bool, String> {
+        let _ = self.ensure_control_demux_started().await;
+        if let Some(reason) = self.unpreserved_data_refusal() {
+            return Err(reason);
+        }
         let is_done = || {
             if self.mux.is_closed() {
                 return true;
@@ -887,30 +1065,47 @@ impl GuestTransport {
             st.eof || st.terminal_error.is_some()
         };
         if is_done() {
-            return true;
+            return Ok(true);
         }
         if timeout.is_zero() {
-            return false;
+            return Ok(false);
         }
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let notified = self.eof_notify.notified();
+            let eof_notified = self.eof_notify.notified();
+            let refused_notified = self.shutdown_refused_notify.notified();
+            if let Some(reason) = self.unpreserved_data_refusal() {
+                return Err(reason);
+            }
             if is_done() {
-                return true;
+                return Ok(true);
             }
             let now = tokio::time::Instant::now();
             if now >= deadline {
-                return false;
+                return Ok(false);
             }
             let step = (deadline - now).min(Duration::from_millis(20));
             tokio::select! {
-                _ = notified => {}
+                _ = refused_notified => {}
+                _ = eof_notified => {}
                 _ = tokio::time::sleep(step) => {}
             }
+            if let Some(reason) = self.unpreserved_data_refusal() {
+                return Err(reason);
+            }
             if is_done() {
-                return true;
+                return Ok(true);
             }
         }
+    }
+
+    /// Waits up to `timeout` for the guest peer to close the multiplexer or
+    /// reach control-stream EOF (used after sending `ControlMessage::Shutdown`
+    /// so the guest can finish draining, syncing, and unmounting `/home/dev`).
+    pub async fn wait_for_closed(&self, timeout: Duration) -> bool {
+        self.wait_for_closed_or_shutdown_refused(timeout)
+            .await
+            .unwrap_or(false)
     }
 
     /// Returns `true` if the underlying multiplexer is closed or closing.

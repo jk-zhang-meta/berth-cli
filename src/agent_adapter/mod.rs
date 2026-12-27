@@ -325,12 +325,39 @@ pub enum SessionStoreKind {
     SqliteOnlineBackup,
 }
 
-/// Session store layout and JSON path-rewriting specification for guest<->host sync.
+/// Authoritative storage model for an agent's session transcripts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionPersistenceMode {
+    /// Host native store is authoritative; each guest launch receives an
+    /// ephemeral phantom mount with continuous acknowledged write-back.
+    HostAuthoritativePhantom,
+    /// Guest persistent home disk is authoritative with exit-time mirror
+    /// (used by Antigravity SQLite/protobuf store).
+    GuestAuthoritativeMirror,
+}
+
+/// Default transcript size cap (16 MiB) for direct same-UUID host<->guest projection;
+/// larger transcripts use a lazily cached compact fork on projection.
+pub const DEFAULT_SAME_SID_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Session store layout, persistence mode, and structural JSON path-rewriting
+/// specification for guest<->host sync.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct SessionStoreSpec {
     pub kind: SessionStoreKind,
+    pub persistence: SessionPersistenceMode,
     pub guest_root_relpath: &'static str,
+    /// Top-level JSON keys rewritten between host workspace and `/workspace`.
     pub path_rewrite_json_keys: &'static [&'static str],
+    /// Explicit nested JSON pointer paths (e.g. `&["payload", "cwd"]`) rewritten
+    /// without recursing blindly into untrusted tool arguments.
+    pub nested_workspace_paths: &'static [&'static [&'static str]],
+    /// Top-level JSON `type` values stripped during projection and write-back
+    /// (e.g. `&["session-owner"]` for Claude).
+    pub strip_record_types: &'static [&'static str],
+    /// Maximum host transcript size for direct same-UUID projection.
+    pub same_sid_max_bytes: u64,
 }
 
 /// Single clean seam implemented once per supported agent CLI.
