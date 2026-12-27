@@ -1023,6 +1023,178 @@ struct ParsedRequestHead {
     trailing: Vec<u8>,
 }
 
+type HttpHeadParts = (String, Vec<(String, String)>, Vec<u8>);
+
+trait UpstreamHttpTransport: Read + Write {
+    fn read_after_write_error(
+        &mut self,
+        buf: &mut [u8],
+        deadline: Option<std::time::Instant>,
+    ) -> io::Result<usize>;
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+}
+
+impl UpstreamHttpTransport for ClientTransport {
+    fn read_after_write_error(
+        &mut self,
+        buf: &mut [u8],
+        deadline: Option<std::time::Instant>,
+    ) -> io::Result<usize> {
+        ClientTransport::read_after_write_error(self, buf, deadline)
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        ClientTransport::set_read_timeout(self, timeout)
+    }
+}
+
+struct EarlyCloseReader<'a, T: UpstreamHttpTransport + ?Sized>(&'a mut T);
+
+impl<T: UpstreamHttpTransport + ?Sized> Read for EarlyCloseReader<'_, T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read_after_write_error(buf, None)
+    }
+}
+
+fn is_early_peer_close_write_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::UnexpectedEof
+    )
+}
+
+fn parse_http_head_from_buf(
+    buf: &[u8],
+    header_end: usize,
+) -> io::Result<HttpHeadParts> {
+    let head_bytes = &buf[..header_end];
+    let trailing = buf[header_end + 4..].to_vec();
+    let head_str = std::str::from_utf8(head_bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 HTTP headers"))?;
+    let mut lines = head_str.split("\r\n");
+    let first_line = lines
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP start line"))?
+        .to_string();
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed HTTP header line",
+            ));
+        };
+        headers.push((name.trim().to_string(), value.trim().to_string()));
+    }
+    Ok((first_line, headers, trailing))
+}
+
+fn read_http_head_final<T: UpstreamHttpTransport + ?Sized>(
+    upstream: &mut T,
+    use_early_close_read: bool,
+    deadline: Option<std::time::Instant>,
+) -> io::Result<Option<HttpHeadParts>> {
+    const MAX_INTERIM_RESPONSES: usize = 4;
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    let mut interim_seen = 0usize;
+
+    loop {
+        let header_end = loop {
+            if let Some(pos) = find_header_terminator(&buf) {
+                break pos;
+            }
+            if buf.len() >= MAX_HEADER_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP header section exceeds limit",
+                ));
+            }
+            if let Some(dl) = deadline {
+                let rem = dl.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "early HTTP response probe timed out",
+                    ));
+                }
+                upstream.set_read_timeout(Some(rem))?;
+            }
+            let n = if use_early_close_read {
+                upstream.read_after_write_error(&mut chunk, deadline)?
+            } else {
+                upstream.read(&mut chunk)?
+            };
+            if n == 0 {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "EOF before HTTP header terminator",
+                ));
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        };
+
+        let (status_line, headers, trailing) = parse_http_head_from_buf(&buf, header_end)?;
+        if let Ok(code) = parse_http_status_code(&status_line)
+            && (100..200).contains(&code)
+            && code != 101
+        {
+            interim_seen += 1;
+            if interim_seen > MAX_INTERIM_RESPONSES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "too many interim 1xx HTTP responses",
+                ));
+            }
+            buf = trailing;
+            continue;
+        }
+        return Ok(Some((status_line, headers, trailing)));
+    }
+}
+
+fn write_request_and_read_http_head<T: UpstreamHttpTransport + ?Sized>(
+    upstream: &mut T,
+    wire_req: &[u8],
+    normal_read_timeout: Duration,
+) -> Result<(Option<HttpHeadParts>, bool), (bool, io::Error)> {
+    match upstream.write_all(wire_req).and_then(|()| upstream.flush()) {
+        Ok(()) => read_http_head_final(upstream, false, None)
+            .map(|head| (head, false))
+            .map_err(|e| (false, e)),
+        Err(write_err) if is_early_peer_close_write_error(&write_err) => {
+            // An upstream edge/proxy may reject a request early (e.g., 503
+            // revocation_snapshot_stale, 409 cage_rebind_required, 413, 401/403)
+            // and close the socket before draining a large request body, causing
+            // write_all() to fail with EPIPE/ECONNRESET while the real HTTP error
+            // response is already buffered for reading.
+            // Use an absolute deadline AND `read_after_write_error` so TLS sockets
+            // never retry the dead pending write via `complete_prior_io()`.
+            let probe_budget = Duration::from_secs(2).min(normal_read_timeout);
+            let probe_deadline = std::time::Instant::now() + probe_budget;
+            let recovered = read_http_head_final(upstream, true, Some(probe_deadline));
+            let restore_res = upstream.set_read_timeout(Some(normal_read_timeout));
+            match (recovered, restore_res) {
+                (Ok(Some(parts)), Ok(())) if parse_http_status_code(&parts.0).is_ok() => {
+                    Ok((Some(parts), true))
+                }
+                _ => Err((true, write_err)),
+            }
+        }
+        Err(write_err) => Err((true, write_err)),
+    }
+}
+
+#[allow(clippy::type_complexity)]
 fn read_http_head<R: Read>(reader: &mut R) -> io::Result<Option<(String, Vec<(String, String)>, Vec<u8>)>> {
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
@@ -1584,27 +1756,33 @@ fn forward_to_upstream(
         wire_req.extend_from_slice(&req_body);
     }
 
-    if let Err(err) = upstream.write_all(&wire_req).and_then(|()| upstream.flush()) {
-        let body = serde_json::json!({
-            "error": "upstream_write_failed",
-            "message": err.to_string(),
-        })
-        .to_string();
-        return write_simple_response(&mut client, 502, "Bad Gateway", &[], body.as_bytes());
-    }
-
-    let (status_line, resp_headers, resp_trailing) = match read_http_head(&mut upstream) {
-        Ok(Some(parts)) => parts,
-        Ok(None) | Err(_) => {
-            return write_simple_response(
-                &mut client,
-                502,
-                "Bad Gateway",
-                &[],
-                b"{\"error\":\"upstream_invalid_response\"}",
-            );
-        }
-    };
+    let ((status_line, resp_headers, resp_trailing), early_write_close) =
+        match write_request_and_read_http_head(&mut upstream, &wire_req, state.upstream_timeout) {
+            Ok((Some(parts), early)) => (parts, early),
+            Err((true, err)) => {
+                let body = serde_json::json!({
+                    "error": "upstream_write_failed",
+                    "message": err.to_string(),
+                })
+                .to_string();
+                return write_simple_response(
+                    &mut client,
+                    502,
+                    "Bad Gateway",
+                    &[],
+                    body.as_bytes(),
+                );
+            }
+            Ok((None, _)) | Err((false, _)) => {
+                return write_simple_response(
+                    &mut client,
+                    502,
+                    "Bad Gateway",
+                    &[],
+                    b"{\"error\":\"upstream_invalid_response\"}",
+                );
+            }
+        };
 
     let status_code = parse_http_status_code(&status_line).unwrap_or(502);
     state
@@ -1646,8 +1824,36 @@ fn forward_to_upstream(
 
     // Branch 2: Pre-commit 409 cage_rebind_required inspection (Control #8).
     if status_code == 409 {
-        let resp_body =
-            read_bounded_response_body(&mut upstream, &resp_headers, resp_trailing, MAX_REBIND_BODY_BYTES)?;
+        let resp_body_res = if early_write_close {
+            let mut reader = EarlyCloseReader(&mut upstream);
+            read_bounded_response_body(
+                &mut reader,
+                &resp_headers,
+                resp_trailing,
+                MAX_REBIND_BODY_BYTES,
+                true,
+            )
+        } else {
+            read_bounded_response_body(
+                &mut upstream,
+                &resp_headers,
+                resp_trailing,
+                MAX_REBIND_BODY_BYTES,
+                false,
+            )
+        };
+        let resp_body = match resp_body_res {
+            Ok(b) => b,
+            Err(_) => {
+                return write_simple_response(
+                    &mut client,
+                    502,
+                    "Bad Gateway",
+                    &[],
+                    b"{\"error\":\"upstream_incomplete_rebind_response\"}",
+                );
+            }
+        };
         if let Some(signal) = extract_rebind_signal(&resp_headers, &resp_body, &cage_tz) {
             state.metrics.rebind_signals.fetch_add(1, Ordering::Relaxed);
             if let Ok(mut guard) = state.metrics.last_rebind.lock() {
@@ -1714,7 +1920,12 @@ fn forward_to_upstream(
     }
 
     if resp_chunked {
-        stream_chunked_passthrough(&mut client, &mut upstream, &resp_trailing)?;
+        if early_write_close {
+            let mut reader = EarlyCloseReader(&mut upstream);
+            stream_chunked_passthrough(&mut client, &mut reader, &resp_trailing)?;
+        } else {
+            stream_chunked_passthrough(&mut client, &mut upstream, &resp_trailing)?;
+        }
     } else if let Some(total) = resp_content_len {
         let mut remaining = total;
         if !resp_trailing.is_empty() {
@@ -1726,7 +1937,11 @@ fn forward_to_upstream(
         let mut buf = [0u8; 4096];
         while remaining > 0 {
             let want = remaining.min(buf.len());
-            let n = upstream.read(&mut buf[..want])?;
+            let n = if early_write_close {
+                upstream.read_after_write_error(&mut buf[..want], None)?
+            } else {
+                upstream.read(&mut buf[..want])?
+            };
             if n == 0 {
                 break;
             }
@@ -1741,12 +1956,20 @@ fn forward_to_upstream(
         }
         let mut buf = [0u8; 4096];
         loop {
-            let n = upstream.read(&mut buf)?;
-            if n == 0 {
-                break;
+            let res = if early_write_close {
+                upstream.read_after_write_error(&mut buf, None)
+            } else {
+                upstream.read(&mut buf)
+            };
+            match res {
+                Ok(0) => break,
+                Ok(n) => {
+                    client.write_all(&buf[..n])?;
+                    client.flush()?;
+                }
+                Err(e) if early_write_close && is_early_peer_close_write_error(&e) => break,
+                Err(e) => return Err(e),
             }
-            client.write_all(&buf[..n])?;
-            client.flush()?;
         }
     }
     Ok(())
@@ -1810,19 +2033,36 @@ fn stream_chunked_passthrough<W: Write, R: Read>(
     Ok(())
 }
 
-fn read_bounded_response_body(
-    upstream: &mut ClientTransport,
+fn read_bounded_response_body<R: Read>(
+    upstream: &mut R,
     headers: &[(String, String)],
     trailing: Vec<u8>,
     max_bytes: usize,
+    early_write_close: bool,
 ) -> io::Result<Vec<u8>> {
     let is_chunked = headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
     });
-    let content_length = headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.parse::<usize>().ok());
+    let mut content_length: Option<usize> = None;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("content-length") {
+            let parsed = v.trim().parse::<usize>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid or overflowing Content-Length header",
+                )
+            })?;
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "conflicting Content-Length headers",
+                ));
+            }
+            content_length = Some(parsed);
+        }
+    }
 
     if is_chunked {
         let chained = io::Cursor::new(trailing).chain(upstream);
@@ -1830,24 +2070,37 @@ fn read_bounded_response_body(
         read_chunked_body(&mut br, max_bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
     } else if let Some(len) = content_length {
-        let capped = len.min(max_bytes);
-        let mut body = Vec::with_capacity(capped);
-        let from_trailing = capped.min(trailing.len());
+        if len > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "framed HTTP response exceeds maximum allowed size",
+            ));
+        }
+        let mut body = Vec::with_capacity(len);
+        let from_trailing = len.min(trailing.len());
         body.extend_from_slice(&trailing[..from_trailing]);
-        let rem = capped - from_trailing;
+        let rem = len - from_trailing;
         if rem > 0 {
             let start = body.len();
-            body.resize(capped, 0);
+            body.resize(len, 0);
             upstream.read_exact(&mut body[start..])?;
         }
         Ok(body)
     } else {
         let mut body = trailing;
-        if body.len() < max_bytes {
-            let take = (max_bytes - body.len()) as u64;
-            upstream.take(take).read_to_end(&mut body)?;
-        } else {
+        if body.len() > max_bytes {
             body.truncate(max_bytes);
+            return Ok(body);
+        }
+        let mut buf = [0u8; 4096];
+        while body.len() < max_bytes {
+            let want = (max_bytes - body.len()).min(buf.len());
+            match upstream.read(&mut buf[..want]) {
+                Ok(0) => break,
+                Ok(n) => body.extend_from_slice(&buf[..n]),
+                Err(e) if early_write_close && is_early_peer_close_write_error(&e) => break,
+                Err(e) => return Err(e),
+            }
         }
         Ok(body)
     }
@@ -2250,14 +2503,20 @@ fn open_berth_connect_tunnel(
          X-Berth-Work-Session-ID: {work_session_id}\r\n\
          X-Berth-AGS-Version: {AGS_VERSION_HEADER_VALUE}\r\n\r\n"
     );
-    upstream
-        .write_all(req.as_bytes())
-        .and_then(|()| upstream.flush())
-        .map_err(|e| (502u16, format!("berth CONNECT write failed: {e}")))?;
-
-    let (status_line, _headers, trailing) = read_http_head(&mut upstream)
-        .map_err(|e| (502u16, format!("berth CONNECT response failed: {e}")))?
-        .ok_or_else(|| (502u16, "berth CONNECT unexpected EOF".to_string()))?;
+    let (status_line, _headers, trailing) =
+        match write_request_and_read_http_head(&mut upstream, req.as_bytes(), state.upstream_timeout)
+        {
+            Ok((Some(parts), _)) => parts,
+            Ok((None, _)) => {
+                return Err((502u16, "berth CONNECT unexpected EOF".to_string()));
+            }
+            Err((true, e)) => {
+                return Err((502u16, format!("berth CONNECT write failed: {e}")));
+            }
+            Err((false, e)) => {
+                return Err((502u16, format!("berth CONNECT response failed: {e}")));
+            }
+        };
 
     let status = parse_http_status_code(&status_line).unwrap_or(502);
     if status != 200 {
@@ -4199,6 +4458,332 @@ mod tests {
         assert!(
             !st_after.windows.contains_key("seven_day"),
             "delayed A response must NOT inject A's 7d window into B"
+        );
+    }
+
+    #[test]
+    fn early_http_503_before_draining_large_request_body_is_forwarded_not_masked_as_502() {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+
+        let up_thread = thread::spawn(move || {
+            let (mut s, _) = upstream.accept().unwrap();
+            let _ = read_http_head(&mut s).unwrap();
+            // Reject immediately without draining the 1 MiB request body and close TCP.
+            let body = r#"{"error":{"code":"revocation_snapshot_stale","message":"edge revocation snapshot expired"}}"#;
+            let resp = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+            s.flush().unwrap();
+            drop(s);
+        });
+
+        let shim = CageShim::start(base_config(format!("http://{upstream_addr}"))).unwrap();
+        let large_body = "x".repeat(1024 * 1024);
+        let req = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{}",
+            shim.listen_addr().port(),
+            shim.shim_token(),
+            large_body.len(),
+            large_body
+        );
+        let resp = send_raw_http(shim.listen_addr(), &req);
+        up_thread.join().unwrap();
+
+        assert!(
+            resp.starts_with("HTTP/1.1 503 "),
+            "expected recovered 503 instead of 502 Broken pipe, got: {resp}"
+        );
+        assert!(resp.contains("revocation_snapshot_stale"), "got: {resp}");
+    }
+
+    #[test]
+    fn early_http_409_rebind_before_draining_large_request_body_signals_rebind() {
+        let dir = TempDir::new().unwrap();
+        let rebind_path = dir.path().join("rebind-early.json");
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+
+        let up_thread = thread::spawn(move || {
+            let (mut s, _) = upstream.accept().unwrap();
+            let _ = read_http_head(&mut s).unwrap();
+            let body = serde_json::json!({
+                "error": {
+                    "code": "cage_rebind_required",
+                    "message": "switch cohort",
+                    "recommended_cohort": {
+                        "account_id": 30,
+                        "cohort_timezone": "America/Chicago",
+                        "cohort_country_code": "US",
+                        "cohort_locale": "en_US.UTF-8"
+                    }
+                }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 409 Conflict\r\nX-Berth-Action: cage_rebind_required\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+            s.flush().unwrap();
+            drop(s);
+        });
+
+        let mut cfg = base_config(format!("http://{upstream_addr}"));
+        cfg.rebind_file = Some(rebind_path.clone());
+        let shim = CageShim::start(cfg).unwrap();
+        let large_body = "y".repeat(1024 * 1024);
+        let req = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{}",
+            shim.listen_addr().port(),
+            shim.shim_token(),
+            large_body.len(),
+            large_body
+        );
+        let resp = send_raw_http(shim.listen_addr(), &req);
+        up_thread.join().unwrap();
+
+        assert!(
+            resp.starts_with("HTTP/1.1 409 "),
+            "expected recovered 409 instead of 502 Broken pipe, got: {resp}"
+        );
+        assert!(shim.has_rebind_signal());
+        let sig: RebindSignal =
+            serde_json::from_str(&fs::read_to_string(&rebind_path).unwrap()).unwrap();
+        assert_eq!(sig.recommended_account_id, Some(30));
+        assert_eq!(sig.recommended_cohort_tz, "America/Chicago");
+    }
+
+    #[test]
+    fn hard_close_without_http_response_still_returns_502_upstream_write_failed() {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+
+        let up_thread = thread::spawn(move || {
+            let (mut s, _) = upstream.accept().unwrap();
+            let _ = read_http_head(&mut s).unwrap();
+            // Drop without sending any HTTP response bytes.
+            drop(s);
+        });
+
+        let shim = CageShim::start(base_config(format!("http://{upstream_addr}"))).unwrap();
+        let large_body = "z".repeat(1024 * 1024);
+        let req = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{}",
+            shim.listen_addr().port(),
+            shim.shim_token(),
+            large_body.len(),
+            large_body
+        );
+        let resp = send_raw_http(shim.listen_addr(), &req);
+        up_thread.join().unwrap();
+
+        assert!(resp.starts_with("HTTP/1.1 502 "), "got: {resp}");
+        assert!(
+            resp.contains("upstream_write_failed") || resp.contains("upstream_invalid_response"),
+            "got: {resp}"
+        );
+    }
+
+    struct MockEarlyCloseTransport {
+        fail_on_flush: bool,
+        write_err_kind: io::ErrorKind,
+        normal_read_returns_err: bool,
+        response_bytes: Vec<u8>,
+        read_pos: usize,
+        reset_after_eof: bool,
+        write_calls: usize,
+        early_read_calls: usize,
+    }
+
+    impl Read for MockEarlyCloseTransport {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.normal_read_returns_err {
+                return Err(io::Error::new(
+                    self.write_err_kind,
+                    "simulated rustls complete_prior_io write retry error",
+                ));
+            }
+            self.read_after_write_error(buf, None)
+        }
+    }
+
+    impl Write for MockEarlyCloseTransport {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.write_calls += 1;
+            if !self.fail_on_flush {
+                return Err(io::Error::new(self.write_err_kind, "deterministic write failure"));
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.fail_on_flush {
+                return Err(io::Error::new(self.write_err_kind, "deterministic flush failure"));
+            }
+            Ok(())
+        }
+    }
+
+    impl UpstreamHttpTransport for MockEarlyCloseTransport {
+        fn read_after_write_error(
+            &mut self,
+            buf: &mut [u8],
+            deadline: Option<std::time::Instant>,
+        ) -> io::Result<usize> {
+            self.early_read_calls += 1;
+            if let Some(dl) = deadline
+                && dl.saturating_duration_since(std::time::Instant::now()).is_zero()
+            {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline exceeded"));
+            }
+            if self.read_pos >= self.response_bytes.len() {
+                if self.reset_after_eof {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "peer RST after response",
+                    ));
+                }
+                return Ok(0);
+            }
+            let n = (self.response_bytes.len() - self.read_pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.response_bytes[self.read_pos..self.read_pos + n]);
+            self.read_pos += n;
+            Ok(n)
+        }
+
+        fn set_read_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn deterministic_write_and_flush_failures_recover_via_early_read_skipping_100_and_tls_prior_io() {
+        // 1. Write fails with BrokenPipe AND normal Read::read simulates rustls complete_prior_io()
+        //    re-throwing BrokenPipe; interim 100 Continue precedes the real close-delimited 409!
+        let raw_409 = concat!(
+            "HTTP/1.1 100 Continue\r\n\r\n",
+            "HTTP/1.1 409 Conflict\r\n",
+            "X-Berth-Action: cage_rebind_required\r\n",
+            "Connection: close\r\n\r\n",
+            "{\"error\":{\"code\":\"cage_rebind_required\",\"recommended_cohort\":{\"account_id\":30,\"cohort_timezone\":\"America/Chicago\",\"cohort_country_code\":\"US\",\"cohort_locale\":\"en_US.UTF-8\"}}}"
+        );
+        let mut mock = MockEarlyCloseTransport {
+            fail_on_flush: false,
+            write_err_kind: io::ErrorKind::BrokenPipe,
+            normal_read_returns_err: true,
+            response_bytes: raw_409.as_bytes().to_vec(),
+            read_pos: 0,
+            reset_after_eof: true,
+            write_calls: 0,
+            early_read_calls: 0,
+        };
+        let (head_opt, early) = write_request_and_read_http_head(
+            &mut mock,
+            b"POST /v1/messages HTTP/1.1\r\nContent-Length: 999999\r\n\r\nbody",
+            Duration::from_secs(10),
+        )
+        .expect("must recover 409 via read_after_write_error even when normal Read fails");
+        assert!(early);
+        assert!(mock.early_read_calls > 0);
+        let (status_line, headers, trailing) = head_opt.unwrap();
+        assert_eq!(parse_http_status_code(&status_line).unwrap(), 409);
+
+        // Close-delimited 409 body followed by peer RST must preserve full body instead of failing!
+        let mut reader = EarlyCloseReader(&mut mock);
+        let body =
+            read_bounded_response_body(&mut reader, &headers, trailing, MAX_REBIND_BODY_BYTES, true)
+                .expect("close-delimited 409 must survive peer RST after body");
+        let sig = extract_rebind_signal(&headers, &body, "Asia/Singapore")
+            .expect("must extract rebind signal from recovered close-delimited 409");
+        assert_eq!(sig.recommended_account_id, Some(30));
+
+        // 2. Flush fails with ConnectionReset on CONNECT -> recovers real 503 status!
+        let mut mock_connect = MockEarlyCloseTransport {
+            fail_on_flush: true,
+            write_err_kind: io::ErrorKind::ConnectionReset,
+            normal_read_returns_err: true,
+            response_bytes: b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            read_pos: 0,
+            reset_after_eof: false,
+            write_calls: 0,
+            early_read_calls: 0,
+        };
+        let (head_opt2, early2) = write_request_and_read_http_head(
+            &mut mock_connect,
+            b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n",
+            Duration::from_secs(10),
+        )
+        .expect("must recover CONNECT 503 on flush reset");
+        assert!(early2);
+        let (sl2, _, _) = head_opt2.unwrap();
+        assert_eq!(parse_http_status_code(&sl2).unwrap(), 503);
+
+        // 3. Genuine drop with 0 response bytes MUST return Err((true, BrokenPipe)) -> 502!
+        let mut mock_drop = MockEarlyCloseTransport {
+            fail_on_flush: false,
+            write_err_kind: io::ErrorKind::BrokenPipe,
+            normal_read_returns_err: true,
+            response_bytes: Vec::new(),
+            read_pos: 0,
+            reset_after_eof: true,
+            write_calls: 0,
+            early_read_calls: 0,
+        };
+        let err = write_request_and_read_http_head(
+            &mut mock_drop,
+            b"POST /v1/messages HTTP/1.1\r\n\r\n",
+            Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert!(err.0);
+        assert_eq!(err.1.kind(), io::ErrorKind::BrokenPipe);
+
+        // 4. Oversized Content-Length and truncated chunked 409 MUST error (triggering 502, never partial rebind!).
+        let oversized_headers = vec![("Content-Length".into(), (MAX_REBIND_BODY_BYTES + 1).to_string())];
+        let mut empty_src = io::Cursor::new(Vec::<u8>::new());
+        assert!(
+            read_bounded_response_body(
+                &mut empty_src,
+                &oversized_headers,
+                b"{}".to_vec(),
+                MAX_REBIND_BODY_BYTES,
+                true,
+            )
+            .is_err(),
+            "oversized Content-Length 409 must be rejected instead of silently truncated"
+        );
+
+        let overflowing_headers = vec![("Content-Length".into(), "99999999999999999999999999999".into())];
+        let mut empty_src2 = io::Cursor::new(Vec::<u8>::new());
+        assert!(
+            read_bounded_response_body(
+                &mut empty_src2,
+                &overflowing_headers,
+                b"{}".to_vec(),
+                MAX_REBIND_BODY_BYTES,
+                true,
+            )
+            .is_err(),
+            "overflowing Content-Length 409 must be rejected instead of treated as close-delimited"
+        );
+
+        let chunked_headers = vec![("Transfer-Encoding".into(), "chunked".into())];
+        let mut trunc_chunk = io::Cursor::new(b"4\r\n{\"a\"\r\n".to_vec());
+        assert!(
+            read_bounded_response_body(
+                &mut trunc_chunk,
+                &chunked_headers,
+                Vec::new(),
+                MAX_REBIND_BODY_BYTES,
+                true,
+            )
+            .is_err(),
+            "chunked 409 missing terminal 0-chunk must be rejected"
         );
     }
 }

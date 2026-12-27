@@ -1216,6 +1216,64 @@ impl ClientTransport {
         }
     }
 
+    /// Reads incoming response bytes after a write failure (e.g. `BrokenPipe` /
+    /// `ConnectionReset`) without retrying queued outgoing writes.
+    ///
+    /// For TLS (`rustls::StreamOwned`), `Read::read` invokes `complete_prior_io()`
+    /// which retries pending `write_tls()` first and immediately re-errors before
+    /// reading an already-buffered early HTTP rejection. This method drains
+    /// available plaintext and pulls incoming TLS records directly from the socket.
+    pub(crate) fn read_after_write_error(
+        &mut self,
+        buf: &mut [u8],
+        deadline: Option<std::time::Instant>,
+    ) -> io::Result<usize> {
+        match self {
+            Self::Plain(stream) => {
+                if let Some(dl) = deadline {
+                    let rem = dl.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "early HTTP response probe timed out",
+                        ));
+                    }
+                    stream.set_read_timeout(Some(rem))?;
+                }
+                stream.read(buf)
+            }
+            Self::Tls(stream) => loop {
+                match stream.conn.reader().read(buf) {
+                    Ok(0) => {}
+                    Ok(n) => return Ok(n),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
+                if let Some(dl) = deadline {
+                    let rem = dl.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "early TLS response probe timed out",
+                        ));
+                    }
+                    stream.sock.set_read_timeout(Some(rem))?;
+                }
+                let n = stream.conn.read_tls(&mut stream.sock)?;
+                if n == 0 {
+                    return match stream.conn.reader().read(buf) {
+                        Ok(k) => Ok(k),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(0),
+                        Err(e) => Err(e),
+                    };
+                }
+                stream.conn.process_new_packets().map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("TLS read error: {e}"))
+                })?;
+            },
+        }
+    }
+
     pub(crate) fn connect_direct(url: &ParsedUrl, timeout: Duration) -> Result<Self, BerthError> {
         let tcp = connect_tcp_with_timeout(&url.connect_addr(), timeout)?;
         Self::wrap_for_url(tcp, url)
@@ -1684,6 +1742,7 @@ pub(crate) fn read_chunked_body<R: BufRead>(
     max_bytes: usize,
 ) -> Result<Vec<u8>, BerthError> {
     let mut out = Vec::new();
+    let mut saw_zero_chunk = false;
     loop {
         let mut size_line = String::new();
         if reader
@@ -1698,6 +1757,7 @@ pub(crate) fn read_chunked_body<R: BufRead>(
             BerthError::Transport(format!("invalid chunked encoding size `{hex_part}`"))
         })?;
         if chunk_size == 0 {
+            saw_zero_chunk = true;
             // Drain trailer lines until empty line.
             loop {
                 let mut trailer = String::new();
@@ -1724,6 +1784,11 @@ pub(crate) fn read_chunked_body<R: BufRead>(
         reader
             .read_exact(&mut crlf)
             .map_err(|e| BerthError::Transport(format!("chunk CRLF read failed: {e}")))?;
+    }
+    if !saw_zero_chunk {
+        return Err(BerthError::Transport(
+            "unexpected EOF before terminal chunk".into(),
+        ));
     }
     Ok(out)
 }
