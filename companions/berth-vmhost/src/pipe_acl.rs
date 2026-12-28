@@ -359,8 +359,10 @@ mod win_imp {
     const TOKEN_USER_CLASS: u32 = 1;
 
     const GENERIC_WRITE: u32 = 0x4000_0000;
-    const CREATE_ALWAYS: u32 = 2;
+    const CREATE_NEW: u32 = 1;
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
 
     const ERROR_BROKEN_PIPE: u32 = 109;
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
@@ -435,6 +437,12 @@ mod win_imp {
             bytes_to_write: u32,
             bytes_written: *mut u32,
             overlapped: *mut Overlapped,
+        ) -> i32;
+        fn FlushFileBuffers(file: Handle) -> i32;
+        fn MoveFileExW(
+            existing_file_name: *const u16,
+            new_file_name: *const u16,
+            flags: u32,
         ) -> i32;
         fn CreateEventW(
             security_attributes: *const SecurityAttributes,
@@ -639,6 +647,107 @@ mod win_imp {
         read_token_user_sid(token)
     }
 
+    /// Atomically write `bytes` to `path` with a strict Protected DACL
+    /// (`D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{owner_sid})`) via `CREATE_NEW`
+    /// temp file + `FlushFileBuffers` + `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`
+    /// so there is zero TOCTOU window and no half-written file can be observed.
+    pub fn write_protected_file_atomic(
+        path: &Path,
+        owner_sid: &str,
+        bytes: &[u8],
+    ) -> Result<(), PipeAclError> {
+        let sddl = build_keyfile_sddl(owner_sid)?;
+        let sd = LocalSd::from_sddl(&sddl)?;
+        let sa = sd.security_attributes();
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("berth-file");
+        let nonce = encode_hex(&super::generate_random_32()[..8]);
+        let tmp_path =
+            path.with_file_name(format!(".{file_name}.{}.{nonce}.tmp", std::process::id()));
+        let wide_tmp = path_to_wide_nul(&tmp_path);
+
+        // SAFETY: `sa` and `wide_tmp` are valid for CreateFileW; handle closed via OwnedHandle.
+        let handle = unsafe {
+            CreateFileW(
+                wide_tmp.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                &sa,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(PipeAclError::Win32 {
+                api: "CreateFileW(protected_tmp)",
+                code: unsafe { GetLastError() },
+            });
+        }
+
+        let write_res = (|| -> Result<(), PipeAclError> {
+            let _guard = OwnedHandle(handle);
+            let mut offset = 0usize;
+            while offset < bytes.len() {
+                let chunk = &bytes[offset..];
+                let to_write = chunk.len().min(u32::MAX as usize) as u32;
+                let mut written: u32 = 0;
+                // SAFETY: Synchronous file handle with valid input slice.
+                let ok = unsafe {
+                    WriteFile(handle, chunk.as_ptr(), to_write, &mut written, null_mut())
+                };
+                if ok == 0 || written == 0 {
+                    return Err(PipeAclError::Win32 {
+                        api: "WriteFile(protected_tmp)",
+                        code: unsafe { GetLastError() },
+                    });
+                }
+                offset += written as usize;
+            }
+            // SAFETY: Flushing newly written regular file (never a Named Pipe).
+            if unsafe { FlushFileBuffers(handle) } == 0 {
+                return Err(PipeAclError::Win32 {
+                    api: "FlushFileBuffers(protected_tmp)",
+                    code: unsafe { GetLastError() },
+                });
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        let wide_dst = path_to_wide_nul(path);
+        // SAFETY: Both paths are valid NUL-terminated UTF-16; handle is closed.
+        let moved = unsafe {
+            MoveFileExW(
+                wide_tmp.as_ptr(),
+                wide_dst.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved == 0 {
+            let code = unsafe { GetLastError() };
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(PipeAclError::Win32 {
+                api: "MoveFileExW(protected_atomic)",
+                code,
+            });
+        }
+        Ok(())
+    }
+
     /// Atomically create/write the ephemeral per-boot 32-byte auth key file with a strict
     /// Protected DACL (`D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{owner_sid})`) so there is
     /// zero TOCTOU window with permissive inherited ACLs.
@@ -647,51 +756,8 @@ mod win_imp {
         owner_sid: &str,
         key: &[u8; 32],
     ) -> Result<(), PipeAclError> {
-        let sddl = build_keyfile_sddl(owner_sid)?;
-        let sd = LocalSd::from_sddl(&sddl)?;
-        let sa = sd.security_attributes();
-        let wide_path = path_to_wide_nul(path);
-
-        // SAFETY: `sa` and `wide_path` are valid for CreateFileW; handle closed via OwnedHandle.
-        let handle = unsafe {
-            CreateFileW(
-                wide_path.as_ptr(),
-                GENERIC_WRITE,
-                0,
-                &sa,
-                CREATE_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL,
-                null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(PipeAclError::Win32 {
-                api: "CreateFileW(auth_key_file)",
-                code: unsafe { GetLastError() },
-            });
-        }
-        let _guard = OwnedHandle(handle);
-
         let hex = format!("{}\n", encode_hex(key));
-        let bytes = hex.as_bytes();
-        let mut written: u32 = 0;
-        // SAFETY: Synchronous file handle with valid input slice.
-        let ok = unsafe {
-            WriteFile(
-                handle,
-                bytes.as_ptr(),
-                bytes.len() as u32,
-                &mut written,
-                null_mut(),
-            )
-        };
-        if ok == 0 || written as usize != bytes.len() {
-            return Err(PipeAclError::Win32 {
-                api: "WriteFile(auth_key_file)",
-                code: unsafe { GetLastError() },
-            });
-        }
-        Ok(())
+        write_protected_file_atomic(path, owner_sid, hex.as_bytes())
     }
 
     /// Full-duplex overlapped Windows Named Pipe server instance.
@@ -1108,6 +1174,7 @@ mod win_imp {
 #[cfg(windows)]
 pub use win_imp::{
     OverlappedPipe, PipeIoAdapter, current_process_user_sid, write_protected_auth_key_file,
+    write_protected_file_atomic,
 };
 
 #[cfg(test)]

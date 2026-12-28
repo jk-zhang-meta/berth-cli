@@ -13,7 +13,7 @@ use std::time::Duration;
 use chrono::Utc;
 
 use crate::vm::backend::{
-    AccountVmSpec, HostVmCapabilities, MemoryPolicy, VmBackend, VmError, VmHandle,
+    AccountVmSpec, HostVmCapabilities, MemoryPolicy, VmBackend, VmError, VmHandle, WarmVmInfo,
 };
 use crate::vm::transport::GuestTransport;
 
@@ -50,6 +50,7 @@ struct FakeVmEntry {
     running: bool,
     ensure_count: u64,
     transport_count: u64,
+    active_connections: usize,
     pending_guest_transports: VecDeque<GuestTransport>,
 }
 
@@ -57,6 +58,7 @@ struct FakeVmEntry {
 pub struct FakeVmBackend {
     next_runtime_seq: AtomicU64,
     duplex_buffer_bytes: usize,
+    persistent_warm: bool,
     faults: Mutex<FakeFaultConfig>,
     guest_hook: Mutex<Option<FakeGuestHook>>,
     vms: Mutex<HashMap<String, FakeVmEntry>>,
@@ -74,10 +76,29 @@ impl FakeVmBackend {
         Self {
             next_runtime_seq: AtomicU64::new(1),
             duplex_buffer_bytes: 256 * 1024,
+            persistent_warm: false,
             faults: Mutex::new(FakeFaultConfig::default()),
             guest_hook: Mutex::new(None),
             vms: Mutex::new(HashMap::new()),
             shutdown_log: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Enables persistent host-managed warm VM behavior (matching Windows `HcsBackend`).
+    pub fn with_persistent_warm_vm(mut self, enabled: bool) -> Self {
+        self.persistent_warm = enabled;
+        self
+    }
+
+    /// Simulates external active client connections on a warm VM (for exclusivity tests).
+    pub fn set_active_connections(&self, vm_id: &str, count: usize) {
+        if let Some(entry) = self
+            .vms
+            .lock()
+            .expect("fake vms lock poisoned")
+            .get_mut(vm_id)
+        {
+            entry.active_connections = count;
         }
     }
 
@@ -157,6 +178,86 @@ impl VmBackend for FakeVmBackend {
         BACKEND_NAME
     }
 
+    fn supports_persistent_warm_vm(&self) -> bool {
+        self.persistent_warm
+    }
+
+    fn manages_writable_root_clone(&self) -> bool {
+        self.persistent_warm
+    }
+
+    fn list_warm_vms_info(&self) -> Result<Vec<WarmVmInfo>, VmError> {
+        if !self.persistent_warm {
+            return Ok(Vec::new());
+        }
+        let vms = self.vms.lock().expect("fake vms lock poisoned");
+        let mut out = Vec::new();
+        for entry in vms.values() {
+            if !entry.running {
+                continue;
+            }
+            out.push(WarmVmInfo {
+                vm_id: entry.handle.vm_id.clone(),
+                runtime_id: entry.handle.runtime_id.clone(),
+                state: "Running".to_string(),
+                generation_id: Some(entry.spec.generation_id.clone()),
+                regional_profile: entry.spec.regional_profile.clone(),
+                spec_digest: format!(
+                    "{}:{:?}:{}:{}",
+                    entry.spec.generation_id,
+                    entry.spec.regional_profile,
+                    entry.spec.memory.vcpu_count,
+                    entry.spec.memory.initial_mib
+                ),
+                active_connections: entry.active_connections,
+                activity_known: true,
+                last_used_unix: entry.handle.created_at_unix,
+                prewarmed: false,
+                has_unpreserved_projection: crate::vm::read_unpreserved_projection_marker(
+                    &entry.spec.layers.home_disk_path,
+                )
+                .is_some(),
+                control_endpoint: Some(entry.handle.control_endpoint.clone()),
+            });
+        }
+        out.sort_by(|a, b| a.vm_id.cmp(&b.vm_id));
+        Ok(out)
+    }
+
+    fn inspect_warm_vm(&self, vm_id: &str) -> Result<Option<WarmVmInfo>, VmError> {
+        Ok(self
+            .list_warm_vms_info()?
+            .into_iter()
+            .find(|w| w.vm_id == vm_id))
+    }
+
+    fn warm_vm_matches_spec(
+        &self,
+        warm: &WarmVmInfo,
+        spec: &AccountVmSpec,
+    ) -> Result<bool, VmError> {
+        if !self.persistent_warm || !warm.state.eq_ignore_ascii_case("Running") {
+            return Ok(false);
+        }
+        let expected_digest = format!(
+            "{}:{:?}:{}:{}",
+            spec.generation_id,
+            spec.regional_profile,
+            spec.memory.vcpu_count,
+            spec.memory.initial_mib
+        );
+        Ok(
+            warm.generation_id.as_deref() == Some(spec.generation_id.as_str())
+                && warm.regional_profile == spec.regional_profile
+                && warm.spec_digest == expected_digest,
+        )
+    }
+
+    fn is_vm_alive(&self, handle: &VmHandle) -> Option<bool> {
+        let vms = self.vms.lock().expect("fake vms lock poisoned");
+        Some(vms.get(&handle.vm_id).is_some_and(|e| e.running))
+    }
+
     fn probe_host(&self) -> HostVmCapabilities {
         HostVmCapabilities {
             backend_name: BACKEND_NAME,
@@ -220,6 +321,7 @@ impl VmBackend for FakeVmBackend {
                 running: true,
                 ensure_count: prev_ensure + 1,
                 transport_count: 0,
+                active_connections: 0,
                 pending_guest_transports: VecDeque::new(),
             },
         );
@@ -234,6 +336,9 @@ impl VmBackend for FakeVmBackend {
             .fail_open_transport
             .clone()
         {
+            if msg.to_ascii_lowercase().contains("is busy") {
+                return Err(VmError::LockConflict(msg));
+            }
             return Err(VmError::Backend {
                 backend: BACKEND_NAME,
                 message: msg,

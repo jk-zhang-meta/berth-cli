@@ -2265,6 +2265,75 @@ struct SeedFileStagingState {
 }
 
 /// Manages all concurrent isolated sessions inside `berth-guestd`.
+/// Daemon-lifetime shared phantom recovery state persisted across sequential
+/// host vsock/UDS connections on warm Micro-VMs.
+///
+/// Tracks BOTH completed recovery failures (`unpreserved`) AND active/draining
+/// phantom sessions (`in_flight_recoveries`). Updating `unpreserved` and
+/// decrementing `in_flight_recoveries` under the SAME `unpreserved` mutex makes
+/// the active -> unpreserved transition atomic with zero cross-connection gap.
+#[derive(Debug, Default)]
+pub struct SharedPhantomState {
+    pub unpreserved: Mutex<BTreeMap<String, UnpreservedPhantom>>,
+    pub in_flight_recoveries: std::sync::atomic::AtomicUsize,
+}
+
+impl SharedPhantomState {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+struct InFlightPhantomGuard {
+    shared: Arc<SharedPhantomState>,
+    disarmed: bool,
+}
+
+impl InFlightPhantomGuard {
+    fn enter(shared: &Arc<SharedPhantomState>) -> Self {
+        shared.in_flight_recoveries.fetch_add(1, Ordering::SeqCst);
+        Self {
+            shared: Arc::clone(shared),
+            disarmed: false,
+        }
+    }
+
+    /// Atomically commits any failed `UnpreservedPhantom` and decrements
+    /// `in_flight_recoveries` while holding `shared.unpreserved` lock so
+    /// `has_active_or_unpreserved_phantoms()` can NEVER observe a gap.
+    fn finish(mut self, unpreserved: Option<(String, UnpreservedPhantom)>) {
+        let mut map = self
+            .shared
+            .unpreserved
+            .lock()
+            .expect("unpreserved_phantoms lock");
+        if let Some((sid, rec)) = unpreserved {
+            map.insert(sid, rec);
+        }
+        self.shared
+            .in_flight_recoveries
+            .fetch_sub(1, Ordering::SeqCst);
+        drop(map);
+        self.disarmed = true;
+    }
+}
+
+impl Drop for InFlightPhantomGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _guard = self
+                .shared
+                .unpreserved
+                .lock()
+                .expect("unpreserved_phantoms lock");
+            self.shared
+                .in_flight_recoveries
+                .fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
 pub struct SessionManager {
     sessions_base_dir: PathBuf,
     home_dir: PathBuf,
@@ -2281,7 +2350,9 @@ pub struct SessionManager {
     sessions: Mutex<BTreeMap<String, Arc<SessionContext>>>,
     starting_sessions: Mutex<BTreeSet<String>>,
     seed_staging: Mutex<BTreeMap<(String, String), SeedFileStagingState>>,
-    unpreserved_phantoms: Mutex<BTreeMap<String, UnpreservedPhantom>>,
+    /// Daemon-lifetime shared phantom recovery state (both in-flight recovery
+    /// barriers and unpreserved volatile tmpfs inventory across sequential host connections).
+    shared_phantoms: Arc<SharedPhantomState>,
 }
 
 impl SessionManager {
@@ -2343,8 +2414,17 @@ impl SessionManager {
             sessions: Mutex::new(BTreeMap::new()),
             starting_sessions: Mutex::new(BTreeSet::new()),
             seed_staging: Mutex::new(BTreeMap::new()),
-            unpreserved_phantoms: Mutex::new(BTreeMap::new()),
+            shared_phantoms: Arc::new(SharedPhantomState::new()),
         }
+    }
+
+    /// Attaches a daemon-lifetime shared phantom recovery state so both
+    /// in-flight recovery barriers and unpreserved volatile tmpfs inventory
+    /// persist across sequential vsock connections on warm Micro-VMs.
+    #[must_use]
+    pub fn with_shared_phantom_state(mut self, shared: Arc<SharedPhantomState>) -> Self {
+        self.shared_phantoms = shared;
+        self
     }
 
     /// Sets the guest home directory used for non-secret workflow asset projection.
@@ -3184,6 +3264,14 @@ impl SessionManager {
             map.insert(spec.session_id.clone(), Arc::clone(&ctx));
         }
 
+        // Enter the cross-connection in-flight phantom recovery barrier BEFORE
+        // spawning the reaper task so there is zero window across host reconnects
+        // where a draining phantom session could be missed by `Shutdown`.
+        let phantom_barrier_guard = paths
+            .session_phantom_dir
+            .as_ref()
+            .map(|_| InFlightPhantomGuard::enter(&self.shared_phantoms));
+
         // Spawn background exit reaper coordinated with `ManagedPidRegistry` so
         // PID-1 `reap_zombies()` NEVER steals or drops exit status from `child.wait()`.
         let mgr = Arc::clone(self);
@@ -3192,6 +3280,7 @@ impl SessionManager {
         let exit_tx = self.exit_tx.clone();
         let pid_registry = Arc::clone(&self.pid_registry);
         tokio::spawn(async move {
+            let mut phantom_guard = phantom_barrier_guard;
             let (exit_code, signal) = tokio::select! {
                 status = child.wait() => {
                     match status {
@@ -3239,6 +3328,7 @@ impl SessionManager {
             };
             let mut keep_phantom_on_cleanup = false;
             let mut recovery_failed_reason: Option<String> = None;
+            let mut unpreserved_entry: Option<(String, UnpreservedPhantom)> = None;
             if let PhantomDrainOutcome::Incomplete {
                 committed_digests,
                 failed_paths,
@@ -3266,28 +3356,35 @@ impl SessionManager {
                         phantom_dir.display()
                     );
                     recovery_failed_reason = Some(reason);
-                    // Register BEFORE removing from `mgr.sessions` so there is
-                    // ZERO window where `Shutdown` could miss unpreserved data!
-                    mgr.unpreserved_phantoms
-                        .lock()
-                        .expect("unpreserved_phantoms lock")
-                        .insert(
-                            sid.clone(),
-                            UnpreservedPhantom {
-                                session_id: sid.clone(),
-                                paths: paths.clone(),
-                                phantom_dir: phantom_dir.clone(),
-                                mount_relpath: mount_rel.to_string(),
-                                pending_known: !remaining_rel_paths.is_empty(),
-                                pending_rel_paths: remaining_rel_paths,
-                            },
-                        );
+                    unpreserved_entry = Some((
+                        sid.clone(),
+                        UnpreservedPhantom {
+                            session_id: sid.clone(),
+                            paths: paths.clone(),
+                            phantom_dir: phantom_dir.clone(),
+                            mount_relpath: mount_rel.to_string(),
+                            pending_known: !remaining_rel_paths.is_empty(),
+                            pending_rel_paths: remaining_rel_paths,
+                        },
+                    ));
                     warn!(
                         session_id = %sid,
                         phantom_dir = %phantom_dir.display(),
                         "durable phantom recovery failed; preserving phantom mount intact and blocking VM shutdown until recovered"
                     );
                 }
+            }
+            // Atomically commit any failed unpreserved entry AND release the
+            // cross-connection in-flight phantom recovery barrier BEFORE removing
+            // from `mgr.sessions`.
+            if let Some(guard) = phantom_guard.take() {
+                guard.finish(unpreserved_entry);
+            } else if let Some((unp_sid, unp_rec)) = unpreserved_entry {
+                mgr.shared_phantoms
+                    .unpreserved
+                    .lock()
+                    .expect("unpreserved_phantoms lock")
+                    .insert(unp_sid, unp_rec);
             }
             let _ = mgr.fuse_watchdog.abort_session_mounts(&sid);
             if !remaining_handles.is_empty() {
@@ -3492,16 +3589,26 @@ impl SessionManager {
     #[must_use]
     pub fn has_unpreserved_phantoms(&self) -> bool {
         !self
-            .unpreserved_phantoms
+            .shared_phantoms
+            .unpreserved
             .lock()
             .expect("unpreserved_phantoms lock")
             .is_empty()
     }
 
     /// Returns `true` if any active session with an ephemeral phantom mount is
-    /// still running or completing its exit drain / recovery barrier.
+    /// still running or completing its exit drain / recovery barrier (including
+    /// across sequential warm-VM host connections).
     #[must_use]
     pub fn has_active_phantom_sessions(&self) -> bool {
+        if self
+            .shared_phantoms
+            .in_flight_recoveries
+            .load(Ordering::SeqCst)
+            > 0
+        {
+            return true;
+        }
         self.sessions
             .lock()
             .expect("sessions lock")
@@ -3509,27 +3616,33 @@ impl SessionManager {
             .any(|ctx| ctx.paths.session_phantom_dir.is_some())
     }
 
-    /// Atomically checks BOTH `sessions` (FIRST) and `unpreserved_phantoms`
-    /// (SECOND) under held locks so a reaper transitioning from active session
-    /// -> `unpreserved_phantoms.insert()` -> `sessions.remove()` can NEVER
-    /// slip between the two checks!
+    /// Atomically checks `sessions`, `unpreserved`, and `in_flight_recoveries`
+    /// under held locks so a reaper transitioning from active/draining ->
+    /// `unpreserved.insert()` -> `in_flight_recoveries -= 1` can NEVER slip
+    /// between checks, even across sequential host connections!
     #[must_use]
     pub fn has_active_or_unpreserved_phantoms(&self) -> bool {
         let sessions = self.sessions.lock().expect("sessions lock");
         let unpreserved = self
-            .unpreserved_phantoms
+            .shared_phantoms
+            .unpreserved
             .lock()
             .expect("unpreserved_phantoms lock");
-        sessions
-            .values()
-            .any(|ctx| ctx.paths.session_phantom_dir.is_some())
+        self.shared_phantoms
+            .in_flight_recoveries
+            .load(Ordering::SeqCst)
+            > 0
+            || sessions
+                .values()
+                .any(|ctx| ctx.paths.session_phantom_dir.is_some())
             || !unpreserved.is_empty()
     }
 
     /// Snapshots all retained unpreserved phantom mounts for emergency recovery.
     #[must_use]
     pub fn snapshot_unpreserved_phantoms(&self) -> Vec<UnpreservedPhantom> {
-        self.unpreserved_phantoms
+        self.shared_phantoms
+            .unpreserved
             .lock()
             .expect("unpreserved_phantoms lock")
             .values()
@@ -3565,7 +3678,8 @@ impl SessionManager {
             );
             if all_ok {
                 let removed = self
-                    .unpreserved_phantoms
+                    .shared_phantoms
+                    .unpreserved
                     .lock()
                     .expect("unpreserved_phantoms lock")
                     .remove(&entry.session_id);
@@ -3573,7 +3687,8 @@ impl SessionManager {
                     self.cleanup_session_staging_with_options(&removed_entry.paths, true);
                 }
             } else if let Some(slot) = self
-                .unpreserved_phantoms
+                .shared_phantoms
+                .unpreserved
                 .lock()
                 .expect("unpreserved_phantoms lock")
                 .get_mut(&entry.session_id)
@@ -3593,7 +3708,8 @@ impl SessionManager {
         let mut completed_paths: Option<SessionPaths> = None;
         {
             let mut guard = self
-                .unpreserved_phantoms
+                .shared_phantoms
+                .unpreserved
                 .lock()
                 .expect("unpreserved_phantoms lock");
             if let Some(entry) = guard.get_mut(session_id) {
@@ -3618,7 +3734,8 @@ impl SessionManager {
         let mut completed_paths: Option<SessionPaths> = None;
         {
             let mut guard = self
-                .unpreserved_phantoms
+                .shared_phantoms
+                .unpreserved
                 .lock()
                 .expect("unpreserved_phantoms lock");
             if let Some(entry) = guard.get_mut(session_id)
@@ -10774,17 +10891,21 @@ sleep 30
         let file2 = PathBuf::from("-workspace/b.jsonl");
 
         // Simulate failed initial reconciliation (`pending_known = false`, empty set).
-        mgr.unpreserved_phantoms.lock().expect("lock").insert(
-            "sess-unknown-inv".to_string(),
-            UnpreservedPhantom {
-                session_id: "sess-unknown-inv".to_string(),
-                paths,
-                phantom_dir,
-                mount_relpath: ".claude/projects".to_string(),
-                pending_rel_paths: BTreeSet::new(),
-                pending_known: false,
-            },
-        );
+        mgr.shared_phantoms
+            .unpreserved
+            .lock()
+            .expect("lock")
+            .insert(
+                "sess-unknown-inv".to_string(),
+                UnpreservedPhantom {
+                    session_id: "sess-unknown-inv".to_string(),
+                    paths,
+                    phantom_dir,
+                    mount_relpath: ".claude/projects".to_string(),
+                    pending_rel_paths: BTreeSet::new(),
+                    pending_known: false,
+                },
+            );
 
         // ACKing a file while `pending_known == false` MUST NOT remove or clean up the entry!
         mgr.mark_unpreserved_file_recovered("sess-unknown-inv", &file1);

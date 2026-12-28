@@ -22,9 +22,9 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::vm::backend::{
-    AccountVmSpec, HostVmCapabilities, MemoryPolicy, VmBackend, VmError, VmHandle,
-    build_verity_kernel_cmdline, ct_eq, decode_hex_32, detect_hcs_mode, detect_wsl2, encode_hex,
-    hmac_sha256,
+    AccountVmSpec, HostVmCapabilities, MemoryPolicy, RegionalProfile, VmBackend, VmError, VmHandle,
+    WarmVmInfo, build_verity_kernel_cmdline, ct_eq, decode_hex_32, detect_hcs_mode, detect_wsl2,
+    encode_hex, hmac_sha256,
 };
 use crate::vm::image_store::GenerationManifest;
 use crate::vm::transport::GuestTransport;
@@ -244,6 +244,18 @@ pub struct HcsLinuxKernelDirectVmSpec {
     pub hv_socket_sddl: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub com1_named_pipe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_template_vhdx: Option<String>,
 }
 
 /// Probe report matching `berth_vmhost::hcs_ffi::HcsProbeReport`.
@@ -287,6 +299,22 @@ pub struct HcsManagedVmMetadata {
     pub allowed_ports: BTreeSet<u32>,
     #[serde(default)]
     pub spec_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(default)]
+    pub active_connections: usize,
+    #[serde(default)]
+    pub last_used_unix: i64,
+    #[serde(default)]
+    pub prewarmed: bool,
 }
 
 /// Exact Wave-1 `berth-vmhost` Named Pipe control requests.
@@ -301,6 +329,10 @@ pub enum HcsControlRequest {
     EnsureVm {
         vm_id: String,
         spec: Box<HcsLinuxKernelDirectVmSpec>,
+        #[serde(default)]
+        recycle_if_idle: bool,
+        #[serde(default)]
+        persist_warm: bool,
     },
     OpenHvSocket {
         vm_id: String,
@@ -310,8 +342,13 @@ pub enum HcsControlRequest {
         vm_id: String,
         #[serde(default)]
         force: bool,
+        #[serde(default)]
+        persisted_only: bool,
     },
     ListVms,
+    Quiesce {
+        enable: bool,
+    },
 }
 
 /// Exact Wave-1 `berth-vmhost` Named Pipe control responses.
@@ -328,12 +365,16 @@ pub enum HcsControlResponse {
         pipe: String,
         #[serde(default)]
         auth_verified: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        features: Vec<String>,
     },
     VmReady {
         vm_id: String,
         runtime_id: String,
         state: String,
         allowed_ports: Vec<u32>,
+        #[serde(default)]
+        reused_warm: bool,
     },
     StreamReady {
         vm_id: String,
@@ -348,6 +389,7 @@ pub enum HcsControlResponse {
         managed: Vec<HcsManagedVmMetadata>,
         hcs_systems: Vec<HcsComputeSystemInfo>,
     },
+    Ok,
     Error {
         message: String,
     },
@@ -522,6 +564,31 @@ pub fn build_hcs_vm_spec(
     owner: &str,
     hv_socket_sddl: &str,
 ) -> Result<HcsLinuxKernelDirectVmSpec, VmError> {
+    build_hcs_vm_spec_for_mode(spec, owner, hv_socket_sddl, false)
+}
+
+/// Computes the disposable writable rootfs VHDX path next to `home_disk_path`.
+pub fn disposable_root_vhdx_path_for_home(home_disk_path: &Path) -> PathBuf {
+    let home_name = home_disk_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("home.vhdx");
+    home_disk_path.with_file_name(format!("{home_name}.root-rw.vhdx"))
+}
+
+/// Builds a validated `berth-vmhost` [`HcsLinuxKernelDirectVmSpec`] from [`AccountVmSpec`].
+///
+/// When `managed_root_clone == true` and Layer 1 is a direct-boot `ext4` image
+/// (no initrd), targets `<home>.root-rw.vhdx` as writable LUN 0 and records the
+/// verified golden Layer 1 path in `base_template_vhdx` so `berth-vmhost` clones
+/// it natively on Windows ONLY on cold boot, drift recycle, or post-reboot pre-warm.
+pub fn build_hcs_vm_spec_for_mode(
+    spec: &AccountVmSpec,
+    owner: &str,
+    hv_socket_sddl: &str,
+    managed_root_clone: bool,
+) -> Result<HcsLinuxKernelDirectVmSpec, VmError> {
     spec.validate()?;
 
     let kernel_file_path = to_windows_path(&spec.layers.kernel_path)?;
@@ -530,11 +597,33 @@ pub fn build_hcs_vm_spec(
         None => None,
     };
 
+    let use_managed_ext4_clone = managed_root_clone
+        && spec.layers.effective_base_fs_format() == "ext4"
+        && spec.layers.initrd_path.is_none();
+
+    let (lun0_path, lun0_read_only, base_template_vhdx, effective_base_writable) =
+        if use_managed_ext4_clone {
+            let clone_path = disposable_root_vhdx_path_for_home(&spec.layers.home_disk_path);
+            (
+                to_windows_path(&clone_path)?,
+                false,
+                Some(to_windows_path(&spec.layers.base_layer_path)?),
+                true,
+            )
+        } else {
+            (
+                to_windows_path(&spec.layers.base_layer_path)?,
+                !spec.layers.base_writable,
+                None,
+                spec.layers.base_writable,
+            )
+        };
+
     let mut scsi_attachments = vec![
         HcsScsiVhdxAttachment {
             lun: 0,
-            path: to_windows_path(&spec.layers.base_layer_path)?,
-            read_only: !spec.layers.base_writable,
+            path: lun0_path,
+            read_only: lun0_read_only,
         },
         HcsScsiVhdxAttachment {
             lun: 1,
@@ -548,26 +637,28 @@ pub fn build_hcs_vm_spec(
         },
     ];
 
-    let mut next_lun = 3u8;
-    if let Some(ref verity) = spec.layers.base_verity_path {
-        scsi_attachments.push(HcsScsiVhdxAttachment {
-            lun: next_lun,
-            path: to_windows_path(verity)?,
-            read_only: true,
-        });
-        next_lun += 1;
-    }
-    if let Some(ref verity) = spec.layers.agents_verity_path {
-        scsi_attachments.push(HcsScsiVhdxAttachment {
-            lun: next_lun,
-            path: to_windows_path(verity)?,
-            read_only: true,
-        });
+    if !use_managed_ext4_clone {
+        let mut next_lun = 3u8;
+        if let Some(ref verity) = spec.layers.base_verity_path {
+            scsi_attachments.push(HcsScsiVhdxAttachment {
+                lun: next_lun,
+                path: to_windows_path(verity)?,
+                read_only: true,
+            });
+            next_lun += 1;
+        }
+        if let Some(ref verity) = spec.layers.agents_verity_path {
+            scsi_attachments.push(HcsScsiVhdxAttachment {
+                lun: next_lun,
+                path: to_windows_path(verity)?,
+                read_only: true,
+            });
+        }
     }
 
     let default_cmdline = match (
         spec.layers.effective_base_fs_format(),
-        spec.layers.base_writable,
+        effective_base_writable,
     ) {
         ("ext4", true) => "console=hvc0 quiet root=/dev/sda rootfstype=ext4 rw",
         ("ext4", false) => "console=hvc0 quiet root=/dev/sda rootfstype=ext4 ro",
@@ -589,7 +680,162 @@ pub fn build_hcs_vm_spec(
         vsock_ports: spec.all_vsock_ports(),
         hv_socket_sddl: hv_socket_sddl.trim().to_string(),
         com1_named_pipe: None,
+        generation_id: Some(spec.generation_id.clone()),
+        timezone: spec.regional_profile.as_ref().map(|r| r.timezone.clone()),
+        locale: spec.regional_profile.as_ref().map(|r| r.locale.clone()),
+        country_code: spec
+            .regional_profile
+            .as_ref()
+            .map(|r| r.country_code.clone()),
+        hostname: None,
+        base_template_vhdx,
     })
+}
+
+fn normalize_windows_path_for_digest(path: &str) -> String {
+    let trimmed = path.trim();
+    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    stripped.replace('/', "\\").to_ascii_lowercase()
+}
+
+/// Computes the exact canonical SHA-256 spec digest matching
+/// `berth_vmhost::hcs_ffi::LinuxKernelDirectVmSpec::normalized_spec_digest`.
+pub fn hcs_normalized_spec_digest(
+    spec: &HcsLinuxKernelDirectVmSpec,
+    owner_sid: Option<&str>,
+) -> Result<String, VmError> {
+    use sha2::{Digest, Sha256};
+
+    #[derive(Serialize)]
+    struct NormalizedDisk {
+        lun: u8,
+        path: String,
+        read_only: bool,
+    }
+
+    #[derive(Serialize)]
+    struct NormalizedVmSpec {
+        generation: &'static str,
+        schema_major: u32,
+        schema_minor: u32,
+        owner: String,
+        kernel_file_path: String,
+        init_rd_path: Option<String>,
+        kernel_cmd_line: String,
+        processor_count: u32,
+        memory_mb: u64,
+        allow_overcommit: bool,
+        scsi_attachments: Vec<NormalizedDisk>,
+        hv_socket_system_id: Option<String>,
+        vsock_ports: Vec<u32>,
+        hv_socket_sddl: String,
+        com1_named_pipe: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        generation_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        timezone: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        locale: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        country_code: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hostname: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        base_template_vhdx: Option<String>,
+    }
+
+    let mut hv_socket_sddl = spec.hv_socket_sddl.trim().to_string();
+    if let Some(sid) = owner_sid
+        && !sid.is_empty()
+        && !hv_socket_sddl.contains(sid)
+    {
+        hv_socket_sddl = format!("{hv_socket_sddl}(A;;FA;;;{sid})");
+    }
+
+    let mut scsi_attachments: Vec<NormalizedDisk> = spec
+        .scsi_attachments
+        .iter()
+        .map(|d| NormalizedDisk {
+            lun: d.lun,
+            path: normalize_windows_path_for_digest(&d.path),
+            read_only: d.read_only,
+        })
+        .collect();
+    scsi_attachments.sort_by_key(|d| d.lun);
+
+    let vsock_ports: Vec<u32> = spec
+        .vsock_ports
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let hv_socket_system_id = match spec.hv_socket_system_id.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim().trim_start_matches('{').trim_end_matches('}');
+            let parsed = uuid::Uuid::parse_str(trimmed).map_err(|e| {
+                VmError::InvalidConfig(format!("invalid hv_socket_system_id '{raw}': {e}"))
+            })?;
+            Some(parsed.to_string())
+        }
+        None => None,
+    };
+
+    let init_rd_path = spec
+        .init_rd_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_windows_path_for_digest);
+    let com1_named_pipe = spec
+        .com1_named_pipe
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| non_empty_env("BERTH_VMHOST_COM1_PIPE"));
+    let normalize_opt_str = |v: &Option<String>| -> Option<String> {
+        v.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let base_template_vhdx = spec
+        .base_template_vhdx
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_windows_path_for_digest);
+
+    let normalized = NormalizedVmSpec {
+        generation: "LinuxKernelDirect",
+        schema_major: spec.schema_version.major,
+        schema_minor: spec.schema_version.minor,
+        owner: spec.owner.trim().to_string(),
+        kernel_file_path: normalize_windows_path_for_digest(&spec.kernel_file_path),
+        init_rd_path,
+        kernel_cmd_line: spec.kernel_cmd_line.trim().to_string(),
+        processor_count: spec.processor_count,
+        memory_mb: spec.memory_mb,
+        allow_overcommit: spec.allow_overcommit,
+        scsi_attachments,
+        hv_socket_system_id,
+        vsock_ports,
+        hv_socket_sddl,
+        com1_named_pipe,
+        generation_id: normalize_opt_str(&spec.generation_id),
+        timezone: normalize_opt_str(&spec.timezone),
+        locale: normalize_opt_str(&spec.locale),
+        country_code: normalize_opt_str(&spec.country_code),
+        hostname: normalize_opt_str(&spec.hostname),
+        base_template_vhdx,
+    };
+    let bytes = serde_json::to_vec(&normalized).map_err(|e| VmError::Backend {
+        backend: BACKEND_NAME,
+        message: format!("serialize normalized HCS spec: {e}"),
+    })?;
+    Ok(encode_hex(&Sha256::digest(&bytes)))
 }
 
 fn compute_handshake_mac(
@@ -979,10 +1225,22 @@ where
     }
 }
 
+#[derive(Debug, Clone)]
+struct VmHostProbeCache {
+    warm_vm_v1: bool,
+    owner_sid: String,
+}
+
+fn warm_vm_disabled_by_env() -> bool {
+    non_empty_env("BERTH_VM_NO_WARM")
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
 /// Unified Windows + WSL2 Hyper-V HCS Micro-VM backend.
 pub struct HcsBackend {
     config: HcsConfig,
     handles: Mutex<HashMap<String, VmHandle>>,
+    vmhost_probe_cache: Mutex<Option<VmHostProbeCache>>,
 }
 
 impl HcsBackend {
@@ -990,7 +1248,86 @@ impl HcsBackend {
         Self {
             config,
             handles: Mutex::new(HashMap::new()),
+            vmhost_probe_cache: Mutex::new(None),
         }
+    }
+
+    fn probe_vmhost_capabilities(&self) -> Option<VmHostProbeCache> {
+        if let Ok(guard) = self.vmhost_probe_cache.lock()
+            && let Some(ref cached) = *guard
+        {
+            return Some(cached.clone());
+        }
+        if self.execution_mode() == HcsExecutionMode::Unsupported {
+            return None;
+        }
+        let nonce = Self::random_ping_nonce();
+        let Ok(HcsControlResponse::Pong {
+            nonce: resp_nonce,
+            owner_sid,
+            features,
+            ..
+        }) = self.send_control_rpc(&HcsControlRequest::Ping {
+            nonce: nonce.clone(),
+        })
+        else {
+            return None;
+        };
+        if resp_nonce != nonce {
+            return None;
+        }
+        let cache = VmHostProbeCache {
+            warm_vm_v1: features.iter().any(|f| f == "warm_vm_v1"),
+            owner_sid,
+        };
+        if let Ok(mut guard) = self.vmhost_probe_cache.lock() {
+            *guard = Some(cache.clone());
+        }
+        Some(cache)
+    }
+
+    /// Queries `berth-vmhost` for all managed warm VMs and live HCS compute systems.
+    pub fn list_warm_vms(
+        &self,
+    ) -> Result<(Vec<HcsManagedVmMetadata>, Vec<HcsComputeSystemInfo>), VmError> {
+        match self.send_control_rpc(&HcsControlRequest::ListVms)? {
+            HcsControlResponse::VmList {
+                managed,
+                hcs_systems,
+            } => Ok((managed, hcs_systems)),
+            HcsControlResponse::Error { message } => Err(VmError::Backend {
+                backend: BACKEND_NAME,
+                message,
+            }),
+            other => Err(VmError::Backend {
+                backend: BACKEND_NAME,
+                message: format!("unexpected ListVms response: {other:?}"),
+            }),
+        }
+    }
+
+    fn build_effective_hcs_spec(
+        &self,
+        spec: &AccountVmSpec,
+        managed_root_clone: bool,
+    ) -> Result<HcsLinuxKernelDirectVmSpec, VmError> {
+        let mut hcs_spec = build_hcs_vm_spec_for_mode(
+            spec,
+            &self.config.owner,
+            &self.config.hv_socket_sddl,
+            managed_root_clone,
+        )?;
+        if hcs_spec.com1_named_pipe.is_none()
+            && let Some(ref pipe) = self.config.com1_named_pipe
+        {
+            validate_local_pipe_path(pipe)?;
+            hcs_spec.com1_named_pipe = Some(pipe.clone());
+            if !hcs_spec.kernel_cmd_line.contains("console=ttyS0") {
+                hcs_spec.kernel_cmd_line =
+                    format!("console=ttyS0,115200n8 {}", hcs_spec.kernel_cmd_line);
+            }
+        }
+        Ok(hcs_spec)
     }
 
     pub fn execution_mode(&self) -> HcsExecutionMode {
@@ -1001,15 +1338,19 @@ impl HcsBackend {
         if let Some(ref p) = self.config.bridge_exe_path {
             return p.is_file().then(|| p.clone());
         }
+        for dir in Self::windows_companion_search_dirs(None) {
+            let candidate = dir.join("berth-bridge.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
         which::which("berth-bridge.exe").ok()
     }
 
-    fn resolve_vmhost_exe(&self) -> Option<PathBuf> {
+    fn windows_companion_search_dirs(extra_dir: Option<&Path>) -> Vec<PathBuf> {
         let mut dirs: Vec<PathBuf> = Vec::new();
-        if let Some(bridge) = self.resolve_bridge_exe()
-            && let Some(dir) = bridge.parent()
-        {
-            dirs.push(dir.to_path_buf());
+        if let Some(d) = extra_dir {
+            dirs.push(d.to_path_buf());
         }
         if let Ok(exe) = std::env::current_exe()
             && let Some(dir) = exe.parent()
@@ -1053,7 +1394,14 @@ impl HcsBackend {
                     .join("bin"),
             );
         }
-        for dir in dirs {
+        dirs
+    }
+
+    fn resolve_vmhost_exe(&self) -> Option<PathBuf> {
+        let bridge_dir = self
+            .resolve_bridge_exe()
+            .and_then(|b| b.parent().map(Path::to_path_buf));
+        for dir in Self::windows_companion_search_dirs(bridge_dir.as_deref()) {
             let candidate = dir.join("berth-vmhost.exe");
             if candidate.is_file() {
                 return Some(candidate);
@@ -1084,7 +1432,10 @@ impl HcsBackend {
             .output()
             .map_err(|e| VmError::Backend {
                 backend: BACKEND_NAME,
-                message: format!("failed to invoke `{}` --apply-disk-acl: {e}", vmhost.display()),
+                message: format!(
+                    "failed to invoke `{}` --apply-disk-acl: {e}",
+                    vmhost.display()
+                ),
             })?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1142,9 +1493,10 @@ impl HcsBackend {
 
     fn rpc_timeout_for(&self, request: &HcsControlRequest) -> Duration {
         let ms = match request {
-            HcsControlRequest::EnsureVm { .. } | HcsControlRequest::ShutdownVm { .. } => {
-                self.config.connect_timeout_ms.max(MIN_LIFECYCLE_RPC_TIMEOUT_MS)
-            }
+            HcsControlRequest::EnsureVm { .. } | HcsControlRequest::ShutdownVm { .. } => self
+                .config
+                .connect_timeout_ms
+                .max(MIN_LIFECYCLE_RPC_TIMEOUT_MS),
             _ => self.config.connect_timeout_ms.max(10),
         };
         Duration::from_millis(u64::from(ms))
@@ -1287,6 +1639,19 @@ impl HcsBackend {
         }
     }
 
+    /// Quiesces (`enable == true`) or resumes (`enable == false`) new VM
+    /// admissions inside `berth-vmhost` for race-free service uninstall.
+    pub fn quiesce(&self, enable: bool) -> Result<(), VmError> {
+        match self.send_control_rpc(&HcsControlRequest::Quiesce { enable })? {
+            HcsControlResponse::Ok => Ok(()),
+            HcsControlResponse::Error { message } => Err(VmError::LockConflict(message)),
+            other => Err(VmError::Backend {
+                backend: BACKEND_NAME,
+                message: format!("unexpected Quiesce response: {other:?}"),
+            }),
+        }
+    }
+
     /// Generates a fresh 16-byte random hex nonce for `HcsControlRequest::Ping`.
     pub fn random_ping_nonce() -> String {
         let mut bytes = [0u8; 16];
@@ -1298,6 +1663,150 @@ impl HcsBackend {
 impl VmBackend for HcsBackend {
     fn name(&self) -> &'static str {
         BACKEND_NAME
+    }
+
+    fn supports_persistent_warm_vm(&self) -> bool {
+        if warm_vm_disabled_by_env() {
+            return false;
+        }
+        self.probe_vmhost_capabilities()
+            .is_some_and(|c| c.warm_vm_v1)
+    }
+
+    fn manages_writable_root_clone(&self) -> bool {
+        self.supports_persistent_warm_vm()
+    }
+
+    fn list_warm_vms_info(&self) -> Result<Vec<WarmVmInfo>, VmError> {
+        if self.execution_mode() == HcsExecutionMode::Unsupported {
+            return Ok(Vec::new());
+        }
+        let activity_known = self
+            .probe_vmhost_capabilities()
+            .is_some_and(|c| c.warm_vm_v1);
+        let (managed, hcs_systems) = self.list_warm_vms()?;
+        let mut out = Vec::new();
+        for entry in managed {
+            let is_non_running_persisted = entry.state.eq_ignore_ascii_case("Prewarming")
+                || entry.state.eq_ignore_ascii_case("Persisted");
+            let matching_hcs = hcs_systems.iter().find(|sys| {
+                sys.id.eq_ignore_ascii_case(&entry.vm_id)
+                    && sys.owner.eq_ignore_ascii_case(&self.config.owner)
+                    && sys.system_type.eq_ignore_ascii_case("VirtualMachine")
+            });
+            let live_running =
+                matching_hcs.is_some_and(|sys| sys.state.eq_ignore_ascii_case("Running"));
+            let non_terminal_untracked = is_non_running_persisted
+                && matching_hcs.is_some_and(|sys| {
+                    !(sys.state.eq_ignore_ascii_case("Stopped")
+                        || sys.state.eq_ignore_ascii_case("Off")
+                        || sys.state.eq_ignore_ascii_case("Terminated")
+                        || sys.state.eq_ignore_ascii_case("Exited"))
+                });
+            if !live_running && !is_non_running_persisted {
+                continue;
+            }
+            let regional_profile = match (
+                entry.timezone.clone(),
+                entry.locale.clone(),
+                entry.country_code.clone(),
+            ) {
+                (Some(timezone), Some(locale), Some(country_code)) => Some(RegionalProfile {
+                    timezone,
+                    locale,
+                    country_code,
+                }),
+                _ => None,
+            };
+            let effective_state = if live_running {
+                "Running".to_string()
+            } else if non_terminal_untracked {
+                matching_hcs.map(|s| s.state.clone()).unwrap_or(entry.state)
+            } else {
+                entry.state
+            };
+            out.push(WarmVmInfo {
+                vm_id: entry.vm_id,
+                runtime_id: entry.runtime_id,
+                state: effective_state,
+                generation_id: entry.generation_id,
+                regional_profile,
+                spec_digest: entry.spec_digest,
+                active_connections: entry.active_connections,
+                activity_known: activity_known && !non_terminal_untracked,
+                last_used_unix: entry.last_used_unix,
+                prewarmed: entry.prewarmed,
+                has_unpreserved_projection: false,
+                control_endpoint: live_running.then(|| self.config.pipe_path.clone()),
+            });
+        }
+        // Also surface any untracked live Berth-owned HCS compute systems
+        // (`vm-*`, Owner matching `self.config.owner`, SystemType VirtualMachine)
+        // that exist outside `managed` (e.g. across a daemon restart) so callers
+        // NEVER mistake a live untracked Berth VM for absent and unpin its ref,
+        // while NEVER touching unrelated Windows/Hyper-V/WSL compute systems!
+        for sys in hcs_systems {
+            let is_terminal = sys.state.eq_ignore_ascii_case("Stopped")
+                || sys.state.eq_ignore_ascii_case("Off")
+                || sys.state.eq_ignore_ascii_case("Terminated")
+                || sys.state.eq_ignore_ascii_case("Exited");
+            let is_berth_owned = sys.owner.eq_ignore_ascii_case(&self.config.owner)
+                && sys.system_type.eq_ignore_ascii_case("VirtualMachine")
+                && sys.id.to_ascii_lowercase().starts_with("vm-");
+            if is_terminal || !is_berth_owned {
+                continue;
+            }
+            if out.iter().any(|w| w.vm_id.eq_ignore_ascii_case(&sys.id)) {
+                continue;
+            }
+            out.push(WarmVmInfo {
+                vm_id: sys.id,
+                runtime_id: sys.runtime_id.unwrap_or_default(),
+                state: sys.state,
+                generation_id: None,
+                regional_profile: None,
+                spec_digest: String::new(),
+                active_connections: 0,
+                activity_known: false,
+                last_used_unix: 0,
+                prewarmed: false,
+                has_unpreserved_projection: false,
+                control_endpoint: None,
+            });
+        }
+        out.sort_by(|a, b| a.vm_id.cmp(&b.vm_id));
+        Ok(out)
+    }
+
+    fn inspect_warm_vm(&self, vm_id: &str) -> Result<Option<WarmVmInfo>, VmError> {
+        if self.execution_mode() == HcsExecutionMode::Unsupported {
+            return Ok(None);
+        }
+        Ok(self
+            .list_warm_vms_info()?
+            .into_iter()
+            .find(|w| w.vm_id.eq_ignore_ascii_case(vm_id)))
+    }
+
+    fn warm_vm_matches_spec(
+        &self,
+        warm: &WarmVmInfo,
+        spec: &AccountVmSpec,
+    ) -> Result<bool, VmError> {
+        if !warm.state.eq_ignore_ascii_case("Running") {
+            return Ok(false);
+        }
+        if warm.generation_id.as_deref() != Some(spec.generation_id.as_str()) {
+            return Ok(false);
+        }
+        if warm.regional_profile != spec.regional_profile {
+            return Ok(false);
+        }
+        let warm_enabled = self.supports_persistent_warm_vm();
+        let hcs_spec = self.build_effective_hcs_spec(spec, warm_enabled)?;
+        let owner_sid = self.probe_vmhost_capabilities().map(|c| c.owner_sid);
+        let expected_digest = hcs_normalized_spec_digest(&hcs_spec, owner_sid.as_deref())?;
+        Ok(!warm.spec_digest.is_empty() && warm.spec_digest == expected_digest)
     }
 
     fn probe_host(&self) -> HostVmCapabilities {
@@ -1434,24 +1943,18 @@ impl VmBackend for HcsBackend {
     }
 
     fn ensure_vm(&self, spec: &AccountVmSpec) -> Result<VmHandle, VmError> {
-        let mut hcs_spec =
-            build_hcs_vm_spec(spec, &self.config.owner, &self.config.hv_socket_sddl)?;
-        if spec.layers.base_writable {
+        let warm_enabled = self.supports_persistent_warm_vm();
+        let hcs_spec = self.build_effective_hcs_spec(spec, warm_enabled)?;
+        if !warm_enabled && spec.layers.base_writable {
             self.apply_writable_vhdx_acl(&spec.layers.base_layer_path)?;
         }
-        if hcs_spec.com1_named_pipe.is_none()
-            && let Some(ref pipe) = self.config.com1_named_pipe
-        {
-            validate_local_pipe_path(pipe)?;
-            hcs_spec.com1_named_pipe = Some(pipe.clone());
-            if !hcs_spec.kernel_cmd_line.contains("console=ttyS0") {
-                hcs_spec.kernel_cmd_line =
-                    format!("console=ttyS0,115200n8 {}", hcs_spec.kernel_cmd_line);
-            }
-        }
+        // Keep `recycle_if_idle: false` so `berth-vmhost` never silently recycles
+        // a drifted running VM without `VmManager` confirming guest `__shutdown_ready__`.
         let resp = self.send_control_rpc(&HcsControlRequest::EnsureVm {
             vm_id: spec.vm_id.clone(),
             spec: Box::new(hcs_spec),
+            recycle_if_idle: false,
+            persist_warm: warm_enabled,
         })?;
         match resp {
             HcsControlResponse::VmReady {
@@ -1475,10 +1978,16 @@ impl VmBackend for HcsBackend {
                     .insert(vm_id, handle.clone());
                 Ok(handle)
             }
-            HcsControlResponse::Error { message } => Err(VmError::Backend {
-                backend: BACKEND_NAME,
-                message,
-            }),
+            HcsControlResponse::Error { message } => {
+                if message.to_ascii_lowercase().contains("is busy") {
+                    Err(VmError::LockConflict(message))
+                } else {
+                    Err(VmError::Backend {
+                        backend: BACKEND_NAME,
+                        message,
+                    })
+                }
+            }
             other => Err(VmError::Backend {
                 backend: BACKEND_NAME,
                 message: format!("unexpected EnsureVm response: {other:?}"),
@@ -1520,12 +2029,11 @@ impl VmBackend for HcsBackend {
                         let _ = tx.send(res);
                     });
 
-                    let attempt_timeout = rpc_timeout
-                        .min(
-                            boot_deadline
-                                .saturating_duration_since(Instant::now())
-                                .max(Duration::from_millis(200)),
-                        );
+                    let attempt_timeout = rpc_timeout.min(
+                        boot_deadline
+                            .saturating_duration_since(Instant::now())
+                            .max(Duration::from_millis(200)),
+                    );
                     let (stdin, stdout, resp) = match rx.recv_timeout(attempt_timeout) {
                         Ok(Ok(parts)) => parts,
                         Ok(Err(err)) => {
@@ -1558,9 +2066,13 @@ impl VmBackend for HcsBackend {
                             if Self::is_transient_hvsocket_boot_error(&message)
                                 && Instant::now() < boot_deadline
                             {
-                                let remaining = boot_deadline.saturating_duration_since(Instant::now());
+                                let remaining =
+                                    boot_deadline.saturating_duration_since(Instant::now());
                                 std::thread::sleep(HCS_BOOT_RETRY_INTERVAL.min(remaining));
                                 continue;
+                            }
+                            if message.to_ascii_lowercase().contains("is busy") {
+                                return Err(VmError::LockConflict(message));
                             }
                             return Err(VmError::Backend {
                                 backend: BACKEND_NAME,
@@ -1619,7 +2131,7 @@ impl VmBackend for HcsBackend {
                     shared_guard
                         .lock()
                         .expect("bridge child guard lock poisoned")
-                        .finish_graceful(Duration::from_millis(250));
+                        .finish_graceful(Duration::from_millis(25));
                 });
 
                 Ok(GuestTransport::new(berth_protocol::StreamMux::new_client(
@@ -1679,6 +2191,9 @@ impl VmBackend for HcsBackend {
                                         tokio::time::sleep(HCS_BOOT_RETRY_INTERVAL.min(remaining))
                                             .await;
                                         continue;
+                                    }
+                                    if message.to_ascii_lowercase().contains("is busy") {
+                                        return Err(VmError::LockConflict(message));
                                     }
                                     return Err(VmError::Backend {
                                         backend: BACKEND_NAME,
@@ -1741,20 +2256,54 @@ impl VmBackend for HcsBackend {
         let resp = self.send_control_rpc(&HcsControlRequest::ShutdownVm {
             vm_id: handle.vm_id.clone(),
             force: false,
+            persisted_only: false,
         })?;
-        self.handles
-            .lock()
-            .expect("hcs handles lock poisoned")
-            .remove(&handle.vm_id);
         match resp {
-            HcsControlResponse::VmStopped { .. } => Ok(()),
-            HcsControlResponse::Error { message } => Err(VmError::Backend {
-                backend: BACKEND_NAME,
-                message,
-            }),
+            HcsControlResponse::VmStopped { .. } => {
+                self.handles
+                    .lock()
+                    .expect("hcs handles lock poisoned")
+                    .remove(&handle.vm_id);
+                Ok(())
+            }
+            HcsControlResponse::Error { message } => {
+                if message.to_ascii_lowercase().contains("is busy") {
+                    Err(VmError::LockConflict(message))
+                } else {
+                    Err(VmError::Backend {
+                        backend: BACKEND_NAME,
+                        message,
+                    })
+                }
+            }
             other => Err(VmError::Backend {
                 backend: BACKEND_NAME,
                 message: format!("unexpected ShutdownVm response: {other:?}"),
+            }),
+        }
+    }
+
+    fn cancel_persisted_warm_vm(&self, handle: &VmHandle) -> Result<(), VmError> {
+        let resp = self.send_control_rpc(&HcsControlRequest::ShutdownVm {
+            vm_id: handle.vm_id.clone(),
+            force: false,
+            persisted_only: true,
+        })?;
+        match resp {
+            HcsControlResponse::VmStopped { .. } => Ok(()),
+            HcsControlResponse::Error { message } => {
+                if message.to_ascii_lowercase().contains("is busy") {
+                    Err(VmError::LockConflict(message))
+                } else {
+                    Err(VmError::Backend {
+                        backend: BACKEND_NAME,
+                        message,
+                    })
+                }
+            }
+            other => Err(VmError::Backend {
+                backend: BACKEND_NAME,
+                message: format!("unexpected persisted ShutdownVm response: {other:?}"),
             }),
         }
     }
@@ -1763,13 +2312,16 @@ impl VmBackend for HcsBackend {
         let resp = self.send_control_rpc(&HcsControlRequest::ShutdownVm {
             vm_id: handle.vm_id.clone(),
             force: true,
+            persisted_only: false,
         })?;
-        self.handles
-            .lock()
-            .expect("hcs handles lock poisoned")
-            .remove(&handle.vm_id);
         match resp {
-            HcsControlResponse::VmStopped { .. } => Ok(()),
+            HcsControlResponse::VmStopped { .. } => {
+                self.handles
+                    .lock()
+                    .expect("hcs handles lock poisoned")
+                    .remove(&handle.vm_id);
+                Ok(())
+            }
             HcsControlResponse::Error { message } => Err(VmError::Backend {
                 backend: BACKEND_NAME,
                 message,
@@ -1779,5 +2331,1078 @@ impl VmBackend for HcsBackend {
                 message: format!("unexpected ShutdownVm(force) response: {other:?}"),
             }),
         }
+    }
+}
+
+/// Windows Task Scheduler task name managing persistent `berth-vmhost.exe`.
+pub const VMHOST_TASK_NAME: &str = "BerthVmHost";
+
+/// Validated inputs for generating and registering the Windows Scheduled Task
+/// that keeps `berth-vmhost.exe` running across reboots and crashes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmHostServiceConfig {
+    pub vmhost_exe_win: String,
+    pub pipe_path: String,
+    pub owner_sid: String,
+    pub auth_key_win: String,
+    pub warm_registry_win: String,
+    pub log_file_win: String,
+    pub working_dir_win: String,
+}
+
+/// Live status of the persistent Windows `berth-vmhost` Scheduled Task + daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmHostServiceStatus {
+    pub supported: bool,
+    pub task_name: String,
+    #[serde(default)]
+    pub task_query_ok: bool,
+    pub installed: bool,
+    pub task_state: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_task_result: Option<i64>,
+    pub vmhost_reachable: bool,
+    pub warm_vm_v1: bool,
+    #[serde(default)]
+    pub vm_list_ok: bool,
+    pub running_warm_vms: usize,
+    pub active_sessions: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_sid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Result returned by [`install_vmhost_scheduled_task`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmHostServiceInstallReport {
+    pub task_name: String,
+    pub installed: bool,
+    pub started: bool,
+    pub already_running: bool,
+    pub vmhost_reachable: bool,
+    pub warm_vm_v1: bool,
+    pub vmhost_exe: String,
+    pub owner_sid: String,
+    pub pipe_path: String,
+    pub auth_key_file: String,
+    pub warm_registry: String,
+    pub log_file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// Strictly validates a Windows SID (`S-1-<auth>-<subs...>`) and rejects broad groups.
+pub fn validate_windows_sid(sid: &str) -> Result<(), VmError> {
+    if sid.len() < 7 || sid.len() > 184 || !sid.is_ascii() {
+        return Err(VmError::InvalidConfig(format!(
+            "invalid Windows SID '{sid}'"
+        )));
+    }
+    let parts: Vec<&str> = sid.split('-').collect();
+    if parts.len() < 4 || parts.len() > 18 || parts[0] != "S" || parts[1] != "1" {
+        return Err(VmError::InvalidConfig(format!(
+            "invalid Windows SID '{sid}' (expected S-1-<auth>-<subs...>)"
+        )));
+    }
+    let auth: u64 = parts[2]
+        .parse()
+        .map_err(|_| VmError::InvalidConfig(format!("invalid Windows SID authority in '{sid}'")))?;
+    if auth >= (1u64 << 48) {
+        return Err(VmError::InvalidConfig(format!(
+            "Windows SID authority out of range in '{sid}'"
+        )));
+    }
+    for sub in &parts[3..] {
+        if sub.is_empty() || !sub.bytes().all(|b| b.is_ascii_digit()) || sub.parse::<u32>().is_err()
+        {
+            return Err(VmError::InvalidConfig(format!(
+                "invalid Windows SID sub-authority in '{sid}'"
+            )));
+        }
+    }
+    if matches!(sid, "S-1-1-0" | "S-1-5-11" | "S-1-5-7" | "S-1-5-32-545") {
+        return Err(VmError::InvalidConfig(format!(
+            "broad Windows group SID '{sid}' is forbidden as vmhost owner"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_safe_windows_local_path(path: &str, field: &str) -> Result<(), VmError> {
+    if path.is_empty()
+        || path.len() > 320
+        || path.bytes().any(|b| b == 0 || b < 0x20)
+        || path.contains('"')
+        || path.contains("..")
+    {
+        return Err(VmError::InvalidConfig(format!(
+            "invalid Windows local path for {field}: '{path}'"
+        )));
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || (bytes[2] != b'\\' && bytes[2] != b'/')
+    {
+        return Err(VmError::InvalidConfig(format!(
+            "{field} must be an absolute Windows drive path (e.g. C:\\...): '{path}'"
+        )));
+    }
+    Ok(())
+}
+
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Builds the Windows Task Scheduler 1.2 XML definition for `BerthVmHost`:
+/// - Triggers on BOTH Windows system boot (`BootTrigger`, +5s delay) AND user
+///   logon (`LogonTrigger` for `owner_sid`), with `IgnoreNew` singleton policy.
+/// - Runs headless as `NT AUTHORITY\SYSTEM` (`S-1-5-18`, `HighestAvailable`)
+///   with `--owner-sid <owner_sid>` so `vmcompute` works pre-logon on Windows
+///   Home/Pro + Microsoft Accounts while keeping Named Pipe & VHDX ACLs strictly
+///   scoped to `SYSTEM + Administrators + owner_sid`.
+/// - Unlimited execution time (`PT0S`), battery-safe, and automatic crash
+///   recovery (`RestartOnFailure`: 1 min interval, up to 999 restarts).
+pub fn build_vmhost_scheduled_task_xml(cfg: &VmHostServiceConfig) -> Result<String, VmError> {
+    validate_local_pipe_path(&cfg.pipe_path)?;
+    validate_windows_sid(&cfg.owner_sid)?;
+    validate_safe_windows_local_path(&cfg.vmhost_exe_win, "vmhost_exe_win")?;
+    validate_safe_windows_local_path(&cfg.auth_key_win, "auth_key_win")?;
+    validate_safe_windows_local_path(&cfg.warm_registry_win, "warm_registry_win")?;
+    validate_safe_windows_local_path(&cfg.log_file_win, "log_file_win")?;
+    validate_safe_windows_local_path(&cfg.working_dir_win, "working_dir_win")?;
+
+    let args = format!(
+        "--serve --pipe \"{}\" --owner-sid \"{}\" --auth-key-file \"{}\" --warm-registry \"{}\" --log-file \"{}\"",
+        cfg.pipe_path, cfg.owner_sid, cfg.auth_key_win, cfg.warm_registry_win, cfg.log_file_win
+    );
+
+    Ok(format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <RegistrationInfo>\r\n\
+    <Description>Berth Windows HCS Micro-VM persistent warm host daemon</Description>\r\n\
+  </RegistrationInfo>\r\n\
+  <Triggers>\r\n\
+    <BootTrigger>\r\n\
+      <Enabled>true</Enabled>\r\n\
+      <Delay>PT5S</Delay>\r\n\
+    </BootTrigger>\r\n\
+    <LogonTrigger>\r\n\
+      <Enabled>true</Enabled>\r\n\
+      <UserId>{owner_sid}</UserId>\r\n\
+    </LogonTrigger>\r\n\
+  </Triggers>\r\n\
+  <Principals>\r\n\
+    <Principal id=\"Author\">\r\n\
+      <UserId>S-1-5-18</UserId>\r\n\
+      <RunLevel>HighestAvailable</RunLevel>\r\n\
+    </Principal>\r\n\
+  </Principals>\r\n\
+  <Settings>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <AllowHardTerminate>true</AllowHardTerminate>\r\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\r\n\
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n\
+    <IdleSettings>\r\n\
+      <StopOnIdleEnd>false</StopOnIdleEnd>\r\n\
+      <RestartOnIdle>false</RestartOnIdle>\r\n\
+    </IdleSettings>\r\n\
+    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n\
+    <Enabled>true</Enabled>\r\n\
+    <Hidden>true</Hidden>\r\n\
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n\
+    <WakeToRun>false</WakeToRun>\r\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+    <Priority>7</Priority>\r\n\
+    <RestartOnFailure>\r\n\
+      <Interval>PT1M</Interval>\r\n\
+      <Count>999</Count>\r\n\
+    </RestartOnFailure>\r\n\
+  </Settings>\r\n\
+  <Actions Context=\"Author\">\r\n\
+    <Exec>\r\n\
+      <Command>{command}</Command>\r\n\
+      <Arguments>{arguments}</Arguments>\r\n\
+      <WorkingDirectory>{working_dir}</WorkingDirectory>\r\n\
+    </Exec>\r\n\
+  </Actions>\r\n\
+</Task>\r\n",
+        owner_sid = xml_escape(&cfg.owner_sid),
+        command = xml_escape(&cfg.vmhost_exe_win),
+        arguments = xml_escape(&args),
+        working_dir = xml_escape(&cfg.working_dir_win),
+    ))
+}
+
+/// Encodes a UTF-8 string into UTF-16LE with BOM (`0xFF, 0xFE`) for Windows `schtasks.exe /XML`.
+pub fn encode_utf16le_bom(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(2 + text.len() * 2);
+    bytes.push(0xFF);
+    bytes.push(0xFE);
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+/// Resolves the current Windows user's SID string via `whoami.exe /user /fo csv /nh`.
+pub fn resolve_windows_user_sid() -> Result<String, VmError> {
+    if detect_hcs_mode() == HcsExecutionMode::Unsupported {
+        return Err(VmError::HostUnsupported {
+            backend: BACKEND_NAME,
+            reason: "Windows user SID resolution requires Windows or WSL2".into(),
+        });
+    }
+    let output = Command::new("whoami.exe")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| VmError::Backend {
+            backend: BACKEND_NAME,
+            message: format!("failed to invoke whoami.exe: {e}"),
+        })?;
+    if !output.status.success() {
+        return Err(VmError::Backend {
+            backend: BACKEND_NAME,
+            message: format!("whoami.exe exited with {}", output.status),
+        });
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let sid = line
+        .rsplit(',')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches('"')
+        .to_string();
+    validate_windows_sid(&sid)?;
+    Ok(sid)
+}
+
+fn encode_powershell_command_utf16le_b64(script: &str) -> String {
+    use base64::Engine as _;
+    let mut raw = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        raw.extend_from_slice(&unit.to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(&raw)
+}
+
+/// Registers the `BerthVmHost` Windows Scheduled Task without killing any
+/// already-running `berth-vmhost.exe` instance. If `start_if_stopped == true`
+/// and `berth-vmhost` is NOT currently reachable, starts the task and waits up to
+/// 10s for `Pong` readiness.
+///
+/// When the caller is not elevated, if `allow_uac_elevation == true` and stdout
+/// is interactive, triggers UAC elevation via PowerShell `Start-Process -Verb RunAs`;
+/// otherwise returns a clear, copyable Administrator PowerShell command.
+pub fn install_vmhost_scheduled_task(
+    cfg: &VmHostServiceConfig,
+    start_if_stopped: bool,
+    allow_uac_elevation: bool,
+) -> Result<VmHostServiceInstallReport, VmError> {
+    let mode = detect_hcs_mode();
+    if mode == HcsExecutionMode::Unsupported {
+        return Err(VmError::HostUnsupported {
+            backend: BACKEND_NAME,
+            reason: "berth-vmhost Scheduled Task is only supported on Windows or WSL2".into(),
+        });
+    }
+    let xml = build_vmhost_scheduled_task_xml(cfg)?;
+    let xml_bytes = encode_utf16le_bom(&xml);
+
+    let host_dir = match mode {
+        HcsExecutionMode::NativeWindowsPipe => PathBuf::from(&cfg.working_dir_win),
+        HcsExecutionMode::Wsl2Bridge => {
+            windows_path_to_wsl_mnt(&cfg.working_dir_win).ok_or_else(|| {
+                VmError::InvalidConfig(format!(
+                    "cannot map working_dir_win '{}' to WSL2 path",
+                    cfg.working_dir_win
+                ))
+            })?
+        }
+        HcsExecutionMode::Unsupported => unreachable!(),
+    };
+    std::fs::create_dir_all(&host_dir)?;
+    let tmp_xml_name = format!(
+        ".berth-vmhost-task-{}-{}.xml",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_xml_host_path = host_dir.join(&tmp_xml_name);
+    let tmp_xml_win_path = format!(
+        "{}\\{tmp_xml_name}",
+        cfg.working_dir_win.trim_end_matches(['\\', '/'])
+    );
+    std::fs::write(&tmp_xml_host_path, &xml_bytes)?;
+
+    let auth_key_host_path = match mode {
+        HcsExecutionMode::NativeWindowsPipe => PathBuf::from(&cfg.auth_key_win),
+        HcsExecutionMode::Wsl2Bridge => windows_path_to_wsl_mnt(&cfg.auth_key_win)
+            .unwrap_or_else(|| PathBuf::from(&cfg.auth_key_win)),
+        HcsExecutionMode::Unsupported => unreachable!(),
+    };
+    let probe_hcs = HcsBackend::new(HcsConfig {
+        pipe_path: cfg.pipe_path.clone(),
+        auth_key_file: Some(auth_key_host_path),
+        ..HcsConfig::default()
+    });
+    let initial_probe = probe_hcs.probe_vmhost_capabilities();
+    let already_running = initial_probe.is_some();
+
+    // Validate & promote any staged `berth-vmhost.exe.new` (and sibling `berth-bridge.exe.new`)
+    // left by a live-safe installer upgrade when no daemon is running; strictly verify
+    // `--warm-registry` support BEFORE promoting or registering the Scheduled Task.
+    let verify_vmhost_supports_warm_flags = |candidate: &Path| -> Result<(), VmError> {
+        let help_out = Command::new(candidate)
+            .arg("--help")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| VmError::HostUnsupported {
+                backend: BACKEND_NAME,
+                reason: format!(
+                    "failed invoking `'{}' --help` to verify v8.9.0+ warm-VM flag support: {e}",
+                    candidate.display()
+                ),
+            })?;
+        let combined = format!(
+            "{} {}",
+            String::from_utf8_lossy(&help_out.stdout),
+            String::from_utf8_lossy(&help_out.stderr)
+        );
+        if !combined.contains("--warm-registry") {
+            return Err(VmError::HostUnsupported {
+                backend: BACKEND_NAME,
+                reason: format!(
+                    "'{}' does not support `--warm-registry` (upgrade berth-vmhost.exe to v8.9.0+ before running `berth vm service install`)",
+                    candidate.display()
+                ),
+            });
+        }
+        Ok(())
+    };
+
+    let vmhost_host_path = match mode {
+        HcsExecutionMode::NativeWindowsPipe => Some(PathBuf::from(&cfg.vmhost_exe_win)),
+        HcsExecutionMode::Wsl2Bridge => windows_path_to_wsl_mnt(&cfg.vmhost_exe_win),
+        HcsExecutionMode::Unsupported => None,
+    };
+    if let Some(ref exe_path) = vmhost_host_path {
+        let staged_new = PathBuf::from(format!("{}.new", exe_path.display()));
+        let bin_dir_opt = exe_path.parent();
+        let bridge_exe_opt = bin_dir_opt.map(|d| d.join("berth-bridge.exe"));
+        let bridge_new_opt = bin_dir_opt.map(|d| d.join("berth-bridge.exe.new"));
+        let has_staged_vmhost = staged_new.is_file();
+        let has_staged_bridge = bridge_new_opt.as_ref().is_some_and(|p| p.is_file());
+
+        if has_staged_vmhost
+            && already_running
+            && !initial_probe.as_ref().is_some_and(|p| p.warm_vm_v1)
+        {
+            let _ = std::fs::remove_file(&tmp_xml_host_path);
+            return Err(VmError::LockConflict(format!(
+                "a legacy berth-vmhost.exe (without warm_vm_v1) is still running and locks '{}', while '{}' is staged; close active sessions, stop the legacy berth-vmhost.exe, and re-run `berth vm service install` to auto-promote and register {VMHOST_TASK_NAME}",
+                exe_path.display(),
+                staged_new.display()
+            )));
+        }
+
+        // Validate BOTH staged binaries BEFORE mutating either live executable,
+        // and roll back BOTH together if either replacement fails so we never
+        // leave a mismatched host/bridge pair!
+        if !already_running && (has_staged_vmhost || has_staged_bridge) {
+            if has_staged_vmhost && let Err(err) = verify_vmhost_supports_warm_flags(&staged_new) {
+                let _ = std::fs::remove_file(&tmp_xml_host_path);
+                return Err(err);
+            }
+            if has_staged_bridge && let Some(ref bridge_new) = bridge_new_opt {
+                let bridge_help = Command::new(bridge_new)
+                    .arg("--help")
+                    .stdin(Stdio::null())
+                    .output()
+                    .map_err(|e| {
+                        let _ = std::fs::remove_file(&tmp_xml_host_path);
+                        VmError::HostUnsupported {
+                            backend: BACKEND_NAME,
+                            reason: format!(
+                                "failed validating staged '{}' (--help): {e}",
+                                bridge_new.display()
+                            ),
+                        }
+                    })?;
+                let bridge_text = format!(
+                    "{} {}",
+                    String::from_utf8_lossy(&bridge_help.stdout),
+                    String::from_utf8_lossy(&bridge_help.stderr)
+                );
+                if !bridge_help.status.success() || !bridge_text.contains("--pipe") {
+                    let _ = std::fs::remove_file(&tmp_xml_host_path);
+                    return Err(VmError::HostUnsupported {
+                        backend: BACKEND_NAME,
+                        reason: format!(
+                            "staged '{}' failed --help validation (missing `--pipe` or non-zero exit)",
+                            bridge_new.display()
+                        ),
+                    });
+                }
+            }
+
+            let host_bak = PathBuf::from(format!("{}.bak", exe_path.display()));
+            let mut host_promoted = false;
+            let mut host_had_orig = false;
+            if has_staged_vmhost {
+                let _ = std::fs::remove_file(&host_bak);
+                if exe_path.is_file() {
+                    host_had_orig = true;
+                    std::fs::rename(exe_path, &host_bak).map_err(|e| {
+                        let _ = std::fs::remove_file(&tmp_xml_host_path);
+                        VmError::Backend {
+                            backend: BACKEND_NAME,
+                            message: format!(
+                                "failed backing up '{}' before promoting staged host: {e}",
+                                exe_path.display()
+                            ),
+                        }
+                    })?;
+                }
+                if let Err(err) = std::fs::rename(&staged_new, exe_path) {
+                    if host_had_orig && host_bak.is_file() && !exe_path.is_file() {
+                        let _ = std::fs::rename(&host_bak, exe_path);
+                    }
+                    let _ = std::fs::remove_file(&tmp_xml_host_path);
+                    return Err(VmError::Backend {
+                        backend: BACKEND_NAME,
+                        message: format!(
+                            "failed promoting staged '{}' -> '{}': {err}",
+                            staged_new.display(),
+                            exe_path.display()
+                        ),
+                    });
+                }
+                host_promoted = true;
+            }
+
+            let rollback_host = || {
+                if host_promoted {
+                    let _ = std::fs::rename(exe_path, &staged_new);
+                    if host_had_orig && host_bak.is_file() && !exe_path.is_file() {
+                        let _ = std::fs::rename(&host_bak, exe_path);
+                    }
+                }
+            };
+
+            if has_staged_bridge
+                && let (Some(bridge_exe), Some(bridge_new)) = (&bridge_exe_opt, &bridge_new_opt)
+            {
+                let bridge_bak = bridge_exe.with_file_name("berth-bridge.exe.bak");
+                let _ = std::fs::remove_file(&bridge_bak);
+                let mut bridge_had_orig = false;
+                if bridge_exe.is_file() {
+                    bridge_had_orig = true;
+                    if let Err(e) = std::fs::rename(bridge_exe, &bridge_bak) {
+                        rollback_host();
+                        let _ = std::fs::remove_file(&tmp_xml_host_path);
+                        return Err(VmError::Backend {
+                            backend: BACKEND_NAME,
+                            message: format!(
+                                "failed backing up '{}' before promoting staged bridge: {e}",
+                                bridge_exe.display()
+                            ),
+                        });
+                    }
+                }
+                if let Err(err) = std::fs::rename(bridge_new, bridge_exe) {
+                    if bridge_had_orig && bridge_bak.is_file() && !bridge_exe.is_file() {
+                        let _ = std::fs::rename(&bridge_bak, bridge_exe);
+                    }
+                    rollback_host();
+                    let _ = std::fs::remove_file(&tmp_xml_host_path);
+                    return Err(VmError::Backend {
+                        backend: BACKEND_NAME,
+                        message: format!(
+                            "failed promoting staged '{}' -> '{}': {err}",
+                            bridge_new.display(),
+                            bridge_exe.display()
+                        ),
+                    });
+                }
+            }
+        }
+        // Promote any staged CLI binaries (`berth.exe.new`, `bh.exe.new`) when
+        // idle and record a clear warning if a running CLI still locks them.
+        if !already_running && let Some(bin_dir) = bin_dir_opt {
+            for name in ["berth.exe", "bh.exe"] {
+                let dst = bin_dir.join(name);
+                let new_p = bin_dir.join(format!("{name}.new"));
+                if new_p.is_file()
+                    && Command::new(&new_p)
+                        .arg("--version")
+                        .stdin(Stdio::null())
+                        .output()
+                        .is_ok_and(|o| o.status.success())
+                    && let Err(err) = std::fs::rename(&new_p, &dst)
+                {
+                    tracing::warn!(
+                        src = %new_p.display(),
+                        dst = %dst.display(),
+                        error = %err,
+                        "deferred Windows CLI binary could not be promoted yet (still in use); close running berth/bh terminals and re-run installer"
+                    );
+                }
+            }
+        }
+        if !exe_path.is_file() {
+            let _ = std::fs::remove_file(&tmp_xml_host_path);
+            return Err(VmError::HostUnsupported {
+                backend: BACKEND_NAME,
+                reason: format!("berth-vmhost.exe not found at '{}'", cfg.vmhost_exe_win),
+            });
+        }
+        if let Err(err) = verify_vmhost_supports_warm_flags(exe_path) {
+            let _ = std::fs::remove_file(&tmp_xml_host_path);
+            return Err(err);
+        }
+    }
+
+    let mut started = false;
+    let mut started_via_uac = false;
+
+    let create_out = Command::new("schtasks.exe")
+        .args([
+            "/Create",
+            "/TN",
+            VMHOST_TASK_NAME,
+            "/XML",
+            &tmp_xml_win_path,
+            "/F",
+        ])
+        .stdin(Stdio::null())
+        .output();
+
+    let out = match create_out {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_xml_host_path);
+            return Err(VmError::Backend {
+                backend: BACKEND_NAME,
+                message: format!("failed to invoke schtasks.exe /Create: {e}"),
+            });
+        }
+    };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let combined = format!("{} {}", stderr.trim(), stdout.trim());
+        let access_denied = {
+            let low = combined.to_ascii_lowercase();
+            low.contains("access is denied")
+                || low.contains("privilege")
+                || low.contains("elevat")
+                || low.contains("拒绝访问")
+        };
+
+        let mut elevated_ok = false;
+        if access_denied && allow_uac_elevation {
+            let escaped_xml = tmp_xml_win_path.replace('\'', "''");
+            let should_run = !already_running && start_if_stopped;
+            let inner_cmd = if should_run {
+                format!(
+                    "& schtasks.exe /Create /TN '{VMHOST_TASK_NAME}' /XML '{escaped_xml}' /F; \
+                     if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}; \
+                     & schtasks.exe /Run /TN '{VMHOST_TASK_NAME}'; exit $LASTEXITCODE"
+                )
+            } else {
+                format!(
+                    "& schtasks.exe /Create /TN '{VMHOST_TASK_NAME}' /XML '{escaped_xml}' /F; exit $LASTEXITCODE"
+                )
+            };
+            let inner_encoded = encode_powershell_command_utf16le_b64(&inner_cmd);
+            let uac_script = format!(
+                "$p = Start-Process -FilePath 'powershell.exe' \
+                 -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','{inner_encoded}') \
+                 -Verb RunAs -Wait -PassThru; exit $p.ExitCode"
+            );
+            let encoded = encode_powershell_command_utf16le_b64(&uac_script);
+            if let Ok(uac_out) = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+                .stdin(Stdio::null())
+                .output()
+                && uac_out.status.success()
+            {
+                elevated_ok = true;
+                if should_run {
+                    started = true;
+                    started_via_uac = true;
+                }
+            }
+        }
+
+        if !elevated_ok {
+            if access_denied {
+                // Keep a deterministic XML copy so the operator can run one copyable elevated command.
+                let manual_xml_host = host_dir.join("berth-vmhost-task.xml");
+                let manual_xml_win = format!(
+                    "{}\\berth-vmhost-task.xml",
+                    cfg.working_dir_win.trim_end_matches(['\\', '/'])
+                );
+                let _ = std::fs::write(&manual_xml_host, &xml_bytes);
+                let _ = std::fs::remove_file(&tmp_xml_host_path);
+                return Err(VmError::Backend {
+                    backend: BACKEND_NAME,
+                    message: format!(
+                        "Administrator privileges required to register Windows Scheduled Task '{VMHOST_TASK_NAME}'. \
+                         Run in an elevated Administrator PowerShell:\n  \
+                         schtasks /Create /TN {VMHOST_TASK_NAME} /XML \"{manual_xml_win}\" /F; schtasks /Run /TN {VMHOST_TASK_NAME}"
+                    ),
+                });
+            }
+            let _ = std::fs::remove_file(&tmp_xml_host_path);
+            return Err(VmError::Backend {
+                backend: BACKEND_NAME,
+                message: format!(
+                    "schtasks.exe /Create /TN {VMHOST_TASK_NAME} failed ({}): {}",
+                    out.status,
+                    combined.trim()
+                ),
+            });
+        }
+    }
+    let _ = std::fs::remove_file(&tmp_xml_host_path);
+
+    let mut warning = None;
+    let mut final_probe = initial_probe;
+
+    if !already_running && start_if_stopped {
+        if !started_via_uac {
+            let run_out = Command::new("schtasks.exe")
+                .args(["/Run", "/TN", VMHOST_TASK_NAME])
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| VmError::Backend {
+                    backend: BACKEND_NAME,
+                    message: format!("failed to invoke schtasks.exe /Run: {e}"),
+                })?;
+            if run_out.status.success() {
+                started = true;
+            } else {
+                let stderr = String::from_utf8_lossy(&run_out.stderr);
+                warning = Some(format!(
+                    "Scheduled Task '{VMHOST_TASK_NAME}' registered, but /Run failed: {}",
+                    stderr.trim()
+                ));
+            }
+        }
+        if started {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if let Some(p) = probe_hcs.probe_vmhost_capabilities() {
+                    final_probe = Some(p);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            if final_probe.is_none() {
+                warning = Some(format!(
+                    "Scheduled Task '{VMHOST_TASK_NAME}' was started, but berth-vmhost did not answer Ping within 10s; inspect {}",
+                    cfg.log_file_win
+                ));
+            }
+        }
+    }
+
+    Ok(VmHostServiceInstallReport {
+        task_name: VMHOST_TASK_NAME.to_string(),
+        installed: true,
+        started,
+        already_running,
+        vmhost_reachable: final_probe.is_some(),
+        warm_vm_v1: final_probe.as_ref().is_some_and(|p| p.warm_vm_v1),
+        vmhost_exe: cfg.vmhost_exe_win.clone(),
+        owner_sid: cfg.owner_sid.clone(),
+        pipe_path: cfg.pipe_path.clone(),
+        auth_key_file: cfg.auth_key_win.clone(),
+        warm_registry: cfg.warm_registry_win.clone(),
+        log_file: cfg.log_file_win.clone(),
+        warning,
+    })
+}
+
+/// Removes the `BerthVmHost` Windows Scheduled Task, refusing if active VM
+/// sessions are connected unless `force == true`.
+pub fn uninstall_vmhost_scheduled_task(
+    hcs: &HcsBackend,
+    force: bool,
+    allow_uac_elevation: bool,
+) -> Result<(), VmError> {
+    if detect_hcs_mode() == HcsExecutionMode::Unsupported {
+        return Err(VmError::HostUnsupported {
+            backend: BACKEND_NAME,
+            reason: "berth-vmhost Scheduled Task is only supported on Windows or WSL2".into(),
+        });
+    }
+    let mut quiesced_daemon = false;
+    if !force {
+        let svc_status = query_vmhost_service_status(hcs);
+        if !svc_status.task_query_ok {
+            return Err(VmError::LockConflict(format!(
+                "refusing to uninstall {VMHOST_TASK_NAME}: failed querying Windows Scheduled Task state ({}); pass --force to override",
+                svc_status
+                    .detail
+                    .as_deref()
+                    .unwrap_or("unknown query failure")
+            )));
+        }
+        if svc_status.vmhost_reachable {
+            if !svc_status.warm_vm_v1 {
+                return Err(VmError::LockConflict(format!(
+                    "refusing to uninstall {VMHOST_TASK_NAME}: running berth-vmhost does not advertise warm_vm_v1 so zero active sessions cannot be confirmed; close sessions or pass --force"
+                )));
+            }
+            // Atomically quiesce new admissions and drain in-flight boots
+            // BEFORE terminating the task; on transport timeout/error, best-effort
+            // resume admissions so a slow pre-warm cannot leave the daemon wedged.
+            if let Err(err) = hcs.quiesce(true) {
+                if !matches!(err, VmError::LockConflict(_)) {
+                    let _ = hcs.quiesce(false);
+                }
+                return Err(err);
+            }
+            quiesced_daemon = true;
+            let all_warm = hcs.list_warm_vms_info().map_err(|err| {
+                let _ = hcs.quiesce(false);
+                VmError::LockConflict(format!(
+                    "refusing to uninstall {VMHOST_TASK_NAME}: failed checking active sessions ({err}); pass --force to override"
+                ))
+            })?;
+            let active: usize = all_warm.iter().map(|m| m.active_connections).sum();
+            if active > 0 {
+                let _ = hcs.quiesce(false);
+                return Err(VmError::LockConflict(format!(
+                    "refusing to uninstall {VMHOST_TASK_NAME} while {active} active Micro-VM session(s) are connected; close sessions or pass --force"
+                )));
+            }
+            let running: Vec<&str> = all_warm
+                .iter()
+                .filter(|m| {
+                    m.state.eq_ignore_ascii_case("Running")
+                        || m.state.eq_ignore_ascii_case("Prewarming")
+                        || !m.activity_known
+                })
+                .map(|m| m.vm_id.as_str())
+                .collect();
+            if !running.is_empty() {
+                let _ = hcs.quiesce(false);
+                return Err(VmError::LockConflict(format!(
+                    "refusing non-forced uninstall of {VMHOST_TASK_NAME} while warm VM(s) [{}] are running; run `berth vm stop --all` first for guest-confirmed shutdown/fstrim, or pass --force",
+                    running.join(", ")
+                )));
+            }
+        } else if svc_status.task_state.eq_ignore_ascii_case("Running") {
+            return Err(VmError::LockConflict(format!(
+                "refusing to uninstall {VMHOST_TASK_NAME}: task is Running but berth-vmhost is unreachable so zero active sessions cannot be confirmed; pass --force to override"
+            )));
+        }
+    }
+    let rollback_quiesce = || {
+        if quiesced_daemon {
+            let _ = hcs.quiesce(false);
+        }
+    };
+    let end_out = Command::new("schtasks.exe")
+        .args(["/End", "/TN", VMHOST_TASK_NAME])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            rollback_quiesce();
+            VmError::Backend {
+                backend: BACKEND_NAME,
+                message: format!("failed to invoke schtasks.exe /End: {e}"),
+            }
+        })?;
+    let end_combined = format!(
+        "{} {}",
+        String::from_utf8_lossy(&end_out.stderr).trim(),
+        String::from_utf8_lossy(&end_out.stdout).trim()
+    );
+    let end_low = end_combined.to_ascii_lowercase();
+    let end_access_denied = end_low.contains("access is denied")
+        || end_low.contains("privilege")
+        || end_low.contains("elevat")
+        || end_low.contains("拒绝访问");
+    let end_benign = end_out.status.success()
+        || end_low.contains("not currently running")
+        || end_low.contains("cannot find")
+        || end_low.contains("does not exist");
+    if !end_benign && !end_access_denied {
+        rollback_quiesce();
+        return Err(VmError::Backend {
+            backend: BACKEND_NAME,
+            message: format!(
+                "schtasks.exe /End /TN {VMHOST_TASK_NAME} failed ({}): {}",
+                end_out.status,
+                end_combined.trim()
+            ),
+        });
+    }
+    let del_out = Command::new("schtasks.exe")
+        .args(["/Delete", "/TN", VMHOST_TASK_NAME, "/F"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            rollback_quiesce();
+            VmError::Backend {
+                backend: BACKEND_NAME,
+                message: format!("failed to invoke schtasks.exe /Delete: {e}"),
+            }
+        })?;
+    if !del_out.status.success() || end_access_denied {
+        let stderr = String::from_utf8_lossy(&del_out.stderr);
+        let stdout = String::from_utf8_lossy(&del_out.stdout);
+        let combined = format!("{} {}", stderr.trim(), stdout.trim());
+        let access_denied = end_access_denied || {
+            let low = combined.to_ascii_lowercase();
+            low.contains("access is denied")
+                || low.contains("privilege")
+                || low.contains("elevat")
+                || low.contains("拒绝访问")
+        };
+        if access_denied && allow_uac_elevation {
+            let inner_cmd = format!(
+                "try {{ \
+                   $t = Get-ScheduledTask -TaskName '{VMHOST_TASK_NAME}' -ErrorAction Stop; \
+                   if ($t.State -eq 'Running') {{ \
+                     & schtasks.exe /End /TN '{VMHOST_TASK_NAME}'; \
+                     if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} \
+                   }} \
+                 }} catch {{ \
+                   if ($_.CategoryInfo.Category -ne 'ObjectNotFound' -and $_.Exception.Message -notmatch 'No MSFT_ScheduledTask|cannot find') {{ \
+                     Write-Error $_; exit 1 \
+                   }} \
+                 }}; \
+                 & schtasks.exe /Delete /TN '{VMHOST_TASK_NAME}' /F; exit $LASTEXITCODE"
+            );
+            let inner_encoded = encode_powershell_command_utf16le_b64(&inner_cmd);
+            let uac_script = format!(
+                "$p = Start-Process -FilePath 'powershell.exe' \
+                 -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','{inner_encoded}') \
+                 -Verb RunAs -Wait -PassThru; exit $p.ExitCode"
+            );
+            let encoded = encode_powershell_command_utf16le_b64(&uac_script);
+            if let Ok(uac_out) = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+                .stdin(Stdio::null())
+                .output()
+                && uac_out.status.success()
+            {
+                // If an independently launched daemon survived deleting the task,
+                // resume admissions so it is never left permanently quiesced.
+                if quiesced_daemon && hcs.probe_vmhost_capabilities().is_some() {
+                    let _ = hcs.quiesce(false);
+                }
+                return Ok(());
+            }
+        }
+        rollback_quiesce();
+        if access_denied {
+            return Err(VmError::Backend {
+                backend: BACKEND_NAME,
+                message: format!(
+                    "Administrator privileges required to remove Windows Scheduled Task '{VMHOST_TASK_NAME}'. \
+                     Run in an elevated Administrator PowerShell:\n  \
+                     schtasks /End /TN {VMHOST_TASK_NAME}; schtasks /Delete /TN {VMHOST_TASK_NAME} /F"
+                ),
+            });
+        }
+        return Err(VmError::Backend {
+            backend: BACKEND_NAME,
+            message: format!(
+                "schtasks.exe /Delete /TN {VMHOST_TASK_NAME} failed ({}): {}",
+                del_out.status,
+                combined.trim()
+            ),
+        });
+    }
+    // If an independently launched berth-vmhost daemon survived deleting an
+    // already-stopped Scheduled Task, resume its admissions cleanly.
+    if quiesced_daemon && hcs.probe_vmhost_capabilities().is_some() {
+        let _ = hcs.quiesce(false);
+    }
+    Ok(())
+}
+
+/// Queries the Windows Scheduled Task `BerthVmHost` plus live `berth-vmhost`
+/// reachability and warm VM counts (strictly read-only).
+pub fn query_vmhost_service_status(hcs: &HcsBackend) -> VmHostServiceStatus {
+    if hcs.execution_mode() == HcsExecutionMode::Unsupported {
+        return VmHostServiceStatus {
+            supported: false,
+            task_name: VMHOST_TASK_NAME.to_string(),
+            task_query_ok: false,
+            installed: false,
+            task_state: "Unsupported".to_string(),
+            enabled: false,
+            last_run_time: None,
+            last_task_result: None,
+            vmhost_reachable: false,
+            warm_vm_v1: false,
+            vm_list_ok: false,
+            running_warm_vms: 0,
+            active_sessions: 0,
+            owner_sid: None,
+            detail: Some("Windows Scheduled Task applies to Windows/WSL2 HCS hosts only".into()),
+        };
+    }
+
+    // Use `-ErrorAction Stop` inside `try/catch` so genuine Task Scheduler or
+    // access errors are NEVER conflated with `ObjectNotFound` (`installed=false`).
+    let script = format!(
+        "try {{ \
+           $t = Get-ScheduledTask -TaskName '{VMHOST_TASK_NAME}' -ErrorAction Stop; \
+           $info = $null; \
+           try {{ $info = Get-ScheduledTaskInfo -TaskName '{VMHOST_TASK_NAME}' -ErrorAction Stop }} catch {{ }}; \
+           ConvertTo-Json @{{ \
+             query_ok = $true; \
+             installed = $true; \
+             state = $t.State.ToString(); \
+             enabled = [bool]$t.Settings.Enabled; \
+             last_run_time = if ($info -and $info.LastRunTime.Year -gt 1999) {{ $info.LastRunTime.ToString('o') }} else {{ $null }}; \
+             last_task_result = if ($info) {{ [int64]$info.LastTaskResult }} else {{ $null }} \
+           }} -Compress \
+         }} catch {{ \
+           $msg = $_.Exception.Message; \
+           if ($_.CategoryInfo.Category -eq 'ObjectNotFound' -or $msg -match 'No MSFT_ScheduledTask|cannot find the file|0x80070002') {{ \
+             ConvertTo-Json @{{ query_ok = $true; installed = $false }} -Compress \
+           }} else {{ \
+             ConvertTo-Json @{{ query_ok = $false; error = $msg }} -Compress \
+           }} \
+         }}"
+    );
+    let encoded = encode_powershell_command_utf16le_b64(&script);
+    let mut task_query_ok = false;
+    let mut installed = false;
+    let mut task_state = "Unknown".to_string();
+    let mut enabled = false;
+    let mut last_run_time = None;
+    let mut last_task_result = None;
+    let mut detail = None;
+
+    match Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+                let query_ok = val
+                    .get("query_ok")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if query_ok {
+                    task_query_ok = true;
+                    installed = val
+                        .get("installed")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if installed {
+                        task_state = val
+                            .get("state")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Unknown")
+                            .to_string();
+                        enabled = val
+                            .get("enabled")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        last_run_time = val
+                            .get("last_run_time")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        last_task_result = val.get("last_task_result").and_then(|v| v.as_i64());
+                    } else {
+                        task_state = "NotInstalled".to_string();
+                    }
+                } else {
+                    detail = Some(
+                        val.get("error")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| format!("scheduled task query failed: {s}"))
+                            .unwrap_or_else(|| "scheduled task query failed".into()),
+                    );
+                }
+            } else {
+                detail = Some("malformed JSON from Scheduled Task query".into());
+            }
+        }
+        Ok(out) => {
+            detail = Some(format!("scheduled task query exited with {}", out.status));
+        }
+        Err(err) => {
+            detail = Some(format!("failed querying scheduled task: {err}"));
+        }
+    }
+
+    let probe = hcs.probe_vmhost_capabilities();
+    let (vm_list_ok, running_warm_vms, active_sessions) = match hcs.list_warm_vms() {
+        Ok((managed, _)) => {
+            let running = managed
+                .iter()
+                .filter(|m| m.state.eq_ignore_ascii_case("Running"))
+                .count();
+            let active = managed.iter().map(|m| m.active_connections).sum();
+            (true, running, active)
+        }
+        Err(err) => {
+            if probe.is_some() {
+                let msg = format!("failed enumerating warm VMs: {err}");
+                detail = match detail {
+                    Some(prev) => Some(format!("{prev}; {msg}")),
+                    None => Some(msg),
+                };
+            }
+            (false, 0, 0)
+        }
+    };
+
+    VmHostServiceStatus {
+        supported: true,
+        task_name: VMHOST_TASK_NAME.to_string(),
+        task_query_ok,
+        installed,
+        task_state,
+        enabled,
+        last_run_time,
+        last_task_result,
+        vmhost_reachable: probe.is_some(),
+        warm_vm_v1: probe.as_ref().is_some_and(|p| p.warm_vm_v1),
+        vm_list_ok,
+        running_warm_vms,
+        active_sessions,
+        owner_sid: probe.map(|p| p.owner_sid),
+        detail,
     }
 }

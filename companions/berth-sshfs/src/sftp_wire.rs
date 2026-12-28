@@ -345,14 +345,18 @@ impl SftpAttrs {
 
     #[must_use]
     pub fn is_dir(&self) -> bool {
+        const POSIX_S_IFMT: u32 = 0o170_000;
+        const POSIX_S_IFDIR: u32 = 0o040_000;
         self.permissions
-            .is_some_and(|m| (m & libc::S_IFMT) == libc::S_IFDIR)
+            .is_some_and(|m| (m & POSIX_S_IFMT) == POSIX_S_IFDIR)
     }
 
     #[must_use]
     pub fn is_symlink(&self) -> bool {
+        const POSIX_S_IFMT: u32 = 0o170_000;
+        const POSIX_S_IFLNK: u32 = 0o120_000;
         self.permissions
-            .is_some_and(|m| (m & libc::S_IFMT) == libc::S_IFLNK)
+            .is_some_and(|m| (m & POSIX_S_IFMT) == POSIX_S_IFLNK)
     }
 
     /// Looks up an optional extended `nlink` attribute if the server provided one.

@@ -187,9 +187,15 @@ pub fn build_firecracker_plan(spec: &AccountVmSpec) -> Result<FirecrackerVmPlan,
         spec.layers.effective_base_fs_format(),
         spec.layers.base_writable,
     ) {
-        ("ext4", true) => "console=ttyS0 quiet reboot=k panic=1 pci=off root=/dev/vda rootfstype=ext4 rw",
-        ("ext4", false) => "console=ttyS0 quiet reboot=k panic=1 pci=off root=/dev/vda rootfstype=ext4 ro",
-        _ => "console=ttyS0 quiet reboot=k panic=1 pci=off root=/dev/vda rootfstype=erofs ro init=/sbin/init",
+        ("ext4", true) => {
+            "console=ttyS0 quiet reboot=k panic=1 pci=off root=/dev/vda rootfstype=ext4 rw"
+        }
+        ("ext4", false) => {
+            "console=ttyS0 quiet reboot=k panic=1 pci=off root=/dev/vda rootfstype=ext4 ro"
+        }
+        _ => {
+            "console=ttyS0 quiet reboot=k panic=1 pci=off root=/dev/vda rootfstype=erofs ro init=/sbin/init"
+        }
     };
     let boot_args = build_verity_kernel_cmdline(&spec.layers, default_cmdline);
 
@@ -725,11 +731,107 @@ impl FirecrackerBackend {
             reason: "Firecracker UNIX API socket is only supported on Linux".into(),
         })
     }
+    /// Opens a Firecracker host-initiated vsock UDS `GuestTransport` directly from `handle`.
+    pub fn open_transport_uds(handle: &VmHandle) -> Result<GuestTransport, VmError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::net::UnixStream as StdUnixStream;
+
+            if tokio::runtime::Handle::try_current().is_err() {
+                return Err(VmError::Backend {
+                    backend: BACKEND_NAME,
+                    message: "tokio runtime is required to open GuestTransport".into(),
+                });
+            }
+
+            let uds_path = PathBuf::from(&handle.control_endpoint);
+            let mut std_stream =
+                StdUnixStream::connect(&uds_path).map_err(|e| VmError::Backend {
+                    backend: BACKEND_NAME,
+                    message: format!("connect Firecracker vsock UDS {}: {e}", uds_path.display()),
+                })?;
+            std_stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .ok();
+            std_stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .ok();
+
+            // Firecracker host-initiated vsock UDS protocol:
+            // Host sends "CONNECT <guest_port>\n", Firecracker replies "OK <host_port>\n".
+            writeln!(std_stream, "CONNECT {}", handle.vsock_port)?;
+            std_stream.flush()?;
+
+            let mut reader = BufReader::new(std_stream);
+            let line_raw = read_bounded_line(&mut reader, MAX_VSOCK_GREETING_BYTES)?;
+            if !line_raw.ends_with(b"\n") {
+                return Err(VmError::Backend {
+                    backend: BACKEND_NAME,
+                    message: format!(
+                        "Firecracker vsock CONNECT {} closed before greeting newline",
+                        handle.vsock_port
+                    ),
+                });
+            }
+            let line = String::from_utf8_lossy(&line_raw);
+            if !line.starts_with("OK ") {
+                return Err(VmError::Backend {
+                    backend: BACKEND_NAME,
+                    message: format!(
+                        "Firecracker vsock CONNECT {} rejected: '{}'",
+                        handle.vsock_port,
+                        line.trim()
+                    ),
+                });
+            }
+
+            // Preserve any prefetched bytes already buffered past "OK <port>\n" so the
+            // first berth-protocol StreamMux frame is never truncated or corrupted.
+            let prefetched = reader.buffer().to_vec();
+            let std_stream = reader.into_inner();
+            std_stream.set_read_timeout(None).ok();
+            std_stream.set_write_timeout(None).ok();
+            std_stream.set_nonblocking(true)?;
+            let tokio_stream = tokio::net::UnixStream::from_std(std_stream)?;
+            let framed_stream = PrependStream::new(prefetched, tokio_stream);
+            Ok(GuestTransport::new(berth_protocol::StreamMux::new_client(
+                framed_stream,
+            )))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = handle;
+            Err(VmError::HostUnsupported {
+                backend: BACKEND_NAME,
+                reason: "Firecracker vsock UDS transport is only supported on Linux".into(),
+            })
+        }
+    }
 }
 
 impl VmBackend for FirecrackerBackend {
     fn name(&self) -> &'static str {
         BACKEND_NAME
+    }
+
+    fn is_vm_alive(&self, handle: &VmHandle) -> Option<bool> {
+        let mut guard = self.vms.lock().expect("firecracker vms lock poisoned");
+        let Some(entry) = guard.get_mut(&handle.vm_id) else {
+            return Some(false);
+        };
+        if let Some(ref mut child) = entry.child {
+            match child.try_wait() {
+                Ok(None) => Some(true),
+                Ok(Some(_)) => {
+                    guard.remove(&handle.vm_id);
+                    Some(false)
+                }
+                // Fail closed: indeterminate `try_wait` error must NOT be treated as exit.
+                Err(_) => Some(true),
+            }
+        } else {
+            Some(entry.api_socket_path.exists())
+        }
     }
 
     fn probe_host(&self) -> HostVmCapabilities {
@@ -829,6 +931,17 @@ impl VmBackend for FirecrackerBackend {
         }
 
         fs::create_dir_all(&spec.runtime_dir)?;
+        // Never unlink an API socket actively served by a surviving/untracked Firecracker child!
+        #[cfg(unix)]
+        if plan.api_socket_path.exists()
+            && std::os::unix::net::UnixStream::connect(&plan.api_socket_path).is_ok()
+        {
+            return Err(VmError::LockConflict(format!(
+                "Firecracker API socket '{}' is already served by a live process; refusing to unlink or boot duplicate VM '{}'",
+                plan.api_socket_path.display(),
+                spec.vm_id
+            )));
+        }
         let _ = fs::remove_file(&plan.api_socket_path);
         let _ = fs::remove_file(&plan.vsock_uds_path);
 
@@ -910,79 +1023,7 @@ impl VmBackend for FirecrackerBackend {
     }
 
     fn open_transport(&self, handle: &VmHandle) -> Result<GuestTransport, VmError> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::net::UnixStream as StdUnixStream;
-
-            if tokio::runtime::Handle::try_current().is_err() {
-                return Err(VmError::Backend {
-                    backend: BACKEND_NAME,
-                    message: "tokio runtime is required to open GuestTransport".into(),
-                });
-            }
-
-            let uds_path = PathBuf::from(&handle.control_endpoint);
-            let mut std_stream =
-                StdUnixStream::connect(&uds_path).map_err(|e| VmError::Backend {
-                    backend: BACKEND_NAME,
-                    message: format!("connect Firecracker vsock UDS {}: {e}", uds_path.display()),
-                })?;
-            std_stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .ok();
-            std_stream
-                .set_write_timeout(Some(Duration::from_secs(5)))
-                .ok();
-
-            // Firecracker host-initiated vsock UDS protocol:
-            // Host sends "CONNECT <guest_port>\n", Firecracker replies "OK <host_port>\n".
-            writeln!(std_stream, "CONNECT {}", handle.vsock_port)?;
-            std_stream.flush()?;
-
-            let mut reader = BufReader::new(std_stream);
-            let line_raw = read_bounded_line(&mut reader, MAX_VSOCK_GREETING_BYTES)?;
-            if !line_raw.ends_with(b"\n") {
-                return Err(VmError::Backend {
-                    backend: BACKEND_NAME,
-                    message: format!(
-                        "Firecracker vsock CONNECT {} closed before greeting newline",
-                        handle.vsock_port
-                    ),
-                });
-            }
-            let line = String::from_utf8_lossy(&line_raw);
-            if !line.starts_with("OK ") {
-                return Err(VmError::Backend {
-                    backend: BACKEND_NAME,
-                    message: format!(
-                        "Firecracker vsock CONNECT {} rejected: '{}'",
-                        handle.vsock_port,
-                        line.trim()
-                    ),
-                });
-            }
-
-            // Preserve any prefetched bytes already buffered past "OK <port>\n" so the
-            // first berth-protocol StreamMux frame is never truncated or corrupted.
-            let prefetched = reader.buffer().to_vec();
-            let std_stream = reader.into_inner();
-            std_stream.set_read_timeout(None).ok();
-            std_stream.set_write_timeout(None).ok();
-            std_stream.set_nonblocking(true)?;
-            let tokio_stream = tokio::net::UnixStream::from_std(std_stream)?;
-            let framed_stream = PrependStream::new(prefetched, tokio_stream);
-            Ok(GuestTransport::new(berth_protocol::StreamMux::new_client(
-                framed_stream,
-            )))
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = handle;
-            Err(VmError::HostUnsupported {
-                backend: BACKEND_NAME,
-                reason: "Firecracker vsock UDS transport is only supported on Linux".into(),
-            })
-        }
+        Self::open_transport_uds(handle)
     }
 
     fn configure_memory(&self, handle: &VmHandle, policy: &MemoryPolicy) -> Result<(), VmError> {
@@ -1011,53 +1052,134 @@ impl VmBackend for FirecrackerBackend {
         _fstrim: bool,
         grace: Duration,
     ) -> Result<(), VmError> {
-        let mut entry = self
-            .vms
-            .lock()
-            .expect("firecracker vms lock poisoned")
-            .remove(&handle.vm_id);
+        // Keep the entry in `self.vms` until `child.wait()` confirms exit so
+        // concurrent `is_vm_alive` probes never mistake an exiting hypervisor
+        // for dead and release `<home>.lock` prematurely.
+        let extracted = {
+            let mut guard = self.vms.lock().expect("firecracker vms lock poisoned");
+            guard.get_mut(&handle.vm_id).map(|m| {
+                (
+                    m.child.take(),
+                    m.api_socket_path.clone(),
+                    m.vsock_uds_path.clone(),
+                )
+            })
+        };
 
-        if let Some(ref mut managed) = entry {
-            if managed.api_socket_path.exists() {
+        if let Some((mut child_opt, api_socket_path, vsock_uds_path)) = extracted {
+            if api_socket_path.exists() {
                 let body = serde_json::to_value(FirecrackerAction {
                     action_type: "SendCtrlAltDel".to_string(),
                 })
                 .map_err(|e| VmError::InvalidConfig(e.to_string()))?;
-                let _ = Self::send_api_request(&managed.api_socket_path, "PUT", "/actions", &body);
+                let _ = Self::send_api_request(&api_socket_path, "PUT", "/actions", &body);
             }
 
-            if let Some(ref mut child) = managed.child {
+            if let Some(mut child) = child_opt.take() {
+                let mut exited = false;
                 let deadline = Instant::now() + grace;
                 while Instant::now() < deadline {
                     if let Ok(Some(_)) = child.try_wait() {
+                        exited = true;
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(25));
                 }
-                if matches!(child.try_wait(), Ok(None)) {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                if !exited {
+                    if let Err(err) = child.kill()
+                        && err.kind() != std::io::ErrorKind::InvalidInput
+                    {
+                        if let Some(m) = self
+                            .vms
+                            .lock()
+                            .expect("firecracker vms lock poisoned")
+                            .get_mut(&handle.vm_id)
+                        {
+                            m.child = Some(child);
+                        }
+                        return Err(VmError::Backend {
+                            backend: BACKEND_NAME,
+                            message: format!("failed killing Firecracker child: {err}"),
+                        });
+                    }
+                    if let Err(err) = child.wait() {
+                        if let Some(m) = self
+                            .vms
+                            .lock()
+                            .expect("firecracker vms lock poisoned")
+                            .get_mut(&handle.vm_id)
+                        {
+                            m.child = Some(child);
+                        }
+                        return Err(VmError::Backend {
+                            backend: BACKEND_NAME,
+                            message: format!("failed confirming Firecracker child exit: {err}"),
+                        });
+                    }
                 }
             }
-            let _ = fs::remove_file(&managed.api_socket_path);
-            let _ = fs::remove_file(&managed.vsock_uds_path);
+            let _ = fs::remove_file(&api_socket_path);
+            let _ = fs::remove_file(&vsock_uds_path);
+            self.vms
+                .lock()
+                .expect("firecracker vms lock poisoned")
+                .remove(&handle.vm_id);
         }
         Ok(())
     }
 
     fn force_kill(&self, handle: &VmHandle) -> Result<(), VmError> {
-        let entry = self
-            .vms
-            .lock()
-            .expect("firecracker vms lock poisoned")
-            .remove(&handle.vm_id);
-        if let Some(mut managed) = entry {
-            if let Some(ref mut child) = managed.child {
-                let _ = child.kill();
-                let _ = child.wait();
+        let extracted = {
+            let mut guard = self.vms.lock().expect("firecracker vms lock poisoned");
+            guard.get_mut(&handle.vm_id).map(|m| {
+                (
+                    m.child.take(),
+                    m.api_socket_path.clone(),
+                    m.vsock_uds_path.clone(),
+                )
+            })
+        };
+        if let Some((mut child_opt, api_socket_path, vsock_uds_path)) = extracted {
+            if let Some(mut child) = child_opt.take() {
+                if !matches!(child.try_wait(), Ok(Some(_))) {
+                    if let Err(err) = child.kill()
+                        && err.kind() != std::io::ErrorKind::InvalidInput
+                    {
+                        if let Some(m) = self
+                            .vms
+                            .lock()
+                            .expect("firecracker vms lock poisoned")
+                            .get_mut(&handle.vm_id)
+                        {
+                            m.child = Some(child);
+                        }
+                        return Err(VmError::Backend {
+                            backend: BACKEND_NAME,
+                            message: format!("failed force-killing Firecracker child: {err}"),
+                        });
+                    }
+                    if let Err(err) = child.wait() {
+                        if let Some(m) = self
+                            .vms
+                            .lock()
+                            .expect("firecracker vms lock poisoned")
+                            .get_mut(&handle.vm_id)
+                        {
+                            m.child = Some(child);
+                        }
+                        return Err(VmError::Backend {
+                            backend: BACKEND_NAME,
+                            message: format!("failed confirming Firecracker child exit: {err}"),
+                        });
+                    }
+                }
             }
-            let _ = fs::remove_file(&managed.api_socket_path);
-            let _ = fs::remove_file(&managed.vsock_uds_path);
+            let _ = fs::remove_file(&api_socket_path);
+            let _ = fs::remove_file(&vsock_uds_path);
+            self.vms
+                .lock()
+                .expect("firecracker vms lock poisoned")
+                .remove(&handle.vm_id);
         }
         Ok(())
     }

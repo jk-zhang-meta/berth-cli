@@ -251,17 +251,19 @@ impl AppleVzBackend {
         if let Ok(found) = which::which("berth-vz") {
             return Some(found);
         }
-        let mut candidates = vec![
-            PathBuf::from("/usr/local/bin/berth-vz"),
-            PathBuf::from("/opt/homebrew/bin/berth-vz"),
-        ];
+        let mut candidates = Vec::new();
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            candidates.push(dir.join("berth-vz"));
+        }
+        candidates.push(PathBuf::from("/usr/local/bin/berth-vz"));
+        candidates.push(PathBuf::from("/opt/homebrew/bin/berth-vz"));
         if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
             candidates.push(home.join(".local/bin/berth-vz"));
             candidates.push(home.join(".local/state/berth/vm/berth-vz"));
         }
-        candidates
-            .into_iter()
-            .find(|p| Self::is_executable_file(p))
+        candidates.into_iter().find(|p| Self::is_executable_file(p))
     }
 
     /// Sends a newline-delimited JSON memory-control request over `control_uds_path`
@@ -376,6 +378,39 @@ impl AppleVzBackend {
         Ok(response)
     }
 
+    /// Opens a `GuestTransport` directly against `handle.control_endpoint` (`vsock.sock`).
+    pub fn open_transport_uds(handle: &VmHandle) -> Result<GuestTransport, VmError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::net::UnixStream as StdUnixStream;
+
+            if tokio::runtime::Handle::try_current().is_err() {
+                return Err(VmError::Backend {
+                    backend: BACKEND_NAME,
+                    message: "tokio runtime is required to open GuestTransport".into(),
+                });
+            }
+            let path = PathBuf::from(&handle.control_endpoint);
+            let std_stream = StdUnixStream::connect(&path).map_err(|e| VmError::Backend {
+                backend: BACKEND_NAME,
+                message: format!("connect berth-vz vsock UDS {}: {e}", path.display()),
+            })?;
+            std_stream.set_nonblocking(true)?;
+            let tokio_stream = tokio::net::UnixStream::from_std(std_stream)?;
+            Ok(GuestTransport::new(berth_protocol::StreamMux::new_client(
+                tokio_stream,
+            )))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = handle;
+            Err(VmError::HostUnsupported {
+                backend: BACKEND_NAME,
+                reason: "AppleVzBackend is only supported on Apple Silicon macOS".into(),
+            })
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn insert_test_vm(
         &self,
@@ -400,6 +435,26 @@ impl AppleVzBackend {
 impl VmBackend for AppleVzBackend {
     fn name(&self) -> &'static str {
         BACKEND_NAME
+    }
+
+    fn is_vm_alive(&self, handle: &VmHandle) -> Option<bool> {
+        let mut guard = self.vms.lock().expect("apple-vz vms lock poisoned");
+        let Some(entry) = guard.get_mut(&handle.vm_id) else {
+            return Some(false);
+        };
+        if let Some(ref mut child) = entry.child {
+            match child.try_wait() {
+                Ok(None) => Some(true),
+                Ok(Some(_)) => {
+                    guard.remove(&handle.vm_id);
+                    Some(false)
+                }
+                // Fail closed: indeterminate `try_wait` error must NOT be treated as exit.
+                Err(_) => Some(true),
+            }
+        } else {
+            Some(entry.vsock_uds_path.exists() && entry.control_uds_path.exists())
+        }
     }
 
     fn probe_host(&self) -> HostVmCapabilities {
@@ -479,6 +534,19 @@ impl VmBackend for AppleVzBackend {
         }
 
         fs::create_dir_all(&spec.runtime_dir)?;
+        // Never unlink control/vsock sockets actively served by a surviving `berth-vz` process!
+        #[cfg(unix)]
+        if (vz_spec.control_uds_path.exists()
+            && std::os::unix::net::UnixStream::connect(&vz_spec.control_uds_path).is_ok())
+            || (vz_spec.vsock_uds_path.exists()
+                && std::os::unix::net::UnixStream::connect(&vz_spec.vsock_uds_path).is_ok())
+        {
+            return Err(VmError::LockConflict(format!(
+                "berth-vz socket under '{}' is already served by a live process; stop the surviving VM before starting '{}'",
+                spec.runtime_dir.display(),
+                spec.vm_id
+            )));
+        }
         let spec_file = spec
             .runtime_dir
             .join(format!("{}-vz-spec.json", spec.vm_id));
@@ -507,7 +575,10 @@ impl VmBackend for AppleVzBackend {
             }
             match opts.open(&stderr_log_path) {
                 Ok(f) => (Stdio::from(f), None),
-                Err(err) => (Stdio::null(), Some(format!("stderr capture unavailable: {err}"))),
+                Err(err) => (
+                    Stdio::null(),
+                    Some(format!("stderr capture unavailable: {err}")),
+                ),
             }
         };
 
@@ -604,35 +675,7 @@ impl VmBackend for AppleVzBackend {
     }
 
     fn open_transport(&self, handle: &VmHandle) -> Result<GuestTransport, VmError> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::net::UnixStream as StdUnixStream;
-
-            if tokio::runtime::Handle::try_current().is_err() {
-                return Err(VmError::Backend {
-                    backend: BACKEND_NAME,
-                    message: "tokio runtime is required to open GuestTransport".into(),
-                });
-            }
-            let path = PathBuf::from(&handle.control_endpoint);
-            let std_stream = StdUnixStream::connect(&path).map_err(|e| VmError::Backend {
-                backend: BACKEND_NAME,
-                message: format!("connect berth-vz vsock UDS {}: {e}", path.display()),
-            })?;
-            std_stream.set_nonblocking(true)?;
-            let tokio_stream = tokio::net::UnixStream::from_std(std_stream)?;
-            Ok(GuestTransport::new(berth_protocol::StreamMux::new_client(
-                tokio_stream,
-            )))
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = handle;
-            Err(VmError::HostUnsupported {
-                backend: BACKEND_NAME,
-                reason: "AppleVzBackend is only supported on Apple Silicon macOS".into(),
-            })
-        }
+        Self::open_transport_uds(handle)
     }
 
     fn configure_memory(&self, handle: &VmHandle, policy: &MemoryPolicy) -> Result<(), VmError> {
@@ -668,13 +711,21 @@ impl VmBackend for AppleVzBackend {
         _fstrim: bool,
         grace: Duration,
     ) -> Result<(), VmError> {
-        let entry = self
-            .vms
-            .lock()
-            .expect("apple-vz vms lock poisoned")
-            .remove(&handle.vm_id);
-        if let Some(mut managed) = entry {
-            if let Some(ref mut child) = managed.child {
+        // Keep entry in `self.vms` until `child.wait()` confirms exit so
+        // concurrent `is_vm_alive` probes never report death prematurely.
+        let extracted = {
+            let mut guard = self.vms.lock().expect("apple-vz vms lock poisoned");
+            guard.get_mut(&handle.vm_id).map(|m| {
+                (
+                    m.child.take(),
+                    m.vsock_uds_path.clone(),
+                    m.control_uds_path.clone(),
+                    m.spec_file.clone(),
+                )
+            })
+        };
+        if let Some((mut child_opt, vsock_uds_path, control_uds_path, spec_file)) = extracted {
+            if let Some(mut child) = child_opt.take() {
                 #[cfg(unix)]
                 {
                     let pid = child.id() as i32;
@@ -683,39 +734,113 @@ impl VmBackend for AppleVzBackend {
                         nix::sys::signal::Signal::SIGTERM,
                     );
                 }
+                let mut exited = false;
                 let deadline = Instant::now() + grace;
                 while Instant::now() < deadline {
                     if let Ok(Some(_)) = child.try_wait() {
+                        exited = true;
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(25));
                 }
-                if matches!(child.try_wait(), Ok(None)) {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                if !exited {
+                    if let Err(err) = child.kill()
+                        && err.kind() != std::io::ErrorKind::InvalidInput
+                    {
+                        if let Some(m) = self
+                            .vms
+                            .lock()
+                            .expect("apple-vz vms lock poisoned")
+                            .get_mut(&handle.vm_id)
+                        {
+                            m.child = Some(child);
+                        }
+                        return Err(VmError::Backend {
+                            backend: BACKEND_NAME,
+                            message: format!("failed killing berth-vz child: {err}"),
+                        });
+                    }
+                    if let Err(err) = child.wait() {
+                        if let Some(m) = self
+                            .vms
+                            .lock()
+                            .expect("apple-vz vms lock poisoned")
+                            .get_mut(&handle.vm_id)
+                        {
+                            m.child = Some(child);
+                        }
+                        return Err(VmError::Backend {
+                            backend: BACKEND_NAME,
+                            message: format!("failed confirming berth-vz child exit: {err}"),
+                        });
+                    }
                 }
             }
-            let _ = fs::remove_file(&managed.vsock_uds_path);
-            let _ = fs::remove_file(&managed.control_uds_path);
-            let _ = fs::remove_file(&managed.spec_file);
+            let _ = fs::remove_file(&vsock_uds_path);
+            let _ = fs::remove_file(&control_uds_path);
+            let _ = fs::remove_file(&spec_file);
+            self.vms
+                .lock()
+                .expect("apple-vz vms lock poisoned")
+                .remove(&handle.vm_id);
         }
         Ok(())
     }
 
     fn force_kill(&self, handle: &VmHandle) -> Result<(), VmError> {
-        let entry = self
-            .vms
-            .lock()
-            .expect("apple-vz vms lock poisoned")
-            .remove(&handle.vm_id);
-        if let Some(mut managed) = entry {
-            if let Some(ref mut child) = managed.child {
-                let _ = child.kill();
-                let _ = child.wait();
+        let extracted = {
+            let mut guard = self.vms.lock().expect("apple-vz vms lock poisoned");
+            guard.get_mut(&handle.vm_id).map(|m| {
+                (
+                    m.child.take(),
+                    m.vsock_uds_path.clone(),
+                    m.control_uds_path.clone(),
+                    m.spec_file.clone(),
+                )
+            })
+        };
+        if let Some((mut child_opt, vsock_uds_path, control_uds_path, spec_file)) = extracted {
+            if let Some(mut child) = child_opt.take()
+                && !matches!(child.try_wait(), Ok(Some(_)))
+            {
+                if let Err(err) = child.kill()
+                    && err.kind() != std::io::ErrorKind::InvalidInput
+                {
+                    if let Some(m) = self
+                        .vms
+                        .lock()
+                        .expect("apple-vz vms lock poisoned")
+                        .get_mut(&handle.vm_id)
+                    {
+                        m.child = Some(child);
+                    }
+                    return Err(VmError::Backend {
+                        backend: BACKEND_NAME,
+                        message: format!("failed force-killing berth-vz child: {err}"),
+                    });
+                }
+                if let Err(err) = child.wait() {
+                    if let Some(m) = self
+                        .vms
+                        .lock()
+                        .expect("apple-vz vms lock poisoned")
+                        .get_mut(&handle.vm_id)
+                    {
+                        m.child = Some(child);
+                    }
+                    return Err(VmError::Backend {
+                        backend: BACKEND_NAME,
+                        message: format!("failed confirming berth-vz child exit: {err}"),
+                    });
+                }
             }
-            let _ = fs::remove_file(&managed.vsock_uds_path);
-            let _ = fs::remove_file(&managed.control_uds_path);
-            let _ = fs::remove_file(&managed.spec_file);
+            let _ = fs::remove_file(&vsock_uds_path);
+            let _ = fs::remove_file(&control_uds_path);
+            let _ = fs::remove_file(&spec_file);
+            self.vms
+                .lock()
+                .expect("apple-vz vms lock poisoned")
+                .remove(&handle.vm_id);
         }
         Ok(())
     }

@@ -219,6 +219,8 @@ async fn run_daemon() -> Result<()> {
         ..GuestDaemonConfig::default()
     };
 
+    let shared_phantoms = Arc::new(berth_guestd::session::SharedPhantomState::new());
+
     match args.transport {
         TransportArg::UnixSocket(path) => {
             #[cfg(unix)]
@@ -238,7 +240,11 @@ async fn run_daemon() -> Result<()> {
 
                 loop {
                     let (stream, _) = listener.accept().await?;
-                    let daemon = GuestDaemon::new(daemon_cfg.clone(), Arc::clone(&os_ops));
+                    let daemon = GuestDaemon::new_with_shared_phantom_state(
+                        daemon_cfg.clone(),
+                        Arc::clone(&os_ops),
+                        Arc::clone(&shared_phantoms),
+                    );
                     let report = daemon.serve_transport(stream).await?;
                     info!(?report, "host connection completed");
                     if report.graceful || args.once {
@@ -261,7 +267,11 @@ async fn run_daemon() -> Result<()> {
 
                 loop {
                     let stream = listener.accept().await?;
-                    let daemon = GuestDaemon::new(daemon_cfg.clone(), Arc::clone(&os_ops));
+                    let daemon = GuestDaemon::new_with_shared_phantom_state(
+                        daemon_cfg.clone(),
+                        Arc::clone(&os_ops),
+                        Arc::clone(&shared_phantoms),
+                    );
                     match daemon.serve_transport(stream).await {
                         Ok(report) => {
                             info!(?report, "vsock connection completed");

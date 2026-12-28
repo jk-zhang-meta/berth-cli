@@ -218,6 +218,27 @@ pub struct LinuxKernelDirectVmSpec {
     /// for capturing live Linux kernel serial diagnostics (`console=ttyS0,115200n8`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub com1_named_pipe: Option<String>,
+    /// Optional immutable image generation identifier (included in `normalized_spec_digest`
+    /// so warm VMs automatically detect generation drift after `berth vm update`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<String>,
+    /// Optional guest IANA timezone bound to this warm VM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    /// Optional guest POSIX locale bound to this warm VM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    /// Optional ISO country code bound to this warm VM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country_code: Option<String>,
+    /// Optional guest hostname bound to this warm VM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    /// Optional verified golden read-only base `.vhdx` path used by `berth-vmhost`
+    /// to materialize/refresh a writable LUN 0 clone (`root-rw.vhdx`) ONLY when
+    /// creating, recycling, or pre-warming a VM (never touched on warm reuse).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_template_vhdx: Option<String>,
 }
 
 impl LinuxKernelDirectVmSpec {
@@ -294,6 +315,11 @@ impl LinuxKernelDirectVmSpec {
             })?;
         }
 
+        if let Some(ref tpl) = self.base_template_vhdx {
+            validate_vhdx_path(tpl)
+                .map_err(|e| HcsError::InvalidConfig(format!("base_template_vhdx: {e}")))?;
+        }
+
         let mut attachments = BTreeMap::new();
         for disk in &self.scsi_attachments {
             validate_vhdx_path(&disk.path)
@@ -351,9 +377,12 @@ impl LinuxKernelDirectVmSpec {
 
         let mut com_ports = BTreeMap::new();
         if let Some(com1_pipe) = self.resolve_com1_named_pipe()? {
-            com_ports.insert("0".to_string(), HcsComPort {
-                named_pipe: com1_pipe,
-            });
+            com_ports.insert(
+                "0".to_string(),
+                HcsComPort {
+                    named_pipe: com1_pipe,
+                },
+            );
         }
 
         Ok(HcsComputeSystemSpec {
@@ -451,6 +480,18 @@ impl LinuxKernelDirectVmSpec {
             vsock_ports: Vec<u32>,
             hv_socket_sddl: String,
             com1_named_pipe: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            generation_id: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            timezone: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            locale: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            country_code: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            hostname: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            base_template_vhdx: Option<String>,
         }
 
         let mut scsi_attachments: Vec<NormalizedDisk> = self
@@ -492,6 +533,19 @@ impl LinuxKernelDirectVmSpec {
 
         let com1_named_pipe = self.resolve_com1_named_pipe()?;
 
+        let normalize_opt_str = |v: &Option<String>| -> Option<String> {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let base_template_vhdx = self
+            .base_template_vhdx
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_windows_path);
+
         let normalized = NormalizedVmSpec {
             generation: "LinuxKernelDirect",
             schema_major: self.schema_version.major,
@@ -508,6 +562,12 @@ impl LinuxKernelDirectVmSpec {
             vsock_ports,
             hv_socket_sddl: self.hv_socket_sddl.trim().to_string(),
             com1_named_pipe,
+            generation_id: normalize_opt_str(&self.generation_id),
+            timezone: normalize_opt_str(&self.timezone),
+            locale: normalize_opt_str(&self.locale),
+            country_code: normalize_opt_str(&self.country_code),
+            hostname: normalize_opt_str(&self.hostname),
+            base_template_vhdx,
         };
 
         let bytes =
@@ -1377,7 +1437,7 @@ mod win_imp {
 }
 
 #[cfg(windows)]
-pub use win_imp::{ComputeCoreApi, HcsComputeSystem, probe_hcs};
+pub use win_imp::{ComputeCoreApi, HcsComputeSystem, probe_hcs, query_vmcompute_service_state};
 
 #[cfg(test)]
 mod tests {
@@ -1402,6 +1462,12 @@ mod tests {
             vsock_ports: vec![5000, 5001],
             hv_socket_sddl: DEFAULT_HVSOCKET_SDDL.to_string(),
             com1_named_pipe: None,
+            generation_id: None,
+            timezone: None,
+            locale: None,
+            country_code: None,
+            hostname: None,
+            base_template_vhdx: None,
         }
     }
 
@@ -1590,7 +1656,11 @@ mod tests {
         // Default None omits ComPorts from VirtualMachine.Devices.
         let base_json: serde_json::Value =
             serde_json::from_str(&sample_spec().to_hcs_json().unwrap()).unwrap();
-        assert!(base_json["VirtualMachine"]["Devices"].get("ComPorts").is_none());
+        assert!(
+            base_json["VirtualMachine"]["Devices"]
+                .get("ComPorts")
+                .is_none()
+        );
 
         // Local Named Pipe populates VirtualMachine.Devices.ComPorts["0"].NamedPipe.
         let mut with_com1 = sample_spec();
@@ -1616,5 +1686,32 @@ mod tests {
         assert!(!legacy_json.contains("com1_named_pipe"));
         let decoded: LinuxKernelDirectVmSpec = serde_json::from_str(&legacy_json).unwrap();
         assert_eq!(decoded.com1_named_pipe, None);
+
+        // Warm-VM metadata drift detection: changing generation_id, timezone, locale,
+        // hostname, or base_template_vhdx MUST change normalized_spec_digest().
+        let base_digest = sample_spec().normalized_spec_digest().unwrap();
+        let mut diff_gen = sample_spec();
+        diff_gen.generation_id = Some("gen-20261228-v890".into());
+        assert_ne!(diff_gen.normalized_spec_digest().unwrap(), base_digest);
+
+        let mut diff_tz = sample_spec();
+        diff_tz.timezone = Some("Asia/Shanghai".into());
+        assert_ne!(diff_tz.normalized_spec_digest().unwrap(), base_digest);
+
+        let mut diff_loc = sample_spec();
+        diff_loc.locale = Some("zh_CN.UTF-8".into());
+        assert_ne!(diff_loc.normalized_spec_digest().unwrap(), base_digest);
+
+        let mut diff_host = sample_spec();
+        diff_host.hostname = Some("devbox-cn".into());
+        assert_ne!(diff_host.normalized_spec_digest().unwrap(), base_digest);
+
+        let mut diff_tpl = sample_spec();
+        diff_tpl.base_template_vhdx = Some(r"C:\ProgramData\Berth\images\base-v2.vhdx".into());
+        assert_ne!(diff_tpl.normalized_spec_digest().unwrap(), base_digest);
+
+        let mut bad_tpl = sample_spec();
+        bad_tpl.base_template_vhdx = Some(r"\\attacker\share\base.vhdx".into());
+        assert!(bad_tpl.build_hcs_spec().is_err());
     }
 }

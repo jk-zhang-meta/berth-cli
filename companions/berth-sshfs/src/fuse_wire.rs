@@ -244,14 +244,17 @@ impl FuseAttr {
         force_gid: Option<u32>,
         nlink_fallback: u32,
     ) -> Self {
+        const POSIX_S_IFMT: u32 = 0o170_000;
+        const POSIX_S_IFDIR: u32 = 0o040_000;
+        const POSIX_S_IFREG: u32 = 0o100_000;
         let size = attrs.size.unwrap_or(0);
-        let raw_mode = attrs.permissions.unwrap_or(libc::S_IFREG | 0o644);
-        let mode = if (raw_mode & libc::S_IFMT) == 0 {
-            libc::S_IFREG | (raw_mode & 0o7777)
+        let raw_mode = attrs.permissions.unwrap_or(POSIX_S_IFREG | 0o644);
+        let mode = if (raw_mode & POSIX_S_IFMT) == 0 {
+            POSIX_S_IFREG | (raw_mode & 0o7777)
         } else {
             raw_mode
         };
-        let is_dir = (mode & libc::S_IFMT) == libc::S_IFDIR;
+        let is_dir = (mode & POSIX_S_IFMT) == POSIX_S_IFDIR;
         let default_nlink = if is_dir { 2 } else { nlink_fallback.max(1) };
         let nlink = attrs.extended_nlink().unwrap_or(default_nlink).max(1);
         let mtime = u64::from(attrs.mtime.unwrap_or(0));

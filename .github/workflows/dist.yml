@@ -52,7 +52,12 @@ jobs:
             echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${crate}"
             exit 1
           fi
-          echo "tag ${GITHUB_REF_NAME} matches crate version ${crate}"
+          comp="$(grep -m1 '^version' companions/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          if [ "$tag" != "$comp" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match companions/Cargo.toml version ${comp}"
+            exit 1
+          fi
+          echo "tag ${GITHUB_REF_NAME} matches crate and companions version ${crate}"
 
   build:
     name: ${{ matrix.target }}
@@ -70,15 +75,42 @@ jobs:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
             cross: true
+            windows_gnu: false
+            archive_ext: tar.xz
+            bundle_sshfs: true
+            bundle_vz: false
           - target: aarch64-unknown-linux-musl
             os: ubuntu-latest
             cross: true
+            windows_gnu: false
+            archive_ext: tar.xz
+            bundle_sshfs: true
+            bundle_vz: false
+          # Intel macOS (x86_64-apple-darwin) is CLI-only: Berth Micro-VM
+          # virtualization (`berth-vz`) targets Apple Silicon (`aarch64`).
           - target: x86_64-apple-darwin
             os: macos-15
             cross: false
+            windows_gnu: false
+            archive_ext: tar.xz
+            bundle_sshfs: false
+            bundle_vz: false
+          # Apple Silicon (aarch64-apple-darwin) bundles the entitled `berth-vz`
+          # Virtualization Framework helper alongside `berth-sshfs`.
           - target: aarch64-apple-darwin
             os: macos-15
             cross: false
+            windows_gnu: false
+            archive_ext: tar.xz
+            bundle_sshfs: true
+            bundle_vz: true
+          - target: x86_64-pc-windows-gnu
+            os: ubuntu-latest
+            cross: false
+            windows_gnu: true
+            archive_ext: zip
+            bundle_sshfs: false
+            bundle_vz: false
     steps:
       - uses: actions/checkout@v4
 
@@ -95,35 +127,79 @@ jobs:
         with:
           tool: cross
 
+      - name: Install MinGW-w64 toolchain for Windows target
+        if: matrix.windows_gnu
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 zip
+
       - name: Build
         run: |
           set -euo pipefail
           if [ "${{ matrix.cross }}" = "true" ]; then
             cross build --release --locked --target ${{ matrix.target }} --bin berth
+            if [ "${{ matrix.bundle_sshfs }}" = "true" ]; then
+              cross build --release --locked --manifest-path companions/Cargo.toml --target ${{ matrix.target }} -p berth-sshfs
+            fi
+          elif [ "${{ matrix.windows_gnu }}" = "true" ]; then
+            cargo build --release --locked --target ${{ matrix.target }} --bin berth
+            cargo build --release --locked --manifest-path companions/Cargo.toml --target ${{ matrix.target }} -p berth-vmhost -p berth-bridge
           else
             cargo build --release --locked --target ${{ matrix.target }} --bin berth
+            if [ "${{ matrix.bundle_sshfs }}" = "true" ]; then
+              cargo build --release --locked --manifest-path companions/Cargo.toml --target ${{ matrix.target }} -p berth-sshfs
+            fi
+            if [ "${{ matrix.bundle_vz }}" = "true" ]; then
+              swift build -c release --package-path native/berth-vz --arch arm64
+              vz_bin="$(swift build -c release --package-path native/berth-vz --arch arm64 --show-bin-path)/berth-vz"
+              codesign --force --sign - --entitlements native/berth-vz/entitlements.plist "$vz_bin"
+              codesign -d --entitlements :- "$vz_bin" | grep -q "com.apple.security.virtualization"
+            fi
           fi
 
       # The installer looks for the binary at the archive root first, so put it
-      # there. Its later fallbacks exist for hand-made archives.
+      # there alongside any platform companion binaries.
       - name: Package
         run: |
           set -euo pipefail
-          tar="berth-${{ matrix.target }}.tar.xz"
-          tar -cJf "$tar" -C "target/${{ matrix.target }}/release" berth
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "$tar" > "$tar.sha256"
+          rm -rf dist-stage
+          mkdir -p dist-stage
+          if [ "${{ matrix.archive_ext }}" = "zip" ]; then
+            cp "target/${{ matrix.target }}/release/berth.exe" dist-stage/berth.exe
+            cp "companions/target/${{ matrix.target }}/release/berth-vmhost.exe" dist-stage/berth-vmhost.exe
+            cp "companions/target/${{ matrix.target }}/release/berth-bridge.exe" dist-stage/berth-bridge.exe
+            archive="berth-${{ matrix.target }}.zip"
+            (cd dist-stage && zip -9 "../$archive" berth.exe berth-vmhost.exe berth-bridge.exe)
           else
-            shasum -a 256 "$tar" > "$tar.sha256"
+            cp "target/${{ matrix.target }}/release/berth" dist-stage/berth
+            entries=(berth)
+            if [ "${{ matrix.bundle_sshfs }}" = "true" ]; then
+              cp "companions/target/${{ matrix.target }}/release/berth-sshfs" dist-stage/berth-sshfs
+              entries+=(berth-sshfs)
+            fi
+            if [ "${{ matrix.bundle_vz }}" = "true" ]; then
+              vz_bin="$(swift build -c release --package-path native/berth-vz --arch arm64 --show-bin-path)/berth-vz"
+              cp "$vz_bin" dist-stage/berth-vz
+              codesign --force --sign - --entitlements native/berth-vz/entitlements.plist dist-stage/berth-vz
+              entries+=(berth-vz)
+            fi
+            archive="berth-${{ matrix.target }}.tar.xz"
+            tar -cJf "$archive" -C dist-stage "${entries[@]}"
           fi
-          cat "$tar.sha256"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$archive" > "$archive.sha256"
+          else
+            shasum -a 256 "$archive" > "$archive.sha256"
+          fi
+          cat "$archive.sha256"
 
       - uses: actions/upload-artifact@v4
         with:
           name: berth-${{ matrix.target }}
           path: |
-            berth-${{ matrix.target }}.tar.xz
-            berth-${{ matrix.target }}.tar.xz.sha256
+            berth-${{ matrix.target }}.${{ matrix.archive_ext }}
+            berth-${{ matrix.target }}.${{ matrix.archive_ext }}.sha256
           if-no-files-found: error
 
   release:
@@ -149,27 +225,28 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          archives=(dist/*.tar.xz)
+          archives=(dist/*.tar.xz dist/*.zip)
           if [ ${#archives[@]} -eq 0 ]; then
             echo "::error::no archives to sign"
             exit 1
           fi
-          for tar in "${archives[@]}"; do
-            cosign sign-blob --bundle "${tar}.sigstore.json" "$tar"
+          for archive in "${archives[@]}"; do
+            cosign sign-blob --bundle "${archive}.sigstore.json" "$archive"
           done
 
       - name: Re-verify exactly as the installer will
         run: |
           set -euo pipefail
+          shopt -s nullglob
           identity="^https://github.com/${GITHUB_REPOSITORY}/.github/workflows/dist.yml@refs/tags/.*$"
-          for tar in dist/*.tar.xz; do
-            sha256sum -c "${tar}.sha256" 2>/dev/null ||
-              (cd dist && sha256sum -c "$(basename "$tar").sha256")
+          for archive in dist/*.tar.xz dist/*.zip; do
+            sha256sum -c "${archive}.sha256" 2>/dev/null ||
+              (cd dist && sha256sum -c "$(basename "$archive").sha256")
             cosign verify-blob \
-              --bundle "${tar}.sigstore.json" \
+              --bundle "${archive}.sigstore.json" \
               --certificate-identity-regexp "$identity" \
               --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-              "$tar"
+              "$archive"
           done
           echo "all archives verify under the identity install.sh pins"
 
@@ -183,8 +260,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
+          assets=(
+            dist/*.tar.xz dist/*.tar.xz.sha256 dist/*.tar.xz.sigstore.json
+            dist/*.zip dist/*.zip.sha256 dist/*.zip.sigstore.json
+          )
           gh release create "${GITHUB_REF_NAME}" \
             --title "${GITHUB_REF_NAME}" \
             --generate-notes \
             --latest \
-            dist/*.tar.xz dist/*.tar.xz.sha256 dist/*.tar.xz.sigstore.json
+            "${assets[@]}"

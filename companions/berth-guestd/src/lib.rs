@@ -141,13 +141,29 @@ impl GuestDaemon {
     /// [`MountRunner`] for `config.namespace_mode`.
     #[must_use]
     pub fn new(config: GuestDaemonConfig, os_ops: Arc<dyn GuestOsOps>) -> Arc<Self> {
+        Self::new_with_shared_phantom_state(
+            config,
+            os_ops,
+            Arc::new(crate::session::SharedPhantomState::new()),
+        )
+    }
+
+    /// Creates a new [`GuestDaemon`] sharing daemon-lifetime phantom recovery
+    /// state (both in-flight barriers and unpreserved volatile tmpfs inventory)
+    /// across sequential host vsock/UDS connections.
+    #[must_use]
+    pub fn new_with_shared_phantom_state(
+        config: GuestDaemonConfig,
+        os_ops: Arc<dyn GuestOsOps>,
+        shared_phantoms: Arc<crate::session::SharedPhantomState>,
+    ) -> Arc<Self> {
         let mount_runner: Arc<dyn MountRunner> = match config.namespace_mode {
             NamespaceMode::LinuxKernel => Arc::new(LinuxSshfsMountRunner::new(Arc::clone(&os_ops))),
             NamespaceMode::Simulated => {
                 Arc::new(MockMountRunner::new(config.mountinfo_path.clone()))
             }
         };
-        Self::with_mount_runner(config, os_ops, mount_runner)
+        Self::with_mount_runner_and_shared_phantoms(config, os_ops, mount_runner, shared_phantoms)
     }
 
     /// Creates a new [`GuestDaemon`] with an explicitly injected [`MountRunner`]
@@ -157,6 +173,21 @@ impl GuestDaemon {
         config: GuestDaemonConfig,
         os_ops: Arc<dyn GuestOsOps>,
         mount_runner: Arc<dyn MountRunner>,
+    ) -> Arc<Self> {
+        Self::with_mount_runner_and_shared_phantoms(
+            config,
+            os_ops,
+            mount_runner,
+            Arc::new(crate::session::SharedPhantomState::new()),
+        )
+    }
+
+    #[must_use]
+    fn with_mount_runner_and_shared_phantoms(
+        config: GuestDaemonConfig,
+        os_ops: Arc<dyn GuestOsOps>,
+        mount_runner: Arc<dyn MountRunner>,
+        shared_phantoms: Arc<crate::session::SharedPhantomState>,
     ) -> Arc<Self> {
         let status_registry = Arc::new(StatusRegistry::new());
         let fuse_watchdog = Arc::new(FuseWatchdog::new(
@@ -177,7 +208,8 @@ impl GuestDaemon {
                 mount_runner,
                 exit_tx,
             )
-            .with_home_dir(config.home_dir.clone()),
+            .with_home_dir(config.home_dir.clone())
+            .with_shared_phantom_state(shared_phantoms),
         );
 
         let staging_root = config.sessions_base_dir.join(".sync-staging");

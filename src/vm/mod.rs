@@ -17,6 +17,7 @@ pub mod manager;
 pub mod net_router;
 pub mod session_sync;
 pub mod transport;
+pub mod unix_vmhost;
 
 #[cfg(test)]
 mod tests;
@@ -31,8 +32,9 @@ pub use assets::{
 pub use backend::{
     AccountVmSpec, DEFAULT_GUESTD_VSOCK_PORT, DEFAULT_IDLE_SHUTDOWN_TIMEOUT,
     DEFAULT_SHUTDOWN_GRACE, HostVmCapabilities, LayerDiskSpec, MemoryPolicy, RegionalProfile,
-    VmBackend, VmError, VmHandle, build_verity_kernel_cmdline, detect_hcs_mode, detect_wsl2,
-    detect_wsl2_from_signals, select_host_backend, validate_safe_filename, validate_safe_id,
+    VmBackend, VmError, VmHandle, WarmVmInfo, build_verity_kernel_cmdline, detect_hcs_mode,
+    detect_wsl2, detect_wsl2_from_signals, select_direct_host_backend, select_host_backend,
+    validate_safe_filename, validate_safe_id,
 };
 pub use downloader::{
     DownloadOptions, DownloadPublishResult, MAX_MANIFEST_BYTES, current_host_vm_arch,
@@ -57,12 +59,16 @@ pub use hcs_backend::{
     HCS_MIN_SCHEMA_VERSION, HcsBackend, HcsComputeSystemInfo, HcsConfig, HcsControlRequest,
     HcsControlResponse, HcsExecutionMode, HcsLinuxKernelDirectVmSpec, HcsManagedVmMetadata,
     HcsProbeReport, HcsSchemaVersion, HcsScsiVhdxAttachment, MAX_HCS_CONTROL_FRAME_BYTES,
-    VhdxAclReport, apply_hcs_vhdx_ro_acls, build_hcs_vm_spec, collect_manifest_vhdx_paths,
-    hcs_client_handshake, hcs_client_handshake_async, hcs_server_handshake,
-    hcs_server_handshake_async, load_hcs_auth_key, read_hcs_control_frame,
-    read_hcs_control_frame_async, resolve_wsl2_windows_profile_mnt, to_windows_path,
-    validate_local_pipe_path, windows_path_to_wsl_mnt, write_hcs_control_frame,
-    write_hcs_control_frame_async,
+    VMHOST_TASK_NAME, VhdxAclReport, VmHostServiceConfig, VmHostServiceInstallReport,
+    VmHostServiceStatus, apply_hcs_vhdx_ro_acls, build_hcs_vm_spec, build_hcs_vm_spec_for_mode,
+    build_vmhost_scheduled_task_xml, collect_manifest_vhdx_paths,
+    disposable_root_vhdx_path_for_home, encode_utf16le_bom, hcs_client_handshake,
+    hcs_client_handshake_async, hcs_normalized_spec_digest, hcs_server_handshake,
+    hcs_server_handshake_async, install_vmhost_scheduled_task, load_hcs_auth_key,
+    query_vmhost_service_status, read_hcs_control_frame, read_hcs_control_frame_async,
+    resolve_windows_user_sid, resolve_wsl2_windows_profile_mnt, to_windows_path,
+    uninstall_vmhost_scheduled_task, validate_local_pipe_path, validate_windows_sid,
+    windows_path_to_wsl_mnt, write_hcs_control_frame, write_hcs_control_frame_async,
 };
 pub use host_session_store::{
     HostSessionProjection, ProjectedSeedFile, ProjectionApplyOutcome, ProjectionPrepareParams,
@@ -74,7 +80,10 @@ pub use image_store::{
     KernelArtifact, VerityLayout, default_vm_image_signing_pubkey,
 };
 pub use manager::{
-    ActiveSessionInfo, ManagedVmSnapshot, VmManager, VmManagerConfig, VmSessionLease,
+    ActiveSessionInfo, HomeDiskLock, ManagedVmSnapshot, VmManager, VmManagerConfig, VmSessionLease,
+    clear_unpreserved_projection_marker, disposable_root_ext4_path_for_home,
+    read_unpreserved_projection_marker, unpreserved_projection_marker_path,
+    write_unpreserved_projection_marker,
 };
 pub use net_router::{
     AsyncByteStream, DEFAULT_MTU, DEFAULT_TCP_CONNECT_TIMEOUT, DisabledEgressConnector,
@@ -93,4 +102,16 @@ pub use transport::{
     GatewayRouteGuard, GuestTransport, GuestTransportMetrics, InboxDeliver,
     SessionControlSubscription, StatusSnapshot, control_message_session_id,
     pump_gateway_mux_stream_to_tcp,
+};
+pub use unix_vmhost::{
+    DEFAULT_UNIX_MAX_PREWARM_VMS, LINUX_SYSTEMD_UNIT_NAME, MACOS_LAUNCHAGENT_LABEL,
+    MAX_UNIX_VMHOST_FRAME_BYTES, UNIX_VMHOST_FEATURES, UNIX_WARM_REGISTRY_SCHEMA_VERSION,
+    UnixPersistedWarmVmRecord, UnixVmHostBackend, UnixVmHostDaemonConfig, UnixVmHostPingInfo,
+    UnixVmHostRequest, UnixVmHostResponse, UnixVmHostServiceInstallReport, UnixVmHostServiceStatus,
+    UnixWarmVmRegistryFile, build_linux_systemd_user_unit, build_macos_launchagent_plist,
+    install_unix_vmhost_service, is_home_disk_lock_held, is_session_lock_held_by_other,
+    probe_unix_vmhost_socket, query_unix_vmhost_service_status, read_unix_vmhost_frame,
+    resolve_unix_vmhost_lock_path, resolve_unix_vmhost_log_path, resolve_unix_vmhost_socket_path,
+    resolve_unix_vmhost_warm_registry_path, run_unix_vmhost_daemon, uninstall_unix_vmhost_service,
+    unix_account_vm_spec_digest, write_unix_vmhost_frame,
 };

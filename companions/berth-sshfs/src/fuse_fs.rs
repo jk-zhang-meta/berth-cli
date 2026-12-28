@@ -893,8 +893,9 @@ impl FuseFilesystem {
         let name = decode_cstr(&mut body).map_err(|_| libc::EINVAL)?;
         let (_child_rel, child_remote) = self.cache.resolve_child(parent_ino, &name)?;
 
+        const POSIX_S_IFDIR: u32 = 0o040_000;
         let attrs = SftpAttrs {
-            permissions: Some(libc::S_IFDIR | ((req.mode & !req.umask) & 0o7777)),
+            permissions: Some(POSIX_S_IFDIR | ((req.mode & !req.umask) & 0o7777)),
             ..SftpAttrs::default()
         };
 
@@ -924,13 +925,15 @@ impl FuseFilesystem {
         }
         let req = FuseMknodIn::decode(&mut body).map_err(|_| libc::EINVAL)?;
         let name = decode_cstr(&mut body).map_err(|_| libc::EINVAL)?;
-        let ftype = req.mode & libc::S_IFMT;
-        if ftype != 0 && ftype != libc::S_IFREG {
+        const POSIX_S_IFMT: u32 = 0o170_000;
+        const POSIX_S_IFREG: u32 = 0o100_000;
+        let ftype = req.mode & POSIX_S_IFMT;
+        if ftype != 0 && ftype != POSIX_S_IFREG {
             return Err(libc::EOPNOTSUPP);
         }
         let (_child_rel, child_remote) = self.cache.resolve_child(parent_ino, &name)?;
         let attrs = SftpAttrs {
-            permissions: Some(libc::S_IFREG | ((req.mode & !req.umask) & 0o7777)),
+            permissions: Some(POSIX_S_IFREG | ((req.mode & !req.umask) & 0o7777)),
             ..SftpAttrs::default()
         };
 
@@ -1129,9 +1132,10 @@ impl FuseFilesystem {
         let name = decode_cstr(&mut body).map_err(|_| libc::EINVAL)?;
         let (_child_rel, child_remote) = self.cache.resolve_child(parent_ino, &name)?;
 
+        const POSIX_S_IFREG: u32 = 0o100_000;
         let pflags = posix_open_flags_to_sftp(req.flags as i32) | SSH_FXF_CREAT;
         let attrs = SftpAttrs {
-            permissions: Some(libc::S_IFREG | ((req.mode & !req.umask) & 0o7777)),
+            permissions: Some(POSIX_S_IFREG | ((req.mode & !req.umask) & 0o7777)),
             ..SftpAttrs::default()
         };
 
@@ -1338,7 +1342,8 @@ impl FuseFilesystem {
         let max_size = req.size as usize;
         let mut out = BytesMut::with_capacity(max_size.min(65536));
         let start = req.offset as usize;
-        let dir_type = (libc::S_IFDIR >> 12) & 0xf;
+        const POSIX_S_IFDIR: u32 = 0o040_000;
+        let dir_type = (POSIX_S_IFDIR >> 12) & 0xf;
 
         for (idx, entry) in snapshot.entries.iter().enumerate().skip(start) {
             let next_off = (idx + 1) as u64;

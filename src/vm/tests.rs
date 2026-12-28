@@ -59,10 +59,11 @@ use crate::vm::firecracker::{
 use crate::vm::hcs_backend::{
     DEFAULT_HCS_HVSOCKET_SDDL, HcsBackend, HcsConfig, HcsControlRequest, HcsControlResponse,
     HcsExecutionMode, HcsProbeReport, HcsSchemaVersion, MAX_HCS_CONTROL_FRAME_BYTES,
-    apply_hcs_vhdx_ro_acls, build_hcs_vm_spec, collect_manifest_vhdx_paths, hcs_client_handshake,
-    hcs_client_handshake_async, hcs_server_handshake, hcs_server_handshake_async,
-    read_hcs_control_frame, read_hcs_control_frame_async, to_windows_path,
-    validate_local_pipe_path, windows_path_to_wsl_mnt, write_hcs_control_frame,
+    VmHostServiceConfig, apply_hcs_vhdx_ro_acls, build_hcs_vm_spec,
+    build_vmhost_scheduled_task_xml, collect_manifest_vhdx_paths, encode_utf16le_bom,
+    hcs_client_handshake, hcs_client_handshake_async, hcs_server_handshake,
+    hcs_server_handshake_async, read_hcs_control_frame, read_hcs_control_frame_async,
+    to_windows_path, validate_local_pipe_path, windows_path_to_wsl_mnt, write_hcs_control_frame,
     write_hcs_control_frame_async,
 };
 use crate::vm::image_store::{
@@ -83,6 +84,11 @@ use crate::vm::session_sync::{
     import_host_session_safe_inner,
 };
 use crate::vm::transport::{GuestTransport, InboxDeliver, StatusSnapshot};
+use crate::vm::unix_vmhost::{
+    UnixVmHostBackend, UnixVmHostDaemonConfig, UnixWarmVmRegistryFile,
+    build_linux_systemd_user_unit, build_macos_launchagent_plist, is_home_disk_lock_held,
+    probe_unix_vmhost_socket, resolve_unix_vmhost_socket_path, run_unix_vmhost_daemon,
+};
 
 fn sample_spec(dir: &Path, account: &str, vm_id: &str, idle_timeout: Duration) -> AccountVmSpec {
     let runtime_dir = dir.join("run").join(account);
@@ -286,6 +292,8 @@ fn hcs_backend_wave1_auth_codec_pipe_validation_and_spec() {
         HcsControlRequest::EnsureVm {
             vm_id: "vm-hcs-1".into(),
             spec: Box::new(hcs_spec),
+            recycle_if_idle: true,
+            persist_warm: true,
         },
         HcsControlRequest::OpenHvSocket {
             vm_id: "vm-hcs-1".into(),
@@ -294,6 +302,7 @@ fn hcs_backend_wave1_auth_codec_pipe_validation_and_spec() {
         HcsControlRequest::ShutdownVm {
             vm_id: "vm-hcs-1".into(),
             force: false,
+            persisted_only: false,
         },
         HcsControlRequest::ListVms,
     ];
@@ -6913,4 +6922,1089 @@ async fn vm_manager_fails_closed_on_delayed_refusal_and_unresolved_projection_ti
         .expect("explicit __shutdown_ready__ confirmation MUST allow clean VM shutdown");
     assert!(!fake5.is_running(&lease5.handle.vm_id));
     let _ = guest_ok.await;
+}
+
+#[tokio::test]
+async fn warm_vm_detach_reattach_preserves_vm_releases_lock_and_keeps_gc_pin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store_dir = tmp.path().join("images");
+    let store = Arc::new(ImageStore::open(&store_dir));
+    std::fs::create_dir_all(store.generations_dir().join("gen-warm-1")).unwrap();
+    std::fs::write(
+        store.generations_dir().join("gen-warm-1/manifest.json"),
+        b"{}",
+    )
+    .unwrap();
+    std::fs::create_dir_all(store.generations_dir().join("gen-warm-2")).unwrap();
+    std::fs::write(
+        store.generations_dir().join("gen-warm-2/manifest.json"),
+        b"{}",
+    )
+    .unwrap();
+    std::fs::create_dir_all(store.refs_dir()).unwrap();
+
+    let fake = Arc::new(FakeVmBackend::new().with_persistent_warm_vm(true));
+    let mgr1 = VmManager::new(
+        Arc::clone(&fake) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    )
+    .with_image_store(Arc::clone(&store));
+
+    let mut spec = sample_spec(
+        tmp.path(),
+        "acct-warm",
+        "vm-acct-warm",
+        Duration::from_secs(600),
+    );
+    spec.generation_id = "gen-warm-1".to_string();
+    std::fs::create_dir_all(spec.layers.home_disk_path.parent().unwrap()).unwrap();
+    std::fs::write(&spec.layers.home_disk_path, b"home-data").unwrap();
+
+    let lease1 = mgr1.acquire_session(&spec, "sess-1").await.unwrap();
+    let rt1 = lease1.handle.runtime_id.clone();
+    assert_eq!(fake.ensure_count(&spec.vm_id), 1);
+    assert!(
+        is_home_disk_lock_held(&spec.layers.home_disk_path),
+        "active session must hold home disk lock"
+    );
+    assert_eq!(
+        store
+            .list_refs()
+            .unwrap()
+            .get(&spec.vm_id)
+            .map(String::as_str),
+        Some("gen-warm-1")
+    );
+
+    // Detach cleanly WITHOUT shutting down the warm VM.
+    drop(lease1);
+    let detached = mgr1.detach_all_warm().await.unwrap();
+    assert_eq!(detached, 1);
+    assert!(
+        fake.is_running(&spec.vm_id),
+        "warm VM must stay running after CLI detach"
+    );
+    assert!(
+        !is_home_disk_lock_held(&spec.layers.home_disk_path),
+        "home disk lock must be released after detach so next launch can attach"
+    );
+    assert_eq!(
+        store
+            .list_refs()
+            .unwrap()
+            .get(&spec.vm_id)
+            .map(String::as_str),
+        Some("gen-warm-1"),
+        "live pin must remain while warm VM is running"
+    );
+
+    // GC must protect gen-warm-1 because the warm VM still pins it, while deleting unpinned gen-warm-2.
+    let gc = store.gc(false).unwrap();
+    assert!(gc.kept.contains(&"gen-warm-1".to_string()));
+    assert!(gc.deleted.contains(&"gen-warm-2".to_string()));
+
+    // A brand-new VmManager (simulating a second CLI process) immediately attaches to the warm VM.
+    let mgr2 = VmManager::new(
+        Arc::clone(&fake) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    )
+    .with_image_store(Arc::clone(&store));
+    let lease2 = mgr2.acquire_session(&spec, "sess-2").await.unwrap();
+    assert_eq!(
+        lease2.handle.runtime_id, rt1,
+        "second launch must reuse the exact warm VM runtime_id with zero cold boot"
+    );
+    assert_eq!(fake.ensure_count(&spec.vm_id), 2);
+    assert!(
+        fake.shutdown_records().is_empty(),
+        "warm attach must perform zero shutdowns / cold reboots"
+    );
+    assert!(is_home_disk_lock_held(&spec.layers.home_disk_path));
+
+    // A concurrent third launch while sess-2 holds the lock MUST fail closed with LockConflict.
+    let mgr3 = VmManager::new(
+        Arc::clone(&fake) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    )
+    .with_image_store(Arc::clone(&store));
+    let conflict = mgr3
+        .acquire_session(&spec, "sess-3")
+        .await
+        .expect_err("concurrent launch on same warm account must fail closed");
+    assert!(
+        matches!(conflict, VmError::LockConflict(_)),
+        "got: {conflict:?}"
+    );
+    assert!(fake.is_running(&spec.vm_id));
+
+    drop(lease2);
+    mgr2.detach_all_warm().await.unwrap();
+}
+
+#[tokio::test]
+async fn warm_vm_drift_recycles_when_idle_and_refuses_when_active() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store_dir = tmp.path().join("images");
+    let store = Arc::new(ImageStore::open(&store_dir));
+    std::fs::create_dir_all(store.generations_dir().join("gen-a")).unwrap();
+    std::fs::write(store.generations_dir().join("gen-a/manifest.json"), b"{}").unwrap();
+    std::fs::create_dir_all(store.generations_dir().join("gen-b")).unwrap();
+    std::fs::write(store.generations_dir().join("gen-b/manifest.json"), b"{}").unwrap();
+    std::fs::create_dir_all(store.refs_dir()).unwrap();
+
+    let fake = Arc::new(FakeVmBackend::new().with_persistent_warm_vm(true));
+    let mgr1 = VmManager::new(
+        Arc::clone(&fake) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    )
+    .with_image_store(Arc::clone(&store));
+
+    let mut spec_a = sample_spec(
+        tmp.path(),
+        "acct-drift",
+        "vm-acct-drift",
+        Duration::from_secs(600),
+    );
+    spec_a.generation_id = "gen-a".to_string();
+    spec_a.regional_profile = Some(RegionalProfile {
+        timezone: "Asia/Shanghai".into(),
+        locale: "zh_CN.UTF-8".into(),
+        country_code: "CN".into(),
+    });
+    std::fs::create_dir_all(spec_a.layers.home_disk_path.parent().unwrap()).unwrap();
+    std::fs::write(&spec_a.layers.home_disk_path, b"home").unwrap();
+
+    let lease1 = mgr1.acquire_session(&spec_a, "s-a").await.unwrap();
+    let rt_a = lease1.handle.runtime_id.clone();
+    drop(lease1);
+    mgr1.detach_all_warm().await.unwrap();
+
+    // Spec with drifted generation while active_connections > 0 MUST refuse to recycle!
+    let mut spec_b = spec_a.clone();
+    spec_b.generation_id = "gen-b".to_string();
+    fake.set_active_connections(&spec_a.vm_id, 1);
+    let mgr_busy = VmManager::new(
+        Arc::clone(&fake) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    )
+    .with_image_store(Arc::clone(&store));
+    let busy_err = mgr_busy
+        .acquire_session(&spec_b, "s-busy")
+        .await
+        .expect_err("drifted warm VM with active session must fail closed");
+    assert!(
+        matches!(busy_err, VmError::LockConflict(_)),
+        "got: {busy_err:?}"
+    );
+
+    // Once idle, drifted generation gracefully recycles onto gen-b and updates the ref pin.
+    fake.set_active_connections(&spec_a.vm_id, 0);
+    let mgr2 = VmManager::new(
+        Arc::clone(&fake) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    )
+    .with_image_store(Arc::clone(&store));
+    let lease2 = mgr2.acquire_session(&spec_b, "s-b").await.unwrap();
+    let rt_b = lease2.handle.runtime_id.clone();
+    assert_ne!(
+        rt_b, rt_a,
+        "drifted warm VM must recycle to a fresh runtime_id"
+    );
+    assert_eq!(
+        store
+            .list_refs()
+            .unwrap()
+            .get(&spec_b.vm_id)
+            .map(String::as_str),
+        Some("gen-b")
+    );
+    drop(lease2);
+    mgr2.detach_all_warm().await.unwrap();
+
+    // Regional profile drift while idle also recycles cleanly.
+    let mut spec_c = spec_b.clone();
+    spec_c.regional_profile = Some(RegionalProfile {
+        timezone: "America/Los_Angeles".into(),
+        locale: "en_US.UTF-8".into(),
+        country_code: "US".into(),
+    });
+    let mgr3 = VmManager::new(
+        Arc::clone(&fake) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    )
+    .with_image_store(Arc::clone(&store));
+    let lease3 = mgr3.acquire_session(&spec_c, "s-c").await.unwrap();
+    assert_ne!(lease3.handle.runtime_id, rt_b);
+    drop(lease3);
+    mgr3.detach_all_warm().await.unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_vmhost_daemon_roundtrip_warm_reuse_prewarm_and_singleton_lock() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let sock_path = tmp.path().join("vmhost.sock");
+    let lock_path = tmp.path().join("vmhost.lock");
+    let reg_path = tmp.path().join("warm-vms.json");
+
+    let fake1 = Arc::new(FakeVmBackend::new());
+    let stop1 = Arc::new(AtomicBool::new(false));
+    let cfg1 = UnixVmHostDaemonConfig {
+        socket_path: sock_path.clone(),
+        lock_path: lock_path.clone(),
+        warm_registry_path: reg_path.clone(),
+        no_prewarm: true,
+        max_prewarm: 4,
+    };
+
+    let d1_backend = Arc::clone(&fake1) as Arc<dyn VmBackend>;
+    let d1_cfg = cfg1.clone();
+    let d1_stop = Arc::clone(&stop1);
+    let d1_thread = std::thread::spawn(move || {
+        run_unix_vmhost_daemon(d1_backend, d1_cfg, d1_stop, false).unwrap();
+    });
+
+    // Wait for daemon socket to come online.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let ping = loop {
+        if let Some(p) = probe_unix_vmhost_socket(&sock_path) {
+            break p;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "unix vmhost daemon did not start"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(ping.warm_vm_v1);
+    assert_eq!(ping.backend_name, "fake");
+
+    // Socket permissions must be owner-only 0600.
+    let sock_mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(sock_mode, 0o600, "vmhost.sock must have 0600 permissions");
+
+    // A duplicate daemon on the same lock_path must fail closed with LockConflict.
+    let dup_err = run_unix_vmhost_daemon(
+        Arc::new(FakeVmBackend::new()),
+        cfg1.clone(),
+        Arc::new(AtomicBool::new(true)),
+        false,
+    )
+    .expect_err("duplicate unix vmhost daemon must fail singleton flock");
+    assert!(
+        matches!(dup_err, VmError::LockConflict(_)),
+        "got: {dup_err:?}"
+    );
+
+    let client = UnixVmHostBackend::new("fake", sock_path.clone());
+    let caps = client.probe_host();
+    assert!(caps.available);
+
+    let mut spec = sample_spec(
+        &state_dir,
+        "acct-u1",
+        "vm-acct-u1",
+        Duration::from_secs(600),
+    );
+    spec.generation_id = "gen-u1".into();
+    std::fs::create_dir_all(spec.layers.home_disk_path.parent().unwrap()).unwrap();
+    std::fs::write(&spec.layers.kernel_path, b"k").unwrap();
+    std::fs::write(&spec.layers.base_layer_path, b"b").unwrap();
+    std::fs::write(&spec.layers.agents_layer_path, b"a").unwrap();
+    std::fs::write(&spec.layers.home_disk_path, b"h").unwrap();
+
+    // First EnsureVm cold-boots and persists warm-vms.json.
+    let h1 = client.ensure_vm(&spec).unwrap();
+    assert_eq!(fake1.ensure_count(&spec.vm_id), 1);
+
+    let reg_mode = std::fs::metadata(&reg_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(reg_mode, 0o600, "warm-vms.json must have 0600 permissions");
+
+    // Second EnsureVm with same spec reuses warm VM without re-booting.
+    let h2 = client.ensure_vm(&spec).unwrap();
+    assert_eq!(h2.runtime_id, h1.runtime_id);
+    assert_eq!(fake1.ensure_count(&spec.vm_id), 1);
+
+    let listed = client.list_warm_vms().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].vm_id, "vm-acct-u1");
+    assert_eq!(listed[0].generation_id.as_deref(), Some("gen-u1"));
+
+    // Direct EnsureVm with drifted spec fails closed (`recycle_if_idle=false`)
+    // so running VMs are never silently destroyed without guest confirmation;
+    // explicit shutdown + EnsureVm then cleanly boots gen-u2.
+    let mut spec2 = spec.clone();
+    spec2.generation_id = "gen-u2".into();
+    let drift_err = client
+        .ensure_vm(&spec2)
+        .expect_err("direct ensure_vm with drifted spec must fail closed without explicit recycle");
+    assert!(
+        drift_err.to_string().contains("mismatched spec digest"),
+        "got: {drift_err:?}"
+    );
+    client
+        .shutdown_graceful(&h1, true, Duration::from_secs(3))
+        .unwrap();
+    let h3 = client.ensure_vm(&spec2).unwrap();
+    assert_ne!(h3.runtime_id, h1.runtime_id);
+
+    // Stop daemon 1 cleanly.
+    stop1.store(true, std::sync::atomic::Ordering::Release);
+    d1_thread.join().unwrap();
+
+    // Start daemon 2 with pre-warming enabled -> must automatically boot persisted vm-acct-u1!
+    let fake2 = Arc::new(FakeVmBackend::new());
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let cfg2 = UnixVmHostDaemonConfig {
+        socket_path: sock_path.clone(),
+        lock_path: lock_path.clone(),
+        warm_registry_path: reg_path.clone(),
+        no_prewarm: false,
+        max_prewarm: 4,
+    };
+    let d2_backend = Arc::clone(&fake2) as Arc<dyn VmBackend>;
+    let d2_cfg = cfg2.clone();
+    let d2_stop = Arc::clone(&stop2);
+    let d2_thread = std::thread::spawn(move || {
+        run_unix_vmhost_daemon(d2_backend, d2_cfg, d2_stop, false).unwrap();
+    });
+
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(p) = probe_unix_vmhost_socket(&sock_path)
+            && p.warm_vm_v1
+        {
+            let vms = client.list_warm_vms().unwrap_or_default();
+            if vms.iter().any(|v| v.vm_id == "vm-acct-u1" && v.prewarmed) {
+                assert_eq!(vms[0].generation_id.as_deref(), Some("gen-u2"));
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline2,
+            "daemon 2 did not pre-warm vm-acct-u1 from warm-vms.json"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Explicit ShutdownVm removes VM from both daemon and persisted warm-vms.json.
+    client
+        .shutdown_graceful(&h3, true, Duration::from_secs(3))
+        .unwrap();
+    assert!(client.list_warm_vms().unwrap().is_empty());
+    let persisted = UnixWarmVmRegistryFile::load(&reg_path).unwrap();
+    assert!(persisted.vms.is_empty());
+
+    stop2.store(true, std::sync::atomic::Ordering::Release);
+    d2_thread.join().unwrap();
+}
+
+#[test]
+fn windows_scheduled_task_xml_and_unix_service_units_are_valid() {
+    let win_cfg = VmHostServiceConfig {
+        vmhost_exe_win: r"C:\Users\alice\.local\bin\berth-vmhost.exe".into(),
+        pipe_path: r"\\.\pipe\Berth\vmhost".into(),
+        auth_key_win: r"C:\Users\alice\.local\state\berth\vm\vmhost.key".into(),
+        warm_registry_win: r"C:\Users\alice\.local\state\berth\vm\warm-vms.json".into(),
+        log_file_win: r"C:\Users\alice\.local\state\berth\vm\vmhost.log".into(),
+        owner_sid: "S-1-5-21-1000-2000-3000-1001".into(),
+        working_dir_win: r"C:\Users\alice\.local\state\berth\vm".into(),
+    };
+    let xml = build_vmhost_scheduled_task_xml(&win_cfg).unwrap();
+    assert!(xml.contains("<UserId>S-1-5-18</UserId>"));
+    assert!(xml.contains("<BootTrigger>"));
+    assert!(xml.contains("<LogonTrigger>"));
+    assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+    assert!(xml.contains("<RestartOnFailure>"));
+    assert!(xml.contains("--owner-sid"));
+    assert!(xml.contains("--warm-registry"));
+    assert!(xml.contains("--log-file"));
+
+    let bom_bytes = encode_utf16le_bom(&xml);
+    assert_eq!(&bom_bytes[..2], &[0xFF, 0xFE]);
+
+    // Invalid SID must fail closed.
+    let mut bad_cfg = win_cfg.clone();
+    bad_cfg.owner_sid = "NOT-A-SID".into();
+    assert!(build_vmhost_scheduled_task_xml(&bad_cfg).is_err());
+
+    // macOS LaunchAgent plist generation & validation.
+    let plist = build_macos_launchagent_plist(
+        Path::new("/Users/alice/.local/bin/berth"),
+        Path::new("/Users/alice/.local/state/berth"),
+        Path::new("/Users/alice/.local/state/berth/vm/vmhost.log"),
+    )
+    .unwrap();
+    assert!(plist.contains("<string>com.berth.vmhost</string>"));
+    assert!(plist.contains("<key>RunAtLoad</key>"));
+    assert!(plist.contains("<key>KeepAlive</key>"));
+    assert!(plist.contains("<string>service</string>"));
+    assert!(plist.contains("<string>run</string>"));
+    assert!(
+        build_macos_launchagent_plist(
+            Path::new("relative/berth"),
+            Path::new("/tmp/s"),
+            Path::new("/tmp/l"),
+        )
+        .is_err()
+    );
+
+    // Linux systemd --user unit generation & validation.
+    let unit = build_linux_systemd_user_unit(
+        Path::new("/home/alice/.local/bin/berth"),
+        Path::new("/home/alice/.local/state/berth"),
+        Path::new("/home/alice/.local/state/berth/vm/vmhost.log"),
+    )
+    .unwrap();
+    assert!(unit.contains("ExecStart=\"/home/alice/.local/bin/berth\" vm service run --state-dir \"/home/alice/.local/state/berth\""));
+    assert!(unit.contains("Restart=always"));
+    assert!(unit.contains("RestartSec=3"));
+    assert!(unit.contains("WantedBy=default.target"));
+    assert!(
+        build_linux_systemd_user_unit(
+            Path::new("relative/berth"),
+            Path::new("/tmp/s"),
+            Path::new("/tmp/l"),
+        )
+        .is_err()
+    );
+
+    // Systemd unit escapes literal `%` in user paths while preserving `%h/.local/bin`.
+    let pct_unit = build_linux_systemd_user_unit(
+        Path::new("/home/a%20b/bin/berth"),
+        Path::new("/home/a%20b/state"),
+        Path::new("/home/a%20b/vmhost.log"),
+    )
+    .unwrap();
+    assert!(pct_unit.contains("/home/a%%20b/bin/berth"));
+    assert!(pct_unit.contains("/home/a%%20b/state"));
+    assert!(pct_unit.contains("StandardOutput=append:/home/a%%20b/vmhost.log"));
+    assert!(pct_unit.contains("%h/.local/bin"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn vm_manager_with_unix_vmhost_daemon_reattaches_blocks_direct_fallback_and_recycles_drift() {
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let store_dir = tmp.path().join("images");
+    let store = Arc::new(ImageStore::open(&store_dir));
+    std::fs::create_dir_all(store.generations_dir().join("gen-u-1")).unwrap();
+    std::fs::write(store.generations_dir().join("gen-u-1/manifest.json"), b"{}").unwrap();
+    std::fs::create_dir_all(store.generations_dir().join("gen-u-2")).unwrap();
+    std::fs::write(store.generations_dir().join("gen-u-2/manifest.json"), b"{}").unwrap();
+    std::fs::create_dir_all(store.refs_dir()).unwrap();
+
+    let sock_path = tmp.path().join("vmhost-e2e.sock");
+    let lock_path = tmp.path().join("vmhost-e2e.lock");
+    let reg_path = tmp.path().join("warm-vms-e2e.json");
+
+    let fake = Arc::new(FakeVmBackend::new());
+    let stop = Arc::new(AtomicBool::new(false));
+    let cfg = UnixVmHostDaemonConfig {
+        socket_path: sock_path.clone(),
+        lock_path,
+        warm_registry_path: reg_path,
+        no_prewarm: true,
+        max_prewarm: 4,
+    };
+    let d_backend = Arc::clone(&fake) as Arc<dyn VmBackend>;
+    let d_stop = Arc::clone(&stop);
+    let d_thread = std::thread::spawn(move || {
+        run_unix_vmhost_daemon(d_backend, cfg, d_stop, false).unwrap();
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while probe_unix_vmhost_socket(&sock_path).is_none() {
+        assert!(Instant::now() < deadline, "daemon did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let make_client = || {
+        let f = Arc::clone(&fake);
+        Arc::new(
+            UnixVmHostBackend::new("fake", sock_path.clone())
+                .with_transport_override(Arc::new(move |h| f.open_transport(h))),
+        ) as Arc<dyn VmBackend>
+    };
+
+    let mut spec = sample_spec(
+        &state_dir,
+        "acct-e2e",
+        "vm-acct-e2e",
+        Duration::from_secs(600),
+    );
+    spec.generation_id = "gen-u-1".into();
+    std::fs::create_dir_all(spec.layers.home_disk_path.parent().unwrap()).unwrap();
+    std::fs::write(&spec.layers.kernel_path, b"k").unwrap();
+    std::fs::write(&spec.layers.base_layer_path, b"b").unwrap();
+    std::fs::write(&spec.layers.agents_layer_path, b"a").unwrap();
+    std::fs::write(&spec.layers.home_disk_path, b"h").unwrap();
+
+    // 1. Session 1 cold-boots via VmManager + UnixVmHostBackend.
+    let mgr1 = VmManager::new(make_client(), VmManagerConfig::default())
+        .with_image_store(Arc::clone(&store));
+    let lease1 = mgr1.acquire_session(&spec, "s1").await.unwrap();
+    let rt1 = lease1.handle.runtime_id.clone();
+
+    // Unresolved projection MUST block warm detach and keep transport open!
+    lease1.transport.mark_projection_unresolved("s1");
+    let detach_refused = mgr1
+        .detach_all_warm()
+        .await
+        .expect_err("unresolved projection must refuse warm detach");
+    assert!(matches!(detach_refused, VmError::SessionSync(_)));
+    assert!(!lease1.transport.is_closed());
+    lease1.transport.mark_projection_resolved("s1");
+
+    // Clean detach releases session lock while daemon keeps VM + VM-lifetime home.img.lock.
+    drop(lease1);
+    assert_eq!(mgr1.detach_all_warm().await.unwrap(), 1);
+    assert!(fake.is_running(&spec.vm_id));
+    assert!(
+        is_home_disk_lock_held(&spec.layers.home_disk_path),
+        "daemon must retain VM-lifetime <home>.lock across CLI detach"
+    );
+
+    // 2. Direct-backend fallback (e.g. BERTH_VM_NO_WARM=1) MUST fail closed with LockConflict!
+    let direct_mgr = VmManager::new(
+        Arc::new(FakeVmBackend::new()) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    )
+    .with_image_store(Arc::clone(&store));
+    let dual_writer_err = direct_mgr
+        .acquire_session(&spec, "s-direct")
+        .await
+        .expect_err("direct backend must NEVER launch a second VM against running warm home disk");
+    assert!(
+        matches!(dual_writer_err, VmError::LockConflict(_)),
+        "got: {dual_writer_err:?}"
+    );
+
+    // 3. Session 2 immediately reattaches via VmManager WITHOUT rejecting its own session lock!
+    let mgr2 = VmManager::new(make_client(), VmManagerConfig::default())
+        .with_image_store(Arc::clone(&store));
+    let lease2 = mgr2.acquire_session(&spec, "s2").await.unwrap();
+    assert_eq!(
+        lease2.handle.runtime_id, rt1,
+        "sequential VmManager reattach must reuse exact warm runtime_id"
+    );
+
+    // 4. Concurrent Session 3 while Session 2 is active fails closed with LockConflict!
+    let mgr3 = VmManager::new(make_client(), VmManagerConfig::default())
+        .with_image_store(Arc::clone(&store));
+    let concurrent_err = mgr3
+        .acquire_session(&spec, "s3")
+        .await
+        .expect_err("concurrent VmManager session on same warm account must fail closed");
+    assert!(
+        matches!(concurrent_err, VmError::LockConflict(_)),
+        "got: {concurrent_err:?}"
+    );
+
+    drop(lease2);
+    assert_eq!(mgr2.detach_all_warm().await.unwrap(), 1);
+
+    // 5. Drifted generation recycles cleanly through VmManager + UnixVmHostBackend!
+    let mut spec2 = spec.clone();
+    spec2.generation_id = "gen-u-2".into();
+    let mgr4 = VmManager::new(make_client(), VmManagerConfig::default())
+        .with_image_store(Arc::clone(&store));
+    let lease4 = mgr4.acquire_session(&spec2, "s4").await.unwrap();
+    assert_ne!(
+        lease4.handle.runtime_id, rt1,
+        "drifted generation must recycle onto a fresh warm VM"
+    );
+    assert_eq!(
+        store
+            .list_refs()
+            .unwrap()
+            .get(&spec.vm_id)
+            .map(String::as_str),
+        Some("gen-u-2")
+    );
+    drop(lease4);
+    assert_eq!(mgr4.detach_all_warm().await.unwrap(), 1);
+
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    d_thread.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_vmhost_long_state_dirs_produce_distinct_fallback_sockets() {
+    let long_a = PathBuf::from(format!("/tmp/{}/state-a", "a".repeat(80)));
+    let long_b = PathBuf::from(format!("/tmp/{}/state-b", "a".repeat(80)));
+    let sock_a = resolve_unix_vmhost_socket_path(&long_a);
+    let sock_b = resolve_unix_vmhost_socket_path(&long_b);
+    assert_ne!(
+        sock_a, sock_b,
+        "distinct long state directories must NEVER collide on /tmp fallback socket"
+    );
+    assert!(sock_a.to_string_lossy().len() <= 85);
+    assert!(sock_b.to_string_lossy().len() <= 85);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn warm_vm_busy_open_transport_direct_first_and_persisted_drift_fail_closed_cleanly() {
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store_dir = tmp.path().join("images");
+    let store = Arc::new(ImageStore::open(&store_dir));
+    for g in [
+        "gen-busy",
+        "gen-dir-a",
+        "gen-dir-b",
+        "gen-pers-old",
+        "gen-pers-new",
+    ] {
+        std::fs::create_dir_all(store.generations_dir().join(g)).unwrap();
+        std::fs::write(store.generations_dir().join(g).join("manifest.json"), b"{}").unwrap();
+    }
+    std::fs::create_dir_all(store.refs_dir()).unwrap();
+
+    // 1. P0 #1: Busy LockConflict from `open_transport` on warm VM MUST preserve live VM & ref pin.
+    let fake_busy = Arc::new(FakeVmBackend::new().with_persistent_warm_vm(true));
+    let mut spec_busy = sample_spec(
+        tmp.path(),
+        "acct-busy",
+        "vm-acct-busy",
+        Duration::from_secs(600),
+    );
+    spec_busy.generation_id = "gen-busy".into();
+    std::fs::create_dir_all(spec_busy.layers.home_disk_path.parent().unwrap()).unwrap();
+    std::fs::write(&spec_busy.layers.home_disk_path, b"home").unwrap();
+
+    let mgr_b1 = VmManager::new(
+        Arc::clone(&fake_busy) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    )
+    .with_image_store(Arc::clone(&store));
+    let lease_b1 = mgr_b1.acquire_session(&spec_busy, "sb1").await.unwrap();
+    drop(lease_b1);
+    mgr_b1.detach_all_warm().await.unwrap();
+
+    fake_busy.set_faults(FakeFaultConfig {
+        fail_open_transport: Some("VM 'vm-acct-busy' is busy (1 active session)".into()),
+        ..FakeFaultConfig::default()
+    });
+    let mgr_b2 = VmManager::new(
+        Arc::clone(&fake_busy) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    )
+    .with_image_store(Arc::clone(&store));
+    let err_busy = mgr_b2
+        .acquire_session(&spec_busy, "sb2")
+        .await
+        .expect_err("busy open_transport must fail closed with LockConflict");
+    assert!(
+        matches!(err_busy, VmError::LockConflict(_)),
+        "got: {err_busy:?}"
+    );
+    assert!(
+        fake_busy.is_running(&spec_busy.vm_id),
+        "busy open_transport must NEVER force_kill the existing live warm VM"
+    );
+    assert!(
+        fake_busy.shutdown_records().is_empty(),
+        "busy open_transport must trigger zero shutdown/force_kill calls"
+    );
+    assert_eq!(
+        store
+            .list_refs()
+            .unwrap()
+            .get(&spec_busy.vm_id)
+            .map(String::as_str),
+        Some("gen-busy")
+    );
+
+    // 2. P0 #3: Host-side unpreserved projection marker blocks drift recycling across CLI restarts.
+    crate::vm::write_unpreserved_projection_marker(
+        &spec_busy.layers.home_disk_path,
+        &spec_busy.vm_id,
+        "volatile tmpfs turn unpreserved",
+    )
+    .unwrap();
+    fake_busy.set_faults(FakeFaultConfig::default());
+    let mut spec_busy_drift = spec_busy.clone();
+    spec_busy_drift.generation_id = "gen-dir-b".into();
+    let mgr_b3 = VmManager::new(
+        Arc::clone(&fake_busy) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    )
+    .with_image_store(Arc::clone(&store));
+    let err_marker = mgr_b3
+        .acquire_session(&spec_busy_drift, "sb3")
+        .await
+        .expect_err("unpreserved projection marker must block drift recycling");
+    assert!(
+        matches!(err_marker, VmError::SessionSync(_)),
+        "got: {err_marker:?}"
+    );
+    assert!(fake_busy.is_running(&spec_busy.vm_id));
+    crate::vm::clear_unpreserved_projection_marker(&spec_busy.layers.home_disk_path);
+
+    // 3. P1 #5 & P1 #8: Direct-first keeps pin, and persisted non-running generation drift recovers.
+    let sock_path = tmp.path().join("vmhost-p1.sock");
+    let lock_path = tmp.path().join("vmhost-p1.lock");
+    let reg_path = tmp.path().join("warm-vms-p1.json");
+    let fake_daemon = Arc::new(FakeVmBackend::new());
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut pre_reg = UnixWarmVmRegistryFile::default();
+    let mut spec_pers_old = sample_spec(
+        tmp.path(),
+        "acct-pers",
+        "vm-acct-pers",
+        Duration::from_secs(600),
+    );
+    spec_pers_old.generation_id = "gen-pers-old".into();
+    std::fs::create_dir_all(spec_pers_old.layers.home_disk_path.parent().unwrap()).unwrap();
+    std::fs::write(&spec_pers_old.layers.kernel_path, b"k").unwrap();
+    std::fs::write(&spec_pers_old.layers.base_layer_path, b"b").unwrap();
+    std::fs::write(&spec_pers_old.layers.agents_layer_path, b"a").unwrap();
+    std::fs::write(&spec_pers_old.layers.home_disk_path, b"h").unwrap();
+    pre_reg.upsert("vm-acct-pers", spec_pers_old.clone(), 100);
+    pre_reg.save_atomic(&reg_path).unwrap();
+    store
+        .acquire_ref("vm-acct-pers", Some("gen-pers-old"))
+        .unwrap();
+
+    let cfg = UnixVmHostDaemonConfig {
+        socket_path: sock_path.clone(),
+        lock_path,
+        warm_registry_path: reg_path,
+        no_prewarm: true,
+        max_prewarm: 0,
+    };
+    let d_backend = Arc::clone(&fake_daemon) as Arc<dyn VmBackend>;
+    let d_stop = Arc::clone(&stop);
+    let d_thread = std::thread::spawn(move || {
+        run_unix_vmhost_daemon(d_backend, cfg, d_stop, false).unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while probe_unix_vmhost_socket(&sock_path).is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let make_client = || {
+        let f = Arc::clone(&fake_daemon);
+        Arc::new(
+            UnixVmHostBackend::new("fake", sock_path.clone())
+                .with_transport_override(Arc::new(move |h| f.open_transport(h))),
+        ) as Arc<dyn VmBackend>
+    };
+
+    // P1 #5: Direct-first on gen-dir-a holds <home>.lock and pins gen-dir-a;
+    // daemon-mode launch requesting gen-dir-b MUST fail closed and preserve gen-dir-a pin!
+    let mut spec_dir_a = sample_spec(
+        tmp.path(),
+        "acct-dir",
+        "vm-acct-dir",
+        Duration::from_secs(600),
+    );
+    spec_dir_a.generation_id = "gen-dir-a".into();
+    std::fs::create_dir_all(spec_dir_a.layers.home_disk_path.parent().unwrap()).unwrap();
+    std::fs::write(&spec_dir_a.layers.home_disk_path, b"h").unwrap();
+    let direct_mgr = VmManager::new(
+        Arc::new(FakeVmBackend::new()) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    )
+    .with_image_store(Arc::clone(&store));
+    let _direct_lease = direct_mgr
+        .acquire_session(&spec_dir_a, "sd1")
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .list_refs()
+            .unwrap()
+            .get("vm-acct-dir")
+            .map(String::as_str),
+        Some("gen-dir-a")
+    );
+
+    let mut spec_dir_b = spec_dir_a.clone();
+    spec_dir_b.generation_id = "gen-dir-b".into();
+    let daemon_mgr_dir = VmManager::new(make_client(), VmManagerConfig::default())
+        .with_image_store(Arc::clone(&store));
+    let dir_conflict = daemon_mgr_dir
+        .acquire_session(&spec_dir_b, "sd2")
+        .await
+        .expect_err("daemon launch against direct-first VM must fail closed");
+    assert!(
+        matches!(dir_conflict, VmError::LockConflict(_)),
+        "got: {dir_conflict:?}"
+    );
+    assert_eq!(
+        store
+            .list_refs()
+            .unwrap()
+            .get("vm-acct-dir")
+            .map(String::as_str),
+        Some("gen-dir-a"),
+        "direct-first VM's generation pin MUST remain intact"
+    );
+    drop(_direct_lease);
+    direct_mgr.shutdown_all(false).await.unwrap();
+
+    // P1 #8: Persisted non-running record on gen-pers-old with stale pin ->
+    // daemon-mode launch requesting gen-pers-new clears stale entry/pin and boots cleanly!
+    let mut spec_pers_new = spec_pers_old.clone();
+    spec_pers_new.generation_id = "gen-pers-new".into();
+    let mgr_pers = VmManager::new(make_client(), VmManagerConfig::default())
+        .with_image_store(Arc::clone(&store));
+    let lease_pers = mgr_pers
+        .acquire_session(&spec_pers_new, "sp1")
+        .await
+        .expect("drifted persisted non-running record must not block reattachment");
+    assert_eq!(
+        store
+            .list_refs()
+            .unwrap()
+            .get("vm-acct-pers")
+            .map(String::as_str),
+        Some("gen-pers-new")
+    );
+    drop(lease_pers);
+    // Ordinary non-detach shutdown on UnixVmHostBackend must pass its session owner token cleanly!
+    mgr_pers.shutdown_all(true).await.unwrap();
+
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    d_thread.join().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn warm_vm_round3_safety_invariants_preserve_live_vm_and_corrupt_registry() {
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store_dir = tmp.path().join("images");
+    let store = Arc::new(ImageStore::open(&store_dir));
+    std::fs::create_dir_all(store.generations_dir().join("gen-r3")).unwrap();
+    std::fs::write(store.generations_dir().join("gen-r3/manifest.json"), b"{}").unwrap();
+    std::fs::create_dir_all(store.refs_dir()).unwrap();
+
+    // 1. P0 #1: Failed warm reattachment (`ensure_vm` returns Backend error, e.g.
+    //    registry save failure) MUST preserve live warm VM and generation pin!
+    let fake = Arc::new(FakeVmBackend::new().with_persistent_warm_vm(true));
+    let mut spec = sample_spec(
+        tmp.path(),
+        "acct-r3",
+        "vm-acct-r3",
+        Duration::from_secs(600),
+    );
+    spec.generation_id = "gen-r3".into();
+    std::fs::create_dir_all(spec.layers.home_disk_path.parent().unwrap()).unwrap();
+    std::fs::write(&spec.layers.home_disk_path, b"home").unwrap();
+
+    let mgr1 = VmManager::new(
+        Arc::clone(&fake) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    )
+    .with_image_store(Arc::clone(&store));
+    let lease1 = mgr1.acquire_session(&spec, "r3-1").await.unwrap();
+    drop(lease1);
+    mgr1.detach_all_warm().await.unwrap();
+
+    fake.set_faults(FakeFaultConfig {
+        fail_ensure_vm: Some("failed persisting warm VM registry".into()),
+        ..FakeFaultConfig::default()
+    });
+    let mgr2 = VmManager::new(
+        Arc::clone(&fake) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    )
+    .with_image_store(Arc::clone(&store));
+    let ensure_err = mgr2
+        .acquire_session(&spec, "r3-2")
+        .await
+        .expect_err("failed warm reattach must surface backend error");
+    assert!(
+        ensure_err.to_string().contains("failed persisting"),
+        "got: {ensure_err:?}"
+    );
+    assert!(
+        fake.is_running(&spec.vm_id),
+        "failed warm reattach MUST preserve existing live warm VM"
+    );
+    assert!(
+        fake.shutdown_records().is_empty(),
+        "failed warm reattach MUST NOT call force_kill"
+    );
+    assert_eq!(
+        store
+            .list_refs()
+            .unwrap()
+            .get(&spec.vm_id)
+            .map(String::as_str),
+        Some("gen-r3"),
+        "failed warm reattach MUST preserve generation ref pin"
+    );
+
+    // 2. P0 #4: Durable projection marker blocks forced teardown without guest confirmation.
+    fake.set_faults(FakeFaultConfig::default());
+    crate::vm::write_unpreserved_projection_marker(
+        &spec.layers.home_disk_path,
+        &spec.vm_id,
+        "unrecovered volatile tmpfs",
+    )
+    .unwrap();
+    let mgr3 = VmManager::new(
+        Arc::clone(&fake) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    )
+    .with_image_store(Arc::clone(&store));
+    let lease3 = mgr3.acquire_session(&spec, "r3-3").await.unwrap();
+    drop(lease3);
+    let shutdown_err = mgr3
+        .shutdown_all(false)
+        .await
+        .expect_err("durable projection marker must refuse shutdown without __shutdown_ready__");
+    assert!(
+        matches!(shutdown_err, VmError::SessionSync(_)),
+        "got: {shutdown_err:?}"
+    );
+    assert!(
+        crate::vm::read_unpreserved_projection_marker(&spec.layers.home_disk_path).is_some(),
+        "durable projection marker MUST remain intact when guest has not confirmed safe shutdown"
+    );
+    assert!(fake.is_running(&spec.vm_id));
+    crate::vm::clear_unpreserved_projection_marker(&spec.layers.home_disk_path);
+
+    // 3. P1 #11: Corrupt `warm-vms.json` disables writes and preserves original bytes on disk.
+    let sock_path = tmp.path().join("vmhost-corrupt.sock");
+    let lock_path = tmp.path().join("vmhost-corrupt.lock");
+    let reg_path = tmp.path().join("warm-vms-corrupt.json");
+    let corrupt_bytes = b"{ not valid json !!!";
+    std::fs::write(&reg_path, corrupt_bytes).unwrap();
+
+    let fake_c = Arc::new(FakeVmBackend::new());
+    let stop_c = Arc::new(AtomicBool::new(false));
+    let cfg_c = UnixVmHostDaemonConfig {
+        socket_path: sock_path.clone(),
+        lock_path,
+        warm_registry_path: reg_path.clone(),
+        no_prewarm: false,
+        max_prewarm: 4,
+    };
+    let dc_backend = Arc::clone(&fake_c) as Arc<dyn VmBackend>;
+    let dc_stop = Arc::clone(&stop_c);
+    let dc_thread = std::thread::spawn(move || {
+        run_unix_vmhost_daemon(dc_backend, cfg_c, dc_stop, false).unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while probe_unix_vmhost_socket(&sock_path).is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let client_c = UnixVmHostBackend::new("fake", sock_path.clone());
+    let mut spec_c = sample_spec(
+        tmp.path(),
+        "acct-corrupt",
+        "vm-acct-corrupt",
+        Duration::from_secs(600),
+    );
+    spec_c.generation_id = "gen-r3".into();
+    std::fs::create_dir_all(spec_c.layers.home_disk_path.parent().unwrap()).unwrap();
+    std::fs::write(&spec_c.layers.home_disk_path, b"home").unwrap();
+
+    let list_err = client_c
+        .list_warm_vms()
+        .expect_err("corrupt warm-vms.json must fail ListVms instead of confirming empty absence");
+    assert!(
+        list_err.to_string().contains("failed to load on startup"),
+        "got: {list_err:?}"
+    );
+    let reg_err = client_c
+        .ensure_vm(&spec_c)
+        .expect_err("corrupt warm-vms.json must refuse registry write");
+    assert!(
+        reg_err.to_string().contains("failed to load on startup"),
+        "got: {reg_err:?}"
+    );
+    assert_eq!(
+        std::fs::read(&reg_path).unwrap(),
+        corrupt_bytes,
+        "corrupt warm-vms.json MUST NOT be overwritten with empty state"
+    );
+    assert!(
+        !fake_c.is_running(&spec_c.vm_id),
+        "freshly created VM must be rolled back when registry write fails"
+    );
+
+    stop_c.store(true, std::sync::atomic::Ordering::Release);
+    dc_thread.join().unwrap();
+
+    // 4. P1 #9: Quiesce atomically blocks new admissions and resumes cleanly on rollback.
+    let sock_q = tmp.path().join("vmhost-quiesce.sock");
+    let lock_q = tmp.path().join("vmhost-quiesce.lock");
+    let reg_q = tmp.path().join("warm-vms-quiesce.json");
+    let fake_q = Arc::new(FakeVmBackend::new());
+    let stop_q = Arc::new(AtomicBool::new(false));
+    let cfg_q = UnixVmHostDaemonConfig {
+        socket_path: sock_q.clone(),
+        lock_path: lock_q,
+        warm_registry_path: reg_q,
+        no_prewarm: true,
+        max_prewarm: 0,
+    };
+    let dq_backend = Arc::clone(&fake_q) as Arc<dyn VmBackend>;
+    let dq_stop = Arc::clone(&stop_q);
+    let dq_thread = std::thread::spawn(move || {
+        run_unix_vmhost_daemon(dq_backend, cfg_q, dq_stop, false).unwrap();
+    });
+    let deadline_q = Instant::now() + Duration::from_secs(5);
+    while probe_unix_vmhost_socket(&sock_q).is_none() {
+        assert!(Instant::now() < deadline_q);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let client_q = UnixVmHostBackend::new("fake", sock_q.clone());
+    client_q.quiesce(true).unwrap();
+    let q_err = client_q
+        .ensure_vm(&spec_c)
+        .expect_err("quiesced daemon must reject new EnsureVm admissions");
+    assert!(q_err.to_string().contains("quiesced"), "got: {q_err:?}");
+    client_q.quiesce(false).unwrap();
+    let _hq = client_q
+        .ensure_vm(&spec_c)
+        .expect("resumed daemon must admit EnsureVm again");
+    // Quiesce must refuse while a VM is Running!
+    let busy_q_err = client_q
+        .quiesce(true)
+        .expect_err("quiesce must refuse while a warm VM is Running");
+    assert!(
+        busy_q_err.to_string().contains("cannot quiesce"),
+        "got: {busy_q_err:?}"
+    );
+    stop_q.store(true, std::sync::atomic::Ordering::Release);
+    dq_thread.join().unwrap();
+
+    // 5. P1 #13: Faithful XML single-pass decoding & systemd ExecStart escaped-quote parsing.
+    assert_eq!(
+        crate::vm::unix_vmhost::decode_xml_entities_single_pass("/tmp/a&amp;lt;b&apos;c"),
+        "/tmp/a&lt;b'c"
+    );
+    let unit_sample = "ExecStart=\"/usr/local/bin/berth\" vm service run --state-dir \"/var/lib/berth \\\"prod\\\" %%1\"\n";
+    assert_eq!(
+        crate::vm::unix_vmhost::parse_systemd_exec_start_state_dir(unit_sample),
+        Some(PathBuf::from("/var/lib/berth \"prod\" %1"))
+    );
+    // Unclosed quote fails closed (returns None).
+    assert_eq!(
+        crate::vm::unix_vmhost::parse_systemd_exec_start_state_dir(
+            "ExecStart=\"/usr/local/bin/berth\" --state-dir \"/unclosed"
+        ),
+        None
+    );
 }

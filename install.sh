@@ -73,6 +73,7 @@ NO_GUM=0
 NO_CHECKSUM=0
 NO_CONFIGURE=0
 NO_SKILL=0
+NO_VM_SERVICE="${BERTH_NO_VM_SERVICE:-0}"
 FORCE_INSTALL=0
 OFFLINE_TARBALL=""
 CHECKPOINT_IDENTITY=""
@@ -95,6 +96,8 @@ AGS_CODEX_SKILL_STATUS="not-attempted"
 AGS_CLAUDE_SKILL_STATUS="not-attempted"
 AGS_HOOK_STATUS="not-attempted"
 AGS_INIT_STATUS="not-attempted"
+VM_COMPANIONS_STATUS="not-attempted"
+VM_SERVICE_STATUS="not-attempted"
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Output System (Gum + ANSI Dual-Path)
@@ -298,6 +301,7 @@ print_provider_scan_notice() {
 
 try_version() {
   local cmd="$1"
+  [ -z "$OFFLINE_TARBALL" ] || return 0
   command -v "$cmd" >/dev/null 2>&1 || return 0
 
   local timeout_secs="${PROVIDER_VERSION_TIMEOUT:-1}"
@@ -1493,6 +1497,280 @@ install_ags_binary() {
   durable_sync_path "$DEST/$BINARY_NAME"
 }
 
+# ═══════════════════════════════════════════════════════════════════════════════
+# Micro-VM Companions & Persistent Warm-VM Host Service
+# ═══════════════════════════════════════════════════════════════════════════════
+
+ensure_macos_vz_entitlement() {
+  local vz_bin="$1"
+  [ "$(uname -s)" = "Darwin" ] || return 0
+  [ -x "$vz_bin" ] || return 0
+  command -v codesign >/dev/null 2>&1 || return 0
+
+  if codesign -d --entitlements :- "$vz_bin" 2>/dev/null | grep -q 'com.apple.security.virtualization'; then
+    return 0
+  fi
+
+  local ent_plist="$TMP/berth-vz-entitlements.plist"
+  cat > "$ent_plist" <<'ENT_EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.virtualization</key>
+    <true/>
+</dict>
+</plist>
+ENT_EOF
+  if codesign --force --sign - --entitlements "$ent_plist" "$vz_bin" >/dev/null 2>&1; then
+    ok "Applied com.apple.security.virtualization entitlement to $vz_bin"
+  else
+    warn "Could not codesign $vz_bin with com.apple.security.virtualization entitlement"
+  fi
+}
+
+install_bundled_companions_from_dir() {
+  local extract_dir="$1"
+  local installed_list=()
+  local comp src stage_path
+  for comp in berth-sshfs berth-vz; do
+    src=""
+    if [ -x "$extract_dir/$comp" ]; then
+      src="$extract_dir/$comp"
+    elif [ -n "${TARGET:-}" ] && [ -x "$extract_dir/berth-${TARGET}/$comp" ]; then
+      src="$extract_dir/berth-${TARGET}/$comp"
+    fi
+    if [ -n "$src" ]; then
+      stage_path="$(mktemp "$DEST/.${comp}.install.XXXXXX")" || continue
+      if install -m 0755 "$src" "$stage_path" && mv -f -- "$stage_path" "$DEST/$comp"; then
+        durable_sync_path "$DEST/$comp" || true
+        if [ "$comp" = "berth-vz" ]; then
+          ensure_macos_vz_entitlement "$DEST/$comp"
+        fi
+        installed_list+=("$comp")
+      else
+        rm -f -- "$stage_path" 2>/dev/null || true
+        warn "Failed installing bundled companion $comp into $DEST"
+      fi
+    fi
+  done
+  if [ ${#installed_list[@]} -gt 0 ]; then
+    VM_COMPANIONS_STATUS="installed (${installed_list[*]})"
+    ok "Installed Micro-VM companions to $DEST: ${installed_list[*]}"
+  fi
+}
+
+is_wsl2_host() {
+  [ "$(uname -s)" = "Linux" ] || return 1
+  if [ -n "${WSL_DISTRO_NAME:-}" ]; then
+    return 0
+  fi
+  if [ -r /proc/version ] && grep -qiE 'microsoft|wsl' /proc/version 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
+resolve_wsl2_windows_profile_dir() {
+  local win_prof=""
+  if command -v powershell.exe >/dev/null 2>&1; then
+    win_prof="$(powershell.exe -NoProfile -NonInteractive -Command '[Environment]::GetFolderPath("UserProfile")' </dev/null 2>/dev/null | tr -d '\r\n' || true)"
+  fi
+  if [ -z "$win_prof" ] && command -v cmd.exe >/dev/null 2>&1; then
+    win_prof="$(cmd.exe /d /c "echo %USERPROFILE%" </dev/null 2>/dev/null | tr -d '\r\n' || true)"
+  fi
+  [ -n "$win_prof" ] || return 1
+  if command -v wslpath >/dev/null 2>&1; then
+    wslpath -u "$win_prof" 2>/dev/null || return 1
+  else
+    return 1
+  fi
+}
+
+install_windows_companion_binary_safe() {
+  local src="$1"
+  local dst="$2"
+  local allow_stage="${3:-0}"
+  [ -f "$src" ] || return 1
+  local tmp="${dst}.tmp.$$"
+  rm -f "$tmp" 2>/dev/null || true
+  if ! cp -f "$src" "$tmp" 2>/dev/null; then
+    rm -f "$tmp" 2>/dev/null || true
+    warn "Failed staging temporary copy of $(basename "$src") near $dst"
+    return 1
+  fi
+  chmod 0755 "$tmp" 2>/dev/null || true
+  if mv -f "$tmp" "$dst" 2>/dev/null; then
+    # Clear any older staged `.new` file so a stale upgrade can never downgrade this install.
+    rm -f "${dst}.new" 2>/dev/null || true
+    return 0
+  fi
+  if [ "$allow_stage" -eq 1 ]; then
+    local staged="${dst}.new"
+    if mv -f "$tmp" "$staged" 2>/dev/null; then
+      warn "$(basename "$dst") is in use; atomically staged updated binary at $staged without disrupting active VMs"
+      return 2
+    fi
+  fi
+  rm -f "$tmp" 2>/dev/null || true
+  warn "Failed replacing $(basename "$src") at $dst"
+  return 1
+}
+
+install_wsl2_windows_companions() {
+  is_wsl2_host || return 0
+  if [ -n "$OFFLINE_TARBALL" ] || [ "$NO_CONFIGURE" -eq 1 ] || [ "$NO_VM_SERVICE" = "1" ]; then
+    return 0
+  fi
+
+  local win_profile
+  if ! win_profile="$(resolve_wsl2_windows_profile_dir)" || [ ! -d "$win_profile" ]; then
+    warn "WSL2 detected, but could not resolve Windows user profile; skipping Windows companion download"
+    VM_COMPANIONS_STATUS="wsl2-profile-unavailable"
+    return 0
+  fi
+
+  local win_bin_dir="$win_profile/.local/bin"
+  mkdir -p "$win_bin_dir" 2>/dev/null || {
+    warn "Cannot create Windows bin directory $win_bin_dir; skipping Windows companion download"
+    VM_COMPANIONS_STATUS="wsl2-dir-unwritable"
+    return 0
+  }
+
+  local win_archive="berth-x86_64-pc-windows-gnu.zip"
+  local active_ver=""
+  if [ -x "$DEST/$BINARY_NAME" ]; then
+    active_ver="$("$DEST/$BINARY_NAME" --version 2>/dev/null | head -1 | sed -E 's/[^0-9]*([0-9]+\.[0-9]+\.[0-9]+).*/v\1/')"
+  fi
+  local win_url=""
+  if [[ "$active_ver" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    win_url="https://github.com/${OWNER}/${REPO}/releases/download/${active_ver}/${win_archive}"
+  elif [ -n "${VERSION:-}" ] && [[ "$VERSION" == v* ]]; then
+    win_url="https://github.com/${OWNER}/${REPO}/releases/download/${VERSION}/${win_archive}"
+  else
+    win_url="https://github.com/${OWNER}/${REPO}/releases/latest/download/${win_archive}"
+  fi
+  local win_zip="$TMP/$win_archive"
+  local win_sha_file="$TMP/${win_archive}.sha256"
+
+  info "WSL2 detected; checking Windows Micro-VM companions (${win_archive} for ${active_ver:-${VERSION:-latest}})"
+  if ! curl -fsSL "${PROXY_ARGS[@]}" "$win_url" -o "$win_zip" 2>/dev/null; then
+    warn "Windows companion archive not found for ${active_ver:-${VERSION:-latest}} (${win_url}); keeping existing Windows binaries if present"
+    VM_COMPANIONS_STATUS="wsl2-archive-unavailable"
+    return 0
+  fi
+
+  if [ "$NO_CHECKSUM" -eq 0 ]; then
+    if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+      err "Neither sha256sum nor shasum is installed; cannot verify $win_archive (use --no-verify to override)"
+      exit 1
+    fi
+    if ! curl -fsSL "${PROXY_ARGS[@]}" "${win_url}.sha256" -o "$win_sha_file" 2>/dev/null; then
+      warn "Windows companion checksum file missing; skipping Windows companion install"
+      VM_COMPANIONS_STATUS="wsl2-checksum-missing"
+      return 0
+    fi
+    local win_expected_sha
+    win_expected_sha="$(awk '{print $1}' "$win_sha_file" | head -n 1 | tr 'A-F' 'a-f')"
+    if ! [[ "$win_expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+      err "Malformed SHA-256 checksum for $win_archive"
+      exit 1
+    fi
+    if ! verify_checksum "$win_zip" "$win_expected_sha"; then
+      err "Windows companion archive checksum verification failed"
+      exit 1
+    fi
+    if ! SIGSTORE_BUNDLE_URL="" verify_sigstore_bundle "$win_zip" "$win_url"; then
+      err "Windows companion archive signature verification failed"
+      exit 1
+    fi
+  fi
+
+  local win_extract="$TMP/win-companions"
+  mkdir -p "$win_extract"
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -qo "$win_zip" -d "$win_extract"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -m zipfile -e "$win_zip" "$win_extract"
+  elif command -v powershell.exe >/dev/null 2>&1 && command -v wslpath >/dev/null 2>&1; then
+    local w_zip w_out
+    w_zip="$(wslpath -w "$win_zip")"
+    w_out="$(wslpath -w "$win_extract")"
+    powershell.exe -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath '$w_zip' -DestinationPath '$w_out' -Force" </dev/null >/dev/null
+  else
+    warn "No unzip/python3/powershell.exe available to extract $win_archive"
+    VM_COMPANIONS_STATUS="wsl2-unzip-missing"
+    return 0
+  fi
+
+  # Fail closed before touching Windows binaries if archive is missing any required member.
+  for req_bin in berth.exe berth-bridge.exe berth-vmhost.exe; do
+    if [ ! -f "$win_extract/$req_bin" ]; then
+      warn "Windows companion archive $win_archive is incomplete (missing $req_bin); skipping partial install"
+      VM_COMPANIONS_STATUS="wsl2-archive-incomplete"
+      return 0
+    fi
+  done
+
+  local win_installed=()
+  local win_staged=()
+  local rc=0
+  rc=0; install_windows_companion_binary_safe "$win_extract/berth.exe" "$win_bin_dir/berth.exe" 1 || rc=$?
+  if [ "$rc" -eq 0 ]; then win_installed+=("berth.exe"); elif [ "$rc" -eq 2 ]; then win_staged+=("berth.exe.new"); fi
+  rc=0; install_windows_companion_binary_safe "$win_extract/berth.exe" "$win_bin_dir/bh.exe" 1 || rc=$?
+  if [ "$rc" -eq 0 ]; then win_installed+=("bh.exe"); elif [ "$rc" -eq 2 ]; then win_staged+=("bh.exe.new"); fi
+  rc=0; install_windows_companion_binary_safe "$win_extract/berth-bridge.exe" "$win_bin_dir/berth-bridge.exe" 1 || rc=$?
+  if [ "$rc" -eq 0 ]; then win_installed+=("berth-bridge.exe"); elif [ "$rc" -eq 2 ]; then win_staged+=("berth-bridge.exe.new"); fi
+  rc=0; install_windows_companion_binary_safe "$win_extract/berth-vmhost.exe" "$win_bin_dir/berth-vmhost.exe" 1 || rc=$?
+  if [ "$rc" -eq 0 ]; then win_installed+=("berth-vmhost.exe"); elif [ "$rc" -eq 2 ]; then win_staged+=("berth-vmhost.exe.new"); fi
+
+  if [ ${#win_installed[@]} -gt 0 ] && [ ${#win_staged[@]} -gt 0 ]; then
+    VM_COMPANIONS_STATUS="windows (installed: ${win_installed[*]}; deferred: ${win_staged[*]})"
+    ok "Installed Windows companions to $win_bin_dir: ${win_installed[*]}"
+    warn "Deferred in-use Windows binaries staged in $win_bin_dir: ${win_staged[*]} (once active sessions finish, stop the running berth-vmhost.exe and re-run 'berth vm service install' to promote them)"
+  elif [ ${#win_installed[@]} -gt 0 ]; then
+    VM_COMPANIONS_STATUS="windows (${win_installed[*]})"
+    ok "Installed Windows companions to $win_bin_dir: ${win_installed[*]}"
+  elif [ ${#win_staged[@]} -gt 0 ]; then
+    VM_COMPANIONS_STATUS="windows-deferred (${win_staged[*]})"
+    warn "Deferred in-use Windows binaries staged in $win_bin_dir: ${win_staged[*]} (once active sessions finish, stop the running berth-vmhost.exe and re-run 'berth vm service install' to promote them)"
+  fi
+}
+
+configure_vm_host_service() {
+  if [ -n "$OFFLINE_TARBALL" ] || [ "$NO_CONFIGURE" -eq 1 ] || [ "$NO_VM_SERVICE" = "1" ]; then
+    VM_SERVICE_STATUS="skipped"
+    return 0
+  fi
+  local bin="$DEST/$BINARY_NAME"
+  [ -x "$bin" ] || return 0
+  if ! "$bin" vm service --help >/dev/null 2>&1; then
+    VM_SERVICE_STATUS="unsupported-by-version"
+    return 0
+  fi
+
+  local svc_args=(vm service install)
+  if [ -t 0 ] && [ -t 1 ] && [ "$ASSUME_YES" -eq 0 ]; then
+    svc_args+=(--elevate)
+  else
+    svc_args+=(--no-elevate)
+  fi
+  info "Configuring persistent warm-VM host service"
+  local svc_out=""
+  if svc_out="$("$bin" "${svc_args[@]}" 2>&1)"; then
+    if printf '%s' "$svc_out" | grep -qiE 'warning:|installed=false|reachable=false'; then
+      VM_SERVICE_STATUS="partial (see warning)"
+      warn "Warm-VM host service setup finished with warnings: $(printf '%s' "$svc_out" | grep -iE 'warning:|status' | head -n 3 | tr '\n' ' ')"
+    else
+      VM_SERVICE_STATUS="installed"
+      ok "Persistent warm-VM host service configured"
+    fi
+  else
+    VM_SERVICE_STATUS="deferred"
+    warn "Warm-VM host service setup deferred: $(printf '%s' "$svc_out" | head -n 3 | tr '\n' ' ')"
+  fi
+}
+
 preflight_checks() {
   info "Running preflight checks"
   check_disk_space
@@ -1811,6 +2089,7 @@ Options:
   --no-verify        Skip checksum + signature verification (not recommended)
   --no-configure     Skip optional AGS setup
   --no-skill         Skip skill installation for Claude/Codex
+  --no-vm-service    Skip Micro-VM companion download and warm-VM host service install
   --identity FILE     Import an existing AGS age identity during initialization
   --offline TARBALL  Install from local tarball
   --force            Force reinstall even if same version is installed
@@ -1866,6 +2145,7 @@ while [ $# -gt 0 ]; do
     --no-verify)    NO_CHECKSUM=1; shift ;;
     --no-configure) NO_CONFIGURE=1; shift ;;
     --no-skill)     NO_SKILL=1; shift ;;
+    --no-vm-service) NO_VM_SERVICE=1; shift ;;
     --identity)     needs_arg "$@"; CHECKPOINT_IDENTITY="$2"; shift 2 ;;
     --force)        FORCE_INSTALL=1; shift ;;
     --offline)      needs_arg "$@"; OFFLINE_TARBALL="$2"; shift 2 ;;
@@ -2067,6 +2347,7 @@ if [ -n "$OFFLINE_TARBALL" ] && [ "$RESUME_CORE_ONLY" -eq 0 ]; then
       VERSION="v$artifact_version"
     fi
     install_ags_binary "$BIN"
+    install_bundled_companions_from_dir "$TMP"
     ok "Installed to $DEST/$BINARY_NAME (offline)"
     INSTALL_SOURCE="offline tarball"
   else
@@ -2183,6 +2464,7 @@ if [ -z "$INSTALL_SOURCE" ]; then
   [ -x "$BIN" ] || { err "Binary not found in archive"; exit 1; }
 
   install_ags_binary "$BIN"
+  install_bundled_companions_from_dir "$TMP"
   ok "Installed to $DEST/$BINARY_NAME"
   INSTALL_SOURCE="prebuilt binary ($VERSION)"
 fi
@@ -2202,6 +2484,8 @@ ln -sfn "$DEST/$BINARY_NAME" "$DEST/$SHORT_ALIAS"
 maybe_add_path
 maybe_install_completions
 configure_agents
+install_wsl2_windows_companions
+configure_vm_host_service
 
 if [ "$VERIFY" -eq 1 ]; then
   run_self_test
@@ -2248,6 +2532,8 @@ summary_lines=(
   "Berth Claude skill: $AGS_CLAUDE_SKILL_STATUS"
   "Berth hooks:        $AGS_HOOK_STATUS"
   "Berth vault:        $AGS_INIT_STATUS"
+  "VM companions:      $VM_COMPANIONS_STATUS"
+  "VM host service:    $VM_SERVICE_STATUS"
   ""
   "Get started:"
   "  bh login"

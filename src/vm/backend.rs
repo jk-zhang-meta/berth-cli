@@ -349,6 +349,33 @@ pub struct VmHandle {
     pub created_at_unix: i64,
 }
 
+/// Metadata snapshot describing a persistent warm Micro-VM currently running in
+/// a host-managed daemon (such as Windows `berth-vmhost.exe`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarmVmInfo {
+    pub vm_id: String,
+    pub runtime_id: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regional_profile: Option<RegionalProfile>,
+    #[serde(default)]
+    pub spec_digest: String,
+    #[serde(default)]
+    pub active_connections: usize,
+    #[serde(default)]
+    pub activity_known: bool,
+    #[serde(default)]
+    pub last_used_unix: i64,
+    #[serde(default)]
+    pub prewarmed: bool,
+    #[serde(default)]
+    pub has_unpreserved_projection: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_endpoint: Option<String>,
+}
+
 /// Compact platform-agnostic Micro-VM hypervisor seam.
 ///
 /// Every concrete hypervisor implementation (`FirecrackerBackend`, `HcsBackend`,
@@ -357,6 +384,77 @@ pub struct VmHandle {
 pub trait VmBackend: Send + Sync {
     /// Static human-readable backend identifier (e.g. `"firecracker"`, `"hcs"`, `"apple-vz"`).
     fn name(&self) -> &'static str;
+
+    /// Returns `true` when VMs are owned persistently by an out-of-process host
+    /// daemon (e.g. Windows `berth-vmhost.exe`) and should stay running warm
+    /// after a CLI session cleanly detaches.
+    fn supports_persistent_warm_vm(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` when the backend itself materializes/refreshes any writable
+    /// ext4 rootfs clone ONLY on cold boot / recycle / pre-warm, allowing
+    /// `VmManager` to skip client-side rootfs cloning before warm attach.
+    fn manages_writable_root_clone(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` when the host daemon itself holds the VM-lifetime
+    /// `<home_disk>.lock` for every running warm VM (preventing direct-backend
+    /// dual-writers) while CLI sessions coordinate via `<home_disk>.session.lock`.
+    fn owns_vm_lifetime_disk_lock(&self) -> bool {
+        false
+    }
+
+    /// Lists all running persistent warm VMs currently managed by the host daemon.
+    /// Returns an empty list on non-persistent backends.
+    fn list_warm_vms_info(&self) -> Result<Vec<WarmVmInfo>, VmError> {
+        Ok(Vec::new())
+    }
+
+    /// Inspects an already-running persistent warm VM on the host daemon, if any.
+    /// Returns `Ok(None)` when no live VM with `vm_id` is running (or on non-persistent backends).
+    fn inspect_warm_vm(&self, _vm_id: &str) -> Result<Option<WarmVmInfo>, VmError> {
+        Ok(None)
+    }
+
+    /// Inspects a warm VM while identifying the caller's session lock token so
+    /// daemons using `<home_disk>.session.lock` do not count the caller's own
+    /// lock as another active session.
+    fn inspect_warm_vm_for_owner(
+        &self,
+        vm_id: &str,
+        _session_owner_token: Option<&str>,
+    ) -> Result<Option<WarmVmInfo>, VmError> {
+        self.inspect_warm_vm(vm_id)
+    }
+
+    /// Ensures a running Micro-VM matching `spec`, identifying the caller's
+    /// session lock token when supported.
+    fn ensure_vm_for_owner(
+        &self,
+        spec: &AccountVmSpec,
+        _session_owner_token: Option<&str>,
+    ) -> Result<VmHandle, VmError> {
+        self.ensure_vm(spec)
+    }
+
+    /// Returns `true` when `warm` matches the desired `spec` (generation, regional
+    /// profile, and normalized runtime specification) and is safe to reuse warm.
+    fn warm_vm_matches_spec(
+        &self,
+        _warm: &WarmVmInfo,
+        _spec: &AccountVmSpec,
+    ) -> Result<bool, VmError> {
+        Ok(false)
+    }
+
+    /// Returns `Some(true)` if the backend authoritatively confirms the child
+    /// process / hypervisor for `handle` is still alive, `Some(false)` if it
+    /// has exited (reaping any zombie child process), or `None` if unknown.
+    fn is_vm_alive(&self, _handle: &VmHandle) -> Option<bool> {
+        None
+    }
 
     /// Probes host hypervisor prerequisites without mutating state.
     fn probe_host(&self) -> HostVmCapabilities;
@@ -380,12 +478,32 @@ pub trait VmBackend: Send + Sync {
         grace: Duration,
     ) -> Result<(), VmError>;
 
+    /// Requests graceful shutdown while identifying the caller's session lock
+    /// token (used during idle warm-VM drift recycling on persistent Unix daemons).
+    fn shutdown_graceful_for_owner(
+        &self,
+        handle: &VmHandle,
+        fstrim: bool,
+        grace: Duration,
+        _session_owner_token: Option<&str>,
+    ) -> Result<(), VmError> {
+        self.shutdown_graceful(handle, fstrim, grace)
+    }
+
+    /// Cancels a non-running `Persisted` warm-VM registry entry ONLY — under
+    /// the daemon's per-VM lifecycle lock, refusing with `LockConflict` if the
+    /// VM finished booting into `Running` before cancellation arrived.
+    fn cancel_persisted_warm_vm(&self, handle: &VmHandle) -> Result<(), VmError> {
+        self.shutdown_graceful(handle, false, Duration::from_secs(2))
+    }
+
     /// Immediately terminates the VM and cleans up backend-owned runtime resources.
     fn force_kill(&self, handle: &VmHandle) -> Result<(), VmError>;
 }
 
-/// Selects the appropriate production [`VmBackend`] for the current host OS.
-pub fn select_host_backend() -> Arc<dyn VmBackend> {
+/// Selects the direct in-process [`VmBackend`] for the current host OS (never
+/// delegating to `UnixVmHostBackend`; used by `berth vm service run` itself).
+pub fn select_direct_host_backend() -> Arc<dyn VmBackend> {
     if cfg!(target_os = "macos") {
         return Arc::new(AppleVzBackend::new(AppleVzConfig::default()));
     }
@@ -393,6 +511,39 @@ pub fn select_host_backend() -> Arc<dyn VmBackend> {
         return Arc::new(HcsBackend::new(HcsConfig::default()));
     }
     Arc::new(FirecrackerBackend::new(FirecrackerConfig::default()))
+}
+
+/// Selects the appropriate production [`VmBackend`] for the current host OS.
+///
+/// On macOS and Native Linux, transparently attaches to the persistent warm-VM
+/// host daemon (`<state_dir>/vm/vmhost.sock`) when it is running and
+/// `BERTH_VM_NO_WARM` is not set; otherwise falls back cleanly to the direct
+/// backend.
+pub fn select_host_backend() -> Arc<dyn VmBackend> {
+    if cfg!(windows) || detect_wsl2() {
+        return Arc::new(HcsBackend::new(HcsConfig::default()));
+    }
+    let no_warm = std::env::var("BERTH_VM_NO_WARM")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    if !no_warm {
+        let paths = crate::berth::BerthPaths::from_env();
+        let sock = crate::vm::unix_vmhost::resolve_unix_vmhost_socket_path(&paths.state_dir);
+        if let Some(ping) = crate::vm::unix_vmhost::probe_unix_vmhost_socket(&sock)
+            && ping.warm_vm_v1
+        {
+            let backend_name = if cfg!(target_os = "macos") {
+                "apple-vz"
+            } else {
+                "firecracker"
+            };
+            return Arc::new(crate::vm::unix_vmhost::UnixVmHostBackend::new(
+                backend_name,
+                sock,
+            ));
+        }
+    }
+    select_direct_host_backend()
 }
 
 /// Detects whether the current process is executing inside WSL2 Linux.
