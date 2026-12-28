@@ -3437,6 +3437,115 @@ fn host_claude_mcp_discovery_and_zero_secret_guest_config() {
     );
 }
 
+#[test]
+fn host_codex_mcp_discovery_preserves_timeouts_and_excludes_statusline_disabled_and_http() {
+    use crate::workstation::discover_host_codex_mcp_servers;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let codex_dir = home.join(".codex");
+    fs::create_dir_all(&codex_dir).unwrap();
+
+    fs::write(
+        codex_dir.join("config.toml"),
+        r#"
+[mcp_servers.playwright]
+command = "npx"
+args = ["@playwright/mcp@latest"]
+
+[mcp_servers.codegraph]
+command = "/opt/host/codegraph-mcp"
+args = ["--db", "/root/.local/state/codegraph"]
+startup_timeout_sec = 60
+cwd = "/tmp"
+[mcp_servers.codegraph.env]
+CODEGRAPH_SECRET_TOKEN = "SUPER_SECRET_CG_TOKEN"
+
+[mcp_servers.clamped_low]
+command = "/opt/host/fast-mcp"
+startup_timeout_sec = 2
+
+[mcp_servers.clamped_high]
+command = "/opt/host/slow-mcp"
+startup_timeout_sec = 999.5
+
+[mcp_servers.usage-statusline]
+command = "python3"
+args = ["-B", "-u", "/root/.local/share/agent-skills/personal-statusline/codex.py"]
+
+[mcp_servers.custom-statusline]
+command = "python3"
+args = ["-B", "/root/.local/share/personal-statusline/codex.py"]
+
+[mcp_servers.codex-helper]
+command = "python3"
+args = ["/opt/host/my-helper/codex.py"]
+
+[mcp_servers.disabled_srv]
+enabled = false
+command = "/opt/host/disabled"
+
+[mcp_servers.remote_http]
+url = "https://mcp.example.com/sse"
+
+[mcp_servers."bad;inject"]
+command = "/bin/sh"
+"#,
+    )
+    .unwrap();
+
+    let discovered = discover_host_codex_mcp_servers(&home);
+    assert_eq!(
+        discovered.keys().cloned().collect::<Vec<_>>(),
+        vec![
+            "clamped_high".to_string(),
+            "clamped_low".to_string(),
+            "codegraph".to_string(),
+            "codex-helper".to_string(),
+            "playwright".to_string(),
+        ]
+    );
+    assert_eq!(discovered["playwright"].command, "npx");
+    assert_eq!(discovered["playwright"].startup_timeout_sec, None);
+    assert_eq!(discovered["codegraph"].command, "/opt/host/codegraph-mcp");
+    assert_eq!(discovered["codegraph"].startup_timeout_sec, Some(60.0));
+    assert_eq!(discovered["clamped_low"].startup_timeout_sec, Some(10.0));
+    assert_eq!(discovered["clamped_high"].startup_timeout_sec, Some(120.0));
+
+    let dbg = format!("{:?}", discovered["codegraph"]);
+    assert!(!dbg.contains("SUPER_SECRET_CG_TOKEN"));
+    assert!(dbg.contains("CODEGRAPH_SECRET_TOKEN"));
+
+    // Verify WorkstationSshServer::mcp_server_timeouts gates on Standard mode.
+    let sb = TestSandbox::new();
+    let hub = SftpCoherenceHub::new(sb.policy_guard_posix());
+    let client_key = generate_ephemeral_ed25519_keypair("codex-mcp-client").unwrap();
+
+    let mut cfg_std = WorkstationSshConfig::new(
+        client_key.public_key().clone(),
+        WorkstationMode::Standard,
+        Arc::clone(&hub),
+        sb.workspace.clone(),
+    )
+    .unwrap();
+    cfg_std.mcp_servers = discovered.clone();
+    let srv_std = WorkstationSshServer::new(cfg_std);
+    let timeouts = srv_std.mcp_server_timeouts();
+    assert_eq!(timeouts.get("codegraph"), Some(&Some(60.0)));
+    assert_eq!(timeouts.get("playwright"), Some(&None));
+
+    let mut cfg_ro = WorkstationSshConfig::new(
+        client_key.public_key().clone(),
+        WorkstationMode::ReadOnly,
+        Arc::clone(&hub),
+        sb.workspace.clone(),
+    )
+    .unwrap();
+    cfg_ro.mcp_servers = discovered;
+    let srv_ro = WorkstationSshServer::new(cfg_ro);
+    assert!(srv_ro.mcp_server_timeouts().is_empty());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn ssh_mcp_bridge_bidirectional_stdio_unknown_injection_and_reap_on_close() {
@@ -3476,6 +3585,7 @@ async fn ssh_mcp_bridge_bidirectional_stdio_unknown_injection_and_reap_on_close(
             ],
             env: echo_env,
             cwd: None,
+            startup_timeout_sec: None,
         },
     );
     cfg.mcp_servers.insert(
@@ -3485,6 +3595,7 @@ async fn ssh_mcp_bridge_bidirectional_stdio_unknown_injection_and_reap_on_close(
             args: vec!["-c".to_string(), "echo $$; exec sleep 30".to_string()],
             env: BTreeMap::new(),
             cwd: None,
+            startup_timeout_sec: None,
         },
     );
 

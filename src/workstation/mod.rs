@@ -35,6 +35,6 @@ pub use ssh_server::{
     build_guest_workstation_mcp_config_json, build_scrubbed_host_env,
     build_scrubbed_host_env_with_region, check_and_increment_host_call_depth,
     detect_workstation_host_metadata, discover_host_claude_mcp_servers,
-    generate_ephemeral_ed25519_keypair, host_mcp_enabled_from_env, is_valid_mcp_server_name,
-    resolve_host_supported_locale,
+    discover_host_codex_mcp_servers, generate_ephemeral_ed25519_keypair, host_mcp_enabled_from_env,
+    is_valid_mcp_server_name, resolve_host_supported_locale,
 };

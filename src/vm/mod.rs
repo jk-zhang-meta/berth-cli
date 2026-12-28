@@ -27,10 +27,13 @@ pub use apple_vz::{
 };
 pub use assets::{
     AssetDiagnostic, AssetDiagnosticKind, AssetProjectionPolicy, AssetProjectionReport,
-    DISABLE_HOST_HOOKS_ENV, GUEST_WORKSTATION_SETTINGS_PATH, GUEST_WORKSTATION_SETTINGS_RELPATH,
-    MAX_ASSET_TRAVERSAL_DEPTH, WorkflowAssetProjector, build_sanitized_claude_settings_assets,
-    host_hooks_enabled_from_env, is_forbidden_secret_filename, rewrite_host_claude_paths,
-    scan_for_secret_pattern, workflow_asset_priority_tier,
+    DISABLE_HOST_HOOKS_ENV, GUEST_CODEX_CONFIG_RELPATH, GUEST_WORKSTATION_SETTINGS_PATH,
+    GUEST_WORKSTATION_SETTINGS_RELPATH, MAX_ASSET_TRAVERSAL_DEPTH, PRESERVE_HOST_MODEL_ENV,
+    WorkflowAssetProjector, build_sanitized_claude_settings_assets,
+    build_sanitized_claude_settings_assets_with_options, build_sanitized_codex_config_toml,
+    contains_host_path_leak, host_hooks_enabled_from_env, is_forbidden_secret_filename,
+    preserve_host_model_from_env, recompile_sanitized_claude_settings_for_retained_assets,
+    rewrite_host_claude_paths, scan_for_secret_pattern, workflow_asset_priority_tier,
 };
 pub use backend::{
     AccountVmSpec, DEFAULT_GUESTD_VSOCK_PORT, DEFAULT_IDLE_SHUTDOWN_TIMEOUT,

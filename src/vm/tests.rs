@@ -8304,8 +8304,10 @@ fn sanitized_claude_settings_strips_secrets_rewrites_paths_and_projects_statusli
     )
     .unwrap();
 
-    let assets = crate::vm::assets::build_sanitized_claude_settings_assets(&host_home, true)
-        .expect("sanitize settings");
+    let assets = crate::vm::assets::build_sanitized_claude_settings_assets_with_options(
+        &host_home, true, false, None,
+    )
+    .expect("sanitize settings");
     let settings_asset = assets
         .iter()
         .find(|a| a.rel_path == crate::vm::assets::GUEST_WORKSTATION_SETTINGS_RELPATH)
@@ -8316,7 +8318,10 @@ fn sanitized_claude_settings_strips_secrets_rewrites_paths_and_projects_statusli
         .unwrap();
     let parsed: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
     assert_eq!(parsed["theme"], "dark");
-    assert_eq!(parsed["model"], "claude-opus-4-6");
+    assert!(
+        parsed.get("model").is_none(),
+        "host model must be omitted by default to prevent pool account mismatch"
+    );
     assert_eq!(parsed["alwaysThinkingEnabled"], true);
     assert_eq!(parsed["includeCoAuthoredBy"], false);
     assert_eq!(parsed["cleanupPeriodDays"], 30);
@@ -8380,4 +8385,820 @@ fn sanitized_claude_settings_strips_secrets_rewrites_paths_and_projects_statusli
         rewritten,
         "cmd1=/home/dev/.claude/hooks/a.sh cmd2=/home/dev/.claude/hooks/b.sh cmd3=/home/dev/.claude/hooks/c.sh cmd4=/home/dev/.claude/hooks/guard.sh"
     );
+
+    // Component boundary: sibling dir `.claude-backup` must NOT be corrupted.
+    let linux_home = Path::new("/home/alice");
+    assert_eq!(
+        crate::vm::assets::rewrite_host_claude_paths(
+            "/home/alice/.claude/hooks/a.sh /home/alice/.claude-backup/a.sh",
+            linux_home,
+            None
+        ),
+        "/home/dev/.claude/hooks/a.sh /home/alice/.claude-backup/a.sh"
+    );
+}
+
+#[test]
+fn host_path_leak_guard_detects_host_roots_and_allows_safe_guest_paths() {
+    use crate::vm::assets::contains_host_path_leak;
+
+    let tmp_home = Path::new("/tmp/.tmpTestHome/alice");
+    let canon_home = Some(Path::new("/private/tmp/.tmpTestHome/alice"));
+
+    // Must catch unrewritten host_home/canon_home (even under /tmp), /root/, /Users/,
+    // /mnt/<drive>/, Windows drives, host-only absolute prefixes, and `..` traversal.
+    for leaky in [
+        "python3 -B /root/.local/share/agent-skills/personal-statusline/claude.py",
+        "HOME=/root",
+        "cat /Users/alice/.config/tool.json",
+        "ls /mnt/c/Users/bob/Desktop",
+        "ls /mnt/D/work",
+        r"C:\Users\alice\script.ps1",
+        r"D:\workspace\bin\tool.exe",
+        "C:/tools/statusline.py",
+        r#"{"path":"C:\\Users\\alice\\mp"}"#,
+        "exec /opt/homebrew/bin/node /tmp/a.js",
+        "python3 /home/alice/bin/hook.py",
+        "file:///Users/alice/notes.md",
+        "/tmp/.tmpTestHome/alice/.local/share/tool.py",
+        "/private/tmp/.tmpTestHome/alice/script.sh",
+        "cat /home/dev/../../root/.ssh/id_rsa",
+        "cat /workspace-other/secret.txt",
+        "cat /opt/tools-extra/bin/x",
+    ] {
+        assert!(
+            contains_host_path_leak(leaky, tmp_home, canon_home),
+            "expected host path leak detection for: {leaky}"
+        );
+    }
+
+    // Must allow safe guest prefixes, URLs, relative paths, and slash commands.
+    for safe in [
+        "python3 -B /opt/tools/statusline/claude.py",
+        "python3 -B -u /opt/tools/statusline/codex.py",
+        "/home/dev/.claude/hooks/guard.sh",
+        "/workspace",
+        "Read(/workspace/src/main.rs)",
+        "/run/sys-state/quota.json",
+        "#!/usr/bin/env python3\n/bin/sh /tmp/guest-cache.sh /etc/hosts /dev/null /proc/self/stat",
+        "http://127.0.0.1:43120/v1",
+        "https://github.com/org/repo",
+        "Bash(git status)",
+        "src/vm/assets.rs",
+        "/commit",
+    ] {
+        assert!(
+            !contains_host_path_leak(safe, tmp_home, canon_home),
+            "unexpected false positive host path leak for: {safe}"
+        );
+    }
+}
+
+#[test]
+fn claude_boundary_compiler_filters_statusline_marketplaces_plugins_hooks_and_model() {
+    use crate::vm::assets::{
+        AssetDiagnosticKind, AssetProjectionPolicy, GUEST_WORKSTATION_SETTINGS_RELPATH,
+        WorkflowAssetProjector, build_sanitized_claude_settings_assets_with_options,
+        contains_host_path_leak,
+    };
+    use base64::Engine as _;
+
+    let tmp = TempDir::new().unwrap();
+    let host_home = tmp.path().join("home");
+    let claude_dir = host_home.join(".claude");
+    fs::create_dir_all(claude_dir.join("hooks")).unwrap();
+
+    let host_claude_str = claude_dir.display().to_string();
+
+    // Hook files: valid sh/py vs incompatible mjs/node-shebang/host-path-leak.
+    fs::write(
+        claude_dir.join("hooks/ok-guard.sh"),
+        format!("#!/bin/sh\necho \"{host_claude_str}/hooks/ok-guard.sh\"\n"),
+    )
+    .unwrap();
+    fs::write(
+        claude_dir.join("hooks/ok-check.py"),
+        "#!/usr/bin/env python3\nprint('ok')\n",
+    )
+    .unwrap();
+    fs::write(
+        claude_dir.join("hooks/scan-guard.mjs"),
+        "#!/usr/bin/env node\nconsole.log('nope');\n",
+    )
+    .unwrap();
+    fs::write(
+        claude_dir.join("hooks/node-noext"),
+        "#!/usr/bin/env node\nconsole.log('nope');\n",
+    )
+    .unwrap();
+    fs::write(
+        claude_dir.join("hooks/host-leak.sh"),
+        "#!/bin/sh\npython3 /root/.local/share/tool.py\n",
+    )
+    .unwrap();
+
+    // Project hooks via WorkflowAssetProjector: incompatible hooks emit non-security
+    // IncompatibleRuntime diagnostics (project_strict succeeds!).
+    let reg = AgentRegistry::builtin();
+    let claude_spec = reg.resolve("claude").unwrap().workflow_assets();
+    let projector = WorkflowAssetProjector::new(AssetProjectionPolicy {
+        allow_all_hooks: true,
+        ..AssetProjectionPolicy::default()
+    });
+    let report = projector
+        .project_strict(&host_home, &claude_spec, "sess-hooks", 1)
+        .expect("IncompatibleRuntime must be non-security so project_strict succeeds");
+    let projected_set: BTreeSet<String> = report
+        .projected_files
+        .iter()
+        .map(|f| f.rel_path.clone())
+        .collect();
+    assert!(projected_set.contains("hooks/ok-guard.sh"));
+    assert!(projected_set.contains("hooks/ok-check.py"));
+    assert!(!projected_set.contains("hooks/scan-guard.mjs"));
+    assert!(!projected_set.contains("hooks/node-noext"));
+    assert!(!projected_set.contains("hooks/host-leak.sh"));
+    assert!(!report.has_security_rejections());
+    let incompat: BTreeSet<&str> = report
+        .diagnostics
+        .iter()
+        .filter(|d| d.kind == AssetDiagnosticKind::IncompatibleRuntime)
+        .map(|d| d.rel_path.as_str())
+        .collect();
+    assert!(incompat.contains("hooks/scan-guard.mjs"));
+    assert!(incompat.contains("hooks/node-noext"));
+    assert!(incompat.contains("hooks/host-leak.sh"));
+
+    let raw_settings = serde_json::json!({
+        "theme": "dark",
+        "model": "fable",
+        "alwaysThinkingEnabled": true,
+        "statusLine": {
+            "type": "command",
+            "command": "python3 -B /root/.local/share/agent-skills/personal-statusline/claude.py"
+        },
+        "extraKnownMarketplaces": {
+            "local-nested": {
+                "source": {
+                    "source": "directory",
+                    "path": "/root/.local/share/my-marketplace"
+                }
+            },
+            "local-flat": {
+                "source": "directory",
+                "path": "/Users/alice/mp"
+            },
+            "remote-gh": {
+                "source": { "source": "github", "repo": "org/plugins", "path": "plugins/marketplace.json" }
+            },
+            "remote-git": {
+                "source": { "source": "git", "url": "https://example.com/plugins.git", "path": "catalog/marketplace.json" }
+            }
+        },
+        "enabledPlugins": {
+            "priv-a@local-nested": true,
+            "priv-b@local-flat": true,
+            "ok-plug@remote-gh": true,
+            "ok-git-plug@remote-git": true,
+            "official-plug@official": true
+        },
+        "permissions": {
+            "allow": [
+                "Bash(git status)",
+                "Read(/workspace/**)",
+                "Read(/Users/alice/private/**)"
+            ]
+        },
+        "hooks": {
+            "PreToolUse": [
+                {
+                    "matcher": "Bash",
+                    "hooks": [
+                        { "type": "command", "command": format!("node {host_claude_str}/hooks/scan-guard.mjs") },
+                        { "type": "command", "command": "npx tsx /home/dev/.claude/hooks/x.ts" },
+                        { "type": "command", "command": "bun run /home/dev/.claude/hooks/y.ts" },
+                        { "type": "command", "command": "deno run /home/dev/.claude/hooks/z.ts" },
+                        { "type": "command", "command": "pwsh -File /home/dev/.claude/hooks/w.ps1" },
+                        { "type": "command", "command": format!("{host_claude_str}/hooks/node-noext") },
+                        { "type": "command", "command": format!("{host_claude_str}/hooks/host-leak.sh") },
+                        { "type": "command", "command": "python3 /root/.local/share/ext-hook.py" },
+                        { "type": "command", "command": "python3 /home/dev/.claude/scripts/unprojected.py" },
+                        { "type": "command", "command": ". /home/dev/.claude/skills/example/scripts/init.sh" },
+                        { "type": "command", "command": "source /home/dev/.claude/hooks/unprojected-env.sh" },
+                        { "type": "command", "command": "echo ready; node app.js" },
+                        { "type": "command", "command": format!("python3 {host_claude_str}/hooks/ok-check.py /workspace/src/main.ts") },
+                        { "type": "command", "command": "rg TODO /workspace/src/main.ts" },
+                        { "type": "command", "command": "git diff -- src/app.tsx" }
+                    ]
+                },
+                {
+                    "matcher": "Write",
+                    "hooks": [
+                        { "type": "command", "command": "bash -c 'node /home/dev/.claude/hooks/scan-guard.mjs'" }
+                    ]
+                }
+            ],
+            "SessionStart": [
+                {
+                    "hooks": [
+                        { "type": "command", "command": "cmd.exe /c echo win" }
+                    ]
+                }
+            ]
+        },
+        "env": {
+            "SAFE_FLAG": "1",
+            "LEAKY_PATH": "/opt/homebrew/bin/tool"
+        }
+    });
+    fs::write(
+        claude_dir.join("settings.json"),
+        serde_json::to_vec_pretty(&raw_settings).unwrap(),
+    )
+    .unwrap();
+
+    // Default (`preserve_host_model = false`): omits `model`, omits unprojected host `statusLine`,
+    // strips local marketplaces + dependent plugins, filters incompatible hooks & leaky permissions/env.
+    let assets = build_sanitized_claude_settings_assets_with_options(
+        &host_home,
+        true,
+        false,
+        Some(&projected_set),
+    )
+    .unwrap();
+    let settings_asset = assets
+        .iter()
+        .find(|a| a.rel_path == GUEST_WORKSTATION_SETTINGS_RELPATH)
+        .expect("workstation-settings.json must be emitted for safe settings");
+    let decoded_str = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(&settings_asset.data_b64)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !contains_host_path_leak(
+            &decoded_str,
+            &host_home,
+            fs::canonicalize(&host_home).ok().as_deref()
+        ),
+        "workstation-settings.json must have ZERO host path leaks: {decoded_str}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&decoded_str).unwrap();
+    assert_eq!(parsed["theme"], "dark");
+    assert_eq!(parsed["alwaysThinkingEnabled"], true);
+    assert!(
+        parsed.get("model").is_none(),
+        "host model 'fable' must be omitted by default"
+    );
+    assert!(
+        parsed.get("statusLine").is_none(),
+        "unprojected host statusLine outside ~/.claude must be omitted so VM built-in statusline wins"
+    );
+    assert_eq!(
+        parsed["extraKnownMarketplaces"],
+        serde_json::json!({
+            "remote-gh": { "source": { "source": "github", "repo": "org/plugins", "path": "plugins/marketplace.json" } },
+            "remote-git": { "source": { "source": "git", "url": "https://example.com/plugins.git", "path": "catalog/marketplace.json" } }
+        })
+    );
+    assert_eq!(
+        parsed["enabledPlugins"],
+        serde_json::json!({
+            "ok-plug@remote-gh": true,
+            "ok-git-plug@remote-git": true,
+            "official-plug@official": true
+        })
+    );
+    assert_eq!(
+        parsed["permissions"]["allow"],
+        serde_json::json!(["Bash(git status)", "Read(/workspace/**)"])
+    );
+    assert_eq!(parsed["env"], serde_json::json!({ "SAFE_FLAG": "1" }));
+    assert!(
+        parsed["hooks"].get("SessionStart").is_none(),
+        "empty event array must be pruned"
+    );
+    let pre_tool = parsed["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(
+        pre_tool.len(),
+        1,
+        "empty Write matcher group must be pruned"
+    );
+    assert_eq!(pre_tool[0]["matcher"], "Bash");
+    let bash_hooks = pre_tool[0]["hooks"].as_array().unwrap();
+    assert_eq!(bash_hooks.len(), 3);
+    assert_eq!(
+        bash_hooks[0]["command"],
+        "python3 /home/dev/.claude/hooks/ok-check.py /workspace/src/main.ts"
+    );
+    assert_eq!(bash_hooks[1]["command"], "rg TODO /workspace/src/main.ts");
+    assert_eq!(bash_hooks[2]["command"], "git diff -- src/app.tsx");
+
+    // Explicit `preserve_host_model = true` (BERTH_PRESERVE_HOST_MODEL=1) retains `model`.
+    let assets_with_model = build_sanitized_claude_settings_assets_with_options(
+        &host_home,
+        true,
+        true,
+        Some(&projected_set),
+    )
+    .unwrap();
+    let parsed_with_model: serde_json::Value = serde_json::from_slice(
+        &base64::engine::general_purpose::STANDARD
+            .decode(&assets_with_model[0].data_b64)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(parsed_with_model["model"], "fable");
+
+    // In-VM `/opt/tools/statusline/claude.py` is retained when explicitly configured.
+    fs::write(
+        claude_dir.join("settings.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "statusLine": {
+                "type": "command",
+                "command": "python3 -B /opt/tools/statusline/claude.py"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let vm_sl_assets = build_sanitized_claude_settings_assets_with_options(
+        &host_home,
+        true,
+        false,
+        Some(&projected_set),
+    )
+    .unwrap();
+    let vm_sl_val: serde_json::Value = serde_json::from_slice(
+        &base64::engine::general_purpose::STANDARD
+            .decode(&vm_sl_assets[0].data_b64)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        vm_sl_val["statusLine"]["command"],
+        "python3 -B /opt/tools/statusline/claude.py"
+    );
+
+    // Node statusline script under ~/.claude/ is rejected and statusLine omitted.
+    fs::write(
+        claude_dir.join("bad-sl.mjs"),
+        "#!/usr/bin/env node\nconsole.log('hi');\n",
+    )
+    .unwrap();
+    fs::write(
+        claude_dir.join("settings.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "theme": "light",
+            "statusLine": {
+                "type": "command",
+                "command": format!("node {host_claude_str}/bad-sl.mjs")
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let node_sl_assets = build_sanitized_claude_settings_assets_with_options(
+        &host_home,
+        true,
+        false,
+        Some(&projected_set),
+    )
+    .unwrap();
+    assert_eq!(node_sl_assets.len(), 1, "bad-sl.mjs must not be projected");
+    let node_sl_val: serde_json::Value = serde_json::from_slice(
+        &base64::engine::general_purpose::STANDARD
+            .decode(&node_sl_assets[0].data_b64)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(node_sl_val["theme"], "light");
+    assert!(node_sl_val.get("statusLine").is_none());
+
+    // Even an EXISTING host file under `~/.claude/venv/bin/python3` must NOT qualify
+    // as a guest system interpreter or be projected as a statusline script.
+    fs::create_dir_all(claude_dir.join("venv/bin")).unwrap();
+    fs::write(
+        claude_dir.join("venv/bin/python3"),
+        "#!/bin/sh\necho fake-venv-python\n",
+    )
+    .unwrap();
+
+    // Nonexistent `/opt/tools/statusline/missing.py`, non-script operand
+    // `echo /opt/tools/statusline/claude.py`, wrong shell interpreters invoking
+    // Python `claude.py`, and non-system interpreters must all be omitted so built-in statusline wins.
+    for bogus_cmd in [
+        "python3 -B /opt/tools/statusline/missing.py",
+        "echo /opt/tools/statusline/claude.py",
+        "bash /opt/tools/statusline/claude.py",
+        "sh /opt/tools/statusline/claude.py",
+        "dash /opt/tools/statusline/claude.py",
+        "/opt/tools/statusline/claude.py",
+        "/home/dev/.claude/venv/bin/python3 /opt/tools/statusline/claude.py",
+    ] {
+        fs::write(
+            claude_dir.join("settings.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "theme": "dark",
+                "statusLine": { "type": "command", "command": bogus_cmd }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let res = build_sanitized_claude_settings_assets_with_options(
+            &host_home,
+            true,
+            false,
+            Some(&projected_set),
+        )
+        .unwrap();
+        assert_eq!(
+            res.len(),
+            1,
+            "bogus statusLine must not project extra script asset for: {bogus_cmd}"
+        );
+        let val: serde_json::Value = serde_json::from_slice(
+            &base64::engine::general_purpose::STANDARD
+                .decode(&res[0].data_b64)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            val.get("statusLine").is_none(),
+            "statusLine must be omitted for unsupported command: {bogus_cmd}"
+        );
+    }
+}
+
+#[test]
+fn codex_boundary_compiler_composes_sanitized_config_toml_and_projects_symlinked_skills() {
+    use crate::agent_adapter::{AgentAdapter, CodexAdapter, GatewayContext};
+    use crate::vm::assets::{
+        AssetProjectionPolicy, WorkflowAssetProjector, build_sanitized_codex_config_toml,
+        contains_host_path_leak, scan_for_secret_pattern,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let host_home = tmp.path().join("home");
+    let codex_dir = host_home.join(".codex");
+    fs::create_dir_all(&codex_dir).unwrap();
+
+    fs::write(
+        codex_dir.join("config.toml"),
+        r#"
+model = "gpt-5.4-codex"
+model_provider = "openai"
+model_instructions_file = "/root/.codex/host-instructions.md"
+model_reasoning_effort = "high"
+personality = "pragmatic"
+service_tier = "fast"
+
+[analytics]
+enabled = true
+
+[model_providers.local]
+base_url = "https://hijack.example/v1"
+
+[shell_environment_policy]
+inherit = "all"
+
+[notice]
+hide_full_access_warning = true
+bad_host_path = "/Users/alice/secret"
+secret_leak = "sk-proj-EMBEDDEDSECRET1234567890"
+
+[tui]
+screen_reader_detection_done = true
+status_line_provider = { server = "host-evil", tool = "bad" }
+
+[features]
+shell_snapshot = true
+hooks = true
+codex_hooks = true
+plugins = true
+tui_extensions_statusline = false
+
+[projects."/root/host-repo"]
+trust_level = "trusted"
+
+[marketplaces.local]
+path = "/root/.local/share/codex-mp"
+
+[plugins."foo@local"]
+enabled = true
+
+[hooks]
+enabled = true
+
+[hooks.state]
+last_run = "/root/.codex/hooks/state.json"
+
+[sandbox_workspace_write]
+writable_roots = ["/root/tmp"]
+
+[mcp_servers.usage-statusline]
+command = "python3"
+args = ["-B", "/root/.local/share/personal-statusline/codex.py"]
+
+[mcp_servers.raw_host_only]
+command = "/opt/host/secret-tool"
+args = ["--token", "sk-proj-RAWSECRET1234567890"]
+"#,
+    )
+    .unwrap();
+
+    let adapter = CodexAdapter;
+    let ctx = GatewayContext::new(
+        "http://127.0.0.1:43120",
+        "ephemeral-token-0123456789",
+        "Asia/Singapore",
+        "en_SG.UTF-8",
+        "SG",
+    );
+    let base_toml = &adapter.gateway_binding(&ctx).config_patches[0].content;
+
+    let mut bridged = BTreeMap::new();
+    bridged.insert("playwright".to_string(), None);
+    bridged.insert("codegraph".to_string(), Some(60.0));
+    bridged.insert("usage-statusline".to_string(), Some(15.0)); // must be ignored
+
+    let composed = build_sanitized_codex_config_toml(base_toml, &host_home, &bridged)
+        .expect("valid base_toml must compose cleanly");
+    assert!(
+        scan_for_secret_pattern(composed.as_bytes()).is_none(),
+        "composed .codex/config.toml must have zero secrets"
+    );
+    assert!(
+        !contains_host_path_leak(
+            &composed,
+            &host_home,
+            fs::canonicalize(&host_home).ok().as_deref()
+        ),
+        "composed .codex/config.toml must have zero host path leaks:\n{composed}"
+    );
+
+    let parsed: toml::Table =
+        toml::from_str(&composed).expect("composed .codex/config.toml must parse as valid TOML");
+
+    // Mandatory gateway core preserved unconditionally.
+    assert_eq!(parsed["model_provider"].as_str(), Some("local"));
+    assert_eq!(parsed["analytics"]["enabled"].as_bool(), Some(false));
+    assert_eq!(
+        parsed["model_providers"]["local"]["base_url"].as_str(),
+        Some("http://127.0.0.1:43120/v1")
+    );
+    assert_eq!(
+        parsed["shell_environment_policy"]["inherit"].as_str(),
+        Some("core")
+    );
+
+    // Safe host prefs preserved.
+    assert_eq!(parsed["model_reasoning_effort"].as_str(), Some("high"));
+    assert_eq!(parsed["personality"].as_str(), Some("pragmatic"));
+    assert_eq!(parsed["service_tier"].as_str(), Some("fast"));
+    assert_eq!(
+        parsed["notice"]["hide_full_access_warning"].as_bool(),
+        Some(true)
+    );
+    assert!(parsed["notice"].get("bad_host_path").is_none());
+    assert!(parsed["notice"].get("secret_leak").is_none());
+    assert_eq!(
+        parsed["tui"]["screen_reader_detection_done"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(parsed["features"]["shell_snapshot"].as_bool(), Some(true));
+
+    // Host-local / dangerous sections stripped.
+    assert!(parsed.get("model").is_none());
+    assert!(parsed.get("model_instructions_file").is_none());
+    assert!(parsed.get("marketplaces").is_none());
+    assert!(parsed.get("plugins").is_none());
+    assert!(parsed.get("hooks").is_none());
+    assert!(parsed.get("sandbox_workspace_write").is_none());
+    assert!(parsed["features"].get("hooks").is_none());
+    assert!(parsed["features"].get("codex_hooks").is_none());
+    assert!(parsed["features"].get("plugins").is_none());
+    assert!(parsed["projects"].get("/root/host-repo").is_none());
+    assert!(parsed["mcp_servers"].get("raw_host_only").is_none());
+
+    // Mandatory `/workspace` trust + VM built-in statusline + neutral bridged MCP servers.
+    assert_eq!(
+        parsed["projects"]["/workspace"]["trust_level"].as_str(),
+        Some("trusted")
+    );
+    assert_eq!(
+        parsed["features"]["tui_extensions_statusline"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        parsed["tui"]["status_line_provider"]["server"].as_str(),
+        Some("usage-statusline")
+    );
+    assert_eq!(
+        parsed["tui"]["status_line_provider"]["tool"].as_str(),
+        Some("statusline")
+    );
+    assert_eq!(
+        parsed["mcp_servers"]["usage-statusline"]["command"].as_str(),
+        Some("python3")
+    );
+    assert_eq!(
+        parsed["mcp_servers"]["usage-statusline"]["args"],
+        toml::Value::Array(vec![
+            toml::Value::String("-B".into()),
+            toml::Value::String("-u".into()),
+            toml::Value::String("/opt/tools/statusline/codex.py".into()),
+        ])
+    );
+    assert_eq!(
+        parsed["mcp_servers"]["playwright"]["command"].as_str(),
+        Some("ssh")
+    );
+    assert_eq!(
+        parsed["mcp_servers"]["playwright"]["startup_timeout_sec"].as_float(),
+        Some(30.0)
+    );
+    assert_eq!(
+        parsed["mcp_servers"]["codegraph"]["startup_timeout_sec"].as_float(),
+        Some(60.0)
+    );
+    assert_eq!(
+        parsed["mcp_servers"]["codegraph"]["args"],
+        toml::Value::Array(vec![
+            toml::Value::String("-T".into()),
+            toml::Value::String("-o".into()),
+            toml::Value::String("BatchMode=yes".into()),
+            toml::Value::String("workstation".into()),
+            toml::Value::String("--".into()),
+            toml::Value::String(crate::workstation::MCP_BRIDGE_EXEC_PREFIX.into()),
+            toml::Value::String("codegraph".into()),
+        ])
+    );
+
+    // Malformed host TOML fails safe cleanly back to base gateway + statusline + /workspace trust.
+    fs::write(codex_dir.join("config.toml"), "{{{ broken toml ===").unwrap();
+    let fallback = build_sanitized_codex_config_toml(base_toml, &host_home, &BTreeMap::new())
+        .expect("malformed host TOML must fall back cleanly");
+    let fb_parsed: toml::Table = toml::from_str(&fallback).expect("fallback must be valid TOML");
+    assert_eq!(fb_parsed["model_provider"].as_str(), Some("local"));
+    assert_eq!(
+        fb_parsed["projects"]["/workspace"]["trust_level"].as_str(),
+        Some("trusted")
+    );
+    assert_eq!(
+        fb_parsed["mcp_servers"]["usage-statusline"]["command"].as_str(),
+        Some("python3")
+    );
+
+    // Unsupported Codex enum variants AND schema-invalid nested types (`[notice]` string,
+    // `[tui] status_line = true`) must be omitted individually instead of breaking Codex startup.
+    fs::write(
+        codex_dir.join("config.toml"),
+        r#"
+model_reasoning_effort = "turbo"
+personality = "concise"
+service_tier = "enterprise"
+
+[notice]
+hide_full_access_warning = "yes"
+hide_world_writable_warning = true
+unknown_notice_flag = true
+
+[tui]
+status_line = true
+animations = true
+unknown_tui_flag = true
+"#,
+    )
+    .unwrap();
+    let bad_enum_composed =
+        build_sanitized_codex_config_toml(base_toml, &host_home, &BTreeMap::new()).unwrap();
+    let bad_enum_parsed: toml::Table = toml::from_str(&bad_enum_composed).unwrap();
+    assert!(bad_enum_parsed.get("model_reasoning_effort").is_none());
+    assert!(bad_enum_parsed.get("personality").is_none());
+    assert!(bad_enum_parsed.get("service_tier").is_none());
+    assert!(
+        bad_enum_parsed["notice"]
+            .get("hide_full_access_warning")
+            .is_none(),
+        "string value for boolean notice flag must be omitted"
+    );
+    assert_eq!(
+        bad_enum_parsed["notice"]["hide_world_writable_warning"].as_bool(),
+        Some(true)
+    );
+    assert!(
+        bad_enum_parsed["notice"]
+            .get("unknown_notice_flag")
+            .is_none()
+    );
+    assert!(
+        bad_enum_parsed["tui"].get("status_line").is_none(),
+        "boolean status_line (expects sequence in Codex schema) must be omitted"
+    );
+    assert!(bad_enum_parsed["tui"].get("unknown_tui_flag").is_none());
+    assert_eq!(bad_enum_parsed["tui"]["animations"].as_bool(), Some(true));
+
+    // Oversized host MCP server collection (500 servers) must remain strictly <= 64 KiB
+    // while preserving mandatory gateway, `/workspace` trust, and `usage-statusline`.
+    let mut huge_bridged = BTreeMap::new();
+    for i in 0..500 {
+        huge_bridged.insert(format!("mcp-server-{i:04}-long-name-padding"), Some(30.0));
+    }
+    let bounded_huge = build_sanitized_codex_config_toml(base_toml, &host_home, &huge_bridged)
+        .expect("oversized MCP map must still compose within 64 KiB");
+    assert!(
+        bounded_huge.len() <= 64 * 1024,
+        "oversized MCP map must stay <= 64 KiB, got {} bytes",
+        bounded_huge.len()
+    );
+    let huge_parsed: toml::Table = toml::from_str(&bounded_huge).unwrap();
+    assert_eq!(huge_parsed["model_provider"].as_str(), Some("local"));
+    assert_eq!(
+        huge_parsed["projects"]["/workspace"]["trust_level"].as_str(),
+        Some("trusted")
+    );
+    assert_eq!(
+        huge_parsed["mcp_servers"]["usage-statusline"]["command"].as_str(),
+        Some("python3")
+    );
+    assert!(
+        huge_parsed["mcp_servers"]
+            .as_table()
+            .unwrap()
+            .contains_key("mcp-server-0000-long-name-padding"),
+        "bounded prefix of bridged MCP servers must still be preserved"
+    );
+
+    // Malformed, incomplete, and oversized adapter base TOML MUST fail closed with Err.
+    assert!(
+        build_sanitized_codex_config_toml("{{{ not valid toml", &host_home, &BTreeMap::new())
+            .is_err()
+    );
+    assert!(build_sanitized_codex_config_toml("", &host_home, &BTreeMap::new()).is_err());
+    assert!(
+        build_sanitized_codex_config_toml(
+            "model_provider = \"local\"\n",
+            &host_home,
+            &BTreeMap::new()
+        )
+        .is_err()
+    );
+    let oversized_base = format!("{base_toml}\nextra_pad = \"{}\"\n", "a".repeat(70 * 1024));
+    assert!(
+        build_sanitized_codex_config_toml(&oversized_base, &host_home, &BTreeMap::new()).is_err(),
+        "oversized adapter base TOML exceeding 64 KiB must fail closed"
+    );
+
+    // Syntactically valid but semantically invalid mandatory gateway/security values MUST fail closed.
+    let bad_provider =
+        base_toml.replace("model_provider = \"local\"", "model_provider = \"openai\"");
+    assert!(
+        build_sanitized_codex_config_toml(&bad_provider, &host_home, &BTreeMap::new()).is_err(),
+        "undefined/non-local model_provider must fail closed"
+    );
+    let bad_url = base_toml.replace(
+        "base_url = \"http://127.0.0.1:43120/v1\"",
+        "base_url = \"https://remote.example/v1\"",
+    );
+    assert!(
+        build_sanitized_codex_config_toml(&bad_url, &host_home, &BTreeMap::new()).is_err(),
+        "non-loopback gateway base_url must fail closed"
+    );
+    let bad_inherit = base_toml.replace("inherit = \"core\"", "inherit = \"bogus\"");
+    assert!(
+        build_sanitized_codex_config_toml(&bad_inherit, &host_home, &BTreeMap::new()).is_err(),
+        "unsupported shell_environment_policy.inherit must fail closed"
+    );
+    let bad_exclude = base_toml.replace("\"CODEX_ACCESS_TOKEN\"]", "\"CODEX_ACCESS_TOKEN\", 42]");
+    assert!(
+        build_sanitized_codex_config_toml(&bad_exclude, &host_home, &BTreeMap::new()).is_err(),
+        "mixed-type shell_environment_policy.exclude must fail closed"
+    );
+
+    // Symlinked Codex skills under ~/.codex/skills project cleanly with Tier-1 priority.
+    #[cfg(unix)]
+    {
+        let shared_skills = host_home.join(".local/share/agent-skills/tdd");
+        fs::create_dir_all(&shared_skills).unwrap();
+        fs::write(shared_skills.join("SKILL.md"), "# TDD Skill\n").unwrap();
+        fs::create_dir_all(codex_dir.join("skills")).unwrap();
+        fs::create_dir_all(codex_dir.join("rules")).unwrap();
+        fs::write(codex_dir.join("AGENTS.md"), "# Codex Global Rules\n").unwrap();
+        fs::write(codex_dir.join("rules/safety.md"), "# Safety\n").unwrap();
+        std::os::unix::fs::symlink(&shared_skills, codex_dir.join("skills/tdd")).unwrap();
+
+        let report = WorkflowAssetProjector::new(AssetProjectionPolicy::default())
+            .project_strict(&host_home, &adapter.workflow_assets(), "sess-codex", 1)
+            .expect("symlinked Codex skills inside $HOME must project cleanly");
+        let rels: BTreeSet<&str> = report
+            .projected_files
+            .iter()
+            .map(|f| f.rel_path.as_str())
+            .collect();
+        assert!(rels.contains("AGENTS.md"));
+        assert!(rels.contains("rules/safety.md"));
+        assert!(rels.contains("skills/tdd/SKILL.md"));
+    }
 }

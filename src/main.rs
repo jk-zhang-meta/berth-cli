@@ -5890,14 +5890,12 @@ fn cmd_berth_launch_inner(
     // STRICTLY BEFORE auth/leasing so an uninitialized host NEVER wastes or leaks a lease,
     // and `--dry-run` outputs the complete Micro-VM launch plan without acquiring a lease.
     let vm_ready = preflight_vm_readiness(&paths.state_dir, berth::vm::select_host_backend())?;
-    let host_mcp_servers = if canonical_agent == "claude"
-        && !tool_opts.no_tools
-        && berth::workstation::host_mcp_enabled_from_env()
-    {
-        berth::workstation::discover_host_claude_mcp_servers(&real_home, &workspace_dir)
-    } else {
-        std::collections::BTreeMap::new()
-    };
+    let host_mcp_servers = discover_host_mcp_servers_for_agent(
+        canonical_agent,
+        &real_home,
+        &workspace_dir,
+        !tool_opts.no_tools,
+    );
     let vm_workspace = std::sync::Arc::new(VmWorkspaceBinding::build_with_mcp(
         &workspace_dir,
         &real_home,
@@ -8345,6 +8343,10 @@ impl VmWorkspaceBinding {
         self.ssh_server.mcp_server_names()
     }
 
+    fn mcp_server_timeouts(&self) -> std::collections::BTreeMap<String, Option<f64>> {
+        self.ssh_server.mcp_server_timeouts()
+    }
+
     fn metadata(&self) -> WorkspaceMountGrantMetadata {
         WorkspaceMountGrantMetadata {
             export_name: self.mount_grant.export_name.clone(),
@@ -8984,7 +8986,7 @@ fn build_vm_interactive_dry_run_plan(
         "en_US.UTF-8",
         "US",
     );
-    let binding = adapter.gateway_binding(&gateway_ctx);
+    let mut binding = adapter.gateway_binding(&gateway_ctx);
     binding
         .assert_clean_env()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -8997,6 +8999,13 @@ fn build_vm_interactive_dry_run_plan(
 
     let prompt_injection = adapter.prompt_injection();
     let mcp_server_names = workspace.mcp_server_names();
+    let mcp_server_timeouts = workspace.mcp_server_timeouts();
+    enrich_codex_config_patches(
+        spec.id,
+        &mut binding.config_patches,
+        real_home,
+        &mcp_server_timeouts,
+    )?;
     let include_hooks = berth::vm::host_hooks_enabled_from_env();
     let mut dry_priority = Vec::new();
     for patch in &binding.config_patches {
@@ -9023,7 +9032,7 @@ fn build_vm_interactive_dry_run_plan(
         std::sync::Arc::new(berth::vm::DisabledEgressConnector),
         false,
     );
-    let (dry_host_msg, dry_projected_files, dry_diagnostics_count, dry_scan_error) =
+    let (dry_bounded_sync, dry_projected_files, dry_diagnostics_count, dry_scan_error) =
         match default_vm_workflow_projector().project(
             real_home,
             &adapter.workflow_assets(),
@@ -9031,14 +9040,22 @@ fn build_vm_interactive_dry_run_plan(
             2,
         ) {
             Ok(report) => {
-                dry_priority.extend(build_claude_host_priority_assets(
+                let host_msg =
+                    (!report.projected_files.is_empty()).then(|| report.sync_message.clone());
+                let (bounded, _, _) = pack_vm_workflow_sync(
                     spec.id,
                     real_home,
                     include_hooks,
+                    berth::vm::preserve_host_model_from_env(),
                     &mcp_server_names,
-                ));
+                    dry_priority,
+                    host_msg,
+                    true,
+                    "dry-run-interactive",
+                    2,
+                )?;
                 (
-                    (!report.projected_files.is_empty()).then(|| report.sync_message.clone()),
+                    bounded,
                     report
                         .projected_files
                         .iter()
@@ -9048,10 +9065,27 @@ fn build_vm_interactive_dry_run_plan(
                     None,
                 )
             }
-            Err(err) => (None, Vec::new(), 0usize, Some(err.to_string())),
+            Err(err) => {
+                let bounded = if spec.id == "codex" || !dry_priority.is_empty() {
+                    let (b, _, _) = pack_vm_workflow_sync(
+                        spec.id,
+                        real_home,
+                        include_hooks,
+                        berth::vm::preserve_host_model_from_env(),
+                        &mcp_server_names,
+                        dry_priority,
+                        None,
+                        false,
+                        "dry-run-interactive",
+                        2,
+                    )?;
+                    b
+                } else {
+                    None
+                };
+                (bounded, Vec::new(), 0usize, Some(err.to_string()))
+            }
         };
-    let (dry_bounded_sync, _, _) =
-        merge_workflow_sync_files(dry_priority, dry_host_msg, "dry-run-interactive", 2);
 
     let mut argv = vec![spec.binary_name.to_string()];
     argv.extend(prompt_injection.cli_args.iter().cloned());
@@ -9330,6 +9364,103 @@ impl VmStatusPublisher {
     }
 }
 
+fn discover_host_mcp_servers_for_agent_with_flag(
+    agent_id: &str,
+    real_home: &Path,
+    workspace_root: &Path,
+    enabled: bool,
+) -> std::collections::BTreeMap<String, berth::workstation::HostMcpServerSpec> {
+    if !enabled {
+        return std::collections::BTreeMap::new();
+    }
+    match agent_id {
+        "claude" => berth::workstation::discover_host_claude_mcp_servers(real_home, workspace_root),
+        "codex" => berth::workstation::discover_host_codex_mcp_servers(real_home),
+        _ => std::collections::BTreeMap::new(),
+    }
+}
+
+fn discover_host_mcp_servers_for_agent(
+    agent_id: &str,
+    real_home: &Path,
+    workspace_root: &Path,
+    enabled: bool,
+) -> std::collections::BTreeMap<String, berth::workstation::HostMcpServerSpec> {
+    discover_host_mcp_servers_for_agent_with_flag(
+        agent_id,
+        real_home,
+        workspace_root,
+        enabled && berth::workstation::host_mcp_enabled_from_env(),
+    )
+}
+
+/// Enriches adapter-generated `.codex/config.toml` `GuestConfigFile` patches with
+/// safe host preferences, mandatory `/workspace` trust, VM built-in statusline,
+/// and neutral SSH-bridged host Codex MCP servers. Fails closed on invalid base TOML.
+fn enrich_codex_config_patches(
+    agent_id: &str,
+    patches: &mut [berth::agent_adapter::GuestConfigFile],
+    real_home: &Path,
+    bridged_mcp_servers: &std::collections::BTreeMap<String, Option<f64>>,
+) -> anyhow::Result<()> {
+    if agent_id != "codex" {
+        return Ok(());
+    }
+    for patch in patches {
+        if patch.guest_path.trim_start_matches('/') == berth::vm::GUEST_CODEX_CONFIG_RELPATH {
+            patch.content = berth::vm::build_sanitized_codex_config_toml(
+                &patch.content,
+                real_home,
+                bridged_mcp_servers,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Enriches `.codex/config.toml` inside pre-built `SyncedAssetFile` priority lists
+/// (used by `WorkspaceBoundExecDriver` which receives immutable `CompiledExecInvocation`).
+/// Fails closed if a mandatory `.codex/config.toml` payload is corrupt or invalid TOML.
+fn enrich_codex_priority_assets(
+    agent_id: &str,
+    priority_files: &mut [berth_protocol::SyncedAssetFile],
+    real_home: &Path,
+    bridged_mcp_servers: &std::collections::BTreeMap<String, Option<f64>>,
+) -> anyhow::Result<()> {
+    if agent_id != "codex" {
+        return Ok(());
+    }
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    for file in priority_files {
+        if file.rel_path != berth::vm::GUEST_CODEX_CONFIG_RELPATH {
+            continue;
+        }
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&file.data_b64)
+            .map_err(|e| anyhow::anyhow!("decode base .codex/config.toml asset: {e}"))?;
+        let base_toml = String::from_utf8(decoded)
+            .map_err(|e| anyhow::anyhow!("base .codex/config.toml asset is not UTF-8: {e}"))?;
+        let enriched = berth::vm::build_sanitized_codex_config_toml(
+            &base_toml,
+            real_home,
+            bridged_mcp_servers,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let raw = enriched.as_bytes();
+        let digest = sha2::Sha256::digest(raw);
+        let mut sha_hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut sha_hex, "{b:02x}");
+        }
+        file.sha256_hex = sha_hex;
+        file.data_b64 = base64::engine::general_purpose::STANDARD.encode(raw);
+    }
+    Ok(())
+}
+
 fn default_vm_workflow_projector() -> berth::vm::WorkflowAssetProjector {
     berth::vm::WorkflowAssetProjector::new(berth::vm::AssetProjectionPolicy {
         allow_all_hooks: berth::vm::host_hooks_enabled_from_env(),
@@ -9337,20 +9468,28 @@ fn default_vm_workflow_projector() -> berth::vm::WorkflowAssetProjector {
     })
 }
 
-/// Builds Tier-0 Claude host assets (sanitized `.claude/settings.json`, optional
-/// host statusline script under `.claude/`, and zero-secret `.claude/workstation-mcp.json`)
-/// ready to pack alongside adapter `config_patches` and prompt files.
+/// Builds Tier-0 Claude host assets (sanitized `.claude/workstation-settings.json`,
+/// optional host statusline script under `.claude/`, and zero-secret
+/// `.claude/workstation-mcp.json`) ready to pack alongside adapter `config_patches`
+/// and prompt files.
 fn build_claude_host_priority_assets(
     agent_id: &str,
     real_home: &Path,
     include_hooks: bool,
+    preserve_host_model: bool,
     mcp_server_names: &[String],
+    projected_relpaths: Option<&std::collections::BTreeSet<String>>,
 ) -> Vec<berth_protocol::SyncedAssetFile> {
     if agent_id != "claude" {
         return Vec::new();
     }
-    let mut out = berth::vm::build_sanitized_claude_settings_assets(real_home, include_hooks)
-        .unwrap_or_default();
+    let mut out = berth::vm::build_sanitized_claude_settings_assets_with_options(
+        real_home,
+        include_hooks,
+        preserve_host_model,
+        projected_relpaths,
+    )
+    .unwrap_or_default();
     if let Some(mcp_json) =
         berth::workstation::build_guest_workstation_mcp_config_json(mcp_server_names)
     {
@@ -9371,6 +9510,142 @@ fn build_claude_host_priority_assets(
         });
     }
     out
+}
+
+/// Packs adapter priority files, optional Claude host settings/MCP assets, and
+/// host-projected workflow files into a single 256 KiB-bounded `WorkflowAssetSync`:
+/// 1. Post-trim Claude dependency consistency: if 256 KiB frame trimming dropped
+///    any projected hook or statusline script, recompiles `workstation-settings.json`
+///    strictly against the retained files, recomputes its SHA-256, and re-validates
+///    exact serialized frame fit.
+/// 2. Mandatory Codex config retention: fails closed if `.codex/config.toml` did
+///    not fit in the final serialized frame.
+#[allow(clippy::too_many_arguments)]
+fn pack_vm_workflow_sync(
+    agent_id: &str,
+    real_home: &Path,
+    include_hooks: bool,
+    preserve_host_model: bool,
+    mcp_server_names: &[String],
+    mut priority_files: Vec<berth_protocol::SyncedAssetFile>,
+    host_sync_msg: Option<berth_protocol::ControlMessage>,
+    include_claude_host_assets: bool,
+    session_id: &str,
+    generation: u64,
+) -> anyhow::Result<(Option<berth_protocol::ControlMessage>, usize, Vec<String>)> {
+    if include_claude_host_assets && agent_id == "claude" {
+        let initial_projected: std::collections::BTreeSet<String> = match host_sync_msg.as_ref() {
+            Some(berth_protocol::ControlMessage::WorkflowAssetSync { files, .. }) => {
+                files.iter().map(|f| f.rel_path.clone()).collect()
+            }
+            _ => std::collections::BTreeSet::new(),
+        };
+        priority_files.extend(build_claude_host_priority_assets(
+            agent_id,
+            real_home,
+            include_hooks,
+            preserve_host_model,
+            mcp_server_names,
+            Some(&initial_projected),
+        ));
+    }
+
+    let priority_paths: std::collections::HashSet<String> =
+        priority_files.iter().map(|f| f.rel_path.clone()).collect();
+    let (mut bounded, mut synced_count, mut dropped_cap_paths) =
+        merge_workflow_sync_files(priority_files, host_sync_msg, session_id, generation);
+
+    // Post-trim Claude dependency consistency: whenever 256 KiB trimming dropped
+    // ANY projected asset (hooks, skill scripts, `.claude/*` statuslines, etc.),
+    // recompile `workstation-settings.json` strictly against the retained files
+    // and revalidate until fixpoint (bounded to 2 passes) so Claude never receives
+    // dangling hook or statusLine script paths.
+    if include_claude_host_assets
+        && agent_id == "claude"
+        && !dropped_cap_paths.is_empty()
+        && workflow_sync_contains_relpath(
+            bounded.as_ref(),
+            berth::vm::GUEST_WORKSTATION_SETTINGS_RELPATH,
+        )
+    {
+        for _ in 0..2 {
+            let Some(berth_protocol::ControlMessage::WorkflowAssetSync { files, .. }) =
+                bounded.take()
+            else {
+                break;
+            };
+            let mut retained_relpaths = std::collections::BTreeSet::new();
+            for f in &files {
+                if f.rel_path == berth::vm::GUEST_WORKSTATION_SETTINGS_RELPATH
+                    || f.rel_path == berth::workstation::GUEST_WORKSTATION_MCP_RELPATH
+                {
+                    continue;
+                }
+                retained_relpaths.insert(f.rel_path.clone());
+                if let Some(stripped) = f.rel_path.strip_prefix(".claude/") {
+                    retained_relpaths.insert(stripped.to_string());
+                }
+            }
+            let recompiled_settings =
+                berth::vm::recompile_sanitized_claude_settings_for_retained_assets(
+                    real_home,
+                    include_hooks,
+                    preserve_host_model,
+                    &retained_relpaths,
+                )
+                .unwrap_or(None);
+
+            let mut repacked_priority = Vec::new();
+            let mut repacked_host = Vec::new();
+            for f in files {
+                if f.rel_path == berth::vm::GUEST_WORKSTATION_SETTINGS_RELPATH {
+                    continue;
+                }
+                if priority_paths.contains(&f.rel_path) {
+                    repacked_priority.push(f);
+                } else {
+                    repacked_host.push(f);
+                }
+            }
+            if let Some(settings_asset) = recompiled_settings {
+                repacked_priority.push(settings_asset);
+            }
+            let host_msg = (!repacked_host.is_empty()).then_some(
+                berth_protocol::ControlMessage::WorkflowAssetSync {
+                    session_id: session_id.to_string(),
+                    generation,
+                    files: repacked_host,
+                },
+            );
+            let (rebounded, resynced, extra_dropped) =
+                merge_workflow_sync_files(repacked_priority, host_msg, session_id, generation);
+            bounded = rebounded;
+            synced_count = resynced;
+            if extra_dropped.is_empty() {
+                break;
+            }
+            dropped_cap_paths.extend(extra_dropped);
+            dropped_cap_paths.sort();
+            dropped_cap_paths.dedup();
+            if !workflow_sync_contains_relpath(
+                bounded.as_ref(),
+                berth::vm::GUEST_WORKSTATION_SETTINGS_RELPATH,
+            ) {
+                break;
+            }
+        }
+    }
+
+    if agent_id == "codex"
+        && !workflow_sync_contains_relpath(bounded.as_ref(), berth::vm::GUEST_CODEX_CONFIG_RELPATH)
+    {
+        anyhow::bail!(
+            "mandatory {} could not fit inside the 256 KiB WorkflowAssetSync control frame",
+            berth::vm::GUEST_CODEX_CONFIG_RELPATH
+        );
+    }
+
+    Ok((bounded, synced_count, dropped_cap_paths))
 }
 
 async fn cancel_started_guest_session_best_effort(
@@ -9551,20 +9826,20 @@ fn inject_claude_workstation_cli_args(
 fn fit_workflow_sync_to_control_cap_with_priority(
     msg: berth_protocol::ControlMessage,
     priority_paths: &std::collections::HashSet<String>,
-) -> (Option<berth_protocol::ControlMessage>, usize) {
+) -> (Option<berth_protocol::ControlMessage>, Vec<String>) {
     let berth_protocol::ControlMessage::WorkflowAssetSync {
         session_id,
         generation,
         mut files,
     } = msg
     else {
-        return (Some(msg), 0);
+        return (Some(msg), Vec::new());
     };
     if files.is_empty() {
-        return (None, 0);
+        return (None, Vec::new());
     }
     // Prioritize adapter config/prompt/settings/MCP files first (tier 0), then
-    // CLAUDE.md/AGENTS.md (1), hooks/* & agents/* (2), EVERY skills/*/SKILL.md (3),
+    // CLAUDE.md/AGENTS.md (1), hooks/* & agents/* & rules/* (2), EVERY skills/*/SKILL.md (3),
     // and finally Tier-2 skill references/scripts breadth-first & smallest-first (4)
     // so oversized host skill trees never exceed `berth_protocol::MAX_CONTROL_JSON_BYTES`
     // (256 KiB, matching deployed `gen-20261227-v870` `berth-guestd`) or starve skill discovery.
@@ -9580,19 +9855,20 @@ fn fit_workflow_sync_to_control_cap_with_priority(
 
     let cap = berth_protocol::MAX_CONTROL_JSON_BYTES.saturating_sub(4096);
     let mut kept = Vec::new();
+    let mut dropped_paths = Vec::new();
     let mut approx_bytes = 256usize;
-    let total_files = files.len();
     for file in files {
         let entry_bytes = file.rel_path.len() + file.sha256_hex.len() + file.data_b64.len() + 128;
         if approx_bytes + entry_bytes > cap {
+            dropped_paths.push(file.rel_path);
             continue;
         }
         approx_bytes += entry_bytes;
         kept.push(file);
     }
-    let skipped = total_files.saturating_sub(kept.len());
     if kept.is_empty() {
-        return (None, skipped);
+        dropped_paths.sort();
+        return (None, dropped_paths);
     }
     // Final exact serialized-envelope guard against edge rounding.
     while !kept.is_empty() {
@@ -9603,11 +9879,15 @@ fn fit_workflow_sync_to_control_cap_with_priority(
         };
         let env = berth_protocol::ControlEnvelope::new(1, candidate.clone());
         if env.encode_json_bytes().is_ok() {
-            return (Some(candidate), total_files.saturating_sub(kept.len()));
+            dropped_paths.sort();
+            return (Some(candidate), dropped_paths);
         }
-        kept.pop();
+        if let Some(popped) = kept.pop() {
+            dropped_paths.push(popped.rel_path);
+        }
     }
-    (None, total_files)
+    dropped_paths.sort();
+    (None, dropped_paths)
 }
 
 /// Combines adapter-owned `config_patches`/extra prompt files (higher priority)
@@ -9619,7 +9899,7 @@ fn merge_workflow_sync_files(
     host_sync_msg: Option<berth_protocol::ControlMessage>,
     session_id: &str,
     generation: u64,
-) -> (Option<berth_protocol::ControlMessage>, usize, usize) {
+) -> (Option<berth_protocol::ControlMessage>, usize, Vec<String>) {
     let mut priority_paths = std::collections::HashSet::new();
     let mut combined = Vec::new();
     for file in priority_files {
@@ -9635,20 +9915,20 @@ fn merge_workflow_sync_files(
         }
     }
     if combined.is_empty() {
-        return (None, 0, 0);
+        return (None, 0, Vec::new());
     }
     let msg = berth_protocol::ControlMessage::WorkflowAssetSync {
         session_id: session_id.to_string(),
         generation,
         files: combined,
     };
-    let (bounded, skipped_cap) =
+    let (bounded, dropped_cap_paths) =
         fit_workflow_sync_to_control_cap_with_priority(msg, &priority_paths);
     let synced_count = match bounded {
         Some(berth_protocol::ControlMessage::WorkflowAssetSync { ref files, .. }) => files.len(),
         _ => 0,
     };
-    (bounded, synced_count, skipped_cap)
+    (bounded, synced_count, dropped_cap_paths)
 }
 
 fn is_vm_verbose() -> bool {
@@ -9670,13 +9950,45 @@ fn is_vm_verbose() -> bool {
     false
 }
 
+/// Groups trimmed workflow paths by skill (`skills/<name>`) or top-level directory
+/// so frame-cap summaries name what was trimmed instead of an opaque count alone.
+fn summarize_trimmed_asset_dirs(dropped_paths: &[String]) -> Vec<String> {
+    let mut dirs = std::collections::BTreeSet::new();
+    for raw in dropped_paths {
+        let stripped = raw
+            .strip_prefix(".claude/")
+            .or_else(|| raw.strip_prefix(".codex/"))
+            .or_else(|| raw.strip_prefix(".gemini/"))
+            .or_else(|| raw.strip_prefix(".grok/"))
+            .unwrap_or(raw.as_str());
+        if let Some(rest) = stripped.strip_prefix("skills/") {
+            let skill = rest.split('/').next().unwrap_or(rest);
+            if !skill.is_empty() {
+                dirs.insert(format!("skills/{skill}"));
+                continue;
+            }
+        }
+        if let Some((top, _)) = stripped.split_once('/')
+            && !top.is_empty()
+        {
+            dirs.insert(top.to_string());
+            continue;
+        }
+        if !stripped.is_empty() {
+            dirs.insert(stripped.to_string());
+        }
+    }
+    dirs.into_iter().collect()
+}
+
 /// Formats a concise one-line summary of skipped host workflow assets so
 /// interactive TUI launches never spam hundreds of stderr lines.
 fn format_workflow_diagnostics_summary(
     synced_count: usize,
     diagnostics: &[berth::vm::AssetDiagnostic],
-    skipped_cap: usize,
+    dropped_cap_paths: &[String],
 ) -> Option<String> {
+    let skipped_cap = dropped_cap_paths.len();
     let total_skipped = diagnostics.len() + skipped_cap;
     if total_skipped == 0 {
         return None;
@@ -9684,6 +9996,7 @@ fn format_workflow_diagnostics_summary(
     let mut size_limit = 0usize;
     let mut symlink = 0usize;
     let mut unapproved_hook = 0usize;
+    let mut incompatible_runtime = 0usize;
     let mut secret_or_cred = 0usize;
     let mut invalid_path = 0usize;
     for diag in diagnostics {
@@ -9691,6 +10004,7 @@ fn format_workflow_diagnostics_summary(
             berth::vm::AssetDiagnosticKind::SizeLimitExceeded => size_limit += 1,
             berth::vm::AssetDiagnosticKind::SymlinkEscape => symlink += 1,
             berth::vm::AssetDiagnosticKind::UnapprovedHook => unapproved_hook += 1,
+            berth::vm::AssetDiagnosticKind::IncompatibleRuntime => incompatible_runtime += 1,
             berth::vm::AssetDiagnosticKind::ForbiddenSecretFile
             | berth::vm::AssetDiagnosticKind::EmbeddedSecret => secret_or_cred += 1,
             berth::vm::AssetDiagnosticKind::InvalidPath => invalid_path += 1,
@@ -9701,13 +10015,31 @@ fn format_workflow_diagnostics_summary(
         parts.push(format!("{size_limit} size limit"));
     }
     if skipped_cap > 0 {
-        parts.push(format!("{skipped_cap} frame budget"));
+        let trimmed_dirs = summarize_trimmed_asset_dirs(dropped_cap_paths);
+        if trimmed_dirs.is_empty() {
+            parts.push(format!("{skipped_cap} frame budget"));
+        } else {
+            const MAX_PREVIEW_DIRS: usize = 4;
+            let preview = if trimmed_dirs.len() > MAX_PREVIEW_DIRS {
+                format!(
+                    "{}, +{} more",
+                    trimmed_dirs[..MAX_PREVIEW_DIRS].join(", "),
+                    trimmed_dirs.len() - MAX_PREVIEW_DIRS
+                )
+            } else {
+                trimmed_dirs.join(", ")
+            };
+            parts.push(format!("{skipped_cap} frame budget (trimmed: {preview})"));
+        }
     }
     if symlink > 0 {
         parts.push(format!("{symlink} symlink"));
     }
     if unapproved_hook > 0 {
         parts.push(format!("{unapproved_hook} unapproved hook"));
+    }
+    if incompatible_runtime > 0 {
+        parts.push(format!("{incompatible_runtime} incompatible runtime"));
     }
     if secret_or_cred > 0 {
         parts.push(format!("{secret_or_cred} secret/credential"));
@@ -10103,11 +10435,20 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                 };
 
                 let mcp_server_names = self.workspace_binding.mcp_server_names();
+                let mcp_server_timeouts = self.workspace_binding.mcp_server_timeouts();
                 let include_hooks = berth::vm::host_hooks_enabled_from_env();
-                let adapter_priority_files = match invocation.build_session_files_sync_message() {
+                let mut adapter_priority_files = match invocation.build_session_files_sync_message()
+                {
                     Some(berth_protocol::ControlMessage::WorkflowAssetSync { files, .. }) => files,
                     _ => Vec::new(),
                 };
+                enrich_codex_priority_assets(
+                    &invocation.agent_id,
+                    &mut adapter_priority_files,
+                    &self.host_home,
+                    &mcp_server_timeouts,
+                )
+                .map_err(|e| berth::vm::VmError::Exec(e.to_string()))?;
                 let (bounded_sync, has_confirmed_mcp, has_confirmed_settings) =
                     match default_vm_workflow_projector().project(
                         &self.host_home,
@@ -10116,21 +10457,21 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                         1,
                     ) {
                         Ok(report) => {
-                            let mut priority_files = adapter_priority_files;
-                            priority_files.extend(build_claude_host_priority_assets(
+                            let host_sync_msg =
+                                (!report.projected_files.is_empty()).then_some(report.sync_message);
+                            let (bounded, _, _) = pack_vm_workflow_sync(
                                 &invocation.agent_id,
                                 &self.host_home,
                                 include_hooks,
+                                berth::vm::preserve_host_model_from_env(),
                                 &mcp_server_names,
-                            ));
-                            let host_sync_msg =
-                                (!report.projected_files.is_empty()).then_some(report.sync_message);
-                            let (bounded, _, _) = merge_workflow_sync_files(
-                                priority_files,
+                                adapter_priority_files,
                                 host_sync_msg,
+                                true,
                                 &invocation.session_id,
                                 1,
-                            );
+                            )
+                            .map_err(|e| berth::vm::VmError::Exec(e.to_string()))?;
                             let has_mcp = workflow_sync_contains_relpath(
                                 bounded.as_ref(),
                                 berth::workstation::GUEST_WORKSTATION_MCP_RELPATH,
@@ -10143,16 +10484,25 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                         }
                         Err(_) => {
                             // Always sync mandatory adapter gateway config patches (e.g.
-                            // `.codex/config.toml` carrying the ephemeral loopback port);
+                            // `.codex/config.toml` carrying the ephemeral loopback port,
+                            // VM statusline, `/workspace` trust, and bridged MCPs);
                             // when no adapter patches exist (e.g. Claude), skip partial
                             // host sync so guestd never prunes unchanged managed assets.
-                            if !adapter_priority_files.is_empty() {
-                                let (bounded, _, _) = merge_workflow_sync_files(
+                            if invocation.agent_id == "codex" || !adapter_priority_files.is_empty()
+                            {
+                                let (bounded, _, _) = pack_vm_workflow_sync(
+                                    &invocation.agent_id,
+                                    &self.host_home,
+                                    include_hooks,
+                                    berth::vm::preserve_host_model_from_env(),
+                                    &mcp_server_names,
                                     adapter_priority_files,
                                     None,
+                                    false,
                                     &invocation.session_id,
                                     1,
-                                );
+                                )
+                                .map_err(|e| berth::vm::VmError::Exec(e.to_string()))?;
                                 (bounded, false, false)
                             } else {
                                 (None, false, false)
@@ -12281,12 +12631,19 @@ async fn run_interactive_vm_session_async(
     })?;
     let spec = adapter.spec();
     let store_spec = adapter.session_store();
-    let binding = adapter.gateway_binding(&gateway_ctx);
+    let mut binding = adapter.gateway_binding(&gateway_ctx);
     binding
         .assert_clean_env()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let prompt_injection = adapter.prompt_injection();
     let mcp_server_names = workspace.mcp_server_names();
+    let mcp_server_timeouts = workspace.mcp_server_timeouts();
+    enrich_codex_config_patches(
+        spec.id,
+        &mut binding.config_patches,
+        real_home,
+        &mcp_server_timeouts,
+    )?;
 
     let mut argv = vec![spec.binary_name.to_string()];
     argv.extend(prompt_injection.cli_args.iter().cloned());
@@ -12527,7 +12884,7 @@ async fn run_interactive_vm_session_async(
             });
         }
 
-        let (bounded_sync, synced_count, skipped_cap, diagnostics) =
+        let (bounded_sync, synced_count, dropped_cap_paths, diagnostics) =
             match default_vm_workflow_projector().project(
                 real_home,
                 &adapter.workflow_assets(),
@@ -12535,17 +12892,20 @@ async fn run_interactive_vm_session_async(
                 1,
             ) {
                 Ok(report) => {
-                    let mut priority_files = adapter_priority_files;
-                    priority_files.extend(build_claude_host_priority_assets(
+                    let msg = (!report.projected_files.is_empty()).then_some(report.sync_message);
+                    let (bounded, synced, dropped) = pack_vm_workflow_sync(
                         spec.id,
                         real_home,
                         include_hooks,
+                        berth::vm::preserve_host_model_from_env(),
                         &mcp_server_names,
-                    ));
-                    let msg = (!report.projected_files.is_empty()).then_some(report.sync_message);
-                    let (bounded, synced, skipped) =
-                        merge_workflow_sync_files(priority_files, msg, &session_id, 1);
-                    (bounded, synced, skipped, report.diagnostics)
+                        adapter_priority_files,
+                        msg,
+                        true,
+                        &session_id,
+                        1,
+                    )?;
+                    (bounded, synced, dropped, report.diagnostics)
                 }
                 Err(err) => {
                     if !json_mode {
@@ -12554,19 +12914,26 @@ async fn run_interactive_vm_session_async(
                         ));
                     }
                     // Always preserve mandatory adapter config patches (such as
-                    // `.codex/config.toml` carrying the live ephemeral gateway port);
+                    // `.codex/config.toml` carrying the live ephemeral gateway port,
+                    // VM statusline, `/workspace` trust, and bridged MCPs);
                     // when no adapter patches exist (e.g. Claude), skip partial sync so
                     // guestd never prunes previously projected managed host assets.
-                    if !adapter_priority_files.is_empty() {
-                        let (bounded, synced, skipped) = merge_workflow_sync_files(
+                    if spec.id == "codex" || !adapter_priority_files.is_empty() {
+                        let (bounded, synced, dropped) = pack_vm_workflow_sync(
+                            spec.id,
+                            real_home,
+                            include_hooks,
+                            berth::vm::preserve_host_model_from_env(),
+                            &mcp_server_names,
                             adapter_priority_files,
                             None,
+                            false,
                             &session_id,
                             1,
-                        );
-                        (bounded, synced, skipped, Vec::new())
+                        )?;
+                        (bounded, synced, dropped, Vec::new())
                     } else {
-                        (None, 0, 0, Vec::new())
+                        (None, 0, Vec::new(), Vec::new())
                     }
                 }
             };
@@ -12730,17 +13097,24 @@ async fn run_interactive_vm_session_async(
         // Sync the pre-packed atomic workflow asset generation after MountGrantAck.
         progress.update("syncing workflow assets...");
         if !json_mode {
-            if is_vm_verbose() && !diagnostics.is_empty() {
+            if is_vm_verbose() {
                 for diag in &diagnostics {
                     progress.eprintln(&format!(
                         "[berth-vm] workflow asset skipped ({:?}): {} ({})",
                         diag.kind, diag.rel_path, diag.message
                     ));
                 }
+                for dropped_path in &dropped_cap_paths {
+                    progress.eprintln(&format!(
+                        "[berth-vm] workflow asset trimmed by 256 KiB frame budget: {dropped_path}"
+                    ));
+                }
             }
-            if let Some(summary) =
-                format_workflow_diagnostics_summary(synced_count, &diagnostics, skipped_cap)
-            {
+            if let Some(summary) = format_workflow_diagnostics_summary(
+                synced_count,
+                &diagnostics,
+                &dropped_cap_paths,
+            ) {
                 progress.eprintln(&summary);
             }
         }
@@ -13182,14 +13556,8 @@ fn build_exec_dry_run_summary(
     // WorkstationSshServer + UserspaceNetRouter (respecting `ExecMode::read_only_workspace()`).
     let real_home = dirs::home_dir().unwrap_or_else(|| cwd.clone());
     let config_dir = paths.config_file.parent().unwrap_or_else(|| Path::new("."));
-    let host_mcp_servers = if spec.id == "claude"
-        && mode.workstation_enabled()
-        && berth::workstation::host_mcp_enabled_from_env()
-    {
-        berth::workstation::discover_host_claude_mcp_servers(&real_home, &cwd)
-    } else {
-        std::collections::BTreeMap::new()
-    };
+    let host_mcp_servers =
+        discover_host_mcp_servers_for_agent(spec.id, &real_home, &cwd, mode.workstation_enabled());
     let workspace_binding = VmWorkspaceBinding::build_with_mcp(
         &cwd,
         &real_home,
@@ -13252,7 +13620,7 @@ fn build_exec_dry_run_summary(
         "en_US.UTF-8",
         "US",
     );
-    let binding = adapter.gateway_binding(&gateway_ctx);
+    let mut binding = adapter.gateway_binding(&gateway_ctx);
     binding
         .assert_clean_env()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -13270,6 +13638,13 @@ fn build_exec_dry_run_summary(
 
     let prompt_injection = adapter.prompt_injection();
     let dry_mcp_names = workspace_binding.mcp_server_names();
+    let dry_mcp_timeouts = workspace_binding.mcp_server_timeouts();
+    enrich_codex_config_patches(
+        spec.id,
+        &mut binding.config_patches,
+        &real_home,
+        &dry_mcp_timeouts,
+    )?;
     let mut dry_priority = Vec::new();
     for patch in &binding.config_patches {
         let raw = patch.content.as_bytes();
@@ -13288,33 +13663,55 @@ fn build_exec_dry_run_summary(
             data_b64: base64::engine::general_purpose::STANDARD.encode(raw),
         });
     }
-    if let Ok(report) = default_vm_workflow_projector().project(
+    match default_vm_workflow_projector().project(
         &real_home,
         &adapter.workflow_assets(),
         "dry-run-exec",
         1,
     ) {
-        dry_priority.extend(build_claude_host_priority_assets(
-            spec.id,
-            &real_home,
-            berth::vm::host_hooks_enabled_from_env(),
-            &dry_mcp_names,
-        ));
-        let dry_host_msg = (!report.projected_files.is_empty()).then_some(report.sync_message);
-        let (dry_bounded, _, _) =
-            merge_workflow_sync_files(dry_priority, dry_host_msg, "dry-run-exec", 1);
-        inject_claude_workstation_cli_args(
-            spec.id,
-            &mut plan.argv,
-            workflow_sync_contains_relpath(
-                dry_bounded.as_ref(),
-                berth::workstation::GUEST_WORKSTATION_MCP_RELPATH,
-            ),
-            workflow_sync_contains_relpath(
-                dry_bounded.as_ref(),
-                berth::vm::GUEST_WORKSTATION_SETTINGS_RELPATH,
-            ),
-        );
+        Ok(report) => {
+            let dry_host_msg = (!report.projected_files.is_empty()).then_some(report.sync_message);
+            let (dry_bounded, _, _) = pack_vm_workflow_sync(
+                spec.id,
+                &real_home,
+                berth::vm::host_hooks_enabled_from_env(),
+                berth::vm::preserve_host_model_from_env(),
+                &dry_mcp_names,
+                dry_priority,
+                dry_host_msg,
+                true,
+                "dry-run-exec",
+                1,
+            )?;
+            inject_claude_workstation_cli_args(
+                spec.id,
+                &mut plan.argv,
+                workflow_sync_contains_relpath(
+                    dry_bounded.as_ref(),
+                    berth::workstation::GUEST_WORKSTATION_MCP_RELPATH,
+                ),
+                workflow_sync_contains_relpath(
+                    dry_bounded.as_ref(),
+                    berth::vm::GUEST_WORKSTATION_SETTINGS_RELPATH,
+                ),
+            );
+        }
+        Err(_) => {
+            if spec.id == "codex" || !dry_priority.is_empty() {
+                let _ = pack_vm_workflow_sync(
+                    spec.id,
+                    &real_home,
+                    berth::vm::host_hooks_enabled_from_env(),
+                    berth::vm::preserve_host_model_from_env(),
+                    &dry_mcp_names,
+                    dry_priority,
+                    None,
+                    false,
+                    "dry-run-exec",
+                    1,
+                )?;
+            }
+        }
     }
     let redacted_set_env = redact_env_map(&binding.set_env, &binding.subprocess_scrub_keys);
     let redacted_extra_env = redact_env_map(&plan.extra_env, &binding.subprocess_scrub_keys);
@@ -13920,14 +14317,8 @@ fn cmd_exec(args: ExecCliArgs, json_mode: bool) -> anyhow::Result<ExitCode> {
     // WorkstationSshServer BEFORE acquiring any VM or Berth Central lease!
     let real_home = dirs::home_dir().unwrap_or_else(|| cwd.clone());
     let config_dir = paths.config_file.parent().unwrap_or_else(|| Path::new("."));
-    let host_mcp_servers = if spec.id == "claude"
-        && mode.workstation_enabled()
-        && berth::workstation::host_mcp_enabled_from_env()
-    {
-        berth::workstation::discover_host_claude_mcp_servers(&real_home, &cwd)
-    } else {
-        std::collections::BTreeMap::new()
-    };
+    let host_mcp_servers =
+        discover_host_mcp_servers_for_agent(spec.id, &real_home, &cwd, mode.workstation_enabled());
     let workspace_binding = std::sync::Arc::new(VmWorkspaceBinding::build_with_mcp(
         &cwd,
         &real_home,
@@ -18800,7 +19191,7 @@ mod vm_and_exec_cli_tests {
     fn workflow_diagnostics_summary_and_single_sync_merge_preserve_adapter_priority() {
         use berth::vm::{AssetDiagnostic, AssetDiagnosticKind};
 
-        assert!(format_workflow_diagnostics_summary(5, &[], 0).is_none());
+        assert!(format_workflow_diagnostics_summary(5, &[], &[]).is_none());
 
         let diags = vec![
             AssetDiagnostic {
@@ -18823,13 +19214,24 @@ mod vm_and_exec_cli_tests {
                 rel_path: "hooks/pre.sh".into(),
                 message: "unapproved".into(),
             },
+            AssetDiagnostic {
+                kind: AssetDiagnosticKind::IncompatibleRuntime,
+                rel_path: "hooks/scan-guard.mjs".into(),
+                message: "node unavailable".into(),
+            },
         ];
-        let summary = format_workflow_diagnostics_summary(12, &diags, 3).unwrap();
-        assert!(summary.contains("synced 12 file(s), skipped 7"));
+        let dropped_cap = vec![
+            "skills/ppt-master/assets/a.svg".to_string(),
+            "skills/ppt-master/assets/b.svg".to_string(),
+            "skills/drawio/icons/c.svg".to_string(),
+        ];
+        let summary = format_workflow_diagnostics_summary(12, &diags, &dropped_cap).unwrap();
+        assert!(summary.contains("synced 12 file(s), skipped 8"));
         assert!(summary.contains("2 size limit"));
-        assert!(summary.contains("3 frame budget"));
+        assert!(summary.contains("3 frame budget (trimmed: skills/drawio, skills/ppt-master)"));
         assert!(summary.contains("1 symlink"));
         assert!(summary.contains("1 unapproved hook"));
+        assert!(summary.contains("1 incompatible runtime"));
         assert!(summary.contains("BERTH_VERBOSE=1"));
 
         let adapter_file = berth_protocol::SyncedAssetFile {
@@ -18855,10 +19257,10 @@ mod vm_and_exec_cli_tests {
             generation: 1,
             files: vec![colliding_host_file, extra_host_file],
         };
-        let (merged, synced_count, skipped_cap) =
+        let (merged, synced_count, dropped_cap_paths) =
             merge_workflow_sync_files(vec![adapter_file], Some(host_msg), "s-merge", 1);
         assert_eq!(synced_count, 2);
-        assert_eq!(skipped_cap, 0);
+        assert!(dropped_cap_paths.is_empty());
         let Some(berth_protocol::ControlMessage::WorkflowAssetSync {
             generation, files, ..
         }) = merged
@@ -20336,9 +20738,16 @@ mod vm_and_exec_cli_tests {
             generation: 1,
             files: host_files,
         };
-        let (merged, synced_count, skipped_cap) =
+        let (merged, synced_count, dropped_cap_paths) =
             merge_workflow_sync_files(priority, Some(host_msg), "s-tier", 1);
-        assert!(skipped_cap > 0, "oversized Tier-2 blobs must spill cleanly");
+        assert!(
+            !dropped_cap_paths.is_empty(),
+            "oversized Tier-2 blobs must spill cleanly"
+        );
+        assert_eq!(
+            summarize_trimmed_asset_dirs(&dropped_cap_paths),
+            vec!["skills/ppt".to_string()]
+        );
         assert!(workflow_sync_contains_relpath(
             merged.as_ref(),
             berth::vm::GUEST_WORKSTATION_SETTINGS_RELPATH
@@ -20549,5 +20958,240 @@ mod vm_and_exec_cli_tests {
                 "host MUST cancel started guest session when WorkflowAssetSync fails"
             );
         });
+    }
+
+    #[test]
+    fn codex_host_mcp_discovery_and_config_enrichment_wire_all_launch_paths() {
+        use base64::Engine as _;
+        use berth::agent_adapter::{AgentAdapter, CodexAdapter, GatewayContext};
+        use sha2::Digest as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            home.join(".codex/config.toml"),
+            r#"
+model = "gpt-5.4-codex"
+model_reasoning_effort = "high"
+personality = "pragmatic"
+
+[mcp_servers.codegraph]
+command = "/opt/host/codegraph"
+startup_timeout_sec = 45
+
+[mcp_servers.usage-statusline]
+command = "python3"
+args = ["/root/.local/share/personal-statusline/codex.py"]
+"#,
+        )
+        .unwrap();
+
+        // 1. Agent-aware host MCP discovery discovers Codex MCPs (excluding usage-statusline)
+        //    and respects `enabled = false` without depending on ambient env vars.
+        let discovered = discover_host_mcp_servers_for_agent_with_flag("codex", &home, &ws, true);
+        assert_eq!(
+            discovered.keys().cloned().collect::<Vec<_>>(),
+            vec!["codegraph".to_string()]
+        );
+        assert!(
+            discover_host_mcp_servers_for_agent_with_flag("codex", &home, &ws, false).is_empty()
+        );
+
+        let timeouts: std::collections::BTreeMap<String, Option<f64>> = discovered
+            .iter()
+            .map(|(k, v)| (k.clone(), v.startup_timeout_sec))
+            .collect();
+
+        // 2. Interactive / dry-run config_patches enrichment.
+        let adapter = CodexAdapter;
+        let ctx = GatewayContext::new(
+            "http://127.0.0.1:41234",
+            "tok-0123456789",
+            "UTC",
+            "en_US.UTF-8",
+            "US",
+        );
+        let mut binding = adapter.gateway_binding(&ctx);
+        let raw_base = binding.config_patches[0].content.clone();
+        enrich_codex_config_patches("codex", &mut binding.config_patches, &home, &timeouts)
+            .unwrap();
+        let enriched_str = &binding.config_patches[0].content;
+        let parsed: toml::Table = toml::from_str(enriched_str).unwrap();
+        assert_eq!(parsed["model_provider"].as_str(), Some("local"));
+        assert_eq!(parsed["model_reasoning_effort"].as_str(), Some("high"));
+        assert!(parsed.get("model").is_none());
+        assert_eq!(
+            parsed["projects"]["/workspace"]["trust_level"].as_str(),
+            Some("trusted")
+        );
+        assert_eq!(
+            parsed["mcp_servers"]["usage-statusline"]["args"],
+            toml::Value::Array(vec![
+                toml::Value::String("-B".into()),
+                toml::Value::String("-u".into()),
+                toml::Value::String("/opt/tools/statusline/codex.py".into()),
+            ])
+        );
+        assert_eq!(
+            parsed["mcp_servers"]["codegraph"]["startup_timeout_sec"].as_float(),
+            Some(45.0)
+        );
+
+        // 3. Exec priority SyncedAssetFile enrichment recomputes valid SHA-256 matching bytes.
+        let mut priority = vec![berth_protocol::SyncedAssetFile {
+            rel_path: berth::vm::GUEST_CODEX_CONFIG_RELPATH.to_string(),
+            sha256_hex: "00".repeat(32),
+            mode: Some(0o600),
+            data_b64: base64::engine::general_purpose::STANDARD.encode(raw_base.as_bytes()),
+        }];
+        enrich_codex_priority_assets("codex", &mut priority, &home, &timeouts).unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&priority[0].data_b64)
+            .unwrap();
+        assert_eq!(String::from_utf8(decoded.clone()).unwrap(), *enriched_str);
+        let expected_sha = format!("{:x}", sha2::Sha256::digest(&decoded));
+        assert_eq!(priority[0].sha256_hex, expected_sha);
+
+        // Corrupt base64 AND malformed UTF-8-valid TOML both fail closed.
+        let mut corrupt = vec![berth_protocol::SyncedAssetFile {
+            rel_path: berth::vm::GUEST_CODEX_CONFIG_RELPATH.to_string(),
+            sha256_hex: "00".repeat(32),
+            mode: Some(0o600),
+            data_b64: "!!!not-valid-base64!!!".to_string(),
+        }];
+        assert!(enrich_codex_priority_assets("codex", &mut corrupt, &home, &timeouts).is_err());
+
+        let mut malformed_toml = vec![berth_protocol::SyncedAssetFile {
+            rel_path: berth::vm::GUEST_CODEX_CONFIG_RELPATH.to_string(),
+            sha256_hex: "00".repeat(32),
+            mode: Some(0o600),
+            data_b64: base64::engine::general_purpose::STANDARD.encode(b"{{{ bad toml"),
+        }];
+        assert!(
+            enrich_codex_priority_assets("codex", &mut malformed_toml, &home, &timeouts).is_err()
+        );
+    }
+
+    #[test]
+    fn pack_vm_workflow_sync_recompiles_claude_settings_when_hook_or_skill_script_trimmed() {
+        use base64::Engine as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let claude_dir = home.join(".claude");
+        std::fs::create_dir_all(claude_dir.join("hooks")).unwrap();
+        std::fs::create_dir_all(claude_dir.join("skills/example/scripts")).unwrap();
+        let host_claude_str = claude_dir.display().to_string();
+
+        // Create a tiny hook (fits) plus an oversized Tier-4 skill script (trimmed by 256 KiB cap)
+        // referenced by BOTH a hook and `statusLine`!
+        let small_hook = b"#!/bin/sh\nexit 0\n";
+        let mut huge_skill_script = Vec::from(&b"#!/usr/bin/env python3\n# "[..]);
+        huge_skill_script.resize(210 * 1024, b'x');
+        std::fs::write(claude_dir.join("hooks/small.sh"), small_hook).unwrap();
+        std::fs::write(
+            claude_dir.join("skills/example/scripts/status.py"),
+            &huge_skill_script,
+        )
+        .unwrap();
+        std::fs::write(
+            claude_dir.join("settings.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "theme": "dark",
+                "statusLine": {
+                    "type": "command",
+                    "command": format!("python3 {host_claude_str}/skills/example/scripts/status.py")
+                },
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": "Bash",
+                        "hooks": [
+                            { "type": "command", "command": format!("{host_claude_str}/hooks/small.sh") },
+                            { "type": "command", "command": format!("python3 {host_claude_str}/skills/example/scripts/status.py") }
+                        ]
+                    }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mk = |rel: &str, bytes: &[u8]| berth_protocol::SyncedAssetFile {
+            rel_path: rel.to_string(),
+            sha256_hex: "aa".repeat(32),
+            mode: Some(0o555),
+            data_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        };
+        let host_msg = berth_protocol::ControlMessage::WorkflowAssetSync {
+            session_id: "s-repack".to_string(),
+            generation: 1,
+            files: vec![
+                mk("hooks/small.sh", small_hook),
+                mk("skills/example/scripts/status.py", &huge_skill_script),
+            ],
+        };
+
+        let (bounded, _, dropped) = pack_vm_workflow_sync(
+            "claude",
+            &home,
+            true,
+            false,
+            &[],
+            Vec::new(),
+            Some(host_msg),
+            true,
+            "s-repack",
+            1,
+        )
+        .unwrap();
+        assert!(
+            dropped
+                .iter()
+                .any(|p| p == "skills/example/scripts/status.py"),
+            "oversized Tier-4 skill script must be trimmed by 256 KiB cap"
+        );
+        let Some(berth_protocol::ControlMessage::WorkflowAssetSync { files, .. }) = bounded else {
+            panic!("expected bounded WorkflowAssetSync");
+        };
+        let settings_file = files
+            .iter()
+            .find(|f| f.rel_path == berth::vm::GUEST_WORKSTATION_SETTINGS_RELPATH)
+            .expect("workstation-settings.json must survive");
+        let parsed: serde_json::Value = serde_json::from_slice(
+            &base64::engine::general_purpose::STANDARD
+                .decode(&settings_file.data_b64)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            parsed.get("statusLine").is_none(),
+            "statusLine referencing trimmed skill script must be dropped on recompilation"
+        );
+        let hooks = parsed["hooks"]["PreToolUse"][0]["hooks"]
+            .as_array()
+            .unwrap();
+        assert_eq!(hooks.len(), 1, "trimmed skill script hook must be dropped");
+        assert_eq!(hooks[0]["command"], "/home/dev/.claude/hooks/small.sh");
+
+        // Codex MUST fail closed if mandatory `.codex/config.toml` is absent from packed frame.
+        let codex_err = pack_vm_workflow_sync(
+            "codex",
+            &home,
+            false,
+            false,
+            &[],
+            Vec::new(),
+            None,
+            false,
+            "s-codex-missing",
+            1,
+        );
+        assert!(
+            codex_err.is_err(),
+            "Codex launch must fail closed if mandatory .codex/config.toml is missing"
+        );
     }
 }

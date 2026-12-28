@@ -87,12 +87,15 @@ const MAX_MCP_STDIN_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Host-side stdio MCP server specification held strictly in host memory
 /// (NEVER serialized or transmitted into the guest Micro-VM).
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub struct HostMcpServerSpec {
     pub command: String,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub cwd: Option<PathBuf>,
+    /// Optional bounded startup timeout in seconds (`10.0..=120.0`) requested by
+    /// the host config (used when rendering guest Codex `[mcp_servers.<name>]`).
+    pub startup_timeout_sec: Option<f64>,
 }
 
 impl fmt::Debug for HostMcpServerSpec {
@@ -103,6 +106,7 @@ impl fmt::Debug for HostMcpServerSpec {
             .field("args_len", &self.args.len())
             .field("env_keys", &env_keys)
             .field("cwd", &self.cwd)
+            .field("startup_timeout_sec", &self.startup_timeout_sec)
             .finish()
     }
 }
@@ -220,6 +224,7 @@ fn parse_stdio_mcp_servers_map(
                 args,
                 env,
                 cwd,
+                startup_timeout_sec: None,
             },
         );
     }
@@ -268,6 +273,159 @@ pub fn discover_host_claude_mcp_servers(
         && let Some(Value::Object(ws_mcp)) = ws_root.get("mcpServers")
     {
         parse_stdio_mcp_servers_map(ws_mcp, &mut servers);
+    }
+
+    servers
+}
+
+fn read_toml_file_bounded(path: &Path, max_bytes: usize) -> Option<toml::Table> {
+    let mut file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    let mut limited = (&mut file).take((max_bytes as u64) + 1);
+    limited.read_to_end(&mut buf).ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    let text = std::str::from_utf8(&buf).ok()?;
+    toml::from_str::<toml::Table>(text).ok()
+}
+
+/// Returns `true` if a Codex MCP server entry represents a host statusline
+/// provider (which MUST NEVER be bridged into the VM; the guest runs its own
+/// `/opt/tools/statusline/codex.py` reading `/run/sys-state/quota.json`).
+fn is_codex_statusline_mcp_server(name: &str, command: &str, args: &[String]) -> bool {
+    if name.eq_ignore_ascii_case("usage-statusline") {
+        return true;
+    }
+    let name_is_statusline = name.to_ascii_lowercase().contains("statusline");
+    for token in std::iter::once(command).chain(args.iter().map(String::as_str)) {
+        let lower = token.replace('\\', "/").to_ascii_lowercase();
+        if lower.contains("personal-statusline")
+            || lower.contains("statusline/codex.py")
+            || (name_is_statusline
+                && (lower.contains("statusline")
+                    || lower == "codex.py"
+                    || lower.ends_with("/codex.py")))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Discovers host stdio MCP servers from `~/.codex/config.toml` (`[mcp_servers.<name>]`).
+///
+/// Skips disabled entries (`enabled = false`), non-stdio HTTP/URL entries,
+/// invalid server names, and unconditionally excludes `usage-statusline` (or
+/// any server invoking `personal-statusline` / `codex.py` statusline) so the
+/// Micro-VM always runs its own guest `/opt/tools/statusline/codex.py`.
+#[must_use]
+pub fn discover_host_codex_mcp_servers(host_home: &Path) -> BTreeMap<String, HostMcpServerSpec> {
+    let mut servers = BTreeMap::new();
+    let Some(root) = read_toml_file_bounded(
+        &host_home.join(".codex").join("config.toml"),
+        MAX_HOST_MCP_CONFIG_BYTES,
+    ) else {
+        return servers;
+    };
+    let Some(mcp_table) = root.get("mcp_servers").and_then(toml::Value::as_table) else {
+        return servers;
+    };
+
+    for (name, val) in mcp_table {
+        if !is_valid_mcp_server_name(name) {
+            continue;
+        }
+        let Some(entry) = val.as_table() else {
+            continue;
+        };
+        if entry.get("enabled").and_then(toml::Value::as_bool) == Some(false) {
+            continue;
+        }
+        if entry.contains_key("url")
+            || entry.contains_key("http_headers")
+            || entry.contains_key("bearer_token_env_var")
+        {
+            continue;
+        }
+        if let Some(transport) = entry.get("transport").or_else(|| entry.get("type")) {
+            let Some(s) = transport.as_str() else {
+                continue;
+            };
+            if !s.eq_ignore_ascii_case("stdio") {
+                continue;
+            }
+        }
+        let Some(command_raw) = entry.get("command").and_then(toml::Value::as_str) else {
+            continue;
+        };
+        if command_raw.trim().is_empty() || command_raw.contains('\0') {
+            continue;
+        }
+        let mut args = Vec::new();
+        if let Some(args_val) = entry.get("args") {
+            let Some(arr) = args_val.as_array() else {
+                continue;
+            };
+            let mut bad_arg = false;
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    bad_arg = true;
+                    break;
+                };
+                if s.contains('\0') {
+                    bad_arg = true;
+                    break;
+                }
+                args.push(s.to_string());
+            }
+            if bad_arg {
+                continue;
+            }
+        }
+        if is_codex_statusline_mcp_server(name, command_raw, &args) {
+            continue;
+        }
+        let mut env = BTreeMap::new();
+        if let Some(env_val) = entry.get("env") {
+            let Some(env_tbl) = env_val.as_table() else {
+                continue;
+            };
+            for (k, v) in env_tbl {
+                let Some(vs) = v.as_str() else {
+                    continue;
+                };
+                if k.is_empty() || k.contains('\0') || k.contains('=') || vs.contains('\0') {
+                    continue;
+                }
+                env.insert(k.clone(), vs.to_string());
+            }
+        }
+        let cwd = entry
+            .get("cwd")
+            .and_then(toml::Value::as_str)
+            .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+            .map(PathBuf::from);
+        let startup_timeout_sec = entry
+            .get("startup_timeout_sec")
+            .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .map(|t| t.clamp(10.0, 120.0));
+
+        servers.insert(
+            name.clone(),
+            HostMcpServerSpec {
+                command: command_raw.to_string(),
+                args,
+                env,
+                cwd,
+                startup_timeout_sec,
+            },
+        );
     }
 
     servers
@@ -858,6 +1016,19 @@ impl WorkstationSshServer {
             return Vec::new();
         }
         self.config.mcp_servers.keys().cloned().collect()
+    }
+
+    /// Returns host MCP server names and optional bounded `startup_timeout_sec`
+    /// without exposing host-side commands, args, env, or working directories.
+    pub fn mcp_server_timeouts(&self) -> BTreeMap<String, Option<f64>> {
+        if self.config.mode != WorkstationMode::Standard {
+            return BTreeMap::new();
+        }
+        self.config
+            .mcp_servers
+            .iter()
+            .map(|(name, spec)| (name.clone(), spec.startup_timeout_sec))
+            .collect()
     }
 
     /// Updates the regional timezone/locale applied to subsequent `ssh workstation`
