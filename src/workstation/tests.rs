@@ -3331,3 +3331,298 @@ async fn workstation_ssh_server_live_set_regional_env_updates_exec_process_env()
         .await;
     let _ = srv_task.await;
 }
+
+#[test]
+fn host_claude_mcp_discovery_and_zero_secret_guest_config() {
+    use crate::workstation::{
+        GUEST_WORKSTATION_MCP_PATH, GUEST_WORKSTATION_MCP_RELPATH, MCP_BRIDGE_EXEC_PREFIX,
+        build_guest_workstation_mcp_config_json, discover_host_claude_mcp_servers,
+        is_valid_mcp_server_name,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    fs::write(
+        home.join(".claude.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "mcpServers": {
+                "global-db": {
+                    "type": "stdio",
+                    "command": "/opt/host/mcp-db",
+                    "args": ["--port", "5432"],
+                    "env": { "DB_TOKEN": "SUPER_SECRET_DB_TOKEN" }
+                },
+                "shared-name": {
+                    "command": "/opt/host/global-impl",
+                    "args": ["--global"]
+                },
+                "remote-http": {
+                    "type": "http",
+                    "url": "https://example.com/mcp"
+                },
+                "bad;inject": {
+                    "command": "/bin/sh"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        ws.join(".mcp.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "mcpServers": {
+                "shared-name": {
+                    "type": "stdio",
+                    "command": "/opt/host/ws-override",
+                    "args": ["--ws"],
+                    "env": { "WS_API_KEY": "TOP_SECRET_WS_KEY" }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert!(is_valid_mcp_server_name("global-db"));
+    assert!(is_valid_mcp_server_name("srv_1.prod-2"));
+    assert!(!is_valid_mcp_server_name(""));
+    assert!(!is_valid_mcp_server_name(".."));
+    assert!(!is_valid_mcp_server_name("bad;name"));
+    assert!(!is_valid_mcp_server_name(&"a".repeat(65)));
+
+    let discovered = discover_host_claude_mcp_servers(&home, &ws);
+    assert_eq!(
+        discovered.keys().cloned().collect::<Vec<_>>(),
+        vec!["global-db".to_string(), "shared-name".to_string()]
+    );
+    assert_eq!(discovered["shared-name"].command, "/opt/host/ws-override");
+    // Debug representation must NEVER print secret env values.
+    let dbg = format!("{:?}", discovered["global-db"]);
+    assert!(!dbg.contains("SUPER_SECRET_DB_TOKEN"));
+    assert!(dbg.contains("DB_TOKEN"));
+
+    // Guest MCP config MUST be neutral and contain ZERO host paths/env/secrets!
+    let names: Vec<String> = discovered.keys().cloned().collect();
+    let guest_json = build_guest_workstation_mcp_config_json(&names).unwrap();
+    assert!(!guest_json.contains("SUPER_SECRET_DB_TOKEN"));
+    assert!(!guest_json.contains("TOP_SECRET_WS_KEY"));
+    assert!(!guest_json.contains("/opt/host"));
+    assert!(
+        !GUEST_WORKSTATION_MCP_RELPATH
+            .to_ascii_lowercase()
+            .contains("berth")
+    );
+    assert_eq!(
+        GUEST_WORKSTATION_MCP_PATH,
+        "/run/sys-state/workflow/current/.claude/workstation-mcp.json"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&guest_json).unwrap();
+    assert_eq!(parsed["mcpServers"]["global-db"]["command"], "ssh");
+    assert_eq!(
+        parsed["mcpServers"]["global-db"]["args"],
+        serde_json::json!([
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "workstation",
+            "--",
+            MCP_BRIDGE_EXEC_PREFIX,
+            "global-db"
+        ])
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ssh_mcp_bridge_bidirectional_stdio_unknown_injection_and_reap_on_close() {
+    use crate::workstation::HostMcpServerSpec;
+
+    let sb = TestSandbox::new();
+    let hub = SftpCoherenceHub::new(sb.policy_guard_posix());
+    let observer = RecordingObserver::new();
+    let client_key = generate_ephemeral_ed25519_keypair("mcp-client").unwrap();
+
+    let mut cfg = WorkstationSshConfig::new(
+        client_key.public_key().clone(),
+        WorkstationMode::Standard,
+        Arc::clone(&hub),
+        sb.workspace.clone(),
+    )
+    .unwrap();
+    cfg.observer = Some(observer.clone());
+    cfg.base_env_override = Some(vec![
+        (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+        (
+            OsString::from("BERTH_SECRET_TOKEN"),
+            OsString::from("must-not-leak"),
+        ),
+        (OsString::from(HOST_CALL_DEPTH_ENV), OsString::from("1")),
+    ]);
+
+    let mut echo_env = BTreeMap::new();
+    echo_env.insert("MCP_HOST_SECRET".to_string(), "host-only-val".to_string());
+    cfg.mcp_servers.insert(
+        "echo-rpc".to_string(),
+        HostMcpServerSpec {
+            command: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "while IFS= read -r line; do printf 'reply:%s|sec=%s|d=%s|b=%s\\n' \"$line\" \"$MCP_HOST_SECRET\" \"$_BERTH_HOST_CALL_DEPTH\" \"${BERTH_SECRET_TOKEN:-}\"; done".to_string(),
+            ],
+            env: echo_env,
+            cwd: None,
+        },
+    );
+    cfg.mcp_servers.insert(
+        "sleeper".to_string(),
+        HostMcpServerSpec {
+            command: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "echo $$; exec sleep 30".to_string()],
+            env: BTreeMap::new(),
+            cwd: None,
+        },
+    );
+
+    let server = WorkstationSshServer::new(cfg);
+    assert_eq!(
+        server.mcp_server_names(),
+        vec!["echo-rpc".to_string(), "sleeper".to_string()]
+    );
+    let (handle, authed, srv_task) = connect_in_process_ssh(&server, client_key).await;
+    assert!(authed);
+
+    // 1. Bidirectional full-duplex JSON-RPC line echoed BEFORE EOF, then clean EOF exit 0.
+    let mut ch = handle.channel_open_session().await.unwrap();
+    ch.exec(true, "__berth_mcp_bridge echo-rpc").await.unwrap();
+    assert!(matches!(ch.wait().await, Some(ChannelMsg::Success)));
+
+    let rpc_req = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";
+    ch.data(&rpc_req[..]).await.unwrap();
+
+    let mut got_line = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !got_line.ends_with(b"\n") {
+        let msg = tokio::time::timeout_at(deadline, ch.wait())
+            .await
+            .expect("timed out waiting for MCP echo line before EOF");
+        match msg {
+            Some(ChannelMsg::Data { data }) => got_line.extend_from_slice(&data),
+            other => panic!("unexpected SSH message before echo line: {other:?}"),
+        }
+    }
+    let reply = String::from_utf8(got_line).unwrap();
+    assert_eq!(
+        reply,
+        "reply:{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}|sec=host-only-val|d=2|b=\n"
+    );
+
+    ch.eof().await.unwrap();
+    let mut exit_code = None;
+    while let Some(msg) = ch.wait().await {
+        match msg {
+            ChannelMsg::ExitStatus { exit_status } => exit_code = Some(exit_status),
+            ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    assert_eq!(exit_code, Some(0));
+    assert!(
+        observer.snapshot().is_empty(),
+        "MCP bridge MUST skip pre_ssh_drain / post_ssh_invalidate coherence barriers"
+    );
+
+    // 2. Unknown server fails closed with exit 127 and concise stderr error.
+    let mut unk = handle.channel_open_session().await.unwrap();
+    unk.exec(true, "__berth_mcp_bridge does-not-exist")
+        .await
+        .unwrap();
+    let mut unk_err = Vec::new();
+    let mut unk_code = None;
+    while let Some(msg) = unk.wait().await {
+        match msg {
+            ChannelMsg::ExtendedData { data, ext: 1 } => unk_err.extend_from_slice(&data),
+            ChannelMsg::ExitStatus { exit_status } => unk_code = Some(exit_status),
+            ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    assert_eq!(unk_code, Some(127));
+    assert!(String::from_utf8_lossy(&unk_err).contains("unknown host MCP server"));
+
+    // 3. Shell injection attempts MUST NEVER invoke a shell (exit 127, no file created).
+    let pwn_file = sb.workspace.join("mcp_injection_pwn.txt");
+    for bad_cmd in [
+        format!("__berth_mcp_bridge echo-rpc; touch {}", pwn_file.display()),
+        format!("__berth_mcp_bridge $(touch {})", pwn_file.display()),
+        format!("__berth_mcp_bridge;touch {}", pwn_file.display()),
+        "__berth_mcp_bridge".to_string(),
+    ] {
+        let mut inj = handle.channel_open_session().await.unwrap();
+        inj.exec(true, bad_cmd.as_bytes()).await.unwrap();
+        let mut inj_code = None;
+        while let Some(msg) = inj.wait().await {
+            match msg {
+                ChannelMsg::ExitStatus { exit_status } => inj_code = Some(exit_status),
+                ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        assert_eq!(inj_code, Some(127), "bad MCP cmd `{bad_cmd}` must exit 127");
+    }
+    assert!(
+        !pwn_file.exists(),
+        "shell injection via __berth_mcp_bridge MUST NEVER execute"
+    );
+
+    // 4. Abrupt SSH channel close immediately kills and reaps the spawned host MCP child
+    //    even after flooding >100 stdin chunks that the child never reads (zero event-loop deadlock).
+    let mut slp = handle.channel_open_session().await.unwrap();
+    slp.exec(true, "__berth_mcp_bridge sleeper").await.unwrap();
+    assert!(matches!(slp.wait().await, Some(ChannelMsg::Success)));
+    let mut pid_bytes = Vec::new();
+    let pid_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !pid_bytes.ends_with(b"\n") {
+        let msg = tokio::time::timeout_at(pid_deadline, slp.wait())
+            .await
+            .expect("timed out waiting for sleeper pid");
+        if let Some(ChannelMsg::Data { data }) = msg {
+            pid_bytes.extend_from_slice(&data);
+        }
+    }
+    let child_pid: i32 = String::from_utf8(pid_bytes)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let flood_chunk = vec![b'X'; 4096];
+    for _ in 0..80 {
+        let _ = slp.data(&flood_chunk[..]).await;
+    }
+    slp.close().await.unwrap();
+
+    // Poll until child process is completely gone (reaped within 2s, NOT waiting 30s).
+    let reap_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut reaped = false;
+    while tokio::time::Instant::now() < reap_deadline {
+        let alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(child_pid), None).is_ok();
+        if !alive {
+            reaped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        reaped,
+        "host MCP child pid {child_pid} must be killed and reaped promptly on SSH channel close"
+    );
+
+    let _ = handle
+        .disconnect(russh::Disconnect::ByApplication, "", "")
+        .await;
+    let _ = srv_task.await;
+}

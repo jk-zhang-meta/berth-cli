@@ -27,7 +27,10 @@ pub use apple_vz::{
 };
 pub use assets::{
     AssetDiagnostic, AssetDiagnosticKind, AssetProjectionPolicy, AssetProjectionReport,
-    WorkflowAssetProjector, is_forbidden_secret_filename, scan_for_secret_pattern,
+    DISABLE_HOST_HOOKS_ENV, GUEST_WORKSTATION_SETTINGS_PATH, GUEST_WORKSTATION_SETTINGS_RELPATH,
+    MAX_ASSET_TRAVERSAL_DEPTH, WorkflowAssetProjector, build_sanitized_claude_settings_assets,
+    host_hooks_enabled_from_env, is_forbidden_secret_filename, rewrite_host_claude_paths,
+    scan_for_secret_pattern, workflow_asset_priority_tier,
 };
 pub use backend::{
     AccountVmSpec, DEFAULT_GUESTD_VSOCK_PORT, DEFAULT_IDLE_SHUTDOWN_TIMEOUT,
@@ -71,7 +74,8 @@ pub use hcs_backend::{
     windows_path_to_wsl_mnt, write_hcs_control_frame, write_hcs_control_frame_async,
 };
 pub use host_session_store::{
-    HostSessionProjection, ProjectedSeedFile, ProjectionApplyOutcome, ProjectionPrepareParams,
+    HostSessionProjection, NON_PRIORITY_CLAUDE_SAME_SID_MAX_BYTES, ProjectedSeedFile,
+    ProjectionApplyOutcome, ProjectionPrepareParams,
 };
 pub use image_store::{
     ActiveGenerationState, AgentManifestEntry, AgentsLayerArtifact, BaseLayerArtifact,

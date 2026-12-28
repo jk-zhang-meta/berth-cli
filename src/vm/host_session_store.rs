@@ -53,6 +53,11 @@ use crate::vm::backend::{VmError, sha256_bytes_hex};
 pub const MAX_PROJECTED_SESSIONS: usize = 40;
 /// Aggregate projected bytes cap per launch (160 MiB, comfortably below 256 MiB phantom tmpfs).
 pub const MAX_PROJECTED_TOTAL_BYTES: u64 = 160 * 1024 * 1024;
+/// Tighter direct same-SID cap (4 MiB) for non-priority background Claude sessions
+/// (not explicitly requested via `--resume <sid>` and not the single most recent
+/// session) so large inactive sibling transcripts compact lazily instead of bloating
+/// VM seeding and Claude's `--resume` picker startup.
+pub const NON_PRIORITY_CLAUDE_SAME_SID_MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// Maximum size of a single streamed write-back batch (48 MiB).
 const MAX_SINGLE_WRITEBACK_BATCH_BYTES: usize = 48 * 1024 * 1024;
 /// Maximum size of a single host-authoritative transcript written back from guest (128 MiB).
@@ -1185,7 +1190,17 @@ impl HostSessionProjection {
                 .then_with(|| a.2.cmp(&b.2))
         });
 
+        // Identify the single most recent workspace session by `mtime` so it retains
+        // full `same_sid_max_bytes` (16 MiB) direct fidelity alongside any explicitly
+        // requested `--resume <sid>`, while older non-priority background sessions
+        // compact lazily above 4 MiB.
+        let most_recent_sid: Option<String> = candidates
+            .iter()
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)))
+            .map(|c| c.2.clone());
+
         let mut projected_sessions = 0usize;
+        let mut deferred_subagents: Vec<(String, u64)> = Vec::new();
         for (is_priority, mtime, sid, host_path, host_len) in candidates {
             if only_priority && !is_priority {
                 continue;
@@ -1194,8 +1209,17 @@ impl HostSessionProjection {
                 break;
             }
             let mtime_secs = system_time_to_unix_secs(mtime);
+            let is_most_recent = most_recent_sid.as_deref() == Some(sid.as_str());
+            let is_protected_primary = is_priority || is_most_recent;
+            let effective_same_sid_max = if is_protected_primary {
+                self.store_spec.same_sid_max_bytes
+            } else {
+                self.store_spec
+                    .same_sid_max_bytes
+                    .min(NON_PRIORITY_CLAUDE_SAME_SID_MAX_BYTES)
+            };
 
-            if host_len <= self.store_spec.same_sid_max_bytes {
+            if host_len <= effective_same_sid_max {
                 let Ok(raw) = fs::read(&host_path) else {
                     continue;
                 };
@@ -1212,7 +1236,7 @@ impl HostSessionProjection {
                 if guest_bytes.is_empty() {
                     continue;
                 }
-                if !is_priority
+                if !is_protected_primary
                     && total_bytes.saturating_add(guest_bytes.len() as u64)
                         > MAX_PROJECTED_TOTAL_BYTES
                 {
@@ -1260,17 +1284,21 @@ impl HostSessionProjection {
                 *total_bytes = total_bytes.saturating_add(guest_len);
                 projected_sessions += 1;
 
-                // Project Claude `<sid>/subagents/*.jsonl` sidecars if present & bounded.
-                self.prepare_claude_subagents(
-                    &projects_root,
-                    &slug,
-                    &sid,
-                    is_priority,
-                    total_bytes,
-                );
+                // Defer `<sid>/subagents/*.jsonl` sidecars until AFTER primary transcripts
+                // so sidecars of an explicit `--resume` session can never starve the
+                // single most recent primary session out of the 160 MiB projection budget.
+                deferred_subagents.push((sid, effective_same_sid_max));
             } else {
-                // Giant host transcript (>16 MiB): use lazily cached compact projection!
-                let fork_sid = deterministic_compact_fork_uuid("claude", &sid);
+                // Oversized host transcript (>16 MiB for priority/most-recent, or >4 MiB
+                // for non-priority background siblings): use lazily cached compact projection!
+                // Background-only compaction uses a distinct deterministic fork namespace
+                // (`"claude-bg"`) so an older materialized 4 MiB background fork can NEVER
+                // shadow a later explicit `--resume <sid>` after the original log grew >16 MiB.
+                let fork_ns = claude_compact_fork_namespace(
+                    effective_same_sid_max,
+                    self.store_spec.same_sid_max_bytes,
+                );
+                let fork_sid = deterministic_compact_fork_uuid(fork_ns, &sid);
                 let guest_rel = format!(".claude/projects/-workspace/{fork_sid}.jsonl");
                 let fork_host_path = pdir.join(format!("{fork_sid}.jsonl"));
 
@@ -1289,13 +1317,17 @@ impl HostSessionProjection {
                     continue;
                 }
 
-                let Some((fork_sid, compact_guest_bytes)) =
-                    self.load_or_build_claude_compact_fork(&sid, &host_path, host_len, mtime)
-                else {
+                let Some((fork_sid, compact_guest_bytes)) = self.load_or_build_claude_compact_fork(
+                    &sid,
+                    &host_path,
+                    host_len,
+                    mtime,
+                    effective_same_sid_max,
+                ) else {
                     continue;
                 };
                 if compact_guest_bytes.is_empty()
-                    || (!is_priority
+                    || (!is_protected_primary
                         && total_bytes.saturating_add(compact_guest_bytes.len() as u64)
                             > MAX_PROJECTED_TOTAL_BYTES)
                 {
@@ -1345,6 +1377,13 @@ impl HostSessionProjection {
                 projected_sessions += 1;
             }
         }
+
+        // Now project deferred Claude `<sid>/subagents/*.jsonl` sidecars strictly
+        // within the remaining `MAX_PROJECTED_TOTAL_BYTES` (160 MiB) budget so
+        // sidecars can never starve primary transcripts or exhaust the 256 MiB tmpfs.
+        for (sid, max_file_bytes) in deferred_subagents {
+            self.prepare_claude_subagents(&projects_root, &slug, &sid, max_file_bytes, total_bytes);
+        }
     }
 
     fn prepare_claude_subagents(
@@ -1352,7 +1391,7 @@ impl HostSessionProjection {
         projects_root: &Path,
         slug: &str,
         sid: &str,
-        is_priority: bool,
+        max_file_bytes: u64,
         total_bytes: &mut u64,
     ) {
         let sub_dir = projects_root.join(slug).join(sid).join("subagents");
@@ -1376,7 +1415,7 @@ impl HostSessionProjection {
             if meta.file_type().is_symlink()
                 || !meta.is_file()
                 || meta.len() == 0
-                || meta.len() > self.store_spec.same_sid_max_bytes
+                || meta.len() > max_file_bytes
             {
                 continue;
             }
@@ -1391,9 +1430,7 @@ impl HostSessionProjection {
                 None,
             );
             if guest_bytes.is_empty()
-                || (!is_priority
-                    && total_bytes.saturating_add(guest_bytes.len() as u64)
-                        > MAX_PROJECTED_TOTAL_BYTES)
+                || total_bytes.saturating_add(guest_bytes.len() as u64) > MAX_PROJECTED_TOTAL_BYTES
             {
                 continue;
             }
@@ -1439,8 +1476,11 @@ impl HostSessionProjection {
         host_path: &Path,
         host_len: u64,
         mtime: SystemTime,
+        target_max_bytes: u64,
     ) -> Option<(String, Vec<u8>)> {
-        let fork_sid = deterministic_compact_fork_uuid("claude", source_sid);
+        let fork_ns =
+            claude_compact_fork_namespace(target_max_bytes, self.store_spec.same_sid_max_bytes);
+        let fork_sid = deterministic_compact_fork_uuid(fork_ns, source_sid);
 
         let (mtime_secs, mtime_nanos) = mtime
             .duration_since(UNIX_EPOCH)
@@ -1448,20 +1488,26 @@ impl HostSessionProjection {
             .unwrap_or((0, 0));
         let path_hash = sha256_bytes_hex(host_path.to_string_lossy().as_bytes());
         let cache_dir = self.state_dir.join("compact-cache").join("claude");
+        let cap_suffix = if target_max_bytes < self.store_spec.same_sid_max_bytes {
+            format!("-cap{target_max_bytes}")
+        } else {
+            String::new()
+        };
         let cache_file = cache_dir.join(format!(
-            "{}-{}-{}-{}-r{}.jsonl",
+            "{}-{}-{}-{}-r{}-t2{}.jsonl",
             &path_hash[..16],
             host_len,
             mtime_secs,
             mtime_nanos,
-            COMPACT_CACHE_REV
+            COMPACT_CACHE_REV,
+            cap_suffix
         ));
 
         if let Ok(meta) = fs::symlink_metadata(&cache_file)
             && !meta.file_type().is_symlink()
             && meta.is_file()
             && meta.len() > 0
-            && meta.len() <= self.store_spec.same_sid_max_bytes
+            && meta.len() <= target_max_bytes
             && let Ok(cached) = fs::read(&cache_file)
         {
             return Some((fork_sid, cached));
@@ -1469,7 +1515,7 @@ impl HostSessionProjection {
 
         // Build compact representation directly via `ClaudeCode::read_session` +
         // `ClaudeCode::write_session_to_home` into a private temporary directory.
-        // If even canonical messages exceed `same_sid_max_bytes`, progressively trim
+        // If even canonical messages exceed `target_max_bytes`, progressively trim
         // oversized tool outputs and older turns so giant sessions NEVER vanish!
         let mut canonical = ClaudeCode.read_session(host_path).ok()?;
         if canonical.messages.is_empty() {
@@ -1489,23 +1535,27 @@ impl HostSessionProjection {
         };
 
         let mut compact_raw = render_canonical(&canonical)?;
-        if compact_raw.len() as u64 > self.store_spec.same_sid_max_bytes {
+        if compact_raw.len() as u64 > target_max_bytes {
             trim_canonical_tool_outputs(&mut canonical, 4000);
             compact_raw = render_canonical(&canonical)?;
         }
-        while compact_raw.len() as u64 > self.store_spec.same_sid_max_bytes
-            && canonical.messages.len() > 1
-        {
+        while compact_raw.len() as u64 > target_max_bytes && canonical.messages.len() > 1 {
             let keep = (canonical.messages.len() / 2).max(1);
             let drop_n = canonical.messages.len().saturating_sub(keep);
-            canonical.messages.drain(0..drop_n);
+            if !trim_canonical_leading_turns_safely(&mut canonical, drop_n) {
+                break;
+            }
             compact_raw = render_canonical(&canonical)?;
         }
-        if compact_raw.len() as u64 > self.store_spec.same_sid_max_bytes {
+        if compact_raw.len() as u64 > target_max_bytes {
             trim_canonical_tool_outputs(&mut canonical, 512);
-            compact_raw = render_canonical(&canonical)?;
         }
-        if compact_raw.is_empty() || compact_raw.len() as u64 > self.store_spec.same_sid_max_bytes {
+        sanitize_canonical_tool_relationships(&mut canonical);
+        if canonical.messages.is_empty() {
+            return None;
+        }
+        compact_raw = render_canonical(&canonical)?;
+        if compact_raw.is_empty() || compact_raw.len() as u64 > target_max_bytes {
             return None;
         }
         // Rewrite `sessionId` inside the rendered compact lines to our deterministic
@@ -2429,6 +2479,14 @@ fn is_safe_attachment_filename(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+fn claude_compact_fork_namespace(target_max_bytes: u64, same_sid_max_bytes: u64) -> &'static str {
+    if target_max_bytes < same_sid_max_bytes {
+        "claude-bg"
+    } else {
+        "claude"
+    }
+}
+
 fn deterministic_compact_fork_uuid(agent_id: &str, source_sid: &str) -> String {
     use sha2::{Digest as _, Sha256};
     let mut h = Sha256::new();
@@ -2552,6 +2610,77 @@ fn rewrite_codex_session_meta_id(raw: &[u8], new_sid: &str) -> Vec<u8> {
         out.push(b'\n');
     }
     out
+}
+
+fn sanitize_canonical_tool_relationships(session: &mut crate::model::CanonicalSession) {
+    let mut seen_call_ids: BTreeSet<String> = BTreeSet::new();
+    for msg in &mut session.messages {
+        msg.tool_results.retain(|tr| {
+            tr.call_id
+                .as_deref()
+                .is_some_and(|id| !id.is_empty() && seen_call_ids.contains(id))
+        });
+        for tc in &msg.tool_calls {
+            if let Some(id) = tc.id.as_deref().filter(|s| !s.is_empty()) {
+                seen_call_ids.insert(id.to_string());
+            }
+        }
+    }
+    session.messages.retain(|msg| {
+        !msg.content.trim().is_empty() || !msg.tool_calls.is_empty() || !msg.tool_results.is_empty()
+    });
+    for (i, msg) in session.messages.iter_mut().enumerate() {
+        msg.idx = i;
+    }
+}
+
+/// Drops at least `min_drop` leading messages while aligning the cut to a clean
+/// conversational turn boundary so `tool_use` / `tool_result` pairs are never
+/// split across the cut, then sanitizes all remaining tool-call relationships.
+fn trim_canonical_leading_turns_safely(
+    session: &mut crate::model::CanonicalSession,
+    min_drop: usize,
+) -> bool {
+    let len = session.messages.len();
+    if len <= 1 || min_drop == 0 {
+        return false;
+    }
+    let is_clean_turn_start = |m: &crate::model::CanonicalMessage| {
+        matches!(m.role, crate::model::MessageRole::User) && m.tool_results.is_empty()
+    };
+
+    let target = min_drop.min(len - 1);
+    if let Some(cut) = (target..len)
+        .find(|&i| is_clean_turn_start(&session.messages[i]))
+        .or_else(|| {
+            (1..target)
+                .rev()
+                .find(|&i| is_clean_turn_start(&session.messages[i]))
+        })
+    {
+        session.messages.drain(0..cut);
+    } else if is_clean_turn_start(&session.messages[0]) {
+        // Single-turn tool loop: preserve the initiating user prompt at index 0
+        // and trim older intermediate tool-call steps so the compacted session
+        // never loses its opening user message or starts with an assistant turn.
+        let cut = (target..len)
+            .find(|&i| session.messages[i].tool_results.is_empty())
+            .or_else(|| {
+                (1..target)
+                    .rev()
+                    .find(|&i| session.messages[i].tool_results.is_empty())
+            })
+            .unwrap_or(target);
+        if cut > 1 {
+            session.messages.drain(1..cut);
+        } else {
+            return false;
+        }
+    } else {
+        session.messages.drain(0..target);
+    }
+    sanitize_canonical_tool_relationships(session);
+    session.messages.len() < len
 }
 
 fn trim_canonical_tool_outputs(session: &mut crate::model::CanonicalSession, max_chars: usize) {
@@ -3772,6 +3901,361 @@ mod tests {
             ext_files.len(),
             2,
             "must have ONLY original file + 1 single conflict fork: {ext_files:?}"
+        );
+    }
+
+    #[test]
+    fn claude_non_priority_background_4mib_compact_preserves_most_recent_and_explicit_resume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state_dir = tmp.path().join("state");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let slug = project_dir_key(&ws_canon);
+        let proj_dir = home.join(".claude/projects").join(&slug);
+        fs::create_dir_all(&proj_dir).unwrap();
+
+        // Helper writing a valid Claude JSONL transcript of ~5 MiB (between 4 MiB and 16 MiB)
+        // with bulky tool output so compaction shrinks it well below 4 MiB.
+        let write_claude_transcript = |sid: &str, size_target: usize, age_secs: u64| -> PathBuf {
+            let path = proj_dir.join(format!("{sid}.jsonl"));
+            let mut content = String::new();
+            let ws_str = ws_canon.display().to_string();
+            let u1 = serde_json::to_string(&serde_json::json!({
+                "type": "user",
+                "uuid": format!("u1-{sid}"),
+                "parentUuid": Value::Null,
+                "sessionId": sid,
+                "cwd": ws_str,
+                "timestamp": "2026-12-28T00:00:01.000Z",
+                "message": { "role": "user", "content": format!("Analyze {sid}") }
+            }))
+            .unwrap();
+            content.push_str(&u1);
+            content.push('\n');
+            let mut idx = 0usize;
+            while content.len() < size_target {
+                idx += 1;
+                let pad = "x".repeat(8000);
+                let a = serde_json::to_string(&serde_json::json!({
+                    "type": "assistant",
+                    "uuid": format!("a{idx}-{sid}"),
+                    "parentUuid": format!("u1-{sid}"),
+                    "sessionId": sid,
+                    "cwd": ws_str,
+                    "timestamp": "2026-12-28T00:00:02.000Z",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            { "type": "text", "text": format!("turn {idx}") },
+                            { "type": "tool_use", "id": format!("tu_{idx}"), "name": "Read", "input": { "path": "/tmp/a" } }
+                        ]
+                    }
+                }))
+                .unwrap();
+                let tr = serde_json::to_string(&serde_json::json!({
+                    "type": "user",
+                    "uuid": format!("tr{idx}-{sid}"),
+                    "parentUuid": format!("a{idx}-{sid}"),
+                    "sessionId": sid,
+                    "cwd": ws_str,
+                    "timestamp": "2026-12-28T00:00:03.000Z",
+                    "message": {
+                        "role": "user",
+                        "content": [
+                            { "type": "tool_result", "tool_use_id": format!("tu_{idx}"), "content": pad }
+                        ]
+                    }
+                }))
+                .unwrap();
+                content.push_str(&a);
+                content.push('\n');
+                content.push_str(&tr);
+                content.push('\n');
+            }
+            fs::write(&path, content.as_bytes()).unwrap();
+            let mtime = SystemTime::now() - std::time::Duration::from_secs(age_secs);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(mtime))
+                .unwrap();
+            path
+        };
+
+        let five_mib = (NON_PRIORITY_CLAUDE_SAME_SID_MAX_BYTES as usize) + (1024 * 1024);
+        let newest_sid = "11111111-1111-4111-8111-111111111111";
+        let bg_large_sid = "22222222-2222-4222-8222-222222222222";
+        let explicit_sid = "33333333-3333-4333-8333-333333333333";
+        let bg_small_sid = "44444444-4444-4444-8444-444444444444";
+
+        let _p_newest = write_claude_transcript(newest_sid, five_mib, 10);
+        let _p_bg_large = write_claude_transcript(bg_large_sid, five_mib, 120);
+        let _p_explicit = write_claude_transcript(explicit_sid, five_mib, 600);
+        let _p_bg_small = write_claude_transcript(bg_small_sid, 4096, 900);
+
+        let adapter = crate::agent_adapter::ClaudeAdapter;
+        let proj = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state_dir,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "claude",
+            store_spec: adapter.session_store(),
+            priority_resume_id: Some(explicit_sid),
+            skip_project_in: false,
+        });
+
+        let by_source: BTreeMap<&str, &ProjectedSeedFile> = proj
+            .seed_items()
+            .iter()
+            .map(|s| (s.source_session_id.as_str(), s))
+            .collect();
+        assert_eq!(by_source.len(), 4);
+
+        // 1. Explicitly requested `--resume <sid>` (5 MiB) retains full direct same-SID fidelity.
+        let exp = by_source[explicit_sid];
+        assert_eq!(exp.guest_session_id, explicit_sid);
+        assert!(exp.payload.len() as u64 > NON_PRIORITY_CLAUDE_SAME_SID_MAX_BYTES);
+
+        // 2. Single most recent session (5 MiB) ALSO retains full direct same-SID fidelity.
+        let newest = by_source[newest_sid];
+        assert_eq!(newest.guest_session_id, newest_sid);
+        assert!(newest.payload.len() as u64 > NON_PRIORITY_CLAUDE_SAME_SID_MAX_BYTES);
+
+        // 3. Non-priority background session >4 MiB is lazily compacted under 4 MiB without
+        //    materializing a new file on the host.
+        let bg_big = by_source[bg_large_sid];
+        assert_ne!(
+            bg_big.guest_session_id, bg_large_sid,
+            "non-priority background Claude session >4 MiB must use lazy compact fork"
+        );
+        assert!(
+            (bg_big.payload.len() as u64) <= NON_PRIORITY_CLAUDE_SAME_SID_MAX_BYTES,
+            "compacted background session must fit within 4 MiB cap (got {} bytes)",
+            bg_big.payload.len()
+        );
+        assert!(
+            !proj_dir
+                .join(format!("{}.jsonl", bg_big.guest_session_id))
+                .exists(),
+            "lazy compact fork must not write to host native store until modified"
+        );
+
+        // 4. Small non-priority background session (<=4 MiB) remains DirectSameSid.
+        let bg_small = by_source[bg_small_sid];
+        assert_eq!(bg_small.guest_session_id, bg_small_sid);
+
+        // 5. Regression: even if the 4 MiB background fork was materialized earlier on
+        //    host and the original session later grew with new turns past `same_sid_max_bytes`,
+        //    explicit `--resume <bg_large_sid>` MUST use the full `"claude"` fork namespace
+        //    (never silently selecting the stale `"claude-bg"` fork and dropping newer turns).
+        let bg_fork_sid = bg_big.guest_session_id.clone();
+        assert_eq!(
+            bg_fork_sid,
+            deterministic_compact_fork_uuid("claude-bg", bg_large_sid)
+        );
+        let stale_bg_line = serde_json::to_string(&serde_json::json!({
+            "type": "user",
+            "uuid": "stale-bg-1",
+            "parentUuid": Value::Null,
+            "sessionId": bg_fork_sid,
+            "cwd": ws_canon.display().to_string(),
+            "timestamp": "2026-12-28T00:00:01.000Z",
+            "message": { "role": "user", "content": "STALE_BG_FORK_ONLY" }
+        }))
+        .unwrap();
+        fs::write(
+            proj_dir.join(format!("{bg_fork_sid}.jsonl")),
+            format!("{stale_bg_line}\n"),
+        )
+        .unwrap();
+
+        let fresh_turn_line = serde_json::to_string(&serde_json::json!({
+            "type": "user",
+            "uuid": "fresh-after-bg",
+            "parentUuid": Value::Null,
+            "sessionId": bg_large_sid,
+            "cwd": ws_canon.display().to_string(),
+            "timestamp": "2026-12-28T00:05:00.000Z",
+            "message": { "role": "user", "content": "FRESH_TURN_AFTER_BG_FORK" }
+        }))
+        .unwrap();
+        {
+            use std::io::Write as _;
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(proj_dir.join(format!("{bg_large_sid}.jsonl")))
+                .unwrap();
+            writeln!(f, "{fresh_turn_line}").unwrap();
+        }
+
+        let mut tighter_full_spec = adapter.session_store();
+        tighter_full_spec.same_sid_max_bytes = 4_500_000;
+        let explicit_proj = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state_dir,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "claude",
+            store_spec: tighter_full_spec,
+            priority_resume_id: Some(bg_large_sid),
+            skip_project_in: false,
+        });
+        let explicit_remapped = explicit_proj
+            .remap_resume_session_id(bg_large_sid)
+            .expect("explicit oversized resume must map to full compact fork");
+        assert_eq!(
+            explicit_remapped,
+            deterministic_compact_fork_uuid("claude", bg_large_sid)
+        );
+        assert_ne!(
+            explicit_remapped, bg_fork_sid,
+            "explicit resume MUST NOT reuse stale background fork UUID"
+        );
+        let explicit_seed = explicit_proj
+            .seed_items()
+            .iter()
+            .find(|s| s.guest_session_id == explicit_remapped)
+            .expect("explicit compact fork seed must be projected");
+        let explicit_text = String::from_utf8(explicit_seed.payload.clone()).unwrap();
+        assert!(
+            explicit_text.contains("FRESH_TURN_AFTER_BG_FORK"),
+            "explicit compact fork must include turns added after background fork materialization"
+        );
+        assert!(!explicit_text.contains("STALE_BG_FORK_ONLY"));
+    }
+
+    #[test]
+    fn claude_compact_fork_trims_turns_without_orphaning_tool_results() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state_dir = tmp.path().join("state");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let slug = project_dir_key(&ws_canon);
+        let proj_dir = home.join(".claude/projects").join(&slug);
+        fs::create_dir_all(&proj_dir).unwrap();
+
+        let sid = "55555555-5555-4555-8555-555555555555";
+        let path = proj_dir.join(format!("{sid}.jsonl"));
+        let ws_str = ws_canon.display().to_string();
+        let mut lines = Vec::new();
+        for turn in 1..=20 {
+            let u = serde_json::to_string(&serde_json::json!({
+                "type": "user",
+                "uuid": format!("u-{turn}"),
+                "parentUuid": Value::Null,
+                "sessionId": sid,
+                "cwd": ws_str,
+                "timestamp": "2026-12-28T00:00:01.000Z",
+                "message": { "role": "user", "content": format!("Question {turn}: {}", "q".repeat(120)) }
+            }))
+            .unwrap();
+            let a = serde_json::to_string(&serde_json::json!({
+                "type": "assistant",
+                "uuid": format!("a-{turn}"),
+                "parentUuid": format!("u-{turn}"),
+                "sessionId": sid,
+                "cwd": ws_str,
+                "timestamp": "2026-12-28T00:00:02.000Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "text", "text": format!("Calling tool {turn}") },
+                        { "type": "tool_use", "id": format!("call_{turn}"), "name": "Read", "input": { "p": format!("/tmp/{turn}") } }
+                    ]
+                }
+            }))
+            .unwrap();
+            let tr = serde_json::to_string(&serde_json::json!({
+                "type": "user",
+                "uuid": format!("tr-{turn}"),
+                "parentUuid": format!("a-{turn}"),
+                "sessionId": sid,
+                "cwd": ws_str,
+                "timestamp": "2026-12-28T00:00:03.000Z",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": format!("call_{turn}"),
+                            "content": [
+                                { "type": "text", "text": format!("STRUCTURED_MCP_RESULT_{turn}: {}", "r".repeat(200)) }
+                            ]
+                        }
+                    ]
+                }
+            }))
+            .unwrap();
+            lines.push(u);
+            lines.push(a);
+            lines.push(tr);
+        }
+        fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let adapter = crate::agent_adapter::ClaudeAdapter;
+        let mut tiny_cap_spec = adapter.session_store();
+        tiny_cap_spec.same_sid_max_bytes = 6000;
+
+        let proj = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state_dir,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "claude",
+            store_spec: tiny_cap_spec,
+            priority_resume_id: Some(sid),
+            skip_project_in: false,
+        });
+        assert_eq!(proj.seed_items().len(), 1);
+        let compact = &proj.seed_items()[0];
+        assert!(compact.payload.len() <= 6000);
+
+        // Verify ZERO orphaned `tool_result` blocks AND structured array tool results survived!
+        let mut seen_tool_uses: BTreeSet<String> = BTreeSet::new();
+        let mut saw_structured_result = false;
+        let text = String::from_utf8(compact.payload.clone()).unwrap();
+        for raw_line in text.lines() {
+            let v: Value = serde_json::from_str(raw_line).expect("valid compacted JSONL line");
+            if let Some(arr) = v
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_array())
+            {
+                for block in arr {
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("tool_use") => {
+                            if let Some(id) = block.get("id").and_then(Value::as_str) {
+                                seen_tool_uses.insert(id.to_string());
+                            }
+                        }
+                        Some("tool_result") => {
+                            let id = block
+                                .get("tool_use_id")
+                                .and_then(Value::as_str)
+                                .expect("tool_use_id");
+                            assert!(
+                                seen_tool_uses.contains(id),
+                                "compacted JSONL MUST NEVER contain an orphaned tool_result `{id}`"
+                            );
+                            if block
+                                .get("content")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| s.contains("STRUCTURED_MCP_RESULT_"))
+                            {
+                                saw_structured_result = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_structured_result,
+            "structured array-valued tool_result.content MUST be preserved during compaction"
         );
     }
 }

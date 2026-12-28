@@ -5890,12 +5890,21 @@ fn cmd_berth_launch_inner(
     // STRICTLY BEFORE auth/leasing so an uninitialized host NEVER wastes or leaks a lease,
     // and `--dry-run` outputs the complete Micro-VM launch plan without acquiring a lease.
     let vm_ready = preflight_vm_readiness(&paths.state_dir, berth::vm::select_host_backend())?;
-    let vm_workspace = std::sync::Arc::new(VmWorkspaceBinding::build(
+    let host_mcp_servers = if canonical_agent == "claude"
+        && !tool_opts.no_tools
+        && berth::workstation::host_mcp_enabled_from_env()
+    {
+        berth::workstation::discover_host_claude_mcp_servers(&real_home, &workspace_dir)
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    let vm_workspace = std::sync::Arc::new(VmWorkspaceBinding::build_with_mcp(
         &workspace_dir,
         &real_home,
         &paths.state_dir,
         &config_dir,
         false,
+        host_mcp_servers,
     )?);
     if dry_run {
         let plan = build_vm_interactive_dry_run_plan(
@@ -8238,12 +8247,31 @@ struct VmWorkspaceBinding {
 }
 
 impl VmWorkspaceBinding {
+    #[cfg(test)]
     fn build(
         host_cwd: &Path,
         real_home: &Path,
         state_dir: &Path,
         config_dir: &Path,
         read_only_workspace: bool,
+    ) -> anyhow::Result<Self> {
+        Self::build_with_mcp(
+            host_cwd,
+            real_home,
+            state_dir,
+            config_dir,
+            read_only_workspace,
+            std::collections::BTreeMap::new(),
+        )
+    }
+
+    fn build_with_mcp(
+        host_cwd: &Path,
+        real_home: &Path,
+        state_dir: &Path,
+        config_dir: &Path,
+        read_only_workspace: bool,
+        mcp_servers: std::collections::BTreeMap<String, berth::workstation::HostMcpServerSpec>,
     ) -> anyhow::Result<Self> {
         if !host_cwd.is_dir() {
             anyhow::bail!(
@@ -8294,6 +8322,9 @@ impl VmWorkspaceBinding {
         )?;
         ssh_cfg.allowed_user = Some("workstation".to_string());
         ssh_cfg.invalidation_subtree = "/workspace".to_string();
+        if workstation_mode == berth::workstation::WorkstationMode::Standard {
+            ssh_cfg.mcp_servers = mcp_servers;
+        }
         let ssh_host_pubkey_openssh = ssh_cfg.host_public_key_openssh()?;
         let ssh_server = berth::workstation::WorkstationSshServer::new(ssh_cfg);
 
@@ -8308,6 +8339,10 @@ impl VmWorkspaceBinding {
             ssh_user: "workstation",
             workstation_mode,
         })
+    }
+
+    fn mcp_server_names(&self) -> Vec<String> {
+        self.ssh_server.mcp_server_names()
     }
 
     fn metadata(&self) -> WorkspaceMountGrantMetadata {
@@ -8961,9 +8996,26 @@ fn build_vm_interactive_dry_run_plan(
     }
 
     let prompt_injection = adapter.prompt_injection();
-    let mut argv = vec![spec.binary_name.to_string()];
-    argv.extend(prompt_injection.cli_args.iter().cloned());
-    argv.extend(agent_args.iter().cloned());
+    let mcp_server_names = workspace.mcp_server_names();
+    let include_hooks = berth::vm::host_hooks_enabled_from_env();
+    let mut dry_priority = Vec::new();
+    for patch in &binding.config_patches {
+        let raw = patch.content.as_bytes();
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(raw);
+        let mut sha_hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut sha_hex, "{b:02x}");
+        }
+        dry_priority.push(berth_protocol::SyncedAssetFile {
+            rel_path: patch.guest_path.trim_start_matches('/').to_string(),
+            sha256_hex: sha_hex,
+            mode: Some(patch.mode),
+            data_b64: base64::engine::general_purpose::STANDARD.encode(raw),
+        });
+    }
 
     // Validate UserspaceNetRouter & WorkflowAssetProjector wiring without booting a VM or acquiring a lease.
     let _router = workspace.build_net_router(
@@ -8971,12 +9023,51 @@ fn build_vm_interactive_dry_run_plan(
         std::sync::Arc::new(berth::vm::DisabledEgressConnector),
         false,
     );
-    let asset_report = berth::vm::WorkflowAssetProjector::default().project(
-        real_home,
-        &adapter.workflow_assets(),
-        "dry-run-interactive",
-        2,
-    )?;
+    let (dry_host_msg, dry_projected_files, dry_diagnostics_count, dry_scan_error) =
+        match default_vm_workflow_projector().project(
+            real_home,
+            &adapter.workflow_assets(),
+            "dry-run-interactive",
+            2,
+        ) {
+            Ok(report) => {
+                dry_priority.extend(build_claude_host_priority_assets(
+                    spec.id,
+                    real_home,
+                    include_hooks,
+                    &mcp_server_names,
+                ));
+                (
+                    (!report.projected_files.is_empty()).then(|| report.sync_message.clone()),
+                    report
+                        .projected_files
+                        .iter()
+                        .map(|f| f.rel_path.clone())
+                        .collect::<Vec<_>>(),
+                    report.diagnostics.len(),
+                    None,
+                )
+            }
+            Err(err) => (None, Vec::new(), 0usize, Some(err.to_string())),
+        };
+    let (dry_bounded_sync, _, _) =
+        merge_workflow_sync_files(dry_priority, dry_host_msg, "dry-run-interactive", 2);
+
+    let mut argv = vec![spec.binary_name.to_string()];
+    argv.extend(prompt_injection.cli_args.iter().cloned());
+    argv.extend(agent_args.iter().cloned());
+    inject_claude_workstation_cli_args(
+        spec.id,
+        &mut argv,
+        workflow_sync_contains_relpath(
+            dry_bounded_sync.as_ref(),
+            berth::workstation::GUEST_WORKSTATION_MCP_RELPATH,
+        ),
+        workflow_sync_contains_relpath(
+            dry_bounded_sync.as_ref(),
+            berth::vm::GUEST_WORKSTATION_SETTINGS_RELPATH,
+        ),
+    );
 
     let redacted_set_env = redact_env_map(&binding.set_env, &binding.subprocess_scrub_keys);
     Ok(serde_json::json!({
@@ -9002,6 +9093,7 @@ fn build_vm_interactive_dry_run_plan(
             "ssh_endpoint": format!("{}:{}", berth::vm::WORKSTATION_SSH_IP, berth::vm::WORKSTATION_SSH_PORT),
             "ssh_user": workspace.ssh_user,
             "sftp_coherence": true,
+            "host_mcp_servers": mcp_server_names,
         },
         "argv": argv,
         "gateway_binding": {
@@ -9025,9 +9117,10 @@ fn build_vm_interactive_dry_run_plan(
             })).collect::<Vec<_>>(),
         },
         "workflow_assets": {
-            "projected_count": asset_report.projected_files.len(),
-            "projected_relpaths": asset_report.projected_files.iter().map(|f| f.rel_path.clone()).collect::<Vec<_>>(),
-            "diagnostics_count": asset_report.diagnostics.len(),
+            "projected_count": dry_projected_files.len(),
+            "projected_relpaths": dry_projected_files,
+            "diagnostics_count": dry_diagnostics_count,
+            "scan_error": dry_scan_error,
         },
         "status_publisher": {
             "channel": "status_push",
@@ -9237,6 +9330,224 @@ impl VmStatusPublisher {
     }
 }
 
+fn default_vm_workflow_projector() -> berth::vm::WorkflowAssetProjector {
+    berth::vm::WorkflowAssetProjector::new(berth::vm::AssetProjectionPolicy {
+        allow_all_hooks: berth::vm::host_hooks_enabled_from_env(),
+        ..berth::vm::AssetProjectionPolicy::default()
+    })
+}
+
+/// Builds Tier-0 Claude host assets (sanitized `.claude/settings.json`, optional
+/// host statusline script under `.claude/`, and zero-secret `.claude/workstation-mcp.json`)
+/// ready to pack alongside adapter `config_patches` and prompt files.
+fn build_claude_host_priority_assets(
+    agent_id: &str,
+    real_home: &Path,
+    include_hooks: bool,
+    mcp_server_names: &[String],
+) -> Vec<berth_protocol::SyncedAssetFile> {
+    if agent_id != "claude" {
+        return Vec::new();
+    }
+    let mut out = berth::vm::build_sanitized_claude_settings_assets(real_home, include_hooks)
+        .unwrap_or_default();
+    if let Some(mcp_json) =
+        berth::workstation::build_guest_workstation_mcp_config_json(mcp_server_names)
+    {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        let raw = mcp_json.as_bytes();
+        let digest = sha2::Sha256::digest(raw);
+        let mut sha_hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut sha_hex, "{b:02x}");
+        }
+        out.push(berth_protocol::SyncedAssetFile {
+            rel_path: berth::workstation::GUEST_WORKSTATION_MCP_RELPATH.to_string(),
+            sha256_hex: sha_hex,
+            mode: Some(0o444),
+            data_b64: base64::engine::general_purpose::STANDARD.encode(raw),
+        });
+    }
+    out
+}
+
+async fn cancel_started_guest_session_best_effort(
+    transport: &berth::vm::GuestTransport,
+    session_id: &str,
+) {
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        transport.send_control(berth_protocol::ControlMessage::CancelSession {
+            session_id: session_id.to_string(),
+        }),
+    )
+    .await;
+}
+
+/// Sends `WorkflowAssetSync` and, when the guest advertises `"workflow-assets"`,
+/// issues a side-effect-free `Hello` FIFO completion fence on the same `Control`
+/// stream so `berth-guestd` is guaranteed to finish `apply_workflow_assets`
+/// (atomically publishing `/run/sys-state/workflow/current`) BEFORE the host
+/// opens `Pty`/`Exec` (which releases the guest `start_gate`). Fails closed and
+/// sends bounded best-effort `CancelSession` if `berth-guestd` rejects the sync
+/// or the completion fence fails/times out.
+async fn send_workflow_assets_and_fence(
+    control_sub: &mut berth::vm::SessionControlSubscription,
+    transport: &berth::vm::GuestTransport,
+    session_id: &str,
+    sync_msg: berth_protocol::ControlMessage,
+    shutdown_rx: &mut Option<tokio::sync::oneshot::Receiver<i32>>,
+) -> anyhow::Result<Option<i32>> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+
+    let wf_req_id = tokio::select! {
+        biased;
+        sig_code = wait_opt_shutdown(shutdown_rx) => {
+            cancel_started_guest_session_best_effort(transport, session_id).await;
+            return Ok(Some(sig_code));
+        }
+        res = tokio::time::timeout_at(deadline, control_sub.send_control(sync_msg)) => match res {
+            Ok(Ok(id)) => id,
+            Ok(Err(err)) => {
+                cancel_started_guest_session_best_effort(transport, session_id).await;
+                return Err(err.into());
+            }
+            Err(_) => {
+                cancel_started_guest_session_best_effort(transport, session_id).await;
+                anyhow::bail!("timed out sending WorkflowAssetSync for '{session_id}'");
+            }
+        },
+    };
+
+    if !transport.has_capability("workflow-assets") {
+        return Ok(None);
+    }
+
+    // `berth-guestd::handle_control_stream` executes all Control messages strictly
+    // sequentially in FIFO order. A `Hello` with empty `account_key` has zero side
+    // effects on active sessions and returns `HelloAck` strictly AFTER
+    // `apply_workflow_assets` completes.
+    let fence_msg = berth_protocol::ControlMessage::Hello {
+        protocol_version: berth_protocol::PROTOCOL_VERSION,
+        vm_epoch: 0,
+        account_key: String::new(),
+        client_nonce: format!("wf-fence-{session_id}"),
+    };
+    let fence_id = tokio::select! {
+        biased;
+        sig_code = wait_opt_shutdown(shutdown_rx) => {
+            cancel_started_guest_session_best_effort(transport, session_id).await;
+            return Ok(Some(sig_code));
+        }
+        res = tokio::time::timeout_at(deadline, control_sub.send_control(fence_msg)) => match res {
+            Ok(Ok(id)) => id,
+            Ok(Err(err)) => {
+                cancel_started_guest_session_best_effort(transport, session_id).await;
+                return Err(err.into());
+            }
+            Err(_) => {
+                cancel_started_guest_session_best_effort(transport, session_id).await;
+                anyhow::bail!(
+                    "timed out sending WorkflowAssetSync completion fence for '{session_id}'"
+                );
+            }
+        },
+    };
+
+    loop {
+        let next_ev = tokio::select! {
+            biased;
+            sig_code = wait_opt_shutdown(shutdown_rx) => {
+                cancel_started_guest_session_best_effort(transport, session_id).await;
+                return Ok(Some(sig_code));
+            }
+            ev = tokio::time::timeout_at(deadline, control_sub.recv()) => ev,
+        };
+        let Ok(Ok(Some(env))) = next_ev else {
+            cancel_started_guest_session_best_effort(transport, session_id).await;
+            anyhow::bail!(
+                "timed out or reached EOF awaiting guest WorkflowAssetSync completion fence for '{session_id}'"
+            );
+        };
+        match env.payload {
+            berth_protocol::ControlMessage::Error { code, message }
+                if env.id == wf_req_id || env.id == fence_id =>
+            {
+                cancel_started_guest_session_best_effort(transport, session_id).await;
+                anyhow::bail!("guest rejected WorkflowAssetSync ({code}: {message})");
+            }
+            berth_protocol::ControlMessage::HelloAck { .. } if env.id == fence_id => {
+                return Ok(None);
+            }
+            berth_protocol::ControlMessage::SessionExited {
+                session_id: sid,
+                exit_code,
+                ..
+            } if sid == session_id => {
+                return Ok(Some(exit_code));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Checks whether a bounded `WorkflowAssetSync` message actually contains a
+/// specific projected relative path before injecting CLI flags referencing it.
+fn workflow_sync_contains_relpath(
+    sync_msg: Option<&berth_protocol::ControlMessage>,
+    rel_path: &str,
+) -> bool {
+    match sync_msg {
+        Some(berth_protocol::ControlMessage::WorkflowAssetSync { files, .. }) => {
+            files.iter().any(|f| f.rel_path == rel_path)
+        }
+        _ => false,
+    }
+}
+
+/// Injects confirmed Claude workstation CLI flags (`--mcp-config` and/or
+/// `--settings`) right after `argv[0]` (before `--append-system-prompt-file`
+/// and user args so Commander.js's variadic `--mcp-config <configs...>` always
+/// terminates cleanly at the immediately following `-` flag and never collides
+/// with `--` or positional prompts). Respects explicit user overrides.
+fn inject_claude_workstation_cli_args(
+    agent_id: &str,
+    argv: &mut Vec<String>,
+    has_confirmed_mcp: bool,
+    has_confirmed_settings: bool,
+) {
+    if agent_id != "claude" || argv.is_empty() {
+        return;
+    }
+    let has_flag = |flag: &str| {
+        let eq_prefix = format!("{flag}=");
+        argv.iter()
+            .skip(1)
+            .take_while(|a| a.as_str() != "--")
+            .any(|a| a == flag || a.starts_with(&eq_prefix))
+    };
+    let need_mcp = has_confirmed_mcp && !has_flag("--mcp-config");
+    let need_settings = has_confirmed_settings && !has_flag("--settings");
+    let mut insert_at = 1usize;
+    if need_mcp {
+        argv.insert(insert_at, "--mcp-config".to_string());
+        argv.insert(
+            insert_at + 1,
+            berth::workstation::GUEST_WORKSTATION_MCP_PATH.to_string(),
+        );
+        insert_at += 2;
+    }
+    if need_settings {
+        argv.insert(insert_at, "--settings".to_string());
+        argv.insert(
+            insert_at + 1,
+            berth::vm::GUEST_WORKSTATION_SETTINGS_PATH.to_string(),
+        );
+    }
+}
+
 fn fit_workflow_sync_to_control_cap_with_priority(
     msg: berth_protocol::ControlMessage,
     priority_paths: &std::collections::HashSet<String>,
@@ -9252,21 +9563,19 @@ fn fit_workflow_sync_to_control_cap_with_priority(
     if files.is_empty() {
         return (None, 0);
     }
-    // Prioritize adapter config/prompt files first, then core prompt/skill
-    // entrypoints and smaller files so oversized host skill trees never exceed
-    // `berth_protocol::MAX_CONTROL_JSON_BYTES` or evict adapter config patches.
+    // Prioritize adapter config/prompt/settings/MCP files first (tier 0), then
+    // CLAUDE.md/AGENTS.md (1), hooks/* & agents/* (2), EVERY skills/*/SKILL.md (3),
+    // and finally Tier-2 skill references/scripts breadth-first & smallest-first (4)
+    // so oversized host skill trees never exceed `berth_protocol::MAX_CONTROL_JSON_BYTES`
+    // (256 KiB, matching deployed `gen-20261227-v870` `berth-guestd`) or starve skill discovery.
     files.sort_by_key(|f| {
-        let lower = f.rel_path.to_ascii_lowercase();
         let tier = if priority_paths.contains(&f.rel_path) {
             0u8
-        } else if lower.ends_with("claude.md") || lower.ends_with("agents.md") {
-            1u8
-        } else if lower.ends_with("skill.md") {
-            2u8
         } else {
-            3u8
+            berth::vm::workflow_asset_priority_tier(&f.rel_path)
         };
-        (tier, f.data_b64.len(), f.rel_path.clone())
+        let depth = f.rel_path.matches('/').count();
+        (tier, depth, f.data_b64.len(), f.rel_path.clone())
     });
 
     let cap = berth_protocol::MAX_CONTROL_JSON_BYTES.saturating_sub(4096);
@@ -9793,12 +10102,76 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                     None
                 };
 
+                let mcp_server_names = self.workspace_binding.mcp_server_names();
+                let include_hooks = berth::vm::host_hooks_enabled_from_env();
+                let adapter_priority_files = match invocation.build_session_files_sync_message() {
+                    Some(berth_protocol::ControlMessage::WorkflowAssetSync { files, .. }) => files,
+                    _ => Vec::new(),
+                };
+                let (bounded_sync, has_confirmed_mcp, has_confirmed_settings) =
+                    match default_vm_workflow_projector().project(
+                        &self.host_home,
+                        &self.workflow_assets,
+                        &invocation.session_id,
+                        1,
+                    ) {
+                        Ok(report) => {
+                            let mut priority_files = adapter_priority_files;
+                            priority_files.extend(build_claude_host_priority_assets(
+                                &invocation.agent_id,
+                                &self.host_home,
+                                include_hooks,
+                                &mcp_server_names,
+                            ));
+                            let host_sync_msg =
+                                (!report.projected_files.is_empty()).then_some(report.sync_message);
+                            let (bounded, _, _) = merge_workflow_sync_files(
+                                priority_files,
+                                host_sync_msg,
+                                &invocation.session_id,
+                                1,
+                            );
+                            let has_mcp = workflow_sync_contains_relpath(
+                                bounded.as_ref(),
+                                berth::workstation::GUEST_WORKSTATION_MCP_RELPATH,
+                            );
+                            let has_settings = workflow_sync_contains_relpath(
+                                bounded.as_ref(),
+                                berth::vm::GUEST_WORKSTATION_SETTINGS_RELPATH,
+                            );
+                            (bounded, has_mcp, has_settings)
+                        }
+                        Err(_) => {
+                            // Always sync mandatory adapter gateway config patches (e.g.
+                            // `.codex/config.toml` carrying the ephemeral loopback port);
+                            // when no adapter patches exist (e.g. Claude), skip partial
+                            // host sync so guestd never prunes unchanged managed assets.
+                            if !adapter_priority_files.is_empty() {
+                                let (bounded, _, _) = merge_workflow_sync_files(
+                                    adapter_priority_files,
+                                    None,
+                                    &invocation.session_id,
+                                    1,
+                                );
+                                (bounded, false, false)
+                            } else {
+                                (None, false, false)
+                            }
+                        }
+                    };
+
                 if let berth_protocol::ControlMessage::StartSession {
                     ref mut argv,
                     ref mut ephemeral_session_mount_relpath,
                     ..
                 } = start_msg
                 {
+                    inject_claude_workstation_cli_args(
+                        &invocation.agent_id,
+                        argv,
+                        has_confirmed_mcp,
+                        has_confirmed_settings,
+                    );
                     if let Some(ref proj) = host_projection {
                         *ephemeral_session_mount_relpath =
                             Some(self.store_spec.guest_root_relpath.to_string());
@@ -9925,30 +10298,31 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                 }
 
                 if early_exit_code.is_none() {
-                    let priority_files = match invocation.build_session_files_sync_message() {
-                        Some(berth_protocol::ControlMessage::WorkflowAssetSync {
-                            files, ..
-                        }) => files,
-                        _ => Vec::new(),
-                    };
-                    let host_sync_msg = berth::vm::WorkflowAssetProjector::default()
-                        .project(
-                            &self.host_home,
-                            &self.workflow_assets,
-                            &invocation.session_id,
-                            1,
-                        )
-                        .ok()
-                        .filter(|r| !r.projected_files.is_empty())
-                        .map(|r| r.sync_message);
-                    let (bounded_sync, _, _) = merge_workflow_sync_files(
-                        priority_files,
-                        host_sync_msg,
-                        &invocation.session_id,
-                        1,
-                    );
                     if let Some(sync_msg) = bounded_sync {
-                        control_sub.send_control(sync_msg).await?;
+                        let mut no_shutdown = None;
+                        match send_workflow_assets_and_fence(
+                            &mut control_sub,
+                            &lease.transport,
+                            &invocation.session_id,
+                            sync_msg,
+                            &mut no_shutdown,
+                        )
+                        .await
+                        {
+                            Ok(Some(early_code)) => {
+                                return Ok(berth::vm::RawExecOutput {
+                                    stdout: String::new(),
+                                    stderr: stderr_msg,
+                                    exit_code: early_code,
+                                });
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                return Err(berth::vm::VmError::Exec(format!(
+                                    "failed confirming WorkflowAssetSync in guest VM: {err}"
+                                )));
+                            }
+                        }
                     }
                     for att in &self.inbox_attachments {
                         let item = berth::vm::InboxDeliver::from_bytes(
@@ -9968,6 +10342,7 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                             &invocation.session_id,
                             &proj,
                             self.json_mode,
+                            None,
                             &mut no_shutdown,
                         )
                         .await
@@ -10409,7 +10784,57 @@ fn launch_interactive_vm_session(params: VmInteractiveLaunchParams<'_>) -> anyho
 
 const MAX_GUEST_SEED_SESSION_FILES: usize = 20;
 const MAX_GUEST_SEED_FILE_BYTES: u64 = 16 * 1024 * 1024;
-const GUEST_SEED_CHUNK_BYTES: usize = 64 * 1024;
+/// Raw chunk size per `SeedHomeFileChunk` frame (180 KiB raw -> 240 KiB base64,
+/// leaving 16 KiB headroom beneath `MAX_CONTROL_JSON_BYTES = 256 KiB` enforced
+/// by deployed `gen-20261227-v870` `berth-guestd`, ~2.8x fewer round-trips than 64 KiB).
+const GUEST_SEED_CHUNK_BYTES: usize = 180 * 1024;
+
+/// Single-line interactive stderr progress indicator that clears cleanly before
+/// warnings, errors, or raw PTY takeover.
+struct InteractiveStderrProgress {
+    enabled: bool,
+    dirty: bool,
+}
+
+impl InteractiveStderrProgress {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            dirty: false,
+        }
+    }
+
+    fn update(&mut self, status: &str) {
+        if !self.enabled {
+            return;
+        }
+        let mut err = std::io::stderr();
+        let _ = write!(err, "\r\x1b[2K[berth-vm] {status}");
+        let _ = err.flush();
+        self.dirty = true;
+    }
+
+    fn clear(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        let mut err = std::io::stderr();
+        let _ = write!(err, "\r\x1b[2K");
+        let _ = err.flush();
+        self.dirty = false;
+    }
+
+    fn eprintln(&mut self, line: &str) {
+        self.clear();
+        eprintln!("{line}");
+    }
+}
+
+impl Drop for InteractiveStderrProgress {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
 
 #[derive(Debug, Clone)]
 struct SeedableSessionFile {
@@ -11156,6 +11581,7 @@ async fn seed_host_projection_into_guest(
     session_id: &str,
     projection: &berth::vm::HostSessionProjection,
     json_mode: bool,
+    mut progress: Option<&mut InteractiveStderrProgress>,
     shutdown_rx: &mut Option<tokio::sync::oneshot::Receiver<i32>>,
 ) -> anyhow::Result<Option<i32>> {
     use base64::Engine as _;
@@ -11165,8 +11591,11 @@ async fn seed_host_projection_into_guest(
         return Ok(None);
     }
 
+    let total_files = items.len();
+    let total_payload_bytes: u64 = items.iter().map(|i| i.payload.len() as u64).sum();
+    let mut sent_payload_bytes = 0u64;
     let mut seeded = 0usize;
-    'files: for item in items {
+    'files: for (file_idx, item) in items.iter().enumerate() {
         let total_bytes = item.payload.len() as u64;
         if total_bytes == 0 || total_bytes > MAX_GUEST_SEED_FILE_BYTES {
             if item.is_priority {
@@ -11176,6 +11605,16 @@ async fn seed_host_projection_into_guest(
                 );
             }
             continue;
+        }
+
+        if let Some(p) = progress.as_deref_mut() {
+            p.update(&format!(
+                "seeding sessions ({}/{}, {:.1}/{:.1} MiB)...",
+                file_idx + 1,
+                total_files,
+                sent_payload_bytes as f64 / (1024.0 * 1024.0),
+                total_payload_bytes as f64 / (1024.0 * 1024.0),
+            ));
         }
 
         let mut offset = 0usize;
@@ -11224,7 +11663,14 @@ async fn seed_host_projection_into_guest(
                         );
                     }
                     if !json_mode {
-                        eprintln!("[berth-vm] warning: session projection seeding stopped ({err})");
+                        let msg = format!(
+                            "[berth-vm] warning: session projection seeding stopped ({err})"
+                        );
+                        if let Some(p) = progress.as_deref_mut() {
+                            p.eprintln(&msg);
+                        } else {
+                            eprintln!("{msg}");
+                        }
                     }
                     return Ok(None);
                 }
@@ -11256,10 +11702,15 @@ async fn seed_host_projection_into_guest(
                         );
                     }
                     if !json_mode {
-                        eprintln!(
+                        let msg = format!(
                             "[berth-vm] warning: guest did not acknowledge session projection `{}`; continuing launch",
                             item.guest_rel_path
                         );
+                        if let Some(p) = progress.as_deref_mut() {
+                            p.eprintln(&msg);
+                        } else {
+                            eprintln!("{msg}");
+                        }
                     }
                     return Ok(None);
                 };
@@ -11272,10 +11723,26 @@ async fn seed_host_projection_into_guest(
                     } if env.id == req_id && sid == session_id && rp == item.guest_rel_path => {
                         match status.as_str() {
                             "written" | "exists" => {
+                                sent_payload_bytes = sent_payload_bytes.saturating_add(
+                                    item.payload.len().saturating_sub(offset) as u64,
+                                );
                                 seeded += 1;
                                 continue 'files;
                             }
-                            "chunk_ok" => break,
+                            "chunk_ok" => {
+                                sent_payload_bytes =
+                                    sent_payload_bytes.saturating_add((end - offset) as u64);
+                                if let Some(p) = progress.as_deref_mut() {
+                                    p.update(&format!(
+                                        "seeding sessions ({}/{}, {:.1}/{:.1} MiB)...",
+                                        file_idx + 1,
+                                        total_files,
+                                        sent_payload_bytes as f64 / (1024.0 * 1024.0),
+                                        total_payload_bytes as f64 / (1024.0 * 1024.0),
+                                    ));
+                                }
+                                break;
+                            }
                             _ => {
                                 let detail = error.unwrap_or(status);
                                 if item.is_priority {
@@ -11285,10 +11752,15 @@ async fn seed_host_projection_into_guest(
                                     );
                                 }
                                 if !json_mode {
-                                    eprintln!(
+                                    let msg = format!(
                                         "[berth-vm] warning: guest rejected projection `{}` ({detail})",
                                         item.guest_rel_path
                                     );
+                                    if let Some(p) = progress.as_deref_mut() {
+                                        p.eprintln(&msg);
+                                    } else {
+                                        eprintln!("{msg}");
+                                    }
                                 }
                                 continue 'files;
                             }
@@ -11302,10 +11774,15 @@ async fn seed_host_projection_into_guest(
                             );
                         }
                         if !json_mode {
-                            eprintln!(
+                            let msg = format!(
                                 "[berth-vm] warning: guest rejected projection `{}` ({code}: {message})",
                                 item.guest_rel_path
                             );
+                            if let Some(p) = progress.as_deref_mut() {
+                                p.eprintln(&msg);
+                            } else {
+                                eprintln!("{msg}");
+                            }
                         }
                         continue 'files;
                     }
@@ -11329,7 +11806,13 @@ async fn seed_host_projection_into_guest(
     }
 
     if seeded > 0 && !json_mode && is_vm_verbose() {
-        eprintln!("[berth-vm] projected {seeded} host session file(s) into ephemeral VM phantom");
+        let msg =
+            format!("[berth-vm] projected {seeded} host session file(s) into ephemeral VM phantom");
+        if let Some(p) = progress.as_deref_mut() {
+            p.eprintln(&msg);
+        } else {
+            eprintln!("{msg}");
+        }
     }
     Ok(None)
 }
@@ -11803,6 +12286,7 @@ async fn run_interactive_vm_session_async(
         .assert_clean_env()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let prompt_injection = adapter.prompt_injection();
+    let mcp_server_names = workspace.mcp_server_names();
 
     let mut argv = vec![spec.binary_name.to_string()];
     argv.extend(prompt_injection.cli_args.iter().cloned());
@@ -11816,6 +12300,15 @@ async fn run_interactive_vm_session_async(
         !k.eq_ignore_ascii_case(berth::vm::HOST_CALL_DEPTH_ENV)
             && !berth::agent_adapter::is_forbidden_berth_env_key(k)
     });
+
+    let mut progress = InteractiveStderrProgress::new(
+        !json_mode
+            && matches!(pty_io, InteractivePtyIo::LiveStdio)
+            && std::io::stdin().is_terminal()
+            && std::io::stdout().is_terminal()
+            && std::io::stderr().is_terminal(),
+    );
+    progress.update("attaching Micro-VM...");
 
     let vm_lease = tokio::select! {
         biased;
@@ -11877,8 +12370,8 @@ async fn run_interactive_vm_session_async(
 
         if wants_host_projection && !use_host_projection {
             if !json_mode {
-                eprintln!(
-                    "[berth-vm] note: guest image lacks session-projection-v1; falling back to legacy VM session sync (run `berth vm update` to upgrade)"
+                progress.eprintln(
+                    "[berth-vm] note: guest image lacks session-projection-v1; falling back to legacy VM session sync (run `berth vm update` to upgrade)",
                 );
             }
             let sync_ws = !skip_host_project_in;
@@ -11920,7 +12413,9 @@ async fn run_interactive_vm_session_async(
                     }
                     Ok(Err(err)) => {
                         if !json_mode {
-                            eprintln!("[berth] warning: {err}; leaving arguments unchanged");
+                            progress.eprintln(&format!(
+                                "[berth] warning: {err}; leaving arguments unchanged"
+                            ));
                         }
                     }
                     Err(_) => {}
@@ -11929,6 +12424,7 @@ async fn run_interactive_vm_session_async(
         }
 
         let mut host_projection = if use_host_projection {
+            progress.update("preparing host sessions...");
             let state_dir_owned = mirror_state_dir
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| std::env::temp_dir().join("berth-state"));
@@ -11986,6 +12482,108 @@ async fn run_interactive_vm_session_async(
         let locale =
             (!gateway_ctx.locale.trim().is_empty()).then(|| gateway_ctx.locale.clone());
 
+        // Prepare & pack adapter config patches, extra prompt files, sanitized Claude
+        // settings/MCP config, and read-only host workflow assets BEFORE `StartSession`
+        // so `--mcp-config` / `--settings` are injected ONLY when confirmed inside the
+        // bounded `WorkflowAssetSync` frame!
+        progress.update("preparing workflow assets...");
+        let include_hooks = berth::vm::host_hooks_enabled_from_env();
+        let mut adapter_priority_files = Vec::new();
+        for patch in &binding.config_patches {
+            let raw = patch.content.as_bytes();
+            use base64::Engine as _;
+            use sha2::Digest as _;
+            let digest = sha2::Sha256::digest(raw);
+            let mut sha_hex = String::with_capacity(64);
+            for b in digest {
+                use std::fmt::Write as _;
+                let _ = write!(&mut sha_hex, "{b:02x}");
+            }
+            adapter_priority_files.push(berth_protocol::SyncedAssetFile {
+                rel_path: patch.guest_path.trim_start_matches('/').to_string(),
+                sha256_hex: sha_hex,
+                mode: Some(patch.mode),
+                data_b64: base64::engine::general_purpose::STANDARD.encode(raw),
+            });
+        }
+        for (idx, prompt_file) in prompt_injection.guest_files.iter().enumerate() {
+            if idx == 0 && prompt_file.guest_path.starts_with('/') {
+                continue;
+            }
+            let raw = prompt_file.content.as_bytes();
+            use base64::Engine as _;
+            use sha2::Digest as _;
+            let digest = sha2::Sha256::digest(raw);
+            let mut sha_hex = String::with_capacity(64);
+            for b in digest {
+                use std::fmt::Write as _;
+                let _ = write!(&mut sha_hex, "{b:02x}");
+            }
+            adapter_priority_files.push(berth_protocol::SyncedAssetFile {
+                rel_path: prompt_file.guest_path.trim_start_matches('/').to_string(),
+                sha256_hex: sha_hex,
+                mode: Some(prompt_file.mode),
+                data_b64: base64::engine::general_purpose::STANDARD.encode(raw),
+            });
+        }
+
+        let (bounded_sync, synced_count, skipped_cap, diagnostics) =
+            match default_vm_workflow_projector().project(
+                real_home,
+                &adapter.workflow_assets(),
+                &session_id,
+                1,
+            ) {
+                Ok(report) => {
+                    let mut priority_files = adapter_priority_files;
+                    priority_files.extend(build_claude_host_priority_assets(
+                        spec.id,
+                        real_home,
+                        include_hooks,
+                        &mcp_server_names,
+                    ));
+                    let msg = (!report.projected_files.is_empty()).then_some(report.sync_message);
+                    let (bounded, synced, skipped) =
+                        merge_workflow_sync_files(priority_files, msg, &session_id, 1);
+                    (bounded, synced, skipped, report.diagnostics)
+                }
+                Err(err) => {
+                    if !json_mode {
+                        progress.eprintln(&format!(
+                            "[berth-vm] warning: workflow asset projection skipped: {err}"
+                        ));
+                    }
+                    // Always preserve mandatory adapter config patches (such as
+                    // `.codex/config.toml` carrying the live ephemeral gateway port);
+                    // when no adapter patches exist (e.g. Claude), skip partial sync so
+                    // guestd never prunes previously projected managed host assets.
+                    if !adapter_priority_files.is_empty() {
+                        let (bounded, synced, skipped) = merge_workflow_sync_files(
+                            adapter_priority_files,
+                            None,
+                            &session_id,
+                            1,
+                        );
+                        (bounded, synced, skipped, Vec::new())
+                    } else {
+                        (None, 0, 0, Vec::new())
+                    }
+                }
+            };
+        inject_claude_workstation_cli_args(
+            spec.id,
+            &mut argv,
+            workflow_sync_contains_relpath(
+                bounded_sync.as_ref(),
+                berth::workstation::GUEST_WORKSTATION_MCP_RELPATH,
+            ),
+            workflow_sync_contains_relpath(
+                bounded_sync.as_ref(),
+                berth::vm::GUEST_WORKSTATION_SETTINGS_RELPATH,
+            ),
+        );
+
+        progress.update("starting session & mounting /workspace...");
         control_sub
             .send_control(berth_protocol::ControlMessage::StartSession {
                 session_id: session_id.clone(),
@@ -12129,105 +12727,34 @@ async fn run_interactive_vm_session_async(
             }
         }
 
-        // Sync adapter config patches, extra prompt files, and read-only host workflow
-        // assets in ONE atomic generation so adapter files are never pruned by host sync.
-        let mut priority_files = Vec::new();
-        for patch in &binding.config_patches {
-            let raw = patch.content.as_bytes();
-            use base64::Engine as _;
-            use sha2::Digest as _;
-            let digest = sha2::Sha256::digest(raw);
-            let mut sha_hex = String::with_capacity(64);
-            for b in digest {
-                use std::fmt::Write as _;
-                let _ = write!(&mut sha_hex, "{b:02x}");
-            }
-            priority_files.push(berth_protocol::SyncedAssetFile {
-                rel_path: patch.guest_path.trim_start_matches('/').to_string(),
-                sha256_hex: sha_hex,
-                mode: Some(patch.mode),
-                data_b64: base64::engine::general_purpose::STANDARD.encode(raw),
-            });
-        }
-        for (idx, prompt_file) in prompt_injection.guest_files.iter().enumerate() {
-            if idx == 0 && prompt_file.guest_path.starts_with('/') {
-                continue;
-            }
-            let raw = prompt_file.content.as_bytes();
-            use base64::Engine as _;
-            use sha2::Digest as _;
-            let digest = sha2::Sha256::digest(raw);
-            let mut sha_hex = String::with_capacity(64);
-            for b in digest {
-                use std::fmt::Write as _;
-                let _ = write!(&mut sha_hex, "{b:02x}");
-            }
-            priority_files.push(berth_protocol::SyncedAssetFile {
-                rel_path: prompt_file.guest_path.trim_start_matches('/').to_string(),
-                sha256_hex: sha_hex,
-                mode: Some(prompt_file.mode),
-                data_b64: base64::engine::general_purpose::STANDARD.encode(raw),
-            });
-        }
-
-        let (host_sync_msg, diagnostics) = match berth::vm::WorkflowAssetProjector::default().project(
-            real_home,
-            &adapter.workflow_assets(),
-            &session_id,
-            1,
-        ) {
-            Ok(report) => {
-                let msg = if report.projected_files.is_empty() {
-                    None
-                } else {
-                    Some(report.sync_message)
-                };
-                (msg, report.diagnostics)
-            }
-            Err(err) => {
-                if !json_mode {
-                    eprintln!("[berth-vm] warning: workflow asset projection skipped: {err}");
-                }
-                (None, Vec::new())
-            }
-        };
-
-        let (bounded_sync, synced_count, skipped_cap) =
-            merge_workflow_sync_files(priority_files, host_sync_msg, &session_id, 1);
+        // Sync the pre-packed atomic workflow asset generation after MountGrantAck.
+        progress.update("syncing workflow assets...");
         if !json_mode {
-            if is_vm_verbose() {
+            if is_vm_verbose() && !diagnostics.is_empty() {
                 for diag in &diagnostics {
-                    eprintln!(
+                    progress.eprintln(&format!(
                         "[berth-vm] workflow asset skipped ({:?}): {} ({})",
                         diag.kind, diag.rel_path, diag.message
-                    );
+                    ));
                 }
             }
             if let Some(summary) =
                 format_workflow_diagnostics_summary(synced_count, &diagnostics, skipped_cap)
             {
-                eprintln!("{summary}");
+                progress.eprintln(&summary);
             }
         }
-        if let Some(sync_msg) = bounded_sync {
-            tokio::select! {
-                biased;
-                sig_code = wait_opt_shutdown(&mut shutdown_rx) => {
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_millis(500),
-                        vm_lease.transport.send_control(
-                            berth_protocol::ControlMessage::CancelSession {
-                                session_id: session_id.clone(),
-                            },
-                        ),
-                    )
-                    .await;
-                    return Ok(sig_code);
-                }
-                res = control_sub.send_control(sync_msg) => {
-                    res?;
-                }
-            }
+        if let Some(sync_msg) = bounded_sync
+            && let Some(early_code) = send_workflow_assets_and_fence(
+                &mut control_sub,
+                &vm_lease.transport,
+                &session_id,
+                sync_msg,
+                &mut shutdown_rx,
+            )
+            .await?
+        {
+            return Ok(early_code);
         }
 
         // Project host-authoritative sessions into the per-launch ephemeral phantom
@@ -12241,6 +12768,7 @@ async fn run_interactive_vm_session_async(
                 &session_id,
                 &proj,
                 json_mode,
+                Some(&mut progress),
                 &mut shutdown_rx,
             )
             .await?
@@ -12260,8 +12788,9 @@ async fn run_interactive_vm_session_async(
                 Ok(pump) => projection_pump = Some(pump),
                 Err(sig_code) => return Ok(sig_code),
             }
-        } else if let Some(ref cage_home) = fallback_cage_home
-            && let Some(early_code) = seed_workspace_sessions_into_guest(
+        } else if let Some(ref cage_home) = fallback_cage_home {
+            progress.clear();
+            if let Some(early_code) = seed_workspace_sessions_into_guest(
                 &mut control_sub,
                 &vm_lease.transport,
                 &session_id,
@@ -12274,8 +12803,9 @@ async fn run_interactive_vm_session_async(
                 &mut shutdown_rx,
             )
             .await?
-        {
-            return Ok(early_code);
+            {
+                return Ok(early_code);
+            }
         }
 
         // Publish live status snapshots over `ChannelKind::StatusPush` -> guest `StatusPublisher`.
@@ -12297,6 +12827,7 @@ async fn run_interactive_vm_session_async(
         let (status_stop_tx, status_task) = status_publisher.spawn_background();
 
         // Attach interactive PTY channel (`ChannelKind::Pty`) with StreamBind header.
+        progress.clear();
         let pty_stream = vm_lease
             .transport
             .open_channel(berth_protocol::ChannelKind::Pty)
@@ -12651,12 +13182,21 @@ fn build_exec_dry_run_summary(
     // WorkstationSshServer + UserspaceNetRouter (respecting `ExecMode::read_only_workspace()`).
     let real_home = dirs::home_dir().unwrap_or_else(|| cwd.clone());
     let config_dir = paths.config_file.parent().unwrap_or_else(|| Path::new("."));
-    let workspace_binding = VmWorkspaceBinding::build(
+    let host_mcp_servers = if spec.id == "claude"
+        && mode.workstation_enabled()
+        && berth::workstation::host_mcp_enabled_from_env()
+    {
+        berth::workstation::discover_host_claude_mcp_servers(&real_home, &cwd)
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    let workspace_binding = VmWorkspaceBinding::build_with_mcp(
         &cwd,
         &real_home,
         &paths.state_dir,
         config_dir,
         mode.read_only_workspace(),
+        host_mcp_servers,
     )?;
     let _net_router = workspace_binding.build_net_router(
         "dry-run-exec",
@@ -12702,7 +13242,7 @@ fn build_exec_dry_run_summary(
         timeout_secs: args.timeout,
         raw_args: args.raw_args.clone(),
     };
-    let plan = adapter.build_exec_plan(&request);
+    let mut plan = adapter.build_exec_plan(&request);
 
     // Compile GatewayBinding against a synthetic loopback context and strictly enforce zero-leak invariants.
     let gateway_ctx = berth::agent_adapter::GatewayContext::new(
@@ -12729,6 +13269,53 @@ fn build_exec_dry_run_summary(
     }
 
     let prompt_injection = adapter.prompt_injection();
+    let dry_mcp_names = workspace_binding.mcp_server_names();
+    let mut dry_priority = Vec::new();
+    for patch in &binding.config_patches {
+        let raw = patch.content.as_bytes();
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(raw);
+        let mut sha_hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut sha_hex, "{b:02x}");
+        }
+        dry_priority.push(berth_protocol::SyncedAssetFile {
+            rel_path: patch.guest_path.trim_start_matches('/').to_string(),
+            sha256_hex: sha_hex,
+            mode: Some(patch.mode),
+            data_b64: base64::engine::general_purpose::STANDARD.encode(raw),
+        });
+    }
+    if let Ok(report) = default_vm_workflow_projector().project(
+        &real_home,
+        &adapter.workflow_assets(),
+        "dry-run-exec",
+        1,
+    ) {
+        dry_priority.extend(build_claude_host_priority_assets(
+            spec.id,
+            &real_home,
+            berth::vm::host_hooks_enabled_from_env(),
+            &dry_mcp_names,
+        ));
+        let dry_host_msg = (!report.projected_files.is_empty()).then_some(report.sync_message);
+        let (dry_bounded, _, _) =
+            merge_workflow_sync_files(dry_priority, dry_host_msg, "dry-run-exec", 1);
+        inject_claude_workstation_cli_args(
+            spec.id,
+            &mut plan.argv,
+            workflow_sync_contains_relpath(
+                dry_bounded.as_ref(),
+                berth::workstation::GUEST_WORKSTATION_MCP_RELPATH,
+            ),
+            workflow_sync_contains_relpath(
+                dry_bounded.as_ref(),
+                berth::vm::GUEST_WORKSTATION_SETTINGS_RELPATH,
+            ),
+        );
+    }
     let redacted_set_env = redact_env_map(&binding.set_env, &binding.subprocess_scrub_keys);
     let redacted_extra_env = redact_env_map(&plan.extra_env, &binding.subprocess_scrub_keys);
 
@@ -13333,12 +13920,21 @@ fn cmd_exec(args: ExecCliArgs, json_mode: bool) -> anyhow::Result<ExitCode> {
     // WorkstationSshServer BEFORE acquiring any VM or Berth Central lease!
     let real_home = dirs::home_dir().unwrap_or_else(|| cwd.clone());
     let config_dir = paths.config_file.parent().unwrap_or_else(|| Path::new("."));
-    let workspace_binding = std::sync::Arc::new(VmWorkspaceBinding::build(
+    let host_mcp_servers = if spec.id == "claude"
+        && mode.workstation_enabled()
+        && berth::workstation::host_mcp_enabled_from_env()
+    {
+        berth::workstation::discover_host_claude_mcp_servers(&real_home, &cwd)
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    let workspace_binding = std::sync::Arc::new(VmWorkspaceBinding::build_with_mcp(
         &cwd,
         &real_home,
         &paths.state_dir,
         config_dir,
         mode.read_only_workspace(),
+        host_mcp_servers,
     )?);
 
     // Ingest and validate attachments via InboxBroker before acquiring any VM/lease.
@@ -19607,5 +20203,351 @@ mod vm_and_exec_cli_tests {
             !berth::vm::is_home_disk_lock_held(&home_img),
             "home.img.lock MUST be released after CLI detach"
         );
+    }
+
+    #[test]
+    fn seed_chunk_bytes_fits_gen_v870_control_envelope_cap() {
+        use base64::Engine as _;
+
+        // Verify a full `GUEST_SEED_CHUNK_BYTES` chunk encodes AND decodes cleanly
+        // beneath `MAX_CONTROL_JSON_BYTES` (256 KiB, enforced by deployed `gen-20261227-v870`).
+        let payload = vec![b'z'; GUEST_SEED_CHUNK_BYTES];
+        let msg = berth_protocol::ControlMessage::SeedHomeFileChunk {
+            session_id: "sess-12345678-1234-4123-8123-1234567890ab".to_string(),
+            rel_path: ".claude/projects/-workspace/12345678-1234-4123-8123-1234567890ab/subagents/agent-12345678.jsonl".to_string(),
+            offset: 16 * 1024 * 1024 - GUEST_SEED_CHUNK_BYTES as u64,
+            total_bytes: 16 * 1024 * 1024,
+            sha256_hex: "a".repeat(64),
+            mtime_secs: Some(1_798_416_000),
+            data_b64: base64::engine::general_purpose::STANDARD.encode(&payload),
+            eof: true,
+        };
+        let env = berth_protocol::ControlEnvelope::new(u64::MAX, msg);
+        let wire = env
+            .encode_json_bytes()
+            .expect("GUEST_SEED_CHUNK_BYTES chunk MUST fit within MAX_CONTROL_JSON_BYTES");
+        assert!(wire.len() <= berth_protocol::MAX_CONTROL_JSON_BYTES);
+        let decoded = berth_protocol::ControlEnvelope::decode_json_bytes(&wire)
+            .expect("deployed guestd must decode chunk cleanly");
+        assert_eq!(decoded.id, u64::MAX);
+    }
+
+    #[test]
+    fn inject_claude_workstation_cli_args_places_before_flags_and_respects_confirmation() {
+        let mut argv = vec![
+            "claude".to_string(),
+            "--append-system-prompt-file".to_string(),
+            "/run/sys-state/workstation-prompt.txt".to_string(),
+            "fix the bug".to_string(),
+        ];
+        inject_claude_workstation_cli_args("claude", &mut argv, true, true);
+        assert_eq!(
+            argv,
+            vec![
+                "claude",
+                "--mcp-config",
+                "/run/sys-state/workflow/current/.claude/workstation-mcp.json",
+                "--settings",
+                "/run/sys-state/workflow/current/.claude/workstation-settings.json",
+                "--append-system-prompt-file",
+                "/run/sys-state/workstation-prompt.txt",
+                "fix the bug",
+            ]
+        );
+
+        // When neither file survived control frame packing, neither flag is injected.
+        let mut unconfirmed = vec![
+            "claude".to_string(),
+            "--append-system-prompt-file".to_string(),
+            "/run/sys-state/workstation-prompt.txt".to_string(),
+        ];
+        inject_claude_workstation_cli_args("claude", &mut unconfirmed, false, false);
+        assert_eq!(unconfirmed.len(), 3);
+
+        // User-supplied `--mcp-config` and `--settings` must NOT be duplicated.
+        let mut custom = vec![
+            "claude".to_string(),
+            "--mcp-config".to_string(),
+            "/workspace/my-mcp.json".to_string(),
+            "--settings=/workspace/my-settings.json".to_string(),
+        ];
+        inject_claude_workstation_cli_args("claude", &mut custom, true, true);
+        assert_eq!(
+            custom
+                .iter()
+                .filter(|a| a.as_str() == "--mcp-config")
+                .count(),
+            1
+        );
+        assert_eq!(
+            custom
+                .iter()
+                .filter(|a| a.starts_with("--settings"))
+                .count(),
+            1
+        );
+
+        // Non-Claude agent untouched.
+        let mut codex = vec!["codex".to_string(), "--help".to_string()];
+        inject_claude_workstation_cli_args("codex", &mut codex, true, true);
+        assert_eq!(codex, vec!["codex", "--help"]);
+    }
+
+    #[test]
+    fn merge_workflow_sync_files_packs_tier0_and_all_skill_md_before_tier2_under_256k_cap() {
+        use base64::Engine as _;
+
+        let mk = |rel: &str, bytes: &[u8]| berth_protocol::SyncedAssetFile {
+            rel_path: rel.to_string(),
+            sha256_hex: "aa".repeat(32),
+            mode: Some(0o444),
+            data_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        };
+
+        let priority = vec![
+            mk(
+                berth::vm::GUEST_WORKSTATION_SETTINGS_RELPATH,
+                b"{\"theme\":\"dark\"}",
+            ),
+            mk(
+                berth::workstation::GUEST_WORKSTATION_MCP_RELPATH,
+                b"{\"mcpServers\":{\"db\":{\"type\":\"stdio\",\"command\":\"ssh\"}}}",
+            ),
+        ];
+        let mut host_files = vec![
+            mk("CLAUDE.md", b"# Rules\n"),
+            mk("hooks/pre-tool.sh", b"#!/bin/sh\nexit 0\n"),
+            mk("agents/reviewer.md", b"# Reviewer\n"),
+        ];
+        for i in 0..40 {
+            host_files.push(mk(
+                &format!("skills/skill-{i:02}/SKILL.md"),
+                format!("---\nname: skill-{i:02}\n---\nConcise skill body.\n").as_bytes(),
+            ));
+        }
+        // Oversized Tier-2 reference blobs that collectively exceed 256 KiB.
+        let huge = vec![b'S'; 60 * 1024];
+        for i in 0..6 {
+            host_files.push(mk(&format!("skills/ppt/assets/icons/big-{i}.svg"), &huge));
+        }
+
+        let host_msg = berth_protocol::ControlMessage::WorkflowAssetSync {
+            session_id: "s-tier".to_string(),
+            generation: 1,
+            files: host_files,
+        };
+        let (merged, synced_count, skipped_cap) =
+            merge_workflow_sync_files(priority, Some(host_msg), "s-tier", 1);
+        assert!(skipped_cap > 0, "oversized Tier-2 blobs must spill cleanly");
+        assert!(workflow_sync_contains_relpath(
+            merged.as_ref(),
+            berth::vm::GUEST_WORKSTATION_SETTINGS_RELPATH
+        ));
+        assert!(workflow_sync_contains_relpath(
+            merged.as_ref(),
+            berth::workstation::GUEST_WORKSTATION_MCP_RELPATH
+        ));
+        let Some(berth_protocol::ControlMessage::WorkflowAssetSync { files, .. }) = merged else {
+            panic!("expected WorkflowAssetSync");
+        };
+        assert_eq!(files.len(), synced_count);
+        let rels: std::collections::HashSet<&str> =
+            files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert!(rels.contains("CLAUDE.md"));
+        assert!(rels.contains("hooks/pre-tool.sh"));
+        assert!(rels.contains("agents/reviewer.md"));
+        for i in 0..40 {
+            assert!(
+                rels.contains(format!("skills/skill-{i:02}/SKILL.md").as_str()),
+                "every SKILL.md must fit ahead of Tier-2 icons"
+            );
+        }
+    }
+
+    #[test]
+    fn send_workflow_assets_and_fence_waits_for_hello_ack_and_fails_closed_on_sync_error() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // 1. Success path: guest advertises "workflow-assets", receives WorkflowAssetSync
+            //    followed by empty-account Hello fence, replies HelloAck strictly after sync.
+            let (host_tr, guest_tr) = berth::vm::GuestTransport::duplex_pair(256 * 1024).unwrap();
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let applied = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let applied_guest = std::sync::Arc::clone(&applied);
+            let guest_task = tokio::spawn(async move {
+                let ctrl = guest_tr.accept_channel().await.unwrap();
+                let probe = ctrl.recv_control().await.unwrap().unwrap();
+                ctrl.send_control(&berth_protocol::ControlEnvelope::new(
+                    probe.id,
+                    berth_protocol::ControlMessage::HelloAck {
+                        vm_epoch: 1,
+                        guest_version: "gen-20261227-v870".into(),
+                        capabilities: vec!["workflow-assets".into()],
+                    },
+                ))
+                .await
+                .unwrap();
+
+                let wf = ctrl.recv_control().await.unwrap().unwrap();
+                assert!(matches!(
+                    wf.payload,
+                    berth_protocol::ControlMessage::WorkflowAssetSync { .. }
+                ));
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                applied_guest.store(true, std::sync::atomic::Ordering::SeqCst);
+
+                let fence = ctrl.recv_control().await.unwrap().unwrap();
+                match fence.payload {
+                    berth_protocol::ControlMessage::Hello { account_key, .. } => {
+                        assert!(
+                            account_key.is_empty(),
+                            "fence Hello must be side-effect-free"
+                        );
+                    }
+                    other => panic!("expected Hello fence, got {other:?}"),
+                }
+                ctrl.send_control(&berth_protocol::ControlEnvelope::new(
+                    fence.id,
+                    berth_protocol::ControlMessage::HelloAck {
+                        vm_epoch: 1,
+                        guest_version: "gen-20261227-v870".into(),
+                        capabilities: vec!["workflow-assets".into()],
+                    },
+                ))
+                .await
+                .unwrap();
+                // Keep the control stream open (like real `berth-guestd`) until
+                // the host finishes consuming `HelloAck`, so `MuxStream::drop`
+                // does not cancel the in-flight frame.
+                let _ = done_rx.await;
+            });
+
+            let mut sub = host_tr.subscribe_session_control("sess-f1").await.unwrap();
+            let mut no_shutdown = None;
+            ensure_guest_capabilities_probed(
+                &mut sub,
+                &host_tr,
+                "sess-f1",
+                "acct-1",
+                true,
+                &mut no_shutdown,
+            )
+            .await
+            .unwrap();
+            let sync_msg = berth_protocol::ControlMessage::WorkflowAssetSync {
+                session_id: "sess-f1".into(),
+                generation: 1,
+                files: vec![],
+            };
+            let res = send_workflow_assets_and_fence(
+                &mut sub,
+                &host_tr,
+                "sess-f1",
+                sync_msg,
+                &mut no_shutdown,
+            )
+            .await
+            .unwrap();
+            assert_eq!(res, None);
+            assert!(
+                applied.load(std::sync::atomic::Ordering::SeqCst),
+                "fence MUST not return until guest finished applying WorkflowAssetSync"
+            );
+            let _ = done_tx.send(());
+            guest_task.await.unwrap();
+
+            // 2. Failure path: guest returns E_WORKFLOW_ASSET for wf_req_id ->
+            //    fail closed AND cancel the started guest session so the trampoline
+            //    is never left blocked on start_gate!
+            let (host_tr2, guest_tr2) = berth::vm::GuestTransport::duplex_pair(256 * 1024).unwrap();
+            let (done_tx2, done_rx2) = tokio::sync::oneshot::channel::<()>();
+            let saw_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let saw_cancel_guest = std::sync::Arc::clone(&saw_cancel);
+            let guest_task2 = tokio::spawn(async move {
+                let ctrl = guest_tr2.accept_channel().await.unwrap();
+                let probe = ctrl.recv_control().await.unwrap().unwrap();
+                ctrl.send_control(&berth_protocol::ControlEnvelope::new(
+                    probe.id,
+                    berth_protocol::ControlMessage::HelloAck {
+                        vm_epoch: 1,
+                        guest_version: "gen-20261227-v870".into(),
+                        capabilities: vec!["workflow-assets".into()],
+                    },
+                ))
+                .await
+                .unwrap();
+                let wf = ctrl.recv_control().await.unwrap().unwrap();
+                ctrl.send_control(&berth_protocol::ControlEnvelope::new(
+                    wf.id,
+                    berth_protocol::ControlMessage::Error {
+                        code: "E_WORKFLOW_ASSET".into(),
+                        message: "rejected asset".into(),
+                    },
+                ))
+                .await
+                .unwrap();
+                // Real `berth-guestd` continues processing the queued fence Hello
+                // and then observes the host's best-effort CancelSession for `sess-f2`.
+                while let Ok(Some(next)) = ctrl.recv_control().await {
+                    match next.payload {
+                        berth_protocol::ControlMessage::Hello { .. } => {
+                            let _ = ctrl
+                                .send_control(&berth_protocol::ControlEnvelope::new(
+                                    next.id,
+                                    berth_protocol::ControlMessage::HelloAck {
+                                        vm_epoch: 1,
+                                        guest_version: "gen-20261227-v870".into(),
+                                        capabilities: vec!["workflow-assets".into()],
+                                    },
+                                ))
+                                .await;
+                        }
+                        berth_protocol::ControlMessage::CancelSession { session_id }
+                            if session_id == "sess-f2" =>
+                        {
+                            saw_cancel_guest.store(true, std::sync::atomic::Ordering::SeqCst);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                let _ = done_rx2.await;
+            });
+            let mut sub2 = host_tr2.subscribe_session_control("sess-f2").await.unwrap();
+            ensure_guest_capabilities_probed(
+                &mut sub2,
+                &host_tr2,
+                "sess-f2",
+                "acct-1",
+                true,
+                &mut no_shutdown,
+            )
+            .await
+            .unwrap();
+            let err = send_workflow_assets_and_fence(
+                &mut sub2,
+                &host_tr2,
+                "sess-f2",
+                berth_protocol::ControlMessage::WorkflowAssetSync {
+                    session_id: "sess-f2".into(),
+                    generation: 1,
+                    files: vec![],
+                },
+                &mut no_shutdown,
+            )
+            .await
+            .expect_err("E_WORKFLOW_ASSET must fail closed before PTY/Exec launch");
+            assert!(err.to_string().contains("E_WORKFLOW_ASSET"));
+            let _ = done_tx2.send(());
+            guest_task2.await.unwrap();
+            assert!(
+                saw_cancel.load(std::sync::atomic::Ordering::SeqCst),
+                "host MUST cancel started guest session when WorkflowAssetSync fails"
+            );
+        });
     }
 }

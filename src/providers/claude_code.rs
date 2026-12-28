@@ -118,11 +118,12 @@ impl ClaudeCode {
                 let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                let Ok(file) = crate::cage_fs::open_regular_file_under_anchor(claude_home, &path) else {
+                let Ok(file) = crate::cage_fs::open_regular_file_under_anchor(claude_home, &path)
+                else {
                     continue;
                 };
-                let session_id = claude_session_id_hint_from_file(file)
-                    .unwrap_or_else(|| stem.to_string());
+                let session_id =
+                    claude_session_id_hint_from_file(file).unwrap_or_else(|| stem.to_string());
                 if session_id.trim().is_empty() {
                     continue;
                 }
@@ -1048,6 +1049,42 @@ fn extract_tool_calls(content: Option<&serde_json::Value>) -> Vec<ToolCall> {
         .collect()
 }
 
+/// Extracts text from a Claude `tool_result` `content` or `output` JSON value,
+/// handling both plain strings and structured content-block arrays (e.g. MCP tool
+/// results `[{"type":"text","text":"..."}]`) without silently dropping output.
+fn extract_tool_result_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(items) => {
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    if !s.is_empty() {
+                        parts.push(s.to_string());
+                    }
+                } else if let Some(obj) = item.as_object() {
+                    if let Some(t) = obj.get("text").and_then(|v| v.as_str()) {
+                        if !t.is_empty() {
+                            parts.push(t.to_string());
+                        }
+                    } else if let Some(c) = obj.get("content").and_then(|v| v.as_str()) {
+                        if !c.is_empty() {
+                            parts.push(c.to_string());
+                        }
+                    } else if let Ok(serialized) = serde_json::to_string(item) {
+                        parts.push(serialized);
+                    }
+                } else if !item.is_null() {
+                    parts.push(item.to_string());
+                }
+            }
+            parts.join("\n")
+        }
+        serde_json::Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
 /// Extract tool results from a content value (array of content blocks).
 fn extract_tool_results(content: Option<&serde_json::Value>) -> Vec<ToolResult> {
     let Some(serde_json::Value::Array(blocks)) = content else {
@@ -1062,10 +1099,15 @@ fn extract_tool_results(content: Option<&serde_json::Value>) -> Vec<ToolResult> 
             }
             let text = obj
                 .get("content")
-                .and_then(|v| v.as_str())
-                .or_else(|| obj.get("output").and_then(|v| v.as_str()))
-                .unwrap_or("")
-                .to_string();
+                .filter(|v| !v.is_null())
+                .map(extract_tool_result_text)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    obj.get("output")
+                        .filter(|v| !v.is_null())
+                        .map(extract_tool_result_text)
+                })
+                .unwrap_or_default();
             Some(ToolResult {
                 call_id: obj
                     .get("tool_use_id")
@@ -1764,18 +1806,29 @@ not json at all
         assert_eq!(tool_ids, vec!["toolu_keep_1"]);
 
         // Original first user title, native_name, whole-file timestamps, and active-window model preserved.
-        assert_eq!(session.title.as_deref(), Some("Build the distributed cache"));
+        assert_eq!(
+            session.title.as_deref(),
+            Some("Build the distributed cache")
+        );
         assert_eq!(
             crate::model::native_name_from_metadata(&session.metadata).as_deref(),
             Some("Distributed Cache Design")
         );
         assert_eq!(
             session.started_at,
-            Some(chrono::DateTime::parse_from_rfc3339("2026-12-01T01:00:00Z").unwrap().timestamp_millis())
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2026-12-01T01:00:00Z")
+                    .unwrap()
+                    .timestamp_millis()
+            )
         );
         assert_eq!(
             session.ended_at,
-            Some(chrono::DateTime::parse_from_rfc3339("2026-12-01T03:04:00Z").unwrap().timestamp_millis())
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2026-12-01T03:04:00Z")
+                    .unwrap()
+                    .timestamp_millis()
+            )
         );
         assert_eq!(session.model_name.as_deref(), Some("claude-opus-4-6"));
 

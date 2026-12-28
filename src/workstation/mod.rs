@@ -27,11 +27,14 @@ pub use sftp_server::{
     NotifyInvalPayload, SftpCoherenceHub, SftpServerError, WireDirEntry, WireFileAttrs,
 };
 pub use ssh_server::{
-    DEFAULT_BARRIER_TIMEOUT, DEFAULT_MAX_HOST_CALL_DEPTH, ExecLifecycleEvent,
-    ExecLifecycleObserver, HOST_CALL_DEPTH_ENV, POST_SSH_BARRIER_FAILURE_EXIT_CODE,
-    WorkstationMode, WorkstationRegionalEnv, WorkstationSshConfig, WorkstationSshError,
-    WorkstationSshHandler, WorkstationSshServer, build_scrubbed_host_env,
+    DEFAULT_BARRIER_TIMEOUT, DEFAULT_MAX_HOST_CALL_DEPTH, DISABLE_HOST_MCP_ENV, ExecLifecycleEvent,
+    ExecLifecycleObserver, GUEST_WORKSTATION_MCP_PATH, GUEST_WORKSTATION_MCP_RELPATH,
+    HOST_CALL_DEPTH_ENV, HostMcpServerSpec, MCP_BRIDGE_EXEC_PREFIX,
+    POST_SSH_BARRIER_FAILURE_EXIT_CODE, WorkstationMode, WorkstationRegionalEnv,
+    WorkstationSshConfig, WorkstationSshError, WorkstationSshHandler, WorkstationSshServer,
+    build_guest_workstation_mcp_config_json, build_scrubbed_host_env,
     build_scrubbed_host_env_with_region, check_and_increment_host_call_depth,
-    detect_workstation_host_metadata, generate_ephemeral_ed25519_keypair,
+    detect_workstation_host_metadata, discover_host_claude_mcp_servers,
+    generate_ephemeral_ed25519_keypair, host_mcp_enabled_from_env, is_valid_mcp_server_name,
     resolve_host_supported_locale,
 };

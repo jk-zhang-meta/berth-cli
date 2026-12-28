@@ -9969,6 +9969,94 @@ sleep 30
 
     #[cfg(unix)]
     #[test]
+    fn guestd_accepts_sanitized_claude_settings_and_neutral_workstation_mcp_json() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_dir = tmp.path().join("home/dev");
+        let tools_dir = tmp.path().join("opt/tools");
+        fs::create_dir_all(&home_dir).expect("mkdir home");
+        fs::create_dir_all(tools_dir.join("statusline")).expect("mkdir tools");
+        fs::write(tools_dir.join("statusline/claude.py"), b"# statusline\n").expect("write sl");
+        let ops = MockGuestOsOps::new();
+
+        // Reproduce REAL production StartSession initialization order:
+        // `seed_guest_agent_home_defaults` creates writable `.claude/settings.json`
+        // BEFORE `WorkflowAssetSync` arrives!
+        seed_guest_agent_home_defaults(
+            &home_dir,
+            &tools_dir,
+            "claude",
+            1000,
+            1000,
+            NamespaceMode::Simulated,
+            &ops,
+            true,
+        );
+        assert!(
+            home_dir.join(".claude/settings.json").is_file(),
+            "guestd seeds unmanaged writable .claude/settings.json during StartSession"
+        );
+
+        let gen1_dir = write_staged_gen(
+            tmp.path(),
+            1,
+            &[
+                (
+                    ".claude/workstation-settings.json",
+                    b"{\"theme\":\"dark\"}\n",
+                    0o444,
+                ),
+                (
+                    ".claude/workstation-mcp.json",
+                    b"{\"mcpServers\":{\"db\":{\"type\":\"stdio\",\"command\":\"ssh\"}}}\n",
+                    0o444,
+                ),
+                (".claude/hooks/pre-tool.sh", b"#!/bin/sh\nexit 0\n", 0o555),
+                (".claude/skills/pac/SKILL.md", b"# PAC Skill\n", 0o444),
+                // Direct `.claude/settings.json` is skipped because guestd already seeded an
+                // unmanaged writable file; brand-bearing `.claude/berth-mcp.json` is also skipped.
+                (".claude/settings.json", b"{\"ignored\":true}\n", 0o444),
+                (".claude/berth-mcp.json", b"{}\n", 0o444),
+            ],
+        );
+        let rels = vec![
+            PathBuf::from(".claude/workstation-settings.json"),
+            PathBuf::from(".claude/workstation-mcp.json"),
+            PathBuf::from(".claude/hooks/pre-tool.sh"),
+            PathBuf::from(".claude/skills/pac/SKILL.md"),
+            PathBuf::from(".claude/settings.json"),
+            PathBuf::from(".claude/berth-mcp.json"),
+        ];
+        for r in &rels[..4] {
+            assert!(
+                !is_forbidden_credential_path(r),
+                "{} must not be rejected as a credential path",
+                r.display()
+            );
+        }
+        let projected = project_workflow_assets_to_home_dir(
+            &home_dir,
+            &gen1_dir,
+            "claude",
+            1,
+            &rels,
+            NamespaceMode::Simulated,
+            1000,
+            1000,
+            &ops,
+        );
+        assert!(projected.contains(&home_dir.join(".claude/workstation-settings.json")));
+        assert!(projected.contains(&home_dir.join(".claude/workstation-mcp.json")));
+        assert!(projected.contains(&home_dir.join(".claude/hooks/pre-tool.sh")));
+        assert!(projected.contains(&home_dir.join(".claude/skills/pac/SKILL.md")));
+        assert!(
+            !projected.contains(&home_dir.join(".claude/settings.json")),
+            "pre-existing unmanaged guestd .claude/settings.json stays untouched"
+        );
+        assert!(!projected.contains(&home_dir.join(".claude/berth-mcp.json")));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn seed_guest_agent_home_defaults_merges_claude_and_agy_safely_and_is_idempotent() {
         use std::os::unix::fs::PermissionsExt;
 

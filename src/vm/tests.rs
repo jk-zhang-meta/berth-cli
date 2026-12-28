@@ -8008,3 +8008,376 @@ async fn warm_vm_round3_safety_invariants_preserve_live_vm_and_corrupt_registry(
         None
     );
 }
+
+#[test]
+fn workflow_asset_projector_safe_home_symlink_deref_junk_skip_and_escape_rejection() {
+    let tmp = TempDir::new().unwrap();
+    let host_home = tmp.path().join("home");
+    let ai_dir = host_home.join(".claude");
+    let shared_skills = host_home.join(".local/share/agent-skills");
+    let shared_agents = host_home.join(".agents");
+    let ssh_dir = host_home.join(".ssh");
+    let outside_dir = tmp.path().join("outside");
+
+    fs::create_dir_all(ai_dir.join("skills")).unwrap();
+    fs::create_dir_all(shared_skills.join("pac-skill/references")).unwrap();
+    fs::create_dir_all(shared_skills.join("pac-skill/.trash/old")).unwrap();
+    fs::create_dir_all(shared_skills.join("pac-skill/.git/objects")).unwrap();
+    fs::create_dir_all(shared_skills.join("pac-skill/node_modules/pkg")).unwrap();
+    fs::create_dir_all(shared_skills.join("pac-skill/__pycache__")).unwrap();
+    fs::create_dir_all(shared_skills.join("pac-skill/.venv/lib")).unwrap();
+    fs::create_dir_all(shared_skills.join("pac-skill/venv/lib")).unwrap();
+    fs::create_dir_all(shared_skills.join("pac-skill/target/debug")).unwrap();
+    fs::create_dir_all(shared_skills.join("pac-skill/dist")).unwrap();
+    fs::create_dir_all(shared_skills.join("pac-skill/build")).unwrap();
+    fs::create_dir_all(&shared_agents).unwrap();
+    fs::create_dir_all(&ssh_dir).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+
+    fs::write(shared_agents.join("CLAUDE.md"), b"# Shared Rules\n").unwrap();
+    fs::write(
+        shared_skills.join("pac-skill/SKILL.md"),
+        b"---\nname: pac-skill\n---\nSafe PAC skill.\n",
+    )
+    .unwrap();
+    fs::write(
+        shared_skills.join("pac-skill/references/guide.md"),
+        b"# Reference\n",
+    )
+    .unwrap();
+    // Junk entries that must all be skipped cleanly.
+    fs::write(shared_skills.join("pac-skill/.DS_Store"), b"mac").unwrap();
+    fs::write(shared_skills.join("pac-skill/.trash/old/x.md"), b"junk").unwrap();
+    fs::write(shared_skills.join("pac-skill/.git/objects/pack"), b"git").unwrap();
+    fs::write(shared_skills.join("pac-skill/node_modules/pkg/a.js"), b"js").unwrap();
+    fs::write(shared_skills.join("pac-skill/__pycache__/m.pyc"), b"py").unwrap();
+    fs::write(shared_skills.join("pac-skill/.venv/lib/x.py"), b"v1").unwrap();
+    fs::write(shared_skills.join("pac-skill/venv/lib/y.py"), b"v2").unwrap();
+    fs::write(shared_skills.join("pac-skill/target/debug/bin"), b"t").unwrap();
+    fs::write(shared_skills.join("pac-skill/dist/bundle.js"), b"d").unwrap();
+    fs::write(shared_skills.join("pac-skill/build/out.js"), b"b").unwrap();
+    // Credential-like file inside symlinked skill must be rejected individually.
+    fs::write(shared_skills.join("pac-skill/sample.pem"), b"not-allowed").unwrap();
+    fs::write(ssh_dir.join("id_rsa"), b"SSH-PRIVATE-KEY").unwrap();
+    fs::write(outside_dir.join("passwd"), b"root:x:0:0").unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(shared_agents.join("CLAUDE.md"), ai_dir.join("CLAUDE.md"))
+            .unwrap();
+        std::os::unix::fs::symlink(
+            shared_skills.join("pac-skill"),
+            ai_dir.join("skills/pac-skill"),
+        )
+        .unwrap();
+        // Cyclic symlink inside dereferenced skill must terminate safely.
+        std::os::unix::fs::symlink(
+            shared_skills.join("pac-skill"),
+            shared_skills.join("pac-skill/loop"),
+        )
+        .unwrap();
+        // Escaping symlinks (outside $HOME and sensitive ~/.ssh) MUST fail closed!
+        std::os::unix::fs::symlink(
+            outside_dir.join("passwd"),
+            ai_dir.join("skills/escape-outside.md"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(ssh_dir.join("id_rsa"), ai_dir.join("skills/escape-ssh.md"))
+            .unwrap();
+        // Literal backslash in a Unix filename must be skipped with InvalidPath so
+        // deployed `berth-guestd::validate_workflow_rel_path` never rejects the batch.
+        fs::write(shared_skills.join(r"pac-skill/bad\name.md"), b"skip me").unwrap();
+    }
+
+    // Also verify a top-level skill literally named `build` or `dist` is NOT dropped,
+    // while nested `skills/pac-skill/build` and `skills/pac-skill/dist` ARE skipped!
+    fs::create_dir_all(ai_dir.join("skills/build")).unwrap();
+    fs::write(ai_dir.join("skills/build/SKILL.md"), b"# Build Skill\n").unwrap();
+
+    let reg = AgentRegistry::builtin();
+    let spec = reg.resolve("claude").unwrap().workflow_assets();
+    let report = WorkflowAssetProjector::default()
+        .project(&host_home, &spec, "sess-deref", 1)
+        .unwrap();
+
+    // Cross-platform assertion: top-level skill named `build` is preserved.
+    assert!(
+        report
+            .projected_files
+            .iter()
+            .any(|f| f.rel_path == "skills/build/SKILL.md")
+    );
+
+    #[cfg(unix)]
+    {
+        use base64::Engine as _;
+
+        let rels: Vec<&str> = report
+            .projected_files
+            .iter()
+            .map(|f| f.rel_path.as_str())
+            .collect();
+        assert_eq!(
+            rels,
+            vec![
+                "CLAUDE.md",
+                "skills/build/SKILL.md",
+                "skills/pac-skill/SKILL.md",
+                "skills/pac-skill/references/guide.md",
+            ]
+        );
+        // Plain static read-only file bytes only (0o444), zero symlinks.
+        for f in &report.projected_files {
+            assert_eq!(f.mode, Some(0o444));
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(&f.data_b64)
+                .unwrap();
+            assert!(!decoded.is_empty());
+        }
+        assert!(report.diagnostics.iter().any(|d| {
+            d.kind == AssetDiagnosticKind::SymlinkEscape && d.rel_path == "skills/escape-outside.md"
+        }));
+        assert!(report.diagnostics.iter().any(|d| {
+            d.kind == AssetDiagnosticKind::SymlinkEscape && d.rel_path == "skills/escape-ssh.md"
+        }));
+        assert!(report.diagnostics.iter().any(|d| {
+            d.kind == AssetDiagnosticKind::SymlinkEscape && d.rel_path == "skills/pac-skill/loop"
+        }));
+        assert!(report.diagnostics.iter().any(|d| {
+            d.kind == AssetDiagnosticKind::ForbiddenSecretFile
+                && d.rel_path == "skills/pac-skill/sample.pem"
+        }));
+        assert!(report.diagnostics.iter().any(|d| {
+            d.kind == AssetDiagnosticKind::InvalidPath
+                && d.rel_path == r"skills/pac-skill/bad\name.md"
+        }));
+    }
+}
+
+#[test]
+fn workflow_asset_projector_tier1_priority_and_hook_home_path_rewrite() {
+    use base64::Engine as _;
+
+    let tmp = TempDir::new().unwrap();
+    let host_home = tmp.path().join("home");
+    let ai_dir = host_home.join(".claude");
+    fs::create_dir_all(ai_dir.join("agents")).unwrap();
+    fs::create_dir_all(ai_dir.join("hooks")).unwrap();
+    fs::create_dir_all(ai_dir.join("skills/aaa-giant/assets/icons")).unwrap();
+
+    fs::write(ai_dir.join("CLAUDE.md"), b"# Rules\n").unwrap();
+    fs::write(ai_dir.join("agents/reviewer.md"), b"# Reviewer\n").unwrap();
+    let hook_path = ai_dir.join("hooks/pre-tool.sh");
+    fs::write(
+        &hook_path,
+        format!(
+            "#!/bin/sh\nexec \"{}/.claude/hooks/helper.sh\" \"$@\"\n",
+            host_home.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Bloated skill alphabetically FIRST with 400 SVG icons + 160 nested Tier-2 dirs.
+    fs::write(ai_dir.join("skills/aaa-giant/SKILL.md"), b"# Giant\n").unwrap();
+    for d in 0..160 {
+        let sub = ai_dir.join(format!("skills/aaa-giant/assets/d-{d:03}"));
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("note.txt"), b"x").unwrap();
+    }
+    for i in 0..400 {
+        fs::write(
+            ai_dir.join(format!("skills/aaa-giant/assets/icons/icon-{i:04}.svg")),
+            b"<svg>icon</svg>\n",
+        )
+        .unwrap();
+    }
+    // 40 skills alphabetically AFTER `aaa-giant`.
+    for i in 0..40 {
+        let dir = ai_dir.join(format!("skills/zzz-skill-{i:02}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), format!("# Skill {i:02}\n")).unwrap();
+    }
+
+    let reg = AgentRegistry::builtin();
+    let spec = reg.resolve("claude").unwrap().workflow_assets();
+    let projector = WorkflowAssetProjector::new(AssetProjectionPolicy {
+        allow_all_hooks: true,
+        max_files: 50,
+        ..AssetProjectionPolicy::default()
+    });
+    let report = projector
+        .project(&host_home, &spec, "sess-tier1", 1)
+        .unwrap();
+
+    let rels: BTreeSet<&str> = report
+        .projected_files
+        .iter()
+        .map(|f| f.rel_path.as_str())
+        .collect();
+    assert!(rels.contains("CLAUDE.md"));
+    assert!(rels.contains("agents/reviewer.md"));
+    assert!(rels.contains("hooks/pre-tool.sh"));
+    assert!(rels.contains("skills/aaa-giant/SKILL.md"));
+    for i in 0..40 {
+        let expected = format!("skills/zzz-skill-{i:02}/SKILL.md");
+        assert!(
+            rels.contains(expected.as_str()),
+            "Tier-1 skill entrypoint {expected} MUST be packed before bloated Tier-2 icons"
+        );
+    }
+
+    let hook_file = report
+        .projected_files
+        .iter()
+        .find(|f| f.rel_path == "hooks/pre-tool.sh")
+        .unwrap();
+    assert_eq!(hook_file.mode, Some(0o555));
+    let hook_text = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(&hook_file.data_b64)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        hook_text.contains("/home/dev/.claude/hooks/helper.sh"),
+        "host $HOME/.claude in hook script must rewrite to /home/dev/.claude, got: {hook_text}"
+    );
+    assert!(!hook_text.contains(&host_home.display().to_string()));
+}
+
+#[test]
+fn sanitized_claude_settings_strips_secrets_rewrites_paths_and_projects_statusline() {
+    use base64::Engine as _;
+
+    let tmp = TempDir::new().unwrap();
+    let host_home = tmp.path().join("home");
+    let claude_dir = host_home.join(".claude");
+    fs::create_dir_all(&claude_dir).unwrap();
+
+    let host_claude_str = claude_dir.display().to_string();
+    fs::write(
+        claude_dir.join("statusline-command.sh"),
+        format!("#!/bin/sh\ncat \"{host_claude_str}/theme.txt\"\n"),
+    )
+    .unwrap();
+    let raw_settings = serde_json::json!({
+        "theme": "dark",
+        "model": "claude-opus-4-6",
+        "alwaysThinkingEnabled": true,
+        "includeCoAuthoredBy": false,
+        "cleanupPeriodDays": 30,
+        "preferredNotifChannel": "terminal_bell",
+        "permissions": { "allow": ["Bash(git status)"] },
+        "enabledPlugins": { "rust-analyzer@official": true },
+        "extraKnownMarketplaces": { "team": { "source": "github" } },
+        "statusLine": {
+            "type": "command",
+            "command": format!("{host_claude_str}/statusline-command.sh")
+        },
+        "hooks": {
+            "PreToolUse": [{ "command": format!("{host_claude_str}/hooks/guard.sh") }]
+        },
+        "unknownDangerousKey": "must-not-appear",
+        "env": {
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "32000",
+            "SAFE_CONFIG_DIR": format!("{host_claude_str}/extra"),
+            "MY_API_KEY": "must-strip",
+            "GITHUB_TOKEN": "must-strip",
+            "APP_SECRET": "must-strip",
+            "DB_PASSWORD": "must-strip",
+            "HTTP_AUTH": "must-strip",
+            "SESSION_COOKIE": "must-strip",
+            "AWS_CREDENTIAL_FILE": "must-strip",
+            "ANTHROPIC_BASE_URL": "https://hijack.example",
+            "BERTH_LEASE_TOKEN": "must-strip",
+            "INNOCENT_NAME": "sk-ant-api03-EMBEDDEDSECRET1234567890"
+        }
+    });
+    fs::write(
+        claude_dir.join("settings.json"),
+        serde_json::to_vec_pretty(&raw_settings).unwrap(),
+    )
+    .unwrap();
+
+    let assets = crate::vm::assets::build_sanitized_claude_settings_assets(&host_home, true)
+        .expect("sanitize settings");
+    let settings_asset = assets
+        .iter()
+        .find(|a| a.rel_path == crate::vm::assets::GUEST_WORKSTATION_SETTINGS_RELPATH)
+        .expect("expected .claude/workstation-settings.json");
+    assert_eq!(settings_asset.mode, Some(0o444));
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&settings_asset.data_b64)
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+    assert_eq!(parsed["theme"], "dark");
+    assert_eq!(parsed["model"], "claude-opus-4-6");
+    assert_eq!(parsed["alwaysThinkingEnabled"], true);
+    assert_eq!(parsed["includeCoAuthoredBy"], false);
+    assert_eq!(parsed["cleanupPeriodDays"], 30);
+    assert_eq!(parsed["preferredNotifChannel"], "terminal_bell");
+    assert!(parsed.get("unknownDangerousKey").is_none());
+    assert_eq!(
+        parsed["statusLine"]["command"],
+        "/home/dev/.claude/statusline-command.sh"
+    );
+    assert_eq!(
+        parsed["hooks"]["PreToolUse"][0]["command"],
+        "/home/dev/.claude/hooks/guard.sh"
+    );
+    let env_obj = parsed["env"].as_object().expect("safe env preserved");
+    assert_eq!(env_obj.len(), 2);
+    assert_eq!(env_obj["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "32000");
+    assert_eq!(env_obj["SAFE_CONFIG_DIR"], "/home/dev/.claude/extra");
+    let raw_json_str = String::from_utf8(decoded).unwrap();
+    assert!(!raw_json_str.contains("must-strip"));
+    assert!(!raw_json_str.contains("EMBEDDEDSECRET"));
+    assert!(!raw_json_str.contains(&host_claude_str));
+
+    // Statusline script under `~/.claude/` was also projected with rewritten path & mode 0o555.
+    let sl_asset = assets
+        .iter()
+        .find(|a| a.rel_path == ".claude/statusline-command.sh")
+        .expect("expected statusline script asset");
+    assert_eq!(sl_asset.mode, Some(0o555));
+    let sl_text = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(&sl_asset.data_b64)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(sl_text.contains("/home/dev/.claude/theme.txt"));
+    assert!(!sl_text.contains(&host_claude_str));
+
+    // Opting out of hooks strips `hooks` from sanitized settings overlay too.
+    let no_hooks_assets =
+        crate::vm::assets::build_sanitized_claude_settings_assets(&host_home, false).unwrap();
+    let nh_settings = no_hooks_assets
+        .iter()
+        .find(|a| a.rel_path == crate::vm::assets::GUEST_WORKSTATION_SETTINGS_RELPATH)
+        .unwrap();
+    let nh_val: serde_json::Value = serde_json::from_slice(
+        &base64::engine::general_purpose::STANDARD
+            .decode(&nh_settings.data_b64)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(nh_val.get("hooks").is_none());
+
+    // Mixed Windows separator path rewriting coverage (including mixed suffix `\`).
+    let win_home = Path::new(r"C:\Users\alice");
+    let mixed = format!(
+        "cmd1={0}\\.claude\\hooks\\a.sh cmd2={0}/.claude/hooks/b.sh cmd3=C:/Users/alice\\.claude\\hooks\\c.sh cmd4={0}\\.claude/hooks\\guard.sh",
+        r"C:\Users\alice"
+    );
+    let rewritten = crate::vm::assets::rewrite_host_claude_paths(&mixed, win_home, None);
+    assert_eq!(
+        rewritten,
+        "cmd1=/home/dev/.claude/hooks/a.sh cmd2=/home/dev/.claude/hooks/b.sh cmd3=/home/dev/.claude/hooks/c.sh cmd4=/home/dev/.claude/hooks/guard.sh"
+    );
+}

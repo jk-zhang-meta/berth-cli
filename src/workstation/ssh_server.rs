@@ -15,11 +15,14 @@
 //!   3. `sftp_hub.post_ssh_invalidate(...)` BEFORE returning SSH exit status!
 //! - SSH `"sftp"` subsystem hands the channel directly to [`ExtendedSftpServer`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsString;
+use std::fmt;
+use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use russh::keys::ssh_key::private::Ed25519Keypair;
@@ -28,7 +31,9 @@ use russh::server::{
     Auth, ChannelOpenHandle, Config as SshServerConfig, Handle, Msg, RunningSession, Session,
 };
 use russh::{Channel, ChannelId, ChannelOpenFailure, MethodKind, MethodSet};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{Notify, oneshot};
 
 use crate::workstation::sftp_server::{ExtendedSftpServer, SftpCoherenceHub};
 
@@ -48,6 +53,257 @@ pub const POST_SSH_BARRIER_FAILURE_EXIT_CODE: u32 = 125;
 
 /// Maximum SSH channel data payload per chunk (16 KiB, safely below 32 KiB max packet).
 const SSH_OUTPUT_CHUNK_BYTES: usize = 16 * 1024;
+
+/// Exact SSH exec command prefix for host-side stdio MCP server bridging.
+pub const MCP_BRIDGE_EXEC_PREFIX: &str = "__berth_mcp_bridge";
+
+/// Environment variable disabling host MCP server bridging into the VM.
+pub const DISABLE_HOST_MCP_ENV: &str = "BERTH_NO_HOST_MCP";
+
+/// Guest-relative path (under `/home/dev`) for the zero-secret Claude MCP config.
+///
+/// Uses neutral `workstation-mcp.json` (zero product brand substring) so
+/// `berth-guestd`'s `project_workflow_assets_to_home_dir` brand guard in
+/// `gen-20261227-v870` accepts and projects it cleanly without a rootfs rebuild.
+pub const GUEST_WORKSTATION_MCP_RELPATH: &str = ".claude/workstation-mcp.json";
+
+/// Absolute session-private read-only guest path passed to Claude via `--mcp-config`.
+///
+/// Points directly at the atomic `current` generation published by
+/// `berth-guestd::apply_workflow_assets` inside this session's private
+/// `/run/sys-state` mount namespace so concurrent sessions with distinct
+/// workspace `.mcp.json` configs never clobber or prune each other and
+/// availability is guaranteed by the `WorkflowAssetSync` completion fence.
+pub const GUEST_WORKSTATION_MCP_PATH: &str =
+    "/run/sys-state/workflow/current/.claude/workstation-mcp.json";
+
+/// Maximum host JSON config size read when discovering Claude MCP servers (4 MiB).
+const MAX_HOST_MCP_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum queued SSH stdin bytes buffered per MCP bridge channel (4 MiB).
+/// Non-blocking enqueue ensures a stalled MCP child can NEVER block the `russh`
+/// session event loop or prevent `channel_close` from killing/reaping the child.
+const MAX_MCP_STDIN_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Host-side stdio MCP server specification held strictly in host memory
+/// (NEVER serialized or transmitted into the guest Micro-VM).
+#[derive(Clone, PartialEq, Eq)]
+pub struct HostMcpServerSpec {
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub cwd: Option<PathBuf>,
+}
+
+impl fmt::Debug for HostMcpServerSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let env_keys: Vec<&str> = self.env.keys().map(String::as_str).collect();
+        f.debug_struct("HostMcpServerSpec")
+            .field("command", &self.command)
+            .field("args_len", &self.args.len())
+            .field("env_keys", &env_keys)
+            .field("cwd", &self.cwd)
+            .finish()
+    }
+}
+
+/// Validates a host MCP server name (`^[A-Za-z0-9._-]{1,64}$`, excluding `.` and `..`).
+#[must_use]
+pub fn is_valid_mcp_server_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Returns `true` unless `BERTH_NO_HOST_MCP` is explicitly set to a truthy value.
+#[must_use]
+pub fn host_mcp_enabled_from_env() -> bool {
+    let Ok(raw) = std::env::var(DISABLE_HOST_MCP_ENV) else {
+        return true;
+    };
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn read_json_file_bounded(path: &Path, max_bytes: usize) -> Option<Value> {
+    let mut file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    let mut limited = (&mut file).take((max_bytes as u64) + 1);
+    limited.read_to_end(&mut buf).ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    serde_json::from_slice(&buf).ok()
+}
+
+fn parse_stdio_mcp_servers_map(
+    obj: &serde_json::Map<String, Value>,
+    out: &mut BTreeMap<String, HostMcpServerSpec>,
+) {
+    for (name, val) in obj {
+        if !is_valid_mcp_server_name(name) {
+            continue;
+        }
+        let Some(entry) = val.as_object() else {
+            continue;
+        };
+        if let Some(ty) = entry.get("type") {
+            match ty {
+                Value::Null => {}
+                Value::String(s) if s.eq_ignore_ascii_case("stdio") => {}
+                _ => continue,
+            }
+        }
+        let Some(command_raw) = entry.get("command").and_then(Value::as_str) else {
+            continue;
+        };
+        if command_raw.trim().is_empty() || command_raw.contains('\0') {
+            continue;
+        }
+        let mut args = Vec::new();
+        if let Some(args_val) = entry.get("args") {
+            let Some(arr) = args_val.as_array() else {
+                continue;
+            };
+            let mut bad_arg = false;
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    bad_arg = true;
+                    break;
+                };
+                if s.contains('\0') {
+                    bad_arg = true;
+                    break;
+                }
+                args.push(s.to_string());
+            }
+            if bad_arg {
+                continue;
+            }
+        }
+        let mut env = BTreeMap::new();
+        if let Some(env_val) = entry.get("env") {
+            if let Some(env_obj) = env_val.as_object() {
+                for (k, v) in env_obj {
+                    let Some(vs) = v.as_str() else {
+                        continue;
+                    };
+                    if k.is_empty() || k.contains('\0') || k.contains('=') || vs.contains('\0') {
+                        continue;
+                    }
+                    env.insert(k.clone(), vs.to_string());
+                }
+            } else if !env_val.is_null() {
+                continue;
+            }
+        }
+        let cwd = entry
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+            .map(PathBuf::from);
+
+        out.insert(
+            name.clone(),
+            HostMcpServerSpec {
+                command: command_raw.to_string(),
+                args,
+                env,
+                cwd,
+            },
+        );
+    }
+}
+
+/// Discovers host stdio MCP servers from `~/.claude.json` (`mcpServers` and
+/// matching workspace `projects[<ws>].mcpServers`) and `<workspace>/.mcp.json`
+/// (`mcpServers`), with workspace entries overriding global entries on the same name.
+#[must_use]
+pub fn discover_host_claude_mcp_servers(
+    host_home: &Path,
+    workspace_root: &Path,
+) -> BTreeMap<String, HostMcpServerSpec> {
+    let mut servers = BTreeMap::new();
+
+    if let Some(Value::Object(root)) =
+        read_json_file_bounded(&host_home.join(".claude.json"), MAX_HOST_MCP_CONFIG_BYTES)
+    {
+        if let Some(Value::Object(global_mcp)) = root.get("mcpServers") {
+            parse_stdio_mcp_servers_map(global_mcp, &mut servers);
+        }
+        if let Some(Value::Object(projects)) = root.get("projects") {
+            let mut ws_keys = Vec::new();
+            let raw_ws = workspace_root.to_string_lossy().into_owned();
+            ws_keys.push(raw_ws);
+            if let Ok(canon) = fs::canonicalize(workspace_root) {
+                let canon_str = canon.to_string_lossy().into_owned();
+                if !ws_keys.contains(&canon_str) {
+                    ws_keys.push(canon_str);
+                }
+            }
+            for key in ws_keys {
+                if let Some(Value::Object(proj_mcp)) = projects
+                    .get(&key)
+                    .and_then(Value::as_object)
+                    .and_then(|p| p.get("mcpServers"))
+                {
+                    parse_stdio_mcp_servers_map(proj_mcp, &mut servers);
+                }
+            }
+        }
+    }
+
+    if let Some(Value::Object(ws_root)) =
+        read_json_file_bounded(&workspace_root.join(".mcp.json"), MAX_HOST_MCP_CONFIG_BYTES)
+        && let Some(Value::Object(ws_mcp)) = ws_root.get("mcpServers")
+    {
+        parse_stdio_mcp_servers_map(ws_mcp, &mut servers);
+    }
+
+    servers
+}
+
+/// Builds the zero-secret guest `.claude/workstation-mcp.json` JSON document
+/// containing ONLY neutral `ssh workstation -- __berth_mcp_bridge <name>` entries.
+#[must_use]
+pub fn build_guest_workstation_mcp_config_json(server_names: &[String]) -> Option<String> {
+    let mut map = serde_json::Map::new();
+    for name in server_names {
+        if !is_valid_mcp_server_name(name) {
+            continue;
+        }
+        map.insert(
+            name.clone(),
+            serde_json::json!({
+                "type": "stdio",
+                "command": "ssh",
+                "args": [
+                    "-T",
+                    "-o",
+                    "BatchMode=yes",
+                    "workstation",
+                    "--",
+                    MCP_BRIDGE_EXEC_PREFIX,
+                    name,
+                ],
+            }),
+        );
+    }
+    if map.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&serde_json::json!({ "mcpServers": map })).ok()
+}
 
 /// Workstation operating mode controlling exec and SFTP access.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -516,6 +772,9 @@ pub struct WorkstationSshConfig {
     pub base_env_override: Option<Vec<(OsString, OsString)>>,
     /// Live regional timezone/locale applied to native host SSH exec commands.
     pub regional_env: Arc<RwLock<Option<WorkstationRegionalEnv>>>,
+    /// Host-side stdio MCP servers bridged over `__berth_mcp_bridge <name>`.
+    /// Retained strictly in host memory; NEVER transmitted into the guest VM.
+    pub mcp_servers: BTreeMap<String, HostMcpServerSpec>,
     pub observer: Option<Arc<dyn ExecLifecycleObserver>>,
 }
 
@@ -540,6 +799,7 @@ impl WorkstationSshConfig {
             max_recursion_depth: DEFAULT_MAX_HOST_CALL_DEPTH,
             base_env_override: None,
             regional_env: Arc::new(RwLock::new(None)),
+            mcp_servers: BTreeMap::new(),
             observer: None,
         })
     }
@@ -574,6 +834,8 @@ impl WorkstationSshServer {
             keys: vec![config.host_key.clone()],
             max_auth_attempts: 4,
             inactivity_timeout: Some(Duration::from_secs(600)),
+            keepalive_interval: Some(Duration::from_secs(60)),
+            keepalive_max: 5,
             ..Default::default()
         });
         Self {
@@ -588,6 +850,14 @@ impl WorkstationSshServer {
 
     pub fn mode(&self) -> WorkstationMode {
         self.config.mode
+    }
+
+    /// Returns sorted host MCP server names configured on this SSH server.
+    pub fn mcp_server_names(&self) -> Vec<String> {
+        if self.config.mode != WorkstationMode::Standard {
+            return Vec::new();
+        }
+        self.config.mcp_servers.keys().cloned().collect()
     }
 
     /// Updates the regional timezone/locale applied to subsequent `ssh workstation`
@@ -625,15 +895,104 @@ impl WorkstationSshServer {
         let handler = WorkstationSshHandler {
             config: Arc::clone(&self.config),
             channels: HashMap::new(),
+            exec_channels: HashMap::new(),
         };
         russh::server::run_stream(Arc::clone(&self.russh_config), stream, handler).await
     }
+}
+
+#[derive(Default)]
+struct McpStdinQueueState {
+    chunks: VecDeque<Vec<u8>>,
+    queued_bytes: usize,
+    eof: bool,
+    closed_by_reader: bool,
+}
+
+/// Non-blocking bounded byte queue for SSH `data()` -> host MCP child stdin.
+/// Enqueue NEVER `.await`s on the `russh` handler loop so `channel_close` is
+/// always processed immediately even if the child stops reading stdin.
+struct McpStdinQueue {
+    state: Mutex<McpStdinQueueState>,
+    notify: Notify,
+}
+
+enum StdinEnqueueResult {
+    Enqueued,
+    ReaderClosed,
+    Overflow,
+}
+
+impl McpStdinQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(McpStdinQueueState::default()),
+            notify: Notify::new(),
+        })
+    }
+
+    fn try_push(&self, data: Vec<u8>) -> StdinEnqueueResult {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed_by_reader || st.eof {
+            return StdinEnqueueResult::ReaderClosed;
+        }
+        if st.queued_bytes.saturating_add(data.len()) > MAX_MCP_STDIN_QUEUE_BYTES {
+            st.eof = true;
+            st.chunks.clear();
+            st.queued_bytes = 0;
+            drop(st);
+            self.notify.notify_waiters();
+            return StdinEnqueueResult::Overflow;
+        }
+        st.queued_bytes += data.len();
+        st.chunks.push_back(data);
+        drop(st);
+        self.notify.notify_one();
+        StdinEnqueueResult::Enqueued
+    }
+
+    fn mark_eof(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.eof = true;
+        drop(st);
+        self.notify.notify_waiters();
+    }
+
+    fn mark_reader_closed(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed_by_reader = true;
+        st.chunks.clear();
+        st.queued_bytes = 0;
+    }
+
+    async fn pop_next(&self) -> Option<Vec<u8>> {
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(chunk) = st.chunks.pop_front() {
+                    st.queued_bytes = st.queued_bytes.saturating_sub(chunk.len());
+                    return Some(chunk);
+                }
+                if st.eof || st.closed_by_reader {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+struct ExecChannelIo {
+    stdin_queue: Option<Arc<McpStdinQueue>>,
+    _close_tx: oneshot::Sender<()>,
 }
 
 /// Per-connection `russh::server::Handler` for [`WorkstationSshServer`].
 pub struct WorkstationSshHandler {
     config: Arc<WorkstationSshConfig>,
     channels: HashMap<ChannelId, Channel<Msg>>,
+    exec_channels: HashMap<ChannelId, ExecChannelIo>,
 }
 
 impl WorkstationSshHandler {
@@ -792,6 +1151,61 @@ impl russh::server::Handler for WorkstationSshHandler {
         Ok(())
     }
 
+    async fn data(
+        &mut self,
+        channel_id: ChannelId,
+        data: &[u8],
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let mut drop_channel = false;
+        if let Some(io) = self.exec_channels.get_mut(&channel_id)
+            && let Some(queue) = &io.stdin_queue
+        {
+            match queue.try_push(data.to_vec()) {
+                StdinEnqueueResult::Enqueued => {}
+                StdinEnqueueResult::ReaderClosed => {
+                    io.stdin_queue = None;
+                }
+                StdinEnqueueResult::Overflow => {
+                    // Fail closed without ever blocking the SSH event loop: dropping
+                    // the ExecChannelIo fires `close_rx` so the wedged child is killed.
+                    drop_channel = true;
+                }
+            }
+        }
+        if drop_channel {
+            self.exec_channels.remove(&channel_id);
+        }
+        Ok(())
+    }
+
+    async fn channel_eof(
+        &mut self,
+        channel_id: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if let Some(io) = self.exec_channels.get_mut(&channel_id)
+            && let Some(queue) = io.stdin_queue.take()
+        {
+            queue.mark_eof();
+        }
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel_id: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.channels.remove(&channel_id);
+        if let Some(io) = self.exec_channels.remove(&channel_id)
+            && let Some(queue) = io.stdin_queue
+        {
+            queue.mark_eof();
+        }
+        Ok(())
+    }
+
     async fn exec_request(
         &mut self,
         channel_id: ChannelId,
@@ -812,6 +1226,48 @@ impl russh::server::Handler for WorkstationSshHandler {
             }
         };
 
+        if let Some(mcp_req) = parse_mcp_bridge_command(&cmd_str) {
+            let server_name_or_err = mcp_req.map(str::to_string);
+            session.channel_success(channel_id)?;
+            let handle = session.handle();
+            match server_name_or_err {
+                Ok(server_name) => {
+                    let stdin_queue = McpStdinQueue::new();
+                    let (close_tx, close_rx) = oneshot::channel::<()>();
+                    self.exec_channels.insert(
+                        channel_id,
+                        ExecChannelIo {
+                            stdin_queue: Some(Arc::clone(&stdin_queue)),
+                            _close_tx: close_tx,
+                        },
+                    );
+                    let config = Arc::clone(&self.config);
+                    tokio::spawn(async move {
+                        run_mcp_bridge_channel(
+                            config,
+                            handle,
+                            channel_id,
+                            server_name,
+                            stdin_queue,
+                            close_rx,
+                        )
+                        .await;
+                    });
+                }
+                Err(reason) => {
+                    tokio::spawn(async move {
+                        let msg = format!("{MCP_BRIDGE_EXEC_PREFIX}: {reason}\n");
+                        let _ =
+                            send_channel_chunks(&handle, channel_id, Some(1), msg.as_bytes()).await;
+                        let _ = handle.eof(channel_id).await;
+                        let _ = handle.exit_status_request(channel_id, 127).await;
+                        let _ = handle.close(channel_id).await;
+                    });
+                }
+            }
+            return Ok(());
+        }
+
         session.channel_success(channel_id)?;
         let handle = session.handle();
         let config = Arc::clone(&self.config);
@@ -820,6 +1276,202 @@ impl russh::server::Handler for WorkstationSshHandler {
         });
         Ok(())
     }
+}
+
+fn parse_mcp_bridge_command(cmd_str: &str) -> Option<Result<&str, &'static str>> {
+    let trimmed = cmd_str.trim();
+    if trimmed == MCP_BRIDGE_EXEC_PREFIX {
+        return Some(Err("missing MCP server name"));
+    }
+    let rest = trimmed.strip_prefix(MCP_BRIDGE_EXEC_PREFIX)?;
+    if rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    if !rest.starts_with(char::is_whitespace) {
+        return Some(Err("invalid MCP bridge invocation"));
+    }
+    let mut tokens = rest.split_whitespace();
+    let Some(name) = tokens.next() else {
+        return Some(Err("missing MCP server name"));
+    };
+    if tokens.next().is_some() {
+        return Some(Err("unexpected extra arguments"));
+    }
+    if !is_valid_mcp_server_name(name) {
+        return Some(Err("invalid MCP server name"));
+    }
+    Some(Ok(name))
+}
+
+async fn run_mcp_bridge_channel(
+    config: Arc<WorkstationSshConfig>,
+    handle: Handle,
+    channel_id: ChannelId,
+    server_name: String,
+    stdin_queue: Arc<McpStdinQueue>,
+    mut close_rx: oneshot::Receiver<()>,
+) {
+    let Some(spec) = config.mcp_servers.get(&server_name).cloned() else {
+        let msg = format!("unknown host MCP server '{server_name}'\n");
+        let _ = send_channel_chunks(&handle, channel_id, Some(1), msg.as_bytes()).await;
+        let _ = handle.eof(channel_id).await;
+        let _ = handle.exit_status_request(channel_id, 127).await;
+        let _ = handle.close(channel_id).await;
+        return;
+    };
+
+    let base_env: Vec<(OsString, OsString)> = config
+        .base_env_override
+        .clone()
+        .unwrap_or_else(|| std::env::vars_os().collect());
+
+    let current_depth_str = base_env
+        .iter()
+        .find(|(k, _)| {
+            k.to_string_lossy()
+                .eq_ignore_ascii_case(HOST_CALL_DEPTH_ENV)
+        })
+        .map(|(_, v)| v.to_string_lossy().into_owned());
+
+    let next_depth = match check_and_increment_host_call_depth(
+        current_depth_str.as_deref(),
+        config.max_recursion_depth,
+    ) {
+        Ok(d) => d,
+        Err(err) => {
+            let msg = format!("{err}\n");
+            let _ = send_channel_chunks(&handle, channel_id, Some(1), msg.as_bytes()).await;
+            let _ = handle.eof(channel_id).await;
+            let _ = handle.exit_status_request(channel_id, 126).await;
+            let _ = handle.close(channel_id).await;
+            return;
+        }
+    };
+
+    let regional_snapshot = config
+        .regional_env
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut env_vars =
+        build_scrubbed_host_env_with_region(base_env, next_depth, regional_snapshot.as_ref());
+
+    for (k, v) in &spec.env {
+        if k.eq_ignore_ascii_case(HOST_CALL_DEPTH_ENV) {
+            continue;
+        }
+        #[cfg(windows)]
+        env_vars.retain(|(ek, _)| !ek.to_string_lossy().eq_ignore_ascii_case(k));
+        #[cfg(not(windows))]
+        env_vars.retain(|(ek, _)| ek != k.as_str());
+        env_vars.push((OsString::from(k), OsString::from(v)));
+    }
+
+    let spawn_cwd = spec
+        .cwd
+        .as_deref()
+        .filter(|d| d.is_dir())
+        .unwrap_or(&config.default_cwd);
+
+    let mut proc = tokio::process::Command::new(&spec.command);
+    proc.args(&spec.args)
+        .current_dir(spawn_cwd)
+        .env_clear()
+        .envs(env_vars.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = match proc.spawn() {
+        Ok(c) => c,
+        Err(io_err) => {
+            let msg = format!("failed to spawn host MCP server '{server_name}': {io_err}\n");
+            let _ = send_channel_chunks(&handle, channel_id, Some(1), msg.as_bytes()).await;
+            let _ = handle.eof(channel_id).await;
+            let _ = handle.exit_status_request(channel_id, 127).await;
+            let _ = handle.close(channel_id).await;
+            return;
+        }
+    };
+
+    let stdin_pipe = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = handle.clone();
+    let stderr_handle = handle.clone();
+
+    let stdin_queue_task = Arc::clone(&stdin_queue);
+    let stdin_task = tokio::spawn(async move {
+        let Some(mut writer) = stdin_pipe else {
+            stdin_queue_task.mark_reader_closed();
+            return;
+        };
+        while let Some(chunk) = stdin_queue_task.pop_next().await {
+            if writer.write_all(&chunk).await.is_err() {
+                break;
+            }
+            if writer.flush().await.is_err() {
+                break;
+            }
+        }
+        stdin_queue_task.mark_reader_closed();
+        drop(writer);
+    });
+    let stdout_task = tokio::spawn(async move {
+        if let Some(out) = stdout_pipe {
+            pump_pipe_to_ssh_channel(out, stdout_handle, channel_id, None).await;
+        }
+    });
+    let stderr_task = tokio::spawn(async move {
+        if let Some(err) = stderr_pipe {
+            pump_pipe_to_ssh_channel(err, stderr_handle, channel_id, Some(1)).await;
+        }
+    });
+
+    let exit_code = tokio::select! {
+        biased;
+        _ = &mut close_rx => {
+            stdin_queue.mark_reader_closed();
+            stdin_task.abort();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            let _ = handle.close(channel_id).await;
+            return;
+        }
+        wait_res = child.wait() => {
+            stdin_queue.mark_reader_closed();
+            stdin_task.abort();
+            let mut stdout_handle_join = stdout_task;
+            let mut stderr_handle_join = stderr_task;
+            tokio::select! {
+                biased;
+                _ = &mut close_rx => {
+                    stdout_handle_join.abort();
+                    stderr_handle_join.abort();
+                    return;
+                }
+                _ = async {
+                    let _ = (&mut stdout_handle_join).await;
+                    let _ = (&mut stderr_handle_join).await;
+                } => {}
+            }
+            match wait_res {
+                Ok(status) => status.code().unwrap_or(1) as u32,
+                Err(io_err) => {
+                    let msg = format!("failed awaiting host MCP server '{server_name}': {io_err}\n");
+                    let _ = send_channel_chunks(&handle, channel_id, Some(1), msg.as_bytes()).await;
+                    127
+                }
+            }
+        }
+    };
+
+    let _ = handle.eof(channel_id).await;
+    let _ = handle.exit_status_request(channel_id, exit_code).await;
+    let _ = handle.close(channel_id).await;
 }
 
 async fn run_host_exec_channel(
