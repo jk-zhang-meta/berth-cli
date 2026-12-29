@@ -4789,6 +4789,48 @@ struct RenewalWakeState {
     last_failover_at: Option<std::time::Instant>,
 }
 
+/// Bounded TTL memory of recently failed ingress node IDs so consecutive reactive failovers
+/// within a short window avoid ping-ponging between two flaky ingress nodes.
+struct RecentFailedIngressMemory {
+    ttl: std::time::Duration,
+    max_entries: usize,
+    entries: Vec<(i64, std::time::Instant)>,
+}
+
+impl RecentFailedIngressMemory {
+    fn new() -> Self {
+        Self {
+            ttl: std::time::Duration::from_secs(60),
+            max_entries: 8,
+            entries: Vec::new(),
+        }
+    }
+
+    fn prune(&mut self, now: std::time::Instant) {
+        self.entries
+            .retain(|(_, ts)| now.saturating_duration_since(*ts) < self.ttl);
+    }
+
+    fn record_and_collect(&mut self, failed_id: i64, now: std::time::Instant) -> Vec<i64> {
+        self.prune(now);
+        if failed_id > 0 {
+            self.entries.retain(|(id, _)| *id != failed_id);
+            self.entries.insert(0, (failed_id, now));
+            if self.entries.len() > self.max_entries {
+                self.entries.truncate(self.max_entries);
+            }
+        }
+        self.entries.iter().map(|(id, _)| *id).collect()
+    }
+
+    fn clear_older_keeping(&mut self, latest_id: Option<i64>) {
+        match latest_id.filter(|&id| id > 0) {
+            Some(keep) => self.entries.retain(|(id, _)| *id == keep),
+            None => self.entries.clear(),
+        }
+    }
+}
+
 /// Background lease-renewal loop that keeps long-running interactive and `exec` agent sessions
 /// alive across Berth Central's 15-minute lease expiry, host sleep/wake cycles, and pre-landing
 /// ingress node failures by checking wall-clock UTC deadlines on short wake intervals, renewing
@@ -4986,6 +5028,7 @@ impl LeaseRenewalHandle {
                     wake: std::sync::Arc::clone(&wake_bg),
                     ids: Vec::new(),
                 };
+                let mut recent_failed_ingress = RecentFailedIngressMemory::new();
                 let mut renew_deadline = compute_deadline(&initial_expires_at);
                 // Cap each Condvar sleep to 15s so wall-clock UTC checks notice macOS/laptop sleep
                 // immediately upon wake instead of waiting out the paused monotonic timer.
@@ -5036,7 +5079,12 @@ impl LeaseRenewalHandle {
                         continue;
                     }
                     let mut renew_opts = berth::berth::RenewLeaseRequest::default();
-                    if let Some(ex_id) = exclude_ingress_id.filter(|&id| id > 0) {
+                    if is_failover
+                        && let Some(ex_id) = exclude_ingress_id.filter(|&id| id > 0)
+                    {
+                        renew_opts.exclude_ingress_node_ids = recent_failed_ingress
+                            .record_and_collect(ex_id, std::time::Instant::now());
+                    } else if let Some(ex_id) = exclude_ingress_id.filter(|&id| id > 0) {
                         renew_opts.exclude_ingress_node_ids.push(ex_id);
                     }
                     if let Some(ref spec) = reacquire {
@@ -5045,12 +5093,35 @@ impl LeaseRenewalHandle {
                             renew_opts.preferred_zone_slug = Some(zp.to_string());
                         }
                     }
-                    match berth::berth::renew_lease_with_options(
+                    let mut renew_res = berth::berth::renew_lease_with_options(
                         &config,
                         &bearer_token,
                         &current_lease_id,
                         &renew_opts,
-                    ) {
+                    );
+                    // If multi-entry exclusion memory exhausted all candidates on Central (503),
+                    // drop older remembered IDs (keeping only the latest failed ingress) and retry once
+                    // so a previously recovered ingress node can serve immediately.
+                    if is_failover
+                        && renew_opts.exclude_ingress_node_ids.len() > 1
+                        && matches!(
+                            renew_res,
+                            Err(berth::berth::BerthError::ApiStatus { status: 503, .. })
+                        )
+                    {
+                        recent_failed_ingress.clear_older_keeping(exclude_ingress_id);
+                        renew_opts.exclude_ingress_node_ids = exclude_ingress_id
+                            .filter(|&id| id > 0)
+                            .into_iter()
+                            .collect();
+                        renew_res = berth::berth::renew_lease_with_options(
+                            &config,
+                            &bearer_token,
+                            &current_lease_id,
+                            &renew_opts,
+                        );
+                    }
+                    match renew_res {
                         Ok(renewed) => {
                             if let Some(ref spec) = reacquire
                                 && let Some(reason) = lease_identity_drift_reason(spec, &renewed)
@@ -18605,6 +18676,259 @@ mod pool_account_tests {
             reqs[2]
         );
         std::mem::forget(guard);
+    }
+
+    #[test]
+    fn recent_failed_ingress_memory_dedups_expires_and_resets_cleanly() {
+        let mut mem = RecentFailedIngressMemory::new();
+        let t0 = std::time::Instant::now();
+        assert_eq!(mem.record_and_collect(2, t0), vec![2]);
+        assert_eq!(
+            mem.record_and_collect(5, t0 + std::time::Duration::from_secs(10)),
+            vec![5, 2],
+            "second failover must remember earlier failed ingress 2 to prevent A->B->A ping-pong"
+        );
+        assert_eq!(
+            mem.record_and_collect(2, t0 + std::time::Duration::from_secs(20)),
+            vec![2, 5],
+            "re-recording moves most recent failure to front without duplication"
+        );
+        // After TTL (60s) from t0+10s, node 5 expires while node 2 (recorded at t0+20s) stays active.
+        assert_eq!(
+            mem.record_and_collect(7, t0 + std::time::Duration::from_secs(75)),
+            vec![7, 2]
+        );
+        // Clearing older exclusions keeps only the latest failed node.
+        mem.clear_older_keeping(Some(7));
+        assert_eq!(
+            mem.record_and_collect(7, t0 + std::time::Duration::from_secs(76)),
+            vec![7]
+        );
+        // Cap at max_entries (8).
+        for id in 10..25 {
+            let _ = mem.record_and_collect(id, t0 + std::time::Duration::from_secs(80));
+        }
+        let collected = mem.record_and_collect(99, t0 + std::time::Duration::from_secs(80));
+        assert_eq!(collected.len(), 8);
+        assert_eq!(collected[0], 99);
+    }
+
+    #[test]
+    fn lease_renewal_handle_remembers_failed_ingress_and_recovers_on_all_excluded_503() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let dead_a_port = {
+            let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port A");
+            l.local_addr().unwrap().port()
+        };
+        let dead_b_port = {
+            let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port B");
+            l.local_addr().unwrap().port()
+        };
+        let live_rec_listener = TcpListener::bind("127.0.0.1:0").expect("bind recovered ingress");
+        let live_rec_port = live_rec_listener.local_addr().unwrap().port();
+        let dead_a_url = format!("http://127.0.0.1:{dead_a_port}");
+        let dead_b_url = format!("http://127.0.0.1:{dead_b_port}");
+        let live_rec_url = format!("http://127.0.0.1:{live_rec_port}");
+
+        let live_rec_srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = live_rec_listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"ok":true,"via":"recovered-node-2"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let central_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock central");
+        let central_port = central_listener.local_addr().unwrap().port();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_bg = std::sync::Arc::clone(&captured);
+        let dead_b_url_bg = dead_b_url.clone();
+        let live_rec_url_bg = live_rec_url.clone();
+
+        let central_srv = std::thread::spawn(move || {
+            let far_exp = (chrono::Utc::now() + chrono::Duration::minutes(15)).to_rfc3339();
+            let responses = [
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "lease_id": "lease-1",
+                        "lease_token": "tok-ing-5",
+                        "work_session_id": "ws-excl-mem",
+                        "account_id": 26,
+                        "expires_at": far_exp,
+                        "cage": {
+                            "cage_id": "cage-26",
+                            "timezone": "Asia/Singapore",
+                            "country_code": "SG",
+                            "locale": "en_SG.UTF-8",
+                            "strict_mode": true
+                        },
+                        "zone": {
+                            "zone_slug": "cn_mainland",
+                            "landing_node_id": 15,
+                            "ingress_candidates": [{
+                                "node_id": "5",
+                                "name": "hyonix-hk",
+                                "url": dead_b_url_bg,
+                                "weight": 100
+                            }]
+                        }
+                    })
+                    .to_string(),
+                ),
+                (
+                    "503 Service Unavailable",
+                    r#"{"code":503,"reason":"EDGE_NO_ROUTE","message":"all ingress excluded"}"#
+                        .to_string(),
+                ),
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "lease_id": "lease-1",
+                        "lease_token": "tok-ing-2-recovered",
+                        "work_session_id": "ws-excl-mem",
+                        "account_id": 26,
+                        "expires_at": far_exp,
+                        "cage": {
+                            "cage_id": "cage-26",
+                            "timezone": "Asia/Singapore",
+                            "country_code": "SG",
+                            "locale": "en_SG.UTF-8",
+                            "strict_mode": true
+                        },
+                        "zone": {
+                            "zone_slug": "cn_mainland",
+                            "landing_node_id": 15,
+                            "ingress_candidates": [{
+                                "node_id": "2",
+                                "name": "tencent-sh",
+                                "url": live_rec_url_bg,
+                                "weight": 100
+                            }]
+                        }
+                    })
+                    .to_string(),
+                ),
+            ];
+            for (status_line, body) in responses {
+                if let Ok((mut stream, _)) = central_listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    captured_bg
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let cfg = berth::berth::BerthConfig {
+            schema: berth::berth::BERTH_CONFIG_SCHEMA.to_string(),
+            central_url: format!("http://127.0.0.1:{central_port}"),
+            api_key: String::new(),
+            platform_keys: std::collections::BTreeMap::new(),
+            user_session: None,
+            mgmt_entries: Vec::new(),
+            zone_preference: "cn_mainland".to_string(),
+            allow_insecure_http_for_tests: true,
+        };
+        let mut shim = berth::cage_shim::CageShim::start(berth::cage_shim::CageShimConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            ingress_url: dead_a_url,
+            lease_id: "lease-1".to_string(),
+            lease_token: "tok-init".to_string(),
+            work_session_id: "ws-excl-mem".to_string(),
+            cage_tz: "Asia/Singapore".to_string(),
+            cage_country: "SG".to_string(),
+            cage_strict: true,
+            rebind_file: None,
+            ready_file: None,
+            upstream_timeout: std::time::Duration::from_secs(5),
+            abort_retries_on_rebind: false,
+            exec_os: "Linux".to_string(),
+            exec_os_version: "Debian 13".to_string(),
+            exec_arch: "x86_64".to_string(),
+            initial_account_id: Some(26),
+            platform: "anthropic".to_string(),
+        })
+        .expect("start shim");
+        shim.set_ingress_node_id(Some(2));
+        let updater = shim.lease_token_updater();
+
+        let far_exp = (chrono::Utc::now() + chrono::Duration::minutes(15)).to_rfc3339();
+        let mut renewer = LeaseRenewalHandle::start(
+            cfg,
+            "tok-bearer".into(),
+            "lease-1".into(),
+            far_exp,
+            updater.clone(),
+            None,
+        )
+        .expect("start renewer");
+
+        let port = shim.listen_addr().port();
+        let shim_tok = shim.shim_token();
+        let send_req = || {
+            let mut conn = std::net::TcpStream::connect(shim.listen_addr()).expect("connect shim");
+            let raw_req = format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {shim_tok}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            );
+            conn.write_all(raw_req.as_bytes()).unwrap();
+            let mut resp_buf = String::new();
+            conn.read_to_string(&mut resp_buf).unwrap();
+            resp_buf
+        };
+
+        let r1 = send_req();
+        assert!(
+            r1.starts_with("HTTP/1.1 502 "),
+            "first hop onto dead B should 502: {r1}"
+        );
+        assert_eq!(updater.current_ingress_node_id(), Some(5));
+
+        let r2 = send_req();
+        assert!(
+            r2.starts_with("HTTP/1.1 200 ") && r2.contains("recovered-node-2"),
+            "second failover must clear older exclusions on 503 and recover via node 2: {r2}"
+        );
+        assert_eq!(updater.current_ingress_node_id(), Some(2));
+
+        renewer.stop();
+        shim.shutdown();
+        live_rec_srv.join().expect("live recovered ingress thread");
+        central_srv.join().expect("central thread");
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(
+            reqs[0].contains("\"exclude_ingress_node_ids\":[2]"),
+            "req0={}",
+            reqs[0]
+        );
+        assert!(
+            reqs[1].contains("\"exclude_ingress_node_ids\":[5,2]"),
+            "req1={}",
+            reqs[1]
+        );
+        assert!(
+            reqs[2].contains("\"exclude_ingress_node_ids\":[5]"),
+            "req2={}",
+            reqs[2]
+        );
     }
 
     #[test]
