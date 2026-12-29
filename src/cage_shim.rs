@@ -42,8 +42,13 @@ use crate::berth::{
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_REBIND_BODY_BYTES: usize = 1024 * 1024;
+const MAX_INGRESS_503_BODY_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 256;
 const CLIENT_HEAD_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Reactive callback invoked by [`CageShim`] when a pre-forward ingress failure occurs.
+/// Parameters: `(failed_ingress_node_id, wait_for_result) -> switched_to_new_ingress`.
+pub type IngressFailoverHook = Arc<dyn Fn(Option<i64>, bool) -> bool + Send + Sync>;
 
 #[derive(Clone)]
 pub struct CageShimConfig {
@@ -135,6 +140,9 @@ struct LeaseSecrets {
     cage_tz: String,
     cage_country: String,
     cage_strict: bool,
+    ingress: ParsedUrl,
+    ingress_url_raw: String,
+    ingress_node_id: Option<i64>,
 }
 
 impl fmt::Debug for LeaseSecrets {
@@ -142,6 +150,11 @@ impl fmt::Debug for LeaseSecrets {
         f.debug_struct("LeaseSecrets")
             .field("lease_id", &self.lease_id)
             .field("lease_token", &"[REDACTED]")
+            .field(
+                "ingress_origin",
+                &crate::berth::redact_url_origin(&self.ingress_url_raw),
+            )
+            .field("ingress_node_id", &self.ingress_node_id)
             .finish()
     }
 }
@@ -628,7 +641,6 @@ struct ShimSharedState {
     bound_port: u16,
     shim_token_digest: [u8; 32],
     proxy_token_digest: [u8; 32],
-    ingress: ParsedUrl,
     upstream_timeout: Duration,
     rebind_file: Option<PathBuf>,
     abort_retries_on_rebind: bool,
@@ -637,10 +649,241 @@ struct ShimSharedState {
     exec_arch: String,
     rebind_signaled: AtomicBool,
     secrets: RwLock<LeaseSecrets>,
+    failover_hook: RwLock<Option<IngressFailoverHook>>,
     live_status: LiveStatusCoordinator,
     metrics: ShimMetrics,
     shutdown: AtomicBool,
     active_conns: AtomicUsize,
+}
+
+impl ShimSharedState {
+    fn has_failover_hook(&self) -> bool {
+        self.failover_hook
+            .read()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    fn trigger_ingress_failover(&self, failed_node_id: Option<i64>, wait: bool) -> bool {
+        let hook = self.failover_hook.read().ok().and_then(|g| g.clone());
+        match hook {
+            Some(cb) => cb(failed_node_id, wait),
+            None => false,
+        }
+    }
+}
+
+fn validate_ingress_url(raw: &str) -> Result<ParsedUrl, BerthError> {
+    let ingress = ParsedUrl::parse(raw).map_err(|_| {
+        BerthError::InvalidArgument("cage shim received invalid ingress URL".into())
+    })?;
+    if !ingress.is_https && !is_loopback_host(&ingress.host) {
+        let require_tls = std::env::var("BERTH_REQUIRE_TLS_INGRESS")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+        if require_tls {
+            return Err(BerthError::InvalidArgument(format!(
+                "cage shim refuses non-TLS remote ingress `{}` because BERTH_REQUIRE_TLS_INGRESS is enabled",
+                crate::berth::redact_url_origin(raw)
+            )));
+        }
+    }
+    Ok(ingress)
+}
+
+/// Returns true ONLY when a 502/503 response body carries an authoritative pre-forward
+/// ingress/BRT2-hub rejection code (never matching arbitrary text inside provider errors).
+fn is_pre_forward_ingress_rejection(status_code: u16, body: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(body) else {
+        return false;
+    };
+    let trimmed = text.trim();
+    if status_code == 502 {
+        return trimmed.eq_ignore_ascii_case("tunnel dispatch failed")
+            || trimmed.eq_ignore_ascii_case("brt2 hub handoff execute failed");
+    }
+    if status_code != 503 {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case("reverse tunnel hub unavailable") {
+        return true;
+    }
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return false;
+    };
+    let is_ingress_code = |s: &str| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "revocation_snapshot_stale" | "edge_node_stale" | "ingress_unavailable"
+        )
+    };
+    if json
+        .get("error")
+        .and_then(|v| v.as_str())
+        .is_some_and(is_ingress_code)
+        || json
+            .get("code")
+            .and_then(|v| v.as_str())
+            .is_some_and(is_ingress_code)
+        || json
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .is_some_and(is_ingress_code)
+    {
+        return true;
+    }
+    if let Some(err_obj) = json.get("error").and_then(|v| v.as_object()) {
+        return err_obj
+            .get("code")
+            .and_then(|v| v.as_str())
+            .is_some_and(is_ingress_code)
+            || err_obj
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .is_some_and(is_ingress_code);
+    }
+    false
+}
+
+enum ChunkedScan {
+    Incomplete,
+    Complete(Vec<u8>),
+    TooLarge,
+    Invalid,
+}
+
+/// Scans raw HTTP/1.1 chunked bytes non-destructively to determine whether a complete
+/// message fits within `max_decoded_bytes`.
+fn try_decode_complete_chunked(raw: &[u8], max_decoded_bytes: usize) -> ChunkedScan {
+    let mut pos = 0usize;
+    let mut decoded = Vec::new();
+    loop {
+        let Some(rel_crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return ChunkedScan::Incomplete;
+        };
+        let line_bytes = &raw[pos..pos + rel_crlf];
+        let Ok(line_str) = std::str::from_utf8(line_bytes) else {
+            return ChunkedScan::Invalid;
+        };
+        let hex_part = line_str.trim().split(';').next().unwrap_or("").trim();
+        let Ok(chunk_size) = usize::from_str_radix(hex_part, 16) else {
+            return ChunkedScan::Invalid;
+        };
+        pos += rel_crlf + 2;
+        if chunk_size == 0 {
+            // Consume optional trailer lines terminated by an empty CRLF line.
+            loop {
+                let Some(tr_crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+                    return ChunkedScan::Incomplete;
+                };
+                pos += tr_crlf + 2;
+                if tr_crlf == 0 {
+                    return ChunkedScan::Complete(decoded);
+                }
+            }
+        }
+        if decoded.len().saturating_add(chunk_size) > max_decoded_bytes {
+            return ChunkedScan::TooLarge;
+        }
+        let needed = match pos.checked_add(chunk_size).and_then(|v| v.checked_add(2)) {
+            Some(v) => v,
+            None => return ChunkedScan::Invalid,
+        };
+        if raw.len() < needed {
+            return ChunkedScan::Incomplete;
+        }
+        if &raw[pos + chunk_size..pos + chunk_size + 2] != b"\r\n" {
+            return ChunkedScan::Invalid;
+        }
+        decoded.extend_from_slice(&raw[pos..pos + chunk_size]);
+        pos = needed;
+    }
+}
+
+/// Buffers raw wire bytes of a candidate 502/503 error response up to `max_body_bytes`
+/// without losing or truncating any bytes if the response is larger than the cap or
+/// is passed through to normal streaming.
+fn buffer_error_body_for_inspection<R: Read>(
+    upstream: &mut R,
+    headers: &[(String, String)],
+    mut raw_wire: Vec<u8>,
+    max_body_bytes: usize,
+    early_write_close: bool,
+) -> io::Result<(Option<Vec<u8>>, Vec<u8>)> {
+    let is_chunked = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
+    });
+    let mut content_length: Option<usize> = None;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("content-length") {
+            let Ok(parsed) = v.trim().parse::<usize>() else {
+                return Ok((None, raw_wire));
+            };
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                return Ok((None, raw_wire));
+            }
+            content_length = Some(parsed);
+        }
+    }
+
+    if is_chunked {
+        let max_wire_bytes = max_body_bytes.saturating_add(4096);
+        let mut buf = [0u8; 4096];
+        loop {
+            match try_decode_complete_chunked(&raw_wire, max_body_bytes) {
+                ChunkedScan::Complete(decoded) => return Ok((Some(decoded), raw_wire)),
+                ChunkedScan::TooLarge | ChunkedScan::Invalid => return Ok((None, raw_wire)),
+                ChunkedScan::Incomplete => {}
+            }
+            if raw_wire.len() >= max_wire_bytes {
+                return Ok((None, raw_wire));
+            }
+            let want = (max_wire_bytes - raw_wire.len()).min(buf.len());
+            match upstream.read(&mut buf[..want]) {
+                Ok(0) => return Ok((None, raw_wire)),
+                Ok(n) => raw_wire.extend_from_slice(&buf[..n]),
+                Err(e) if early_write_close && is_early_peer_close_write_error(&e) => {
+                    return Ok((None, raw_wire));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    } else if let Some(len) = content_length {
+        if len > max_body_bytes {
+            return Ok((None, raw_wire));
+        }
+        let mut buf = [0u8; 4096];
+        while raw_wire.len() < len {
+            let want = (len - raw_wire.len()).min(buf.len());
+            match upstream.read(&mut buf[..want]) {
+                Ok(0) => break,
+                Ok(n) => raw_wire.extend_from_slice(&buf[..n]),
+                Err(e) if early_write_close && is_early_peer_close_write_error(&e) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        if raw_wire.len() >= len {
+            return Ok((Some(raw_wire[..len].to_vec()), raw_wire));
+        }
+        Ok((None, raw_wire))
+    } else {
+        // Close-delimited: read up to max_body_bytes + 1 so >cap bodies stream verbatim.
+        let cap = max_body_bytes.saturating_add(1);
+        let mut buf = [0u8; 4096];
+        while raw_wire.len() < cap {
+            let want = (cap - raw_wire.len()).min(buf.len());
+            match upstream.read(&mut buf[..want]) {
+                Ok(0) => return Ok((Some(raw_wire.clone()), raw_wire)),
+                Ok(n) => raw_wire.extend_from_slice(&buf[..n]),
+                Err(e) if early_write_close && is_early_peer_close_write_error(&e) => {
+                    return Ok((Some(raw_wire.clone()), raw_wire));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((None, raw_wire))
+    }
 }
 
 pub struct CageShim;
@@ -674,23 +917,14 @@ impl CageShim {
                 "lease_token must not be empty".into(),
             ));
         }
-        let ingress = ParsedUrl::parse(&config.ingress_url)?;
-        if !ingress.is_https && !is_loopback_host(&ingress.host) {
-            let require_tls = std::env::var("BERTH_REQUIRE_TLS_INGRESS")
-                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
-            if require_tls {
-                return Err(BerthError::InvalidArgument(format!(
-                    "cage shim refuses non-TLS remote ingress `{}` because BERTH_REQUIRE_TLS_INGRESS is enabled",
-                    config.ingress_url
-                )));
-            }
-        }
+        let ingress = validate_ingress_url(&config.ingress_url)?;
 
         let listener = TcpListener::bind(bind_socket)?;
         let listen_addr = listener.local_addr()?;
 
         // Companion authenticated Forward Proxy (HTTP CONNECT + SOCKS5h) bound strictly on 127.0.0.1:0.
-        let proxy_listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))?;
+        let proxy_listener =
+            TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))?;
         let proxy_addr = proxy_listener.local_addr()?;
 
         // Independent 32 random bytes (64 lowercase hex chars) from OS CSPRNG via Uuid::new_v4()
@@ -713,7 +947,6 @@ impl CageShim {
             bound_port: listen_addr.port(),
             shim_token_digest,
             proxy_token_digest,
-            ingress,
             upstream_timeout: if config.upstream_timeout.is_zero() {
                 Duration::from_secs(30)
             } else {
@@ -737,7 +970,11 @@ impl CageShim {
                 cage_tz: config.cage_tz,
                 cage_country: config.cage_country,
                 cage_strict: config.cage_strict,
+                ingress,
+                ingress_url_raw: config.ingress_url,
+                ingress_node_id: None,
             }),
+            failover_hook: RwLock::new(None),
             metrics: ShimMetrics::new(),
             shutdown: AtomicBool::new(false),
             active_conns: AtomicUsize::new(0),
@@ -797,15 +1034,92 @@ impl LeaseTokenUpdater {
         new_token: String,
         new_account_id: Option<i64>,
     ) {
-        if let Ok(mut guard) = self.state.secrets.write() {
-            if !new_lease_id.is_empty() {
-                guard.lease_id = new_lease_id.clone();
+        let _ = self.update_lease_and_ingress(new_lease_id, new_token, new_account_id, None);
+    }
+
+    /// Atomically updates lease credentials AND upstream ingress endpoint under one write lock
+    /// so requests never observe a token signed for Ingress B paired with Ingress A's socket.
+    /// Returns `Ok(true)` iff the upstream ingress endpoint actually changed.
+    pub fn update_lease_and_ingress(
+        &self,
+        new_lease_id: String,
+        new_token: String,
+        new_account_id: Option<i64>,
+        new_ingress: Option<(&str, Option<i64>)>,
+    ) -> Result<bool, BerthError> {
+        let trimmed_lease_id = new_lease_id.trim();
+        let trimmed_token = new_token.trim();
+        if trimmed_lease_id.is_empty() || trimmed_token.is_empty() {
+            return Err(BerthError::InvalidArgument(
+                "cage shim refuses empty lease_id or lease_token on lease update".into(),
+            ));
+        }
+        let parsed_new_ingress = match new_ingress {
+            Some((raw_url, node_id)) => {
+                let trimmed = raw_url.trim();
+                if trimmed.is_empty() {
+                    return Err(BerthError::InvalidArgument(
+                        "cage shim refuses empty ingress URL on lease update".into(),
+                    ));
+                }
+                let parsed = validate_ingress_url(trimmed)?;
+                Some((parsed, trimmed.to_string(), node_id.filter(|&id| id > 0)))
             }
-            guard.lease_token = new_token;
+            None => None,
+        };
+        let mut ingress_changed = false;
+        if let Ok(mut guard) = self.state.secrets.write() {
+            guard.lease_id = trimmed_lease_id.to_string();
+            guard.lease_token = trimmed_token.to_string();
+            if let Some((parsed, raw_url, node_id)) = parsed_new_ingress {
+                if guard.ingress != parsed {
+                    ingress_changed = true;
+                }
+                guard.ingress = parsed;
+                guard.ingress_url_raw = raw_url;
+                if node_id.is_some() || ingress_changed {
+                    guard.ingress_node_id = node_id;
+                }
+            }
         }
         self.state
             .live_status
-            .on_lease_updated(new_lease_id, new_account_id);
+            .on_lease_updated(trimmed_lease_id.to_string(), new_account_id);
+        Ok(ingress_changed)
+    }
+
+    pub fn set_ingress_node_id(&self, node_id: Option<i64>) {
+        if let Ok(mut guard) = self.state.secrets.write() {
+            guard.ingress_node_id = node_id.filter(|&id| id > 0);
+        }
+    }
+
+    pub fn current_ingress_url(&self) -> String {
+        self.state
+            .secrets
+            .read()
+            .map(|g| g.ingress_url_raw.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn current_ingress_node_id(&self) -> Option<i64> {
+        self.state
+            .secrets
+            .read()
+            .ok()
+            .and_then(|g| g.ingress_node_id)
+    }
+
+    pub fn set_ingress_failover_hook(&self, hook: IngressFailoverHook) {
+        if let Ok(mut guard) = self.state.failover_hook.write() {
+            *guard = Some(hook);
+        }
+    }
+
+    pub fn clear_ingress_failover_hook(&self) {
+        if let Ok(mut guard) = self.state.failover_hook.write() {
+            *guard = None;
+        }
     }
 
     /// Clears the cached lease token when background renewal is permanently rejected
@@ -826,9 +1140,12 @@ pub struct LiveStatusHandle {
 
 impl LiveStatusHandle {
     pub fn update_central_status(&self, lease_id: &str, snapshot: BerthLeaseStatus) {
-        self.state
-            .live_status
-            .update_central_status(lease_id, None, snapshot, unix_timestamp_now());
+        self.state.live_status.update_central_status(
+            lease_id,
+            None,
+            snapshot,
+            unix_timestamp_now(),
+        );
     }
 
     pub fn update_central_status_for_gen(
@@ -879,8 +1196,7 @@ impl LiveStatusHandle {
 
 fn is_loopback_host(host: &str) -> bool {
     let h = host.trim().trim_matches(['[', ']']);
-    h.eq_ignore_ascii_case("localhost")
-        || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    h.eq_ignore_ascii_case("localhost") || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 impl CageShimHandle {
@@ -946,6 +1262,29 @@ impl CageShimHandle {
     ) {
         self.lease_token_updater()
             .update_lease(new_lease_id, new_token, new_account_id);
+    }
+
+    pub fn update_lease_and_ingress(
+        &self,
+        new_lease_id: String,
+        new_token: String,
+        new_account_id: Option<i64>,
+        new_ingress: Option<(&str, Option<i64>)>,
+    ) -> Result<bool, BerthError> {
+        self.lease_token_updater().update_lease_and_ingress(
+            new_lease_id,
+            new_token,
+            new_account_id,
+            new_ingress,
+        )
+    }
+
+    pub fn set_ingress_node_id(&self, node_id: Option<i64>) {
+        self.lease_token_updater().set_ingress_node_id(node_id);
+    }
+
+    pub fn current_ingress_url(&self) -> String {
+        self.lease_token_updater().current_ingress_url()
     }
 
     pub fn shutdown(&mut self) {
@@ -1066,10 +1405,7 @@ fn is_early_peer_close_write_error(err: &io::Error) -> bool {
     )
 }
 
-fn parse_http_head_from_buf(
-    buf: &[u8],
-    header_end: usize,
-) -> io::Result<HttpHeadParts> {
+fn parse_http_head_from_buf(buf: &[u8], header_end: usize) -> io::Result<HttpHeadParts> {
     let head_bytes = &buf[..header_end];
     let trailing = buf[header_end + 4..].to_vec();
     let head_str = std::str::from_utf8(head_bytes)
@@ -1195,7 +1531,9 @@ fn write_request_and_read_http_head<T: UpstreamHttpTransport + ?Sized>(
 }
 
 #[allow(clippy::type_complexity)]
-fn read_http_head<R: Read>(reader: &mut R) -> io::Result<Option<(String, Vec<(String, String)>, Vec<u8>)>> {
+fn read_http_head<R: Read>(
+    reader: &mut R,
+) -> io::Result<Option<(String, Vec<(String, String)>, Vec<u8>)>> {
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
     let header_end;
@@ -1524,9 +1862,9 @@ pub fn is_allowed_provider_path(path: &str) -> bool {
 }
 
 fn is_websocket_upgrade_request(headers: &[(String, String)]) -> bool {
-    let has_upgrade_ws = headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("upgrade") && v.eq_ignore_ascii_case("websocket")
-    });
+    let has_upgrade_ws = headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("upgrade") && v.eq_ignore_ascii_case("websocket"));
     let has_conn_upgrade = headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("connection")
             && v.split(',')
@@ -1645,146 +1983,278 @@ fn forward_to_upstream(
         }
     }
 
-    let (lease_id, lease_token, work_session_id, cage_tz, cage_country, cage_strict) = {
-        let guard = state.secrets.read().map_err(|_| {
-            io::Error::other("shim secret lock poisoned")
-        })?;
-        (
-            guard.lease_id.clone(),
-            guard.lease_token.clone(),
-            guard.work_session_id.clone(),
-            guard.cage_tz.clone(),
-            guard.cage_country.clone(),
-            guard.cage_strict,
-        )
-    };
-    let (dispatch_lease_id, dispatch_gen, dispatch_account_id) =
-        state.live_status.snapshot_dispatch_context();
-    let effective_dispatch_lease_id = if !lease_id.is_empty() {
-        lease_id.as_str()
-    } else {
-        dispatch_lease_id.as_str()
-    };
-
-    let mut upstream = match ClientTransport::connect_direct(&state.ingress, state.upstream_timeout) {
-        Ok(conn) => conn,
-        Err(err) => {
-            let body = serde_json::json!({
-                "error": "upstream_connect_failed",
-                "message": err.to_string(),
-            })
-            .to_string();
-            return write_simple_response(&mut client, 502, "Bad Gateway", &[], body.as_bytes());
-        }
-    };
-
-    let upstream_target = state.ingress.join_path(&req.target);
+    // Generate operation ID ONCE across any pre-forward ingress retry so idempotency identity is preserved.
     let op_id = Uuid::new_v4().to_string();
 
-    let mut wire_req = Vec::with_capacity(1024 + req_body.len());
-    let _ = write!(
-        &mut wire_req,
-        "{} {} HTTP/1.1\r\nHost: {}\r\n",
-        req.method,
-        upstream_target,
-        state.ingress.host_header()
-    );
-
-    for (name, value) in &req.headers {
-        let lower = name.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "host"
-                | "authorization"
-                | "x-api-key"
-                | "x-goog-api-key"
-                | "proxy-connection"
-                | "keep-alive"
-                | "te"
-                | "trailer"
-                | "transfer-encoding"
-                | "content-length"
-        ) || lower.starts_with("x-berth-")
-        {
-            continue;
-        }
-        if !is_ws && matches!(lower.as_str(), "connection" | "upgrade") {
-            continue;
-        }
-        let _ = write!(&mut wire_req, "{name}: {value}\r\n");
-    }
-
-    if !is_ws {
-        wire_req.extend_from_slice(b"Connection: close\r\n");
-        if !req_body.is_empty() || content_length.is_some() || req_chunked {
-            let _ = write!(&mut wire_req, "Content-Length: {}\r\n", req_body.len());
-        }
-    }
-
-    // Inject authoritative Berth upstream headers (Control #6).
-    let _ = write!(
-        &mut wire_req,
-        "Authorization: Bearer {lease_token}\r\n\
-         X-Berth-Lease-ID: {lease_id}\r\n\
-         X-Berth-Work-Session-ID: {work_session_id}\r\n\
-         X-Berth-Cage-TZ: {cage_tz}\r\n\
-         X-Berth-Cage-Country: {cage_country}\r\n\
-         X-Berth-Cage-Strict: {}\r\n\
-         X-Berth-AGS-Version: {AGS_VERSION_HEADER_VALUE}\r\n\
-         X-Berth-Operation-ID: {op_id}\r\n",
-        if cage_strict { "true" } else { "false" }
-    );
-    if !state.exec_os.trim().is_empty() {
-        let _ = write!(&mut wire_req, "X-Berth-Exec-OS: {}\r\n", state.exec_os.trim());
-    }
-    if !state.exec_os_version.trim().is_empty() {
-        let _ = write!(
-            &mut wire_req,
-            "X-Berth-Exec-OS-Version: {}\r\n",
-            state.exec_os_version.trim()
-        );
-    }
-    if !state.exec_arch.trim().is_empty() {
-        let _ = write!(
-            &mut wire_req,
-            "X-Berth-Exec-Arch: {}\r\n",
-            state.exec_arch.trim()
-        );
-    }
-    wire_req.extend_from_slice(b"\r\n");
-    if !is_ws && !req_body.is_empty() {
-        wire_req.extend_from_slice(&req_body);
-    }
-
-    let ((status_line, resp_headers, resp_trailing), early_write_close) =
-        match write_request_and_read_http_head(&mut upstream, &wire_req, state.upstream_timeout) {
-            Ok((Some(parts), early)) => (parts, early),
-            Err((true, err)) => {
-                let body = serde_json::json!({
-                    "error": "upstream_write_failed",
-                    "message": err.to_string(),
-                })
-                .to_string();
+    let (
+        mut upstream,
+        status_line,
+        resp_headers,
+        resp_trailing,
+        early_write_close,
+        status_code,
+        cage_tz,
+        effective_dispatch_lease_id,
+        dispatch_gen,
+        dispatch_account_id,
+    ) = {
+        let mut attempt = 0usize;
+        loop {
+            let (
+                lease_id,
+                lease_token,
+                work_session_id,
+                cage_tz,
+                cage_country,
+                cage_strict,
+                ingress,
+                ingress_node_id,
+            ) = {
+                let guard = state
+                    .secrets
+                    .read()
+                    .map_err(|_| io::Error::other("shim secret lock poisoned"))?;
+                (
+                    guard.lease_id.clone(),
+                    guard.lease_token.clone(),
+                    guard.work_session_id.clone(),
+                    guard.cage_tz.clone(),
+                    guard.cage_country.clone(),
+                    guard.cage_strict,
+                    guard.ingress.clone(),
+                    guard.ingress_node_id,
+                )
+            };
+            if lease_token.is_empty() {
                 return write_simple_response(
                     &mut client,
-                    502,
-                    "Bad Gateway",
+                    503,
+                    "Service Unavailable",
                     &[],
-                    body.as_bytes(),
+                    b"{\"error\":\"lease_token_revoked\"}",
                 );
             }
-            Ok((None, _)) | Err((false, _)) => {
-                return write_simple_response(
-                    &mut client,
-                    502,
-                    "Bad Gateway",
-                    &[],
-                    b"{\"error\":\"upstream_invalid_response\"}",
-                );
-            }
-        };
+            let (dispatch_lease_id, dispatch_gen, dispatch_account_id) =
+                state.live_status.snapshot_dispatch_context();
+            let effective_dispatch_lease_id = if !lease_id.is_empty() {
+                lease_id.clone()
+            } else {
+                dispatch_lease_id
+            };
 
-    let status_code = parse_http_status_code(&status_line).unwrap_or(502);
+            let mut upstream =
+                match ClientTransport::connect_direct(&ingress, state.upstream_timeout) {
+                    Ok(conn) => conn,
+                    Err(err) => {
+                        if attempt == 0 && state.trigger_ingress_failover(ingress_node_id, true) {
+                            attempt += 1;
+                            continue;
+                        }
+                        let body = serde_json::json!({
+                            "error": "upstream_connect_failed",
+                            "message": err.to_string(),
+                        })
+                        .to_string();
+                        return write_simple_response(
+                            &mut client,
+                            502,
+                            "Bad Gateway",
+                            &[],
+                            body.as_bytes(),
+                        );
+                    }
+                };
+
+            let upstream_target = ingress.join_path(&req.target);
+
+            let mut wire_req = Vec::with_capacity(1024 + req_body.len());
+            let _ = write!(
+                &mut wire_req,
+                "{} {} HTTP/1.1\r\nHost: {}\r\n",
+                req.method,
+                upstream_target,
+                ingress.host_header()
+            );
+
+            for (name, value) in &req.headers {
+                let lower = name.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "host"
+                        | "authorization"
+                        | "x-api-key"
+                        | "x-goog-api-key"
+                        | "proxy-connection"
+                        | "keep-alive"
+                        | "te"
+                        | "trailer"
+                        | "transfer-encoding"
+                        | "content-length"
+                ) || lower.starts_with("x-berth-")
+                {
+                    continue;
+                }
+                if !is_ws && matches!(lower.as_str(), "connection" | "upgrade") {
+                    continue;
+                }
+                let _ = write!(&mut wire_req, "{name}: {value}\r\n");
+            }
+
+            if !is_ws {
+                wire_req.extend_from_slice(b"Connection: close\r\n");
+                if !req_body.is_empty() || content_length.is_some() || req_chunked {
+                    let _ = write!(&mut wire_req, "Content-Length: {}\r\n", req_body.len());
+                }
+            }
+
+            // Inject authoritative Berth upstream headers (Control #6).
+            let _ = write!(
+                &mut wire_req,
+                "Authorization: Bearer {lease_token}\r\n\
+                 X-Berth-Lease-ID: {lease_id}\r\n\
+                 X-Berth-Work-Session-ID: {work_session_id}\r\n\
+                 X-Berth-Cage-TZ: {cage_tz}\r\n\
+                 X-Berth-Cage-Country: {cage_country}\r\n\
+                 X-Berth-Cage-Strict: {}\r\n\
+                 X-Berth-AGS-Version: {AGS_VERSION_HEADER_VALUE}\r\n\
+                 X-Berth-Operation-ID: {op_id}\r\n",
+                if cage_strict { "true" } else { "false" }
+            );
+            if !state.exec_os.trim().is_empty() {
+                let _ = write!(
+                    &mut wire_req,
+                    "X-Berth-Exec-OS: {}\r\n",
+                    state.exec_os.trim()
+                );
+            }
+            if !state.exec_os_version.trim().is_empty() {
+                let _ = write!(
+                    &mut wire_req,
+                    "X-Berth-Exec-OS-Version: {}\r\n",
+                    state.exec_os_version.trim()
+                );
+            }
+            if !state.exec_arch.trim().is_empty() {
+                let _ = write!(
+                    &mut wire_req,
+                    "X-Berth-Exec-Arch: {}\r\n",
+                    state.exec_arch.trim()
+                );
+            }
+            wire_req.extend_from_slice(b"\r\n");
+            if !is_ws && !req_body.is_empty() {
+                wire_req.extend_from_slice(&req_body);
+            }
+
+            let ((status_line, resp_headers, resp_trailing), early_write_close) =
+                match write_request_and_read_http_head(
+                    &mut upstream,
+                    &wire_req,
+                    state.upstream_timeout,
+                ) {
+                    Ok((Some(parts), early)) => (parts, early),
+                    Err((true, err)) => {
+                        if attempt == 0 {
+                            let _ = state.trigger_ingress_failover(ingress_node_id, false);
+                        }
+                        let body = serde_json::json!({
+                            "error": "upstream_write_failed",
+                            "message": err.to_string(),
+                        })
+                        .to_string();
+                        return write_simple_response(
+                            &mut client,
+                            502,
+                            "Bad Gateway",
+                            &[],
+                            body.as_bytes(),
+                        );
+                    }
+                    Ok((None, _)) | Err((false, _)) => {
+                        if attempt == 0 {
+                            let _ = state.trigger_ingress_failover(ingress_node_id, false);
+                        }
+                        return write_simple_response(
+                            &mut client,
+                            502,
+                            "Bad Gateway",
+                            &[],
+                            b"{\"error\":\"upstream_invalid_response\"}",
+                        );
+                    }
+                };
+
+            let status_code = parse_http_status_code(&status_line).unwrap_or(502);
+
+            // Inspect bounded pre-forward ingress/BRT2-hub 502/503 rejections (including
+            // chunked edge-relayed bodies and WebSocket upgrade rejections) before streaming
+            // to the client so we can transparently switch to a healthy ingress once.
+            // Any non-matching or >64 KiB body keeps its exact raw wire bytes in `resp_trailing`
+            // and falls straight through to normal streaming without truncation.
+            let mut resp_trailing = resp_trailing;
+            let inspectable_edge_err = matches!(status_code, 502 | 503)
+                && attempt == 0
+                && req.method != "HEAD"
+                && state.has_failover_hook();
+            if inspectable_edge_err {
+                let inspect_res = if early_write_close {
+                    let mut reader = EarlyCloseReader(&mut upstream);
+                    buffer_error_body_for_inspection(
+                        &mut reader,
+                        &resp_headers,
+                        resp_trailing,
+                        MAX_INGRESS_503_BODY_BYTES,
+                        true,
+                    )
+                } else {
+                    buffer_error_body_for_inspection(
+                        &mut upstream,
+                        &resp_headers,
+                        resp_trailing,
+                        MAX_INGRESS_503_BODY_BYTES,
+                        false,
+                    )
+                };
+                match inspect_res {
+                    Ok((Some(decoded_body), raw_wire)) => {
+                        if is_pre_forward_ingress_rejection(status_code, &decoded_body)
+                            && state.trigger_ingress_failover(ingress_node_id, true)
+                        {
+                            attempt += 1;
+                            continue;
+                        }
+                        resp_trailing = raw_wire;
+                    }
+                    Ok((None, raw_wire)) => {
+                        resp_trailing = raw_wire;
+                    }
+                    Err(_) => {
+                        return write_simple_response(
+                            &mut client,
+                            502,
+                            "Bad Gateway",
+                            &[],
+                            b"{\"error\":\"upstream_invalid_response\"}",
+                        );
+                    }
+                }
+            }
+
+            break (
+                upstream,
+                status_line,
+                resp_headers,
+                resp_trailing,
+                early_write_close,
+                status_code,
+                cage_tz,
+                effective_dispatch_lease_id,
+                dispatch_gen,
+                dispatch_account_id,
+            );
+        }
+    };
+
     state
         .metrics
         .requests_forwarded
@@ -1795,7 +2265,7 @@ fn forward_to_upstream(
         state.live_status.sniff_response_headers(
             &resp_headers,
             unix_timestamp_now(),
-            effective_dispatch_lease_id,
+            &effective_dispatch_lease_id,
             dispatch_gen,
             dispatch_account_id,
         );
@@ -1994,12 +2464,7 @@ fn stream_chunked_passthrough<W: Write, R: Read>(
             break;
         }
         client.write_all(size_line.as_bytes())?;
-        let hex_part = size_line
-            .trim()
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
+        let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
         let chunk_size = usize::from_str_radix(hex_part, 16)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
         if chunk_size == 0 {
@@ -2115,8 +2580,7 @@ pub fn extract_rebind_signal(
 ) -> Option<RebindSignal> {
     let text = std::str::from_utf8(body).ok()?;
     let header_marked = headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("x-berth-action")
-            && v.eq_ignore_ascii_case("cage_rebind_required")
+        k.eq_ignore_ascii_case("x-berth-action") && v.eq_ignore_ascii_case("cage_rebind_required")
     });
     if !header_marked && !text.contains("cage_rebind_required") {
         return None;
@@ -2170,7 +2634,9 @@ pub fn extract_rebind_signal(
             {
                 return Some(s.to_string());
             }
-            if let Some(s) = offer_cage.and_then(|c| c.get(*key)).and_then(|v| v.as_str())
+            if let Some(s) = offer_cage
+                .and_then(|c| c.get(*key))
+                .and_then(|v| v.as_str())
                 && !s.is_empty()
             {
                 return Some(s.to_string());
@@ -2185,9 +2651,12 @@ pub fn extract_rebind_signal(
         pick_str(&["current_cohort_tz"]).unwrap_or_else(|| fallback_current_tz.to_string());
     let recommended_cohort_tz =
         pick_str(&["recommended_cohort_tz", "cohort_timezone", "timezone"]).unwrap_or_default();
-    let recommended_country_code =
-        pick_str(&["recommended_country_code", "cohort_country_code", "country_code"])
-            .unwrap_or_default();
+    let recommended_country_code = pick_str(&[
+        "recommended_country_code",
+        "cohort_country_code",
+        "country_code",
+    ])
+    .unwrap_or_default();
     let recommended_locale =
         pick_str(&["recommended_locale", "cohort_locale", "locale"]).unwrap_or_default();
     let recommended_account_id = offer
@@ -2479,50 +2948,106 @@ fn open_berth_connect_tunnel(
     target_host_port: &str,
     state: &ShimSharedState,
 ) -> Result<(ClientTransport, Vec<u8>), (u16, String)> {
-    let (lease_id, lease_token, work_session_id) = {
-        let guard = state
-            .secrets
-            .read()
-            .map_err(|_| (500u16, "shim secret lock poisoned".to_string()))?;
-        (
-            guard.lease_id.clone(),
-            guard.lease_token.clone(),
-            guard.work_session_id.clone(),
-        )
-    };
+    for attempt in 0..2usize {
+        let (lease_id, lease_token, work_session_id, ingress, ingress_node_id) = {
+            let guard = state
+                .secrets
+                .read()
+                .map_err(|_| (500u16, "shim secret lock poisoned".to_string()))?;
+            (
+                guard.lease_id.clone(),
+                guard.lease_token.clone(),
+                guard.work_session_id.clone(),
+                guard.ingress.clone(),
+                guard.ingress_node_id,
+            )
+        };
+        if lease_token.is_empty() {
+            return Err((503u16, "berth lease token revoked".to_string()));
+        }
 
-    let mut upstream = ClientTransport::connect_direct(&state.ingress, state.upstream_timeout)
-        .map_err(|e| (502u16, format!("berth ingress connect failed: {e}")))?;
-
-    let req = format!(
-        "CONNECT {target_host_port} HTTP/1.1\r\n\
-         Host: {target_host_port}\r\n\
-         X-Berth-Lease: {lease_token}\r\n\
-         X-Berth-Connect-Target: {target_host_port}\r\n\
-         X-Berth-Lease-ID: {lease_id}\r\n\
-         X-Berth-Work-Session-ID: {work_session_id}\r\n\
-         X-Berth-AGS-Version: {AGS_VERSION_HEADER_VALUE}\r\n\r\n"
-    );
-    let (status_line, _headers, trailing) =
-        match write_request_and_read_http_head(&mut upstream, req.as_bytes(), state.upstream_timeout)
-        {
-            Ok((Some(parts), _)) => parts,
-            Ok((None, _)) => {
-                return Err((502u16, "berth CONNECT unexpected EOF".to_string()));
-            }
-            Err((true, e)) => {
-                return Err((502u16, format!("berth CONNECT write failed: {e}")));
-            }
-            Err((false, e)) => {
-                return Err((502u16, format!("berth CONNECT response failed: {e}")));
+        let mut upstream = match ClientTransport::connect_direct(&ingress, state.upstream_timeout) {
+            Ok(conn) => conn,
+            Err(e) => {
+                if attempt == 0 && state.trigger_ingress_failover(ingress_node_id, true) {
+                    continue;
+                }
+                return Err((502u16, format!("berth ingress connect failed: {e}")));
             }
         };
 
-    let status = parse_http_status_code(&status_line).unwrap_or(502);
-    if status != 200 {
-        return Err((status, format!("berth CONNECT rejected with HTTP {status}")));
+        let req = format!(
+            "CONNECT {target_host_port} HTTP/1.1\r\n\
+             Host: {target_host_port}\r\n\
+             X-Berth-Lease: {lease_token}\r\n\
+             X-Berth-Connect-Target: {target_host_port}\r\n\
+             X-Berth-Lease-ID: {lease_id}\r\n\
+             X-Berth-Work-Session-ID: {work_session_id}\r\n\
+             X-Berth-AGS-Version: {AGS_VERSION_HEADER_VALUE}\r\n\r\n"
+        );
+        let ((status_line, headers, trailing), early_write_close) =
+            match write_request_and_read_http_head(
+                &mut upstream,
+                req.as_bytes(),
+                state.upstream_timeout,
+            ) {
+                Ok((Some(parts), early)) => (parts, early),
+                Ok((None, _)) => {
+                    // Post-write EOF is ambiguous (target dial may have started): wake background
+                    // failover for future tunnels without blindly re-dialing this target.
+                    if attempt == 0 {
+                        let _ = state.trigger_ingress_failover(ingress_node_id, false);
+                    }
+                    return Err((502u16, "berth CONNECT unexpected EOF".to_string()));
+                }
+                Err((true, e)) => {
+                    if attempt == 0 {
+                        let _ = state.trigger_ingress_failover(ingress_node_id, false);
+                    }
+                    return Err((502u16, format!("berth CONNECT write failed: {e}")));
+                }
+                Err((false, e)) => {
+                    if attempt == 0 {
+                        let _ = state.trigger_ingress_failover(ingress_node_id, false);
+                    }
+                    return Err((502u16, format!("berth CONNECT response failed: {e}")));
+                }
+            };
+
+        let status = parse_http_status_code(&status_line).unwrap_or(502);
+        if matches!(status, 502 | 503) && attempt == 0 && state.has_failover_hook() {
+            let body_res = if early_write_close {
+                let mut reader = EarlyCloseReader(&mut upstream);
+                read_bounded_response_body(
+                    &mut reader,
+                    &headers,
+                    trailing,
+                    MAX_INGRESS_503_BODY_BYTES,
+                    true,
+                )
+            } else {
+                read_bounded_response_body(
+                    &mut upstream,
+                    &headers,
+                    trailing,
+                    MAX_INGRESS_503_BODY_BYTES,
+                    false,
+                )
+            };
+            if let Ok(body) = body_res
+                && is_pre_forward_ingress_rejection(status, &body)
+                && state.trigger_ingress_failover(ingress_node_id, true)
+            {
+                continue;
+            }
+            return Err((status, format!("berth CONNECT rejected with HTTP {status}")));
+        }
+        if status != 200 {
+            return Err((status, format!("berth CONNECT rejected with HTTP {status}")));
+        }
+        return Ok((upstream, trailing));
     }
-    Ok((upstream, trailing))
+    Err((502u16, "berth CONNECT failover exhausted".to_string()))
 }
 
 fn handle_socks5_proxy(mut client: TcpStream, state: &ShimSharedState) -> io::Result<()> {
@@ -2611,7 +3136,14 @@ fn handle_socks5_proxy(mut client: TcpStream, state: &ShimSharedState) -> io::Re
             let mut dom = vec![0u8; dlen[0] as usize];
             client.read_exact(&mut dom)?;
             match String::from_utf8(dom) {
-                Ok(s) if !s.is_empty() && !s.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) => s,
+                Ok(s)
+                    if !s.is_empty()
+                        && !s
+                            .bytes()
+                            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) =>
+                {
+                    s
+                }
                 _ => {
                     let _ = client.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
                     let _ = client.flush();
@@ -2747,7 +3279,9 @@ fn handle_http_forward_proxy(mut client: TcpStream, state: &ShimSharedState) -> 
         let target = req.target.trim();
         if target.is_empty()
             || !target.contains(':')
-            || target.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+            || target
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
         {
             state
                 .metrics
@@ -2829,14 +3363,19 @@ fn handle_http_forward_proxy(mut client: TcpStream, state: &ShimSharedState) -> 
         }
     };
     let connect_target = format!("{}:{}", parsed.host, parsed.port);
-    let (mut upstream, upstream_trailing) = match open_berth_connect_tunnel(&connect_target, state) {
+    let (mut upstream, upstream_trailing) = match open_berth_connect_tunnel(&connect_target, state)
+    {
         Ok(pair) => pair,
         Err((status, msg)) => {
             state
                 .metrics
                 .proxy_tunnels_rejected
                 .fetch_add(1, Ordering::Relaxed);
-            let reason = if status == 403 { "Forbidden" } else { "Bad Gateway" };
+            let reason = if status == 403 {
+                "Forbidden"
+            } else {
+                "Bad Gateway"
+            };
             let body = serde_json::json!({ "error": msg }).to_string();
             return write_simple_response(&mut client, status, reason, &[], body.as_bytes());
         }
@@ -2857,7 +3396,10 @@ fn handle_http_forward_proxy(mut client: TcpStream, state: &ShimSharedState) -> 
     );
     for (k, v) in &req.headers {
         let lk = k.to_ascii_lowercase();
-        if matches!(lk.as_str(), "host" | "proxy-authorization" | "proxy-connection") {
+        if matches!(
+            lk.as_str(),
+            "host" | "proxy-authorization" | "proxy-connection"
+        ) {
             continue;
         }
         let _ = write!(&mut wire, "{k}: {v}\r\n");
@@ -2963,9 +3505,9 @@ mod tests {
     use std::fs;
     use std::sync::mpsc;
     use tempfile::TempDir;
+    use tungstenite::Message;
     use tungstenite::client::IntoClientRequest;
     use tungstenite::http::HeaderValue;
-    use tungstenite::Message;
 
     fn send_raw_http(addr: SocketAddr, raw: &str) -> String {
         let mut stream = TcpStream::connect(addr).unwrap();
@@ -3091,7 +3633,9 @@ mod tests {
         // 7. Authenticated /healthz -> 200 (also tests x-api-key and x-goog-api-key!)
         let resp = send_raw_http(
             addr,
-            &format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nx-api-key: {token}\r\n\r\n"),
+            &format!(
+                "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nx-api-key: {token}\r\n\r\n"
+            ),
         );
         assert!(resp.starts_with("HTTP/1.1 200 "), "got: {resp}");
         assert!(!resp.contains("bst_real_ed25519_secret_token_do_not_leak"));
@@ -3173,7 +3717,9 @@ mod tests {
         assert_eq!(dumps.len(), 2);
         let mut op_ids = Vec::new();
         for dump in dumps.iter() {
-            assert!(dump.contains("authorization: Bearer bst_real_ed25519_secret_token_do_not_leak"));
+            assert!(
+                dump.contains("authorization: Bearer bst_real_ed25519_secret_token_do_not_leak")
+            );
             assert!(!dump.contains(&token));
             assert!(dump.contains("x-berth-lease-id: lease_abc"));
             assert!(!dump.contains("spoofed"));
@@ -3189,7 +3735,10 @@ mod tests {
             assert!(Uuid::parse_str(op_id).is_ok());
             op_ids.push(op_id.to_string());
         }
-        assert_ne!(op_ids[0], op_ids[1], "operation IDs must be unique per request");
+        assert_ne!(
+            op_ids[0], op_ids[1],
+            "operation IDs must be unique per request"
+        );
     }
 
     #[test]
@@ -3376,7 +3925,10 @@ mod tests {
         assert_eq!(sig.recommended_cohort_tz, "America/Chicago");
         assert_eq!(sig.recommended_country_code, "US");
         assert_eq!(sig.recommended_locale, "en_US.UTF-8");
-        assert_eq!(sig.available_cohorts, vec!["America/Chicago", "Europe/London"]);
+        assert_eq!(
+            sig.available_cohorts,
+            vec!["America/Chicago", "Europe/London"]
+        );
         assert_eq!(shim.metrics().rebind_signals, 1);
     }
 
@@ -3465,7 +4017,10 @@ mod tests {
             proxy_addr,
             "CONNECT statsig.anthropic.com:443 HTTP/1.1\r\nHost: statsig.anthropic.com:443\r\n\r\n",
         );
-        assert!(unauth.starts_with("HTTP/1.1 407 "), "expected 407, got: {unauth}");
+        assert!(
+            unauth.starts_with("HTTP/1.1 407 "),
+            "expected 407, got: {unauth}"
+        );
 
         // 2. Authenticated HTTP CONNECT tunnels full-duplex bytes through Berth Ingress!
         let basic = encode_base64_std(format!("bh:{proxy_token}").as_bytes());
@@ -3542,8 +4097,10 @@ mod tests {
             // 1st upstream CONNECT: reject with 403 to exercise upstream-rejected metric.
             let (mut s1, _) = ingress_ln.accept().unwrap();
             let _ = read_http_head(&mut s1).unwrap();
-            s1.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .unwrap();
+            s1.write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
             s1.flush().unwrap();
             drop(s1);
 
@@ -3790,7 +4347,9 @@ mod tests {
         // x-api-key alone (not Authorization: Bearer) -> 401
         let resp = send_raw_http(
             addr,
-            &format!("GET /.berth/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nx-api-key: {token}\r\n\r\n"),
+            &format!(
+                "GET /.berth/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nx-api-key: {token}\r\n\r\n"
+            ),
         );
         assert!(resp.starts_with("HTTP/1.1 401 "), "got: {resp}");
 
@@ -3969,7 +4528,10 @@ mod tests {
         assert_eq!(st1.windows["seven_day"].used_percentage, Some(61.0));
         assert_eq!(st1.windows["seven_day_fable"].used_percentage, Some(14.0));
         assert_eq!(st1.resets.as_ref().unwrap().available_count, Some(2));
-        assert_eq!(st1.antigravity_quota["gemini-5h"].remaining_fraction, Some(0.82));
+        assert_eq!(
+            st1.antigravity_quota["gemini-5h"].remaining_fraction,
+            Some(0.82)
+        );
 
         // Forward request 2 -> X-Berth-Account-ID switches 26 -> 42! Must clear Central snapshot + old Claude windows and record new Codex headers!
         let r2 = send_raw_http(
@@ -3990,7 +4552,10 @@ mod tests {
         );
         let st2: BerthLeaseStatus = serde_json::from_str(extract_http_body(&st2_raw)).unwrap();
         assert_eq!(st2.account_id, Some(42));
-        assert!(st2.resets.is_none(), "old account Central resets must be cleared");
+        assert!(
+            st2.resets.is_none(),
+            "old account Central resets must be cleared"
+        );
         assert!(
             st2.antigravity_quota.is_empty(),
             "old account antigravity_quota must be cleared"
@@ -4041,8 +4606,14 @@ mod tests {
         coord.sniff_response_headers(
             &[
                 ("X-Berth-Account-ID".into(), "20".into()),
-                ("anthropic-ratelimit-unified-5h-utilization".into(), "0.15".into()),
-                ("anthropic-ratelimit-unified-5h-reset".into(), future_reset.clone()),
+                (
+                    "anthropic-ratelimit-unified-5h-utilization".into(),
+                    "0.15".into(),
+                ),
+                (
+                    "anthropic-ratelimit-unified-5h-reset".into(),
+                    future_reset.clone(),
+                ),
             ],
             now,
             &lease_a,
@@ -4061,10 +4632,22 @@ mod tests {
         coord.sniff_response_headers(
             &[
                 ("X-Berth-Account-ID".into(), "10".into()),
-                ("anthropic-ratelimit-unified-5h-utilization".into(), "0.99".into()),
-                ("anthropic-ratelimit-unified-5h-reset".into(), future_reset.clone()),
-                ("anthropic-ratelimit-unified-7d-utilization".into(), "0.88".into()),
-                ("anthropic-ratelimit-unified-7d-reset".into(), future_reset.clone()),
+                (
+                    "anthropic-ratelimit-unified-5h-utilization".into(),
+                    "0.99".into(),
+                ),
+                (
+                    "anthropic-ratelimit-unified-5h-reset".into(),
+                    future_reset.clone(),
+                ),
+                (
+                    "anthropic-ratelimit-unified-7d-utilization".into(),
+                    "0.88".into(),
+                ),
+                (
+                    "anthropic-ratelimit-unified-7d-reset".into(),
+                    future_reset.clone(),
+                ),
             ],
             now + 5,
             &lease_a,
@@ -4087,8 +4670,14 @@ mod tests {
         // Delayed response WITHOUT X-Berth-Account-ID after generation advanced must also be ignored!
         coord.sniff_response_headers(
             &[
-                ("anthropic-ratelimit-unified-5h-utilization".into(), "0.77".into()),
-                ("anthropic-ratelimit-unified-5h-reset".into(), future_reset.clone()),
+                (
+                    "anthropic-ratelimit-unified-5h-utilization".into(),
+                    "0.77".into(),
+                ),
+                (
+                    "anthropic-ratelimit-unified-5h-reset".into(),
+                    future_reset.clone(),
+                ),
             ],
             now + 6,
             &lease_a,
@@ -4104,8 +4693,14 @@ mod tests {
         coord.sniff_response_headers(
             &[
                 ("X-Berth-Account-ID".into(), "20".into()),
-                ("anthropic-ratelimit-unified-5h-utilization".into(), "0.22".into()),
-                ("anthropic-ratelimit-unified-5h-reset".into(), future_reset.clone()),
+                (
+                    "anthropic-ratelimit-unified-5h-utilization".into(),
+                    "0.22".into(),
+                ),
+                (
+                    "anthropic-ratelimit-unified-5h-reset".into(),
+                    future_reset.clone(),
+                ),
             ],
             now + 7,
             &lease_a,
@@ -4122,8 +4717,14 @@ mod tests {
         coord.sniff_response_headers(
             &[
                 ("X-Berth-Account-ID".into(), "30".into()),
-                ("anthropic-ratelimit-unified-5h-utilization".into(), "0.05".into()),
-                ("anthropic-ratelimit-unified-5h-reset".into(), future_reset.clone()),
+                (
+                    "anthropic-ratelimit-unified-5h-utilization".into(),
+                    "0.05".into(),
+                ),
+                (
+                    "anthropic-ratelimit-unified-5h-reset".into(),
+                    future_reset.clone(),
+                ),
             ],
             now + 8,
             &lease_a,
@@ -4140,7 +4741,10 @@ mod tests {
         coord.sniff_response_headers(
             &[
                 ("X-Berth-Account-ID".into(), "50".into()),
-                ("anthropic-ratelimit-unified-5h-utilization".into(), "0.91".into()),
+                (
+                    "anthropic-ratelimit-unified-5h-utilization".into(),
+                    "0.91".into(),
+                ),
                 ("anthropic-ratelimit-unified-5h-reset".into(), future_reset),
             ],
             now + 9,
@@ -4261,7 +4865,8 @@ mod tests {
     }
 
     #[test]
-    fn merged_status_suppresses_expired_or_stale_passive_windows_and_prefers_newer_passive_over_partial_failure_central() {
+    fn merged_status_suppresses_expired_or_stale_passive_windows_and_prefers_newer_passive_over_partial_failure_central()
+     {
         let coord = LiveStatusCoordinator::new("lease_exp".into(), Some(26), "anthropic".into());
         let base_t = 2_000_000_000i64;
         let (lease_id, gen0) = coord.snapshot_lease_and_gen();
@@ -4271,12 +4876,18 @@ mod tests {
         //    - seven_day has NO reset timestamp (will be dropped after 1800s if omitted by Central)
         coord.sniff_response_headers(
             &[
-                ("anthropic-ratelimit-unified-5h-utilization".into(), "0.65".into()),
+                (
+                    "anthropic-ratelimit-unified-5h-utilization".into(),
+                    "0.65".into(),
+                ),
                 (
                     "anthropic-ratelimit-unified-5h-reset".into(),
                     (base_t + 1000).to_string(),
                 ),
-                ("anthropic-ratelimit-unified-7d-utilization".into(), "0.40".into()),
+                (
+                    "anthropic-ratelimit-unified-7d-utilization".into(),
+                    "0.40".into(),
+                ),
             ],
             base_t + 500,
             &lease_id,
@@ -4320,8 +4931,14 @@ mod tests {
         // Expired passive 5h MUST be suppressed (falling back to Central's window, not stale passive),
         // while 7d passive (500s old <= 1800s) still appears.
         let st_after_reset = coord.merged_status(base_t + 1000);
-        assert_eq!(st_after_reset.windows["five_hour"].used_percentage, Some(20.0));
-        assert_eq!(st_after_reset.windows["seven_day"].used_percentage, Some(40.0));
+        assert_eq!(
+            st_after_reset.windows["five_hour"].used_percentage,
+            Some(20.0)
+        );
+        assert_eq!(
+            st_after_reset.windows["seven_day"].used_percentage,
+            Some(40.0)
+        );
 
         // At t = base_t + 2301 (1801s after passive 7d hdr_ts=base_t+500, Central omits 7d):
         // Stale >30m passive 7d MUST be suppressed!
@@ -4350,7 +4967,10 @@ mod tests {
         });
         thread::sleep(Duration::from_millis(25));
         coord.on_lease_updated("lease_cv".into(), Some(2));
-        assert!(t1.join().unwrap(), "account switch must wake waiter with true");
+        assert!(
+            t1.join().unwrap(),
+            "account switch must wake waiter with true"
+        );
 
         // 2. Stop + notify_all_waiters wakes waiter immediately with false.
         let (_, gen1) = coord.snapshot_lease_and_gen();
@@ -4449,7 +5069,11 @@ mod tests {
         up_thread.join().unwrap();
 
         let st_after = status_handle.snapshot_status();
-        assert_eq!(st_after.account_id, Some(20), "delayed A response must NOT revert B");
+        assert_eq!(
+            st_after.account_id,
+            Some(20),
+            "delayed A response must NOT revert B"
+        );
         assert_eq!(
             st_after.windows["five_hour"].used_percentage,
             Some(12.0),
@@ -4616,14 +5240,20 @@ mod tests {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             self.write_calls += 1;
             if !self.fail_on_flush {
-                return Err(io::Error::new(self.write_err_kind, "deterministic write failure"));
+                return Err(io::Error::new(
+                    self.write_err_kind,
+                    "deterministic write failure",
+                ));
             }
             Ok(buf.len())
         }
 
         fn flush(&mut self) -> io::Result<()> {
             if self.fail_on_flush {
-                return Err(io::Error::new(self.write_err_kind, "deterministic flush failure"));
+                return Err(io::Error::new(
+                    self.write_err_kind,
+                    "deterministic flush failure",
+                ));
             }
             Ok(())
         }
@@ -4637,7 +5267,9 @@ mod tests {
         ) -> io::Result<usize> {
             self.early_read_calls += 1;
             if let Some(dl) = deadline
-                && dl.saturating_duration_since(std::time::Instant::now()).is_zero()
+                && dl
+                    .saturating_duration_since(std::time::Instant::now())
+                    .is_zero()
             {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline exceeded"));
             }
@@ -4662,7 +5294,8 @@ mod tests {
     }
 
     #[test]
-    fn deterministic_write_and_flush_failures_recover_via_early_read_skipping_100_and_tls_prior_io() {
+    fn deterministic_write_and_flush_failures_recover_via_early_read_skipping_100_and_tls_prior_io()
+    {
         // 1. Write fails with BrokenPipe AND normal Read::read simulates rustls complete_prior_io()
         //    re-throwing BrokenPipe; interim 100 Continue precedes the real close-delimited 409!
         let raw_409 = concat!(
@@ -4695,9 +5328,14 @@ mod tests {
 
         // Close-delimited 409 body followed by peer RST must preserve full body instead of failing!
         let mut reader = EarlyCloseReader(&mut mock);
-        let body =
-            read_bounded_response_body(&mut reader, &headers, trailing, MAX_REBIND_BODY_BYTES, true)
-                .expect("close-delimited 409 must survive peer RST after body");
+        let body = read_bounded_response_body(
+            &mut reader,
+            &headers,
+            trailing,
+            MAX_REBIND_BODY_BYTES,
+            true,
+        )
+        .expect("close-delimited 409 must survive peer RST after body");
         let sig = extract_rebind_signal(&headers, &body, "Asia/Singapore")
             .expect("must extract rebind signal from recovered close-delimited 409");
         assert_eq!(sig.recommended_account_id, Some(30));
@@ -4707,7 +5345,8 @@ mod tests {
             fail_on_flush: true,
             write_err_kind: io::ErrorKind::ConnectionReset,
             normal_read_returns_err: true,
-            response_bytes: b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            response_bytes: b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"
+                .to_vec(),
             read_pos: 0,
             reset_after_eof: false,
             write_calls: 0,
@@ -4744,7 +5383,10 @@ mod tests {
         assert_eq!(err.1.kind(), io::ErrorKind::BrokenPipe);
 
         // 4. Oversized Content-Length and truncated chunked 409 MUST error (triggering 502, never partial rebind!).
-        let oversized_headers = vec![("Content-Length".into(), (MAX_REBIND_BODY_BYTES + 1).to_string())];
+        let oversized_headers = vec![(
+            "Content-Length".into(),
+            (MAX_REBIND_BODY_BYTES + 1).to_string(),
+        )];
         let mut empty_src = io::Cursor::new(Vec::<u8>::new());
         assert!(
             read_bounded_response_body(
@@ -4758,7 +5400,10 @@ mod tests {
             "oversized Content-Length 409 must be rejected instead of silently truncated"
         );
 
-        let overflowing_headers = vec![("Content-Length".into(), "99999999999999999999999999999".into())];
+        let overflowing_headers = vec![(
+            "Content-Length".into(),
+            "99999999999999999999999999999".into(),
+        )];
         let mut empty_src2 = io::Cursor::new(Vec::<u8>::new());
         assert!(
             read_bounded_response_body(
@@ -4785,5 +5430,367 @@ mod tests {
             .is_err(),
             "chunked 409 missing terminal 0-chunk must be rejected"
         );
+    }
+
+    #[test]
+    fn cage_shim_fails_over_on_pre_forward_503_and_connect_refused_without_touching_provider_503() {
+        // 1. Healthy replacement Ingress B
+        let ing_b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ing_b_addr = ing_b.local_addr().unwrap();
+        let ing_b_url = format!("http://{ing_b_addr}");
+        let b_thread = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = ing_b.accept().unwrap();
+                let (_line, headers, _trailing) = read_http_head(&mut s).unwrap().unwrap();
+                let auth = headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                let body = format!(r#"{{"ingress":"B","auth":"{auth}"}}"#);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                s.write_all(resp.as_bytes()).unwrap();
+                s.flush().unwrap();
+            }
+        });
+
+        // 2. Stale Ingress A returning pre-forward 503 revocation_snapshot_stale, then genuine provider 503
+        let ing_a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ing_a_addr = ing_a.local_addr().unwrap();
+        let ing_a_url = format!("http://{ing_a_addr}");
+        let a_thread = thread::spawn(move || {
+            // Req 1: pre-forward ingress stale rejection
+            let (mut s1, _) = ing_a.accept().unwrap();
+            let _ = read_http_head(&mut s1).unwrap();
+            let b1 = r#"{"error":{"code":"revocation_snapshot_stale"}}"#;
+            let r1 = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                b1.len(),
+                b1
+            );
+            s1.write_all(r1.as_bytes()).unwrap();
+            s1.flush().unwrap();
+            drop(s1);
+
+            // Req 2 (for provider 503 test): genuine Anthropic overloaded_error 503 -> must NOT failover
+            let (mut s2, _) = ing_a.accept().unwrap();
+            let _ = read_http_head(&mut s2).unwrap();
+            let b2 = r#"{"error":{"type":"overloaded_error","message":"Overloaded"}}"#;
+            let r2 = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                b2.len(),
+                b2
+            );
+            s2.write_all(r2.as_bytes()).unwrap();
+            s2.flush().unwrap();
+        });
+
+        let mut shim = CageShim::start(base_config(ing_a_url.clone())).unwrap();
+        shim.set_ingress_node_id(Some(2));
+        let updater = shim.lease_token_updater();
+        let updater_cb = updater.clone();
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls_bg = Arc::clone(&hook_calls);
+        let ing_b_url_bg = ing_b_url.clone();
+        updater.set_ingress_failover_hook(Arc::new(move |failed_id, wait| {
+            assert_eq!(failed_id, Some(2));
+            assert!(wait);
+            hook_calls_bg.fetch_add(1, Ordering::SeqCst);
+            updater_cb
+                .update_lease_and_ingress(
+                    "lease-1".into(),
+                    "tok-ingress-b".into(),
+                    Some(26),
+                    Some((&ing_b_url_bg, Some(1))),
+                )
+                .unwrap()
+        }));
+
+        let port = shim.listen_addr().port();
+        let token = shim.shim_token().to_string();
+
+        // Case 1: Ingress A returns 503 revocation_snapshot_stale -> CageShim switches to B and returns 200 OK!
+        let resp = send_raw_http(
+            shim.listen_addr(),
+            &format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        );
+        assert!(
+            resp.starts_with("HTTP/1.1 200 "),
+            "expected 200 after failover, got: {resp}"
+        );
+        assert!(
+            resp.contains(r#""ingress":"B""#),
+            "must route to ingress B: {resp}"
+        );
+        assert!(
+            resp.contains("Bearer tok-ingress-b"),
+            "must atomically pair ingress B with its refreshed token: {resp}"
+        );
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(shim.current_ingress_url(), ing_b_url);
+
+        // Case 2: Dead/refused TCP port triggers connect failover to Ingress B transparently!
+        let dead_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        let updater2 = shim.lease_token_updater();
+        updater2
+            .update_lease_and_ingress(
+                "lease-1".into(),
+                "tok-dead".into(),
+                Some(26),
+                Some((&format!("http://{dead_addr}"), Some(2))),
+            )
+            .unwrap();
+        let resp2 = send_raw_http(
+            shim.listen_addr(),
+            &format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        );
+        assert!(
+            resp2.starts_with("HTTP/1.1 200 "),
+            "expected 200 after dead-port failover: {resp2}"
+        );
+        assert!(
+            resp2.contains("Bearer tok-ingress-b"),
+            "must use refreshed token: {resp2}"
+        );
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
+
+        // Case 3: Genuine provider 503 overloaded_error MUST pass through verbatim without calling failover hook!
+        updater2
+            .update_lease_and_ingress(
+                "lease-1".into(),
+                "tok-a".into(),
+                Some(26),
+                Some((&ing_a_url, Some(2))),
+            )
+            .unwrap();
+        let resp3 = send_raw_http(
+            shim.listen_addr(),
+            &format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        );
+        assert!(
+            resp3.starts_with("HTTP/1.1 503 "),
+            "provider 503 must pass through: {resp3}"
+        );
+        assert!(
+            resp3.contains("overloaded_error"),
+            "provider 503 body must be intact: {resp3}"
+        );
+        assert_eq!(
+            hook_calls.load(Ordering::SeqCst),
+            2,
+            "provider 503 must NOT trigger ingress failover"
+        );
+
+        shim.shutdown();
+        a_thread.join().unwrap();
+        b_thread.join().unwrap();
+    }
+
+    #[test]
+    fn cage_shim_handles_chunked_502_brt2_ws_503_failover_and_oversized_502_passthrough() {
+        // Healthy Ingress B handles 3 failed-over requests:
+        // 1) chunked 502 "tunnel dispatch failed"
+        // 2) chunked 502 "brt2 hub handoff execute failed"
+        // 3) WS upgrade 503 "revocation_snapshot_stale" -> 101 Switching Protocols
+        let ing_b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ing_b_addr = ing_b.local_addr().unwrap();
+        let ing_b_url = format!("http://{ing_b_addr}");
+        let b_thread = thread::spawn(move || {
+            for i in 0..3 {
+                let (mut stream, _) = ing_b.accept().unwrap();
+                let _ = read_http_head(&mut stream).unwrap();
+                if i < 2 {
+                    let body = format!(r#"{{"ok":true,"via":"B","case":{i}}}"#);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                } else {
+                    let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\n";
+                    stream.write_all(resp.as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                    drop(stream);
+                }
+            }
+        });
+
+        let oversized_payload = "X".repeat(MAX_INGRESS_503_BODY_BYTES + 4096);
+        let oversized_expected_len = oversized_payload.len();
+        let ing_a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ing_a_addr = ing_a.local_addr().unwrap();
+        let ing_a_url = format!("http://{ing_a_addr}");
+        let a_thread = thread::spawn(move || {
+            // Case 1: chunked 502 "tunnel dispatch failed" (no Content-Length)
+            let (mut s1, _) = ing_a.accept().unwrap();
+            let _ = read_http_head(&mut s1).unwrap();
+            let b1 = b"tunnel dispatch failed";
+            let r1 = format!(
+                "HTTP/1.1 502 Bad Gateway\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                b1.len(),
+                std::str::from_utf8(b1).unwrap()
+            );
+            s1.write_all(r1.as_bytes()).unwrap();
+            s1.flush().unwrap();
+            drop(s1);
+
+            // Case 2: chunked 502 "brt2 hub handoff execute failed" (no Content-Length)
+            let (mut s2, _) = ing_a.accept().unwrap();
+            let _ = read_http_head(&mut s2).unwrap();
+            let b2 = b"brt2 hub handoff execute failed";
+            let r2 = format!(
+                "HTTP/1.1 502 Bad Gateway\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                b2.len(),
+                std::str::from_utf8(b2).unwrap()
+            );
+            s2.write_all(r2.as_bytes()).unwrap();
+            s2.flush().unwrap();
+            drop(s2);
+
+            // Case 3: WebSocket upgrade pre-forward chunked 503 revocation_snapshot_stale
+            let (mut s3, _) = ing_a.accept().unwrap();
+            let _ = read_http_head(&mut s3).unwrap();
+            let b3 = br#"{"code":"revocation_snapshot_stale"}"#;
+            let r3 = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                b3.len(),
+                std::str::from_utf8(b3).unwrap()
+            );
+            s3.write_all(r3.as_bytes()).unwrap();
+            s3.flush().unwrap();
+            drop(s3);
+
+            // Case 4: Oversized (>64 KiB) chunked provider 502 -> must stream verbatim without failover
+            let (mut s4, _) = ing_a.accept().unwrap();
+            let _ = read_http_head(&mut s4).unwrap();
+            let r4 = format!(
+                "HTTP/1.1 502 Bad Gateway\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                oversized_payload.len(),
+                oversized_payload
+            );
+            s4.write_all(r4.as_bytes()).unwrap();
+            s4.flush().unwrap();
+        });
+
+        let mut shim = CageShim::start(base_config(ing_a_url.clone())).unwrap();
+        shim.set_ingress_node_id(Some(2));
+        let updater = shim.lease_token_updater();
+        let updater_cb = updater.clone();
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls_bg = Arc::clone(&hook_calls);
+        let ing_b_url_bg = ing_b_url.clone();
+        updater.set_ingress_failover_hook(Arc::new(move |_failed_id, wait| {
+            assert!(wait);
+            hook_calls_bg.fetch_add(1, Ordering::SeqCst);
+            updater_cb
+                .update_lease_and_ingress(
+                    "lease-1".into(),
+                    "tok-ingress-b".into(),
+                    Some(26),
+                    Some((&ing_b_url_bg, Some(1))),
+                )
+                .unwrap()
+        }));
+
+        let port = shim.listen_addr().port();
+        let token = shim.shim_token().to_string();
+
+        // Case 1: chunked 502 "tunnel dispatch failed"
+        let resp1 = send_raw_http(
+            shim.listen_addr(),
+            &format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        );
+        assert!(resp1.starts_with("HTTP/1.1 200 "), "case 1: {resp1}");
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+
+        // Case 2: chunked 502 "brt2 hub handoff execute failed"
+        updater
+            .update_lease_and_ingress(
+                "lease-1".into(),
+                "tok-a".into(),
+                Some(26),
+                Some((&ing_a_url, Some(2))),
+            )
+            .unwrap();
+        let resp2 = send_raw_http(
+            shim.listen_addr(),
+            &format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        );
+        assert!(resp2.starts_with("HTTP/1.1 200 "), "case 2: {resp2}");
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
+
+        // Case 3: WebSocket upgrade pre-forward chunked 503
+        updater
+            .update_lease_and_ingress(
+                "lease-1".into(),
+                "tok-a".into(),
+                Some(26),
+                Some((&ing_a_url, Some(2))),
+            )
+            .unwrap();
+        let resp3 = send_raw_http(
+            shim.listen_addr(),
+            &format!(
+                "GET /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            ),
+        );
+        assert!(
+            resp3.starts_with("HTTP/1.1 101 "),
+            "case 3 WS failover: {resp3}"
+        );
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 3);
+
+        // Case 4: Oversized chunked provider 502 streams verbatim with ZERO truncation and ZERO failover
+        updater
+            .update_lease_and_ingress(
+                "lease-1".into(),
+                "tok-a".into(),
+                Some(26),
+                Some((&ing_a_url, Some(2))),
+            )
+            .unwrap();
+        let resp4 = send_raw_http(
+            shim.listen_addr(),
+            &format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        );
+        assert!(
+            resp4.starts_with("HTTP/1.1 502 "),
+            "case 4: {}",
+            &resp4[..resp4.len().min(120)]
+        );
+        assert_eq!(
+            resp4.matches('X').count(),
+            oversized_expected_len,
+            "oversized chunked 502 must stream every byte without truncation"
+        );
+        assert_eq!(
+            hook_calls.load(Ordering::SeqCst),
+            3,
+            "oversized provider 502 must NOT trigger failover"
+        );
+
+        shim.shutdown();
+        a_thread.join().unwrap();
+        b_thread.join().unwrap();
     }
 }

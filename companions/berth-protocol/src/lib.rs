@@ -9,6 +9,7 @@
 //!   control and anti-starvation priority scheduling.
 
 pub mod frame;
+pub mod hub;
 pub mod messages;
 pub mod mux;
 
@@ -17,6 +18,7 @@ pub use frame::{
     MAX_FRAME_PAYLOAD_BYTES, PROTOCOL_VERSION, ProtocolError, read_frame, read_frame_opt,
     write_frame,
 };
+pub use hub::{HubAdmissionGuard, MAX_HUB_CLIENTS, VmMuxHub};
 pub use messages::{
     BarrierPhase, ControlEnvelope, ControlMessage, MAX_CONTROL_JSON_BYTES, SyncArtifactKind,
     SyncedAssetFile,

@@ -260,10 +260,11 @@ mod server_win {
         validate_vhdx_path,
     };
     use berth_vmhost::{
-        ControlRequest, ControlResponse, LiveVmCheck, ManagedVmMetadata, ReconcileDecision,
-        VMHOST_PROTOCOL_FEATURES, VmRegistry, WarmVmRegistryFile, is_hcs_terminal_state,
-        is_vm_absent_or_stopped_in_enum, now_unix_secs, read_control_frame,
-        reconcile_existing_vm_with_policy, relay_bidirectional, write_control_frame,
+        BridgeRelayHandle, ControlRequest, ControlResponse, LiveVmCheck, ManagedVmMetadata,
+        ReconcileDecision, VMHOST_PROTOCOL_FEATURES, VmLifetimeDiskLock, VmRegistry,
+        WarmVmRegistryFile, bridge_relay_endpoint_to_duplex, home_disk_lock_path_from_spec,
+        is_hcs_terminal_state, is_vm_absent_or_stopped_in_enum, now_unix_secs, read_control_frame,
+        reconcile_existing_vm_with_policy, write_control_frame,
     };
 
     use anyhow::{Context, Result, bail};
@@ -593,6 +594,26 @@ mod server_win {
     type WarmRegistryStore = Arc<Mutex<Option<WarmRegistryState>>>;
     type PrewarmingVmSet = Arc<Mutex<std::collections::BTreeSet<String>>>;
     type AdmissionsGate = Arc<std::sync::RwLock<()>>;
+
+    struct VmHubSlot {
+        runtime_id: String,
+        port: u32,
+        hub: Arc<berth_protocol::VmMuxHub>,
+        hv: Arc<HvSocketStream>,
+        relay: BridgeRelayHandle,
+    }
+
+    type VmHubPool = Arc<Mutex<std::collections::HashMap<String, VmHubSlot>>>;
+
+    fn close_vm_hub(hubs: &VmHubPool, rt: &tokio::runtime::Runtime, vm_id: &str) {
+        let key = vm_id.to_ascii_lowercase();
+        let removed = hubs.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        if let Some(slot) = removed {
+            slot.relay.stop_immediately();
+            slot.hv.shutdown_both();
+            rt.block_on(slot.hub.close());
+        }
+    }
 
     /// Acquires `<store>/.lock` (matching `ImageStore::lock_store`) and
     /// validates/publishes `<store>/refs/<vm_id>.ref` so startup pre-warmed
@@ -938,6 +959,8 @@ mod server_win {
         prewarming_vms: PrewarmingVmSet,
         admissions_gate: AdmissionsGate,
         admissions_quiesced: Arc<std::sync::atomic::AtomicBool>,
+        hubs: VmHubPool,
+        rt: Arc<tokio::runtime::Runtime>,
         max_prewarm: usize,
     ) {
         if max_prewarm == 0 {
@@ -1035,25 +1058,6 @@ mod server_win {
                     continue;
                 }
 
-                // Ensure/validate `<store>/refs/<vm_id>.ref` BEFORE booting so
-                // `berth vm gc` can never reclaim the pre-warmed VM's generation.
-                let created_ref = match ensure_prewarm_generation_pin(
-                    &record.vm_id,
-                    record.spec.generation_id.as_deref(),
-                    &record.spec.kernel_file_path,
-                    &owner_sid,
-                ) {
-                    Ok(path_opt) => path_opt,
-                    Err(err) => {
-                        warn!(
-                            vm_id = %record.vm_id,
-                            error = %err,
-                            "skipping pre-warm; generation pin validation failed"
-                        );
-                        continue;
-                    }
-                };
-
                 let _in_flight = PrewarmInFlightGuard::enter(&prewarming_vms, &record.vm_id);
                 let resp = handle_ensure_vm(
                     &record.vm_id,
@@ -1065,6 +1069,8 @@ mod server_win {
                     &registry,
                     &hcs_api,
                     None,
+                    &hubs,
+                    &rt,
                 );
                 match resp {
                     ControlResponse::VmReady {
@@ -1084,9 +1090,6 @@ mod server_win {
                         );
                     }
                     ControlResponse::Error { message } => {
-                        if let Some((ref store_root, ref p)) = created_ref {
-                            rollback_prewarm_generation_pin(store_root, p);
-                        }
                         warn!(
                             vm_id = %record.vm_id,
                             error = %message,
@@ -1094,9 +1097,6 @@ mod server_win {
                         );
                     }
                     other => {
-                        if let Some((ref store_root, ref p)) = created_ref {
-                            rollback_prewarm_generation_pin(store_root, p);
-                        }
                         warn!(
                             vm_id = %record.vm_id,
                             response = ?other,
@@ -1211,6 +1211,13 @@ mod server_win {
             Arc::new(Mutex::new(std::collections::BTreeSet::new()));
         let admissions_gate: AdmissionsGate = Arc::new(std::sync::RwLock::new(()));
         let admissions_quiesced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("create multi-thread tokio runtime for VmMuxHub")?,
+        );
+        let hubs: VmHubPool = Arc::new(Mutex::new(std::collections::HashMap::new()));
 
         info!(
             pipe = %pipe_path,
@@ -1231,6 +1238,8 @@ mod server_win {
                 Arc::clone(&prewarming_vms),
                 Arc::clone(&admissions_gate),
                 Arc::clone(&admissions_quiesced),
+                Arc::clone(&hubs),
+                Arc::clone(&rt),
                 max_prewarm,
             );
         }
@@ -1261,6 +1270,8 @@ mod server_win {
             let prewarming_clone = Arc::clone(&prewarming_vms);
             let gate_clone = Arc::clone(&admissions_gate);
             let quiesced_clone = Arc::clone(&admissions_quiesced);
+            let hubs_clone = Arc::clone(&hubs);
+            let rt_clone = Arc::clone(&rt);
 
             std::thread::spawn(move || {
                 if let Err(err) = handle_client(
@@ -1275,6 +1286,8 @@ mod server_win {
                     prewarming_clone,
                     gate_clone,
                     quiesced_clone,
+                    hubs_clone,
+                    rt_clone,
                 ) {
                     warn!(error = %err, "client session ended with error");
                 }
@@ -1301,6 +1314,8 @@ mod server_win {
         prewarming_vms: PrewarmingVmSet,
         admissions_gate: AdmissionsGate,
         admissions_quiesced: Arc<std::sync::atomic::AtomicBool>,
+        hubs: VmHubPool,
+        rt: Arc<tokio::runtime::Runtime>,
     ) -> Result<()> {
         let caller_sid = pipe.verify_client_sid(&[owner_sid])?;
         if let Some(key) = auth_key {
@@ -1360,6 +1375,8 @@ mod server_win {
                             &registry,
                             &hcs_api,
                             Some(&warm_store),
+                            &hubs,
+                            &rt,
                         )
                     };
                     let mut writer = PipeIoAdapter(&pipe);
@@ -1416,6 +1433,8 @@ mod server_win {
                         &registry,
                         &hcs_api,
                         &warm_store,
+                        &hubs,
+                        &rt,
                     );
                     let mut writer = PipeIoAdapter(&pipe);
                     write_control_frame(&mut writer, &resp)?;
@@ -1506,51 +1525,137 @@ mod server_win {
                     let mut writer = PipeIoAdapter(&pipe);
                     write_control_frame(&mut writer, &resp)?;
                 }
-                ControlRequest::OpenHvSocket { vm_id, port } => {
+                ControlRequest::OpenHvSocket {
+                    vm_id,
+                    port,
+                    expected_runtime_id,
+                } => {
                     let vm_lock = vm_lifecycle_lock(&vm_locks, &vm_id);
-                    let target = {
+                    let acquired = {
                         let _vm_guard = vm_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        let _ = wait_briefly_for_idle_connections(
-                            &registry,
-                            &vm_id,
-                            Duration::from_millis(500),
-                        );
-                        let mut reg = registry
-                            .lock()
-                            .map_err(|_| anyhow::anyhow!("registry mutex poisoned"))?;
-                        reg.try_acquire_connection(&vm_id, port)
+                        let target = {
+                            let mut reg = registry
+                                .lock()
+                                .map_err(|_| anyhow::anyhow!("registry mutex poisoned"))?;
+                            reg.try_acquire_connection(&vm_id, port, expected_runtime_id.as_deref())
+                        };
+                        match target {
+                            Err(err) => Err(err),
+                            Ok((runtime_id, service_guid)) => {
+                                // RAII guard ensures active_connections decrements on ANY connect/write/hub exit.
+                                let conn_guard = ActiveConnectionGuard {
+                                    registry: Arc::clone(&registry),
+                                    vm_id: vm_id.clone(),
+                                    runtime_id: runtime_id.to_string(),
+                                };
+                                let key = vm_id.to_ascii_lowercase();
+                                let runtime_id_str = runtime_id.to_string();
+                                enum HubLookup {
+                                    Reuse(Arc<berth_protocol::VmMuxHub>),
+                                    Busy(String),
+                                    ConnectFresh,
+                                }
+                                let lookup = {
+                                    let map = hubs.lock().unwrap_or_else(|e| e.into_inner());
+                                    match map.get(&key) {
+                                        Some(slot) if slot.runtime_id == runtime_id_str => {
+                                            if slot.hub.is_drained_and_idle() {
+                                                HubLookup::ConnectFresh
+                                            } else if slot.hub.is_shutting_down()
+                                                || slot.hub.is_upstream_closed()
+                                            {
+                                                HubLookup::Busy(format!(
+                                                    "VM '{vm_id}' is busy (graceful shutdown or terminal frame drain in progress)"
+                                                ))
+                                            } else if slot.port == port {
+                                                HubLookup::Reuse(Arc::clone(&slot.hub))
+                                            } else if slot.hub.active_clients() > 0 {
+                                                HubLookup::Busy(format!(
+                                                    "VM '{vm_id}' is busy ({} active session(s) connected on port {})",
+                                                    slot.hub.active_clients(),
+                                                    slot.port
+                                                ))
+                                            } else {
+                                                HubLookup::ConnectFresh
+                                            }
+                                        }
+                                        _ => HubLookup::ConnectFresh,
+                                    }
+                                };
+                                match lookup {
+                                    HubLookup::Reuse(hub) => match hub.reserve_client() {
+                                        Ok(reservation) => Ok((
+                                            runtime_id,
+                                            service_guid,
+                                            conn_guard,
+                                            hub,
+                                            reservation,
+                                        )),
+                                        Err(err) => Err(anyhow::anyhow!(
+                                            "VM '{vm_id}' is busy (hub admission rejected: {err})"
+                                        )),
+                                    },
+                                    HubLookup::Busy(msg) => Err(anyhow::anyhow!(msg)),
+                                    HubLookup::ConnectFresh => {
+                                        close_vm_hub(&hubs, &rt, &vm_id);
+                                        match HvSocketStream::connect_vsock_port(runtime_id, port) {
+                                            Ok(hv_stream) => {
+                                                let hv = Arc::new(hv_stream);
+                                                let (hv_duplex, hv_relay) =
+                                                    bridge_relay_endpoint_to_duplex(
+                                                        Arc::clone(&hv),
+                                                        rt.handle().clone(),
+                                                    );
+                                                let new_hub = {
+                                                    let _enter = rt.enter();
+                                                    let mux = berth_protocol::StreamMux::new_client(
+                                                        hv_duplex,
+                                                    );
+                                                    berth_protocol::VmMuxHub::new(mux)
+                                                };
+                                                let reservation =
+                                                    new_hub.reserve_client().map_err(|err| {
+                                                        anyhow::anyhow!(
+                                                            "VM '{vm_id}' is busy (fresh hub admission rejected: {err})"
+                                                        )
+                                                    })?;
+                                                hubs.lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .insert(
+                                                        key,
+                                                        VmHubSlot {
+                                                            runtime_id: runtime_id_str,
+                                                            port,
+                                                            hub: Arc::clone(&new_hub),
+                                                            hv,
+                                                            relay: hv_relay,
+                                                        },
+                                                    );
+                                                Ok((
+                                                    runtime_id,
+                                                    service_guid,
+                                                    conn_guard,
+                                                    new_hub,
+                                                    reservation,
+                                                ))
+                                            }
+                                            Err(err) => Err(anyhow::anyhow!(
+                                                "AF_HYPERV connect({runtime_id}, port={port}) failed: {err}"
+                                            )),
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     };
-                    let (runtime_id, service_guid) = match target {
-                        Ok(t) => t,
+                    let (runtime_id, service_guid, _conn_guard, hub, reservation) = match acquired {
+                        Ok(v) => v,
                         Err(err) => {
                             let mut writer = PipeIoAdapter(&pipe);
                             write_control_frame(
                                 &mut writer,
                                 &ControlResponse::Error {
                                     message: err.to_string(),
-                                },
-                            )?;
-                            continue;
-                        }
-                    };
-
-                    // RAII guard ensures active_connections decrements on ANY connect/write/relay exit.
-                    let _conn_guard = ActiveConnectionGuard {
-                        registry: Arc::clone(&registry),
-                        vm_id: vm_id.clone(),
-                        runtime_id: runtime_id.to_string(),
-                    };
-
-                    let hv_stream = match HvSocketStream::connect_vsock_port(runtime_id, port) {
-                        Ok(s) => Arc::new(s),
-                        Err(err) => {
-                            let mut writer = PipeIoAdapter(&pipe);
-                            write_control_frame(
-                                &mut writer,
-                                &ControlResponse::Error {
-                                    message: format!(
-                                        "AF_HYPERV connect({runtime_id}, port={port}) failed: {err}"
-                                    ),
                                 },
                             )?;
                             continue;
@@ -1570,7 +1675,13 @@ mod server_win {
                         )?;
                     }
 
-                    relay_pipe_and_hvsocket(pipe, hv_stream);
+                    let (pipe_duplex, pipe_relay) =
+                        bridge_relay_endpoint_to_duplex(Arc::clone(&pipe), rt.handle().clone());
+                    let _ = rt.block_on(hub.serve_reserved_client(reservation, pipe_duplex));
+                    // Wait boundedly for any queued outbound bytes (e.g. terminal
+                    // `__shutdown_ready__`) to drain into the Named Pipe BEFORE
+                    // cancelling the blocked pipe reader thread!
+                    pipe_relay.drain_writer_and_stop(Duration::from_secs(2));
                     break;
                 }
             }
@@ -1589,6 +1700,8 @@ mod server_win {
         registry: &Arc<Mutex<VmRegistry>>,
         hcs_api: &HcsApiSlot,
         warm_store: Option<&WarmRegistryStore>,
+        hubs: &VmHubPool,
+        rt: &tokio::runtime::Runtime,
     ) -> ControlResponse {
         let Some(api) = get_or_load_hcs_api(hcs_api) else {
             return ControlResponse::Error {
@@ -1625,8 +1738,16 @@ mod server_win {
         let existing = registry.lock().ok().and_then(|reg| reg.get_entry(vm_id));
 
         if let Some((existing_meta, existing_handle)) = existing {
-            let active_conns =
-                wait_briefly_for_idle_connections(registry, vm_id, Duration::from_millis(500));
+            let active_conns = if !existing_meta.spec_digest.is_empty()
+                && existing_meta.spec_digest == desired_digest
+            {
+                registry
+                    .lock()
+                    .map(|reg| reg.active_connections(vm_id))
+                    .unwrap_or(0)
+            } else {
+                wait_briefly_for_idle_connections(registry, vm_id, Duration::from_millis(500))
+            };
             let live = match existing_handle.get_properties(10_000) {
                 Ok(props) => LiveVmCheck::Properties(props),
                 Err(err) => {
@@ -1685,15 +1806,30 @@ mod server_win {
                         reason = %reason,
                         "existing VM requires recycle/recreate; tearing down before clean boot"
                     );
-                    if let Ok(mut reg) = registry.lock() {
-                        let _ = reg.remove_if_runtime_matches(vm_id, &existing_meta.runtime_id);
-                    }
+                    close_vm_hub(hubs, rt, vm_id);
                     if terminate_existing {
-                        let _ = existing_handle
+                        let term_res = existing_handle
                             .shutdown(5_000)
                             .or_else(|_| existing_handle.terminate(15_000));
+                        if let Err(term_err) = term_res
+                            && !is_vm_explicitly_terminated(vm_id, &existing_handle, Some(&api))
+                        {
+                            return ControlResponse::Error {
+                                message: format!(
+                                    "failed confirming termination of VM '{vm_id}' during recycle ({term_err}); retaining VM tracking and lifetime disk lock"
+                                ),
+                            };
+                        }
                     }
+                    let removed_prior = registry.lock().ok().and_then(|mut reg| {
+                        reg.remove_if_runtime_matches(vm_id, &existing_meta.runtime_id)
+                    });
                     drop(existing_handle);
+                    // Drop the prior HCS handle BEFORE releasing its lifetime disk lock!
+                    if let Some((h, disk_lock)) = removed_prior {
+                        drop(h);
+                        drop(disk_lock);
+                    }
                 }
             }
         } else if let Ok(orphan) = api.open_compute_system(vm_id) {
@@ -1743,6 +1879,68 @@ mod server_win {
                 }
             }
         }
+
+        // For startup pre-warm, follow the identical `.session.lock` -> `<home>.lock`
+        // lock order before validating/publishing the ImageStore generation pin so
+        // concurrent direct-mode or CLI launches can NEVER race pin acquisition!
+        let _prewarm_session_lock = if is_prewarm {
+            match berth_vmhost::session_lock_path_from_spec(&effective_spec) {
+                Some(lock_path) => match VmLifetimeDiskLock::acquire_lock_path(&lock_path) {
+                    Ok(lock) => Some(lock),
+                    Err(err) => {
+                        return ControlResponse::Error {
+                            message: err.to_string(),
+                        };
+                    }
+                },
+                None => None,
+            }
+        } else {
+            None
+        };
+
+        // Acquire the VM-lifetime exclusive `<home.vhdx>.lock` BEFORE validating
+        // pre-warm pins, cloning writable rootfs, or starting HCS so direct-mode
+        // (`BERTH_VM_NO_WARM=1`) launches can NEVER race rootfs preparation or image pins.
+        let lifetime_disk_lock = match home_disk_lock_path_from_spec(&effective_spec) {
+            Some(lock_path) => match VmLifetimeDiskLock::acquire_lock_path(&lock_path) {
+                Ok(lock) => Some(lock),
+                Err(err) => {
+                    return ControlResponse::Error {
+                        message: err.to_string(),
+                    };
+                }
+            },
+            None => None,
+        };
+
+        struct PrewarmPinRollbackGuard(Option<(PathBuf, PathBuf)>);
+        impl Drop for PrewarmPinRollbackGuard {
+            fn drop(&mut self) {
+                if let Some((store_root, ref_path)) = self.0.take() {
+                    rollback_prewarm_generation_pin(&store_root, &ref_path);
+                }
+            }
+        }
+        let mut prewarm_pin_guard = if is_prewarm {
+            match ensure_prewarm_generation_pin(
+                vm_id,
+                effective_spec.generation_id.as_deref(),
+                &effective_spec.kernel_file_path,
+                owner_sid,
+            ) {
+                Ok(created_ref) => PrewarmPinRollbackGuard(created_ref),
+                Err(err) => {
+                    return ControlResponse::Error {
+                        message: format!(
+                            "skipping startup pre-warm for '{vm_id}': generation pin validation failed ({err})"
+                        ),
+                    };
+                }
+            }
+        } else {
+            PrewarmPinRollbackGuard(None)
+        };
 
         // Materialize/refresh disposable writable LUN 0 clone natively on Windows
         // ONLY when cold-booting, recycling, or pre-warming (never on warm reuse!).
@@ -1856,7 +2054,7 @@ mod server_win {
 
         let system_for_rollback = Arc::clone(&system);
         if let Ok(mut reg) = registry.lock() {
-            reg.insert_running(meta, system);
+            reg.insert_running(meta, system, lifetime_disk_lock);
         }
 
         if persist_warm
@@ -1864,13 +2062,39 @@ mod server_win {
             && let Err(message) = persist_warm_vm(store, vm_id, spec, owner_sid)
         {
             // This VM was just freshly created in this call (no user sessions);
-            // tear it down so a failed registry write never leaks an orphaned VM.
-            if let Ok(mut reg) = registry.lock() {
-                let _ = reg.remove_if_runtime_matches(vm_id, &runtime_id.to_string());
+            // confirm HCS termination BEFORE removing registry tracking or
+            // releasing the lifetime disk lock!
+            let term_res = system_for_rollback.terminate(10_000);
+            let confirmed_terminated = term_res.is_ok()
+                || is_vm_explicitly_terminated(vm_id, &system_for_rollback, Some(&api));
+            if !confirmed_terminated {
+                // Keep VM + lifetime_disk_lock tracked in registry and keep the
+                // generation pin intact while HCS termination remains unconfirmed.
+                prewarm_pin_guard.0 = None;
+                let term_err = term_res
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "unknown termination error".to_string());
+                return ControlResponse::Error {
+                    message: format!(
+                        "{message}; additionally failed confirming rollback termination of VM '{vm_id}' ({term_err}) — retaining VM tracking and lifetime disk lock"
+                    ),
+                };
             }
-            let _ = system_for_rollback.terminate(10_000);
+            let removed = registry
+                .lock()
+                .ok()
+                .and_then(|mut reg| reg.remove_if_runtime_matches(vm_id, &runtime_id.to_string()));
+            drop(system_for_rollback);
+            if let Some((h, disk_lock)) = removed {
+                drop(h);
+                drop(disk_lock);
+            }
             return ControlResponse::Error { message };
         }
+
+        // VM is now running and registered; disarm pre-warm pin rollback!
+        prewarm_pin_guard.0 = None;
 
         ControlResponse::VmReady {
             vm_id: vm_id.to_string(),
@@ -1920,6 +2144,7 @@ mod server_win {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn confirm_vm_stopped_and_remove(
         vm_id: &str,
         runtime_id: &str,
@@ -1927,16 +2152,23 @@ mod server_win {
         sys: Arc<berth_vmhost::hcs_ffi::HcsComputeSystem>,
         registry: &Arc<Mutex<VmRegistry>>,
         warm_store: &WarmRegistryStore,
+        hubs: &VmHubPool,
+        rt: &tokio::runtime::Runtime,
     ) -> ControlResponse {
+        close_vm_hub(hubs, rt, vm_id);
         let removed = registry
             .lock()
             .ok()
             .and_then(|mut reg| reg.remove_if_runtime_matches(vm_id, runtime_id));
         let was_removed = removed.is_some();
-        // Drop both handles synchronously BEFORE writing `VmStopped` so
-        // `HcsCloseComputeSystem` releases VHDX handles before the caller cleans up.
-        drop(removed);
+        // Drop both HCS handles synchronously BEFORE releasing the lifetime disk
+        // lock and BEFORE writing `VmStopped` so `HcsCloseComputeSystem` releases
+        // VHDX handles before the caller acquires `<home.vhdx>.lock` for cleanup.
         drop(sys);
+        if let Some((h, disk_lock)) = removed {
+            drop(h);
+            drop(disk_lock);
+        }
         if was_removed {
             if let Err(err) = remove_persisted_warm_vm(warm_store, vm_id, owner_sid) {
                 return ControlResponse::Error { message: err };
@@ -1962,6 +2194,8 @@ mod server_win {
         registry: &Arc<Mutex<VmRegistry>>,
         hcs_api: &HcsApiSlot,
         warm_store: &WarmRegistryStore,
+        hubs: &VmHubPool,
+        rt: &tokio::runtime::Runtime,
     ) -> ControlResponse {
         let api_opt = get_or_load_hcs_api(hcs_api);
         // Clone the handle without removing it from `VmRegistry` until
@@ -2024,6 +2258,7 @@ mod server_win {
                     };
                 }
                 if let Ok(orphan) = api.open_compute_system(vm_id) {
+                    close_vm_hub(hubs, rt, vm_id);
                     let _ = orphan.terminate(15_000);
                     if !is_vm_explicitly_terminated(vm_id, &orphan, Some(api)) {
                         return ControlResponse::Error {
@@ -2040,6 +2275,7 @@ mod server_win {
                         ),
                     };
                 }
+                close_vm_hub(hubs, rt, vm_id);
                 if let Err(message) = remove_persisted_warm_vm(warm_store, vm_id, owner_sid) {
                     return ControlResponse::Error { message };
                 }
@@ -2047,6 +2283,7 @@ mod server_win {
                     vm_id: vm_id.to_string(),
                 };
             }
+            close_vm_hub(hubs, rt, vm_id);
             return match remove_persisted_warm_vm(warm_store, vm_id, owner_sid) {
                 Ok(true) => ControlResponse::VmStopped {
                     vm_id: vm_id.to_string(),
@@ -2080,6 +2317,8 @@ mod server_win {
                         sys,
                         registry,
                         warm_store,
+                        hubs,
+                        rt,
                     );
                 }
                 if std::time::Instant::now() >= deadline {
@@ -2088,6 +2327,7 @@ mod server_win {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
+        close_vm_hub(hubs, rt, vm_id);
         let res = if force {
             sys.terminate(15_000)
         } else {
@@ -2101,6 +2341,8 @@ mod server_win {
                 sys,
                 registry,
                 warm_store,
+                hubs,
+                rt,
             ),
             Err(berth_vmhost::hcs_ffi::HcsError::HcsCallFailed {
                 hr: 0x8037_0110, ..
@@ -2116,6 +2358,8 @@ mod server_win {
                     sys,
                     registry,
                     warm_store,
+                    hubs,
+                    rt,
                 )
             }
             Err(_) if is_vm_explicitly_terminated(vm_id, &sys, api_opt.as_ref()) => {
@@ -2126,16 +2370,14 @@ mod server_win {
                     sys,
                     registry,
                     warm_store,
+                    hubs,
+                    rt,
                 )
             }
             Err(err) => ControlResponse::Error {
                 message: err.to_string(),
             },
         }
-    }
-
-    fn relay_pipe_and_hvsocket(pipe: Arc<OverlappedPipe>, hv: Arc<HvSocketStream>) {
-        relay_bidirectional(pipe, hv);
     }
 }
 

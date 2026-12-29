@@ -38,9 +38,9 @@ pub use assets::{
 pub use backend::{
     AccountVmSpec, DEFAULT_GUESTD_VSOCK_PORT, DEFAULT_IDLE_SHUTDOWN_TIMEOUT,
     DEFAULT_SHUTDOWN_GRACE, HostVmCapabilities, LayerDiskSpec, MemoryPolicy, RegionalProfile,
-    VmBackend, VmError, VmHandle, WarmVmInfo, build_verity_kernel_cmdline, detect_hcs_mode,
-    detect_wsl2, detect_wsl2_from_signals, select_direct_host_backend, select_host_backend,
-    validate_safe_filename, validate_safe_id,
+    VmBackend, VmError, VmHandle, VmHostStrategySnapshot, WarmVmInfo, build_verity_kernel_cmdline,
+    detect_hcs_mode, detect_wsl2, detect_wsl2_from_signals, select_direct_host_backend,
+    select_host_backend, validate_safe_filename, validate_safe_id,
 };
 pub use downloader::{
     DownloadOptions, DownloadPublishResult, MAX_MANIFEST_BYTES, current_host_vm_arch,

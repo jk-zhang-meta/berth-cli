@@ -9,9 +9,9 @@ pub mod vhdx;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -25,8 +25,12 @@ use crate::hvsocket::{hv_service_guid_string, parse_guid};
 pub const MAX_CONTROL_FRAME_BYTES: usize = 1024 * 1024;
 
 /// Protocol feature capabilities advertised in `ControlResponse::Pong.features`.
-pub const VMHOST_PROTOCOL_FEATURES: &[&str] =
-    &["warm_vm_v1", "recycle_idle_v1", "prewarm_registry_v1"];
+pub const VMHOST_PROTOCOL_FEATURES: &[&str] = &[
+    "warm_vm_v1",
+    "recycle_idle_v1",
+    "prewarm_registry_v1",
+    "multi_session_v1",
+];
 
 /// Schema version of the persisted `warm-vms.json` pre-warm registry.
 pub const WARM_REGISTRY_SCHEMA_VERSION: u32 = 1;
@@ -62,6 +66,8 @@ pub enum ControlRequest {
     OpenHvSocket {
         vm_id: String,
         port: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_runtime_id: Option<String>,
     },
     ShutdownVm {
         vm_id: String,
@@ -221,7 +227,10 @@ pub fn reconcile_existing_vm(
 ///
 /// Safety invariants:
 /// - A Running VM with `active_connections > 0` is NEVER recycled on drift
-///   (`SpecMismatch`) and NEVER double-attached (`Busy`).
+///   (`Busy`/`SpecMismatch`) and NEVER terminated/recreated while clients are connected.
+/// - A Running VM with `active_connections > 0` whose live `RuntimeId` AND
+///   `desired_spec_digest` BOTH match cleanly returns `ReuseRunning` so sibling
+///   sessions on the same account share the warm VM through `VmMuxHub`.
 /// - A Running VM whose live `RuntimeId` differs from the tracked handle ALWAYS
 ///   fails closed (`SpecMismatch`).
 /// - A Running idle VM (`active_connections == 0`) with a drifted spec digest is
@@ -233,20 +242,16 @@ pub fn reconcile_existing_vm_with_policy(
     active_connections: usize,
     recycle_if_idle: bool,
 ) -> ReconcileDecision {
-    // Check active session ownership FIRST before any destructive or property-based
-    // reconciliation decision so a transient HCS query hiccup or spec mismatch can
-    // never remove/close an actively-used VM handle.
-    if active_connections > 0 {
-        return ReconcileDecision::Busy {
-            message: format!(
-                "VM '{}' is busy ({active_connections} active session(s) connected); wait for it to finish or select another account",
-                existing.vm_id
-            ),
-        };
-    }
-
     let props = match live {
         LiveVmCheck::Unavailable(err) => {
+            if active_connections > 0 {
+                return ReconcileDecision::Busy {
+                    message: format!(
+                        "VM '{}' is busy ({active_connections} active session(s) connected; live HCS properties unavailable: {err})",
+                        existing.vm_id
+                    ),
+                };
+            }
             // Preserve the HCS compute-system handle whenever live properties
             // are unavailable (`should_terminate_on_last_handle_closed=true`
             // would otherwise kill a protected VM on transient query errors!).
@@ -263,6 +268,14 @@ pub fn reconcile_existing_vm_with_policy(
     };
 
     if !props.state.eq_ignore_ascii_case("Running") {
+        if active_connections > 0 {
+            return ReconcileDecision::Busy {
+                message: format!(
+                    "VM '{}' is busy ({active_connections} active session(s) connected; live HCS state is '{}')",
+                    existing.vm_id, props.state
+                ),
+            };
+        }
         let is_terminal = props.state.eq_ignore_ascii_case("Stopped")
             || props.state.eq_ignore_ascii_case("Off")
             || props.state.eq_ignore_ascii_case("Terminated")
@@ -326,18 +339,23 @@ pub fn reconcile_existing_vm_with_policy(
     }
 
     if existing.spec_digest.is_empty() || existing.spec_digest != desired_spec_digest {
-        if active_connections == 0 && recycle_if_idle {
-            return ReconcileDecision::Recreate {
-                reason: format!(
-                    "idle warm VM '{}' spec drifted (active='{}', requested='{}'); recycling",
+        if active_connections > 0 {
+            return ReconcileDecision::Busy {
+                message: format!(
+                    "VM '{}' is busy ({active_connections} active session(s) connected with spec digest '{}', requested '{}'); close active sessions before switching generation/region",
                     existing.vm_id, existing.spec_digest, desired_spec_digest
                 ),
-                terminate_existing: true,
             };
         }
+        // Round 10 P1-2: Never silently force-recycle a live Running multi-session
+        // VM inside `EnsureVm` (even when `recycle_if_idle == true`), because a
+        // crashed sibling may still have guest-side phantom recovery running inside
+        // `berth-guestd`'s reaper barrier after `active_connections` drops to 0.
+        // Require manager-mediated graceful shutdown with explicit `__shutdown_ready__`!
+        let _ = recycle_if_idle;
         return ReconcileDecision::SpecMismatch {
             message: format!(
-                "VM '{}' is already Running with mismatched spec digest (active='{}', requested='{}', active_connections={active_connections}); shut down the VM before recreating with a new spec",
+                "VM '{}' is already Running with mismatched spec digest (active='{}', requested='{}', active_connections={active_connections}); daemon-side force recycling is disabled on multi-session hosts — perform manager-mediated graceful shutdown first",
                 existing.vm_id, existing.spec_digest, desired_spec_digest
             ),
         };
@@ -396,6 +414,194 @@ impl RelayEndpoint for crate::hvsocket::HvSocketStream {
 
     fn cancel(&self) {
         self.shutdown_both();
+    }
+}
+
+/// Handle returned by [`bridge_relay_endpoint_to_duplex`] giving callers both
+/// immediate cancellation and bounded graceful write-drain synchronization
+/// (so terminal frames such as `__shutdown_ready__` finish writing to the pipe
+/// before `CancelIoEx` tears down the read side).
+pub struct BridgeRelayHandle {
+    read_stop: Arc<AtomicBool>,
+    write_stop: Arc<AtomicBool>,
+    writer_done: Arc<(StdMutex<bool>, Condvar)>,
+    cancel_fn: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl BridgeRelayHandle {
+    /// Waits up to `timeout` for the duplex->endpoint writer thread to drain all
+    /// buffered bytes after the async duplex side closes, then cancels any
+    /// remaining blocked read on the underlying endpoint.
+    pub fn drain_writer_and_stop(&self, timeout: Duration) {
+        let (lock, cvar) = &*self.writer_done;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !*guard {
+            let _ = cvar.wait_timeout_while(guard, timeout, |done| !*done);
+        }
+        self.stop_immediately();
+    }
+
+    /// Immediately cancels both read and write relay directions.
+    pub fn stop_immediately(&self) {
+        self.read_stop.store(true, Ordering::Release);
+        self.write_stop.store(true, Ordering::Release);
+        (self.cancel_fn)();
+    }
+}
+
+/// Bridges any blocking [`RelayEndpoint`] (`OverlappedPipe` or `HvSocketStream`)
+/// into a `tokio::io::DuplexStream` via two cancellable I/O relay threads.
+pub fn bridge_relay_endpoint_to_duplex<E: RelayEndpoint>(
+    endpoint: Arc<E>,
+    rt: tokio::runtime::Handle,
+) -> (tokio::io::DuplexStream, BridgeRelayHandle) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let read_stop = Arc::new(AtomicBool::new(false));
+    let write_stop = Arc::new(AtomicBool::new(false));
+    let writer_done = Arc::new((StdMutex::new(false), Condvar::new()));
+    let (async_side, bridge_side) = tokio::io::duplex(256 * 1024);
+    let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge_side);
+
+    let ep_rd = Arc::clone(&endpoint);
+    let rd_stop = Arc::clone(&read_stop);
+    let rt_rd = rt.clone();
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 65536];
+        while !rd_stop.load(Ordering::Acquire) {
+            match ep_rd.read_chunk(&mut buf, &rd_stop) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if rt_rd.block_on(bridge_wr.write_all(&buf[..n])).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        rd_stop.store(true, Ordering::Release);
+        // Half-close only the inbound duplex direction so the outbound writer
+        // thread can still drain buffered responses (e.g. `__shutdown_ready__`).
+        let _ = rt_rd.block_on(bridge_wr.shutdown());
+    });
+
+    let ep_wr = Arc::clone(&endpoint);
+    let wr_stop = Arc::clone(&write_stop);
+    let rd_stop_from_wr = Arc::clone(&read_stop);
+    let done_signal = Arc::clone(&writer_done);
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 65536];
+        let mut write_failed = false;
+        while !wr_stop.load(Ordering::Acquire) {
+            match rt.block_on(bridge_rd.read(&mut buf)) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if ep_wr.write_all(&buf[..n], &wr_stop).is_err() {
+                        write_failed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        wr_stop.store(true, Ordering::Release);
+        if write_failed {
+            rd_stop_from_wr.store(true, Ordering::Release);
+            ep_wr.cancel();
+        }
+        let (lock, cvar) = &*done_signal;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
+    });
+
+    let cancel_ep = endpoint;
+    let handle = BridgeRelayHandle {
+        read_stop,
+        write_stop,
+        writer_done,
+        cancel_fn: Arc::new(move || cancel_ep.cancel()),
+    };
+
+    (async_side, handle)
+}
+
+/// Computes `<home.vhdx>.lock` for a `LinuxKernelDirectVmSpec`'s mutable home disk.
+pub fn home_disk_lock_path_from_spec(spec: &LinuxKernelDirectVmSpec) -> Option<PathBuf> {
+    let home_disk = spec
+        .scsi_attachments
+        .iter()
+        .find(|d| d.lun == 2 && !d.read_only)
+        .or_else(|| {
+            spec.scsi_attachments
+                .iter()
+                .find(|d| !d.read_only && d.lun > 0)
+        })?;
+    let p = Path::new(home_disk.path.trim());
+    let file_name = p.file_name()?;
+    let mut lock_name = file_name.to_os_string();
+    lock_name.push(".lock");
+    Some(p.with_file_name(lock_name))
+}
+
+/// Computes `<home.vhdx>.session.lock` for a `LinuxKernelDirectVmSpec`'s mutable home disk.
+pub fn session_lock_path_from_spec(spec: &LinuxKernelDirectVmSpec) -> Option<PathBuf> {
+    let home_disk = spec
+        .scsi_attachments
+        .iter()
+        .find(|d| d.lun == 2 && !d.read_only)
+        .or_else(|| {
+            spec.scsi_attachments
+                .iter()
+                .find(|d| !d.read_only && d.lun > 0)
+        })?;
+    let p = Path::new(home_disk.path.trim());
+    let file_name = p.file_name()?;
+    let mut lock_name = file_name.to_os_string();
+    lock_name.push(".session.lock");
+    Some(p.with_file_name(lock_name))
+}
+
+/// Exclusive OS-enforced `<home.vhdx>.lock` guard held by `berth-vmhost` for the
+/// entire lifetime of a running warm VM so direct-mode (`BERTH_VM_NO_WARM=1`)
+/// clients and concurrent stops cannot race rootfs preparation or image pins.
+pub struct VmLifetimeDiskLock {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl VmLifetimeDiskLock {
+    pub fn acquire_lock_path(lock_path: &Path) -> Result<Self> {
+        if let Some(parent) = lock_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create lock parent dir '{}'", parent.display()))?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)
+            .with_context(|| format!("open VM lifetime disk lock '{}'", lock_path.display()))?;
+        file.try_lock().map_err(|_| {
+            anyhow::anyhow!(
+                "VM home disk is busy (lifetime lock '{}' held by another process)",
+                lock_path.display()
+            )
+        })?;
+        Ok(Self {
+            path: lock_path.to_path_buf(),
+            file,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for VmLifetimeDiskLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
     }
 }
 
@@ -471,6 +677,8 @@ pub struct VmRegistry {
     entries: BTreeMap<String, ManagedVmMetadata>,
     #[cfg(windows)]
     handles: BTreeMap<String, Arc<crate::hcs_ffi::HcsComputeSystem>>,
+    #[cfg(windows)]
+    disk_locks: BTreeMap<String, VmLifetimeDiskLock>,
 }
 
 impl VmRegistry {
@@ -516,23 +724,39 @@ impl VmRegistry {
             .map_or(0, |entry| entry.active_connections)
     }
 
-    /// Atomically validates the HvSocket port allowlist, enforces single-client
-    /// vsock exclusivity (`active_connections == 0`), and reserves the active
+    /// Atomically validates the optional expected runtime identity, checks the
+    /// HvSocket port allowlist, enforces the bounded multi-session concurrency
+    /// cap ([`berth_protocol::MAX_HUB_CLIENTS`]), and reserves one active
     /// connection slot for `vm_id`.
-    pub fn try_acquire_connection(&mut self, vm_id: &str, port: u32) -> Result<(Uuid, String)> {
+    pub fn try_acquire_connection(
+        &mut self,
+        vm_id: &str,
+        port: u32,
+        expected_runtime_id: Option<&str>,
+    ) -> Result<(Uuid, String)> {
         let entry = self
             .entries
             .get_mut(vm_id)
             .ok_or_else(|| anyhow::anyhow!("unknown VM '{vm_id}'"))?;
+        if let Some(expected) = expected_runtime_id
+            && !expected.is_empty()
+            && !entry.runtime_id.eq_ignore_ascii_case(expected)
+        {
+            bail!(
+                "VM '{vm_id}' runtime_id mismatch (expected '{expected}', live '{}'); refusing to attach to replaced VM",
+                entry.runtime_id
+            );
+        }
         if !entry.allowed_ports.contains(&port) {
             bail!(
                 "vsock port {port} is not declared in VM '{vm_id}' HvSocket ServiceTable allowlist"
             );
         }
-        if entry.active_connections > 0 {
+        if entry.active_connections >= berth_protocol::MAX_HUB_CLIENTS {
             bail!(
-                "VM '{vm_id}' is busy ({} active session(s) connected); wait for it to finish or select another account",
-                entry.active_connections
+                "VM '{vm_id}' is busy ({} active session(s) connected; max {}); close an existing session or select another account",
+                entry.active_connections,
+                berth_protocol::MAX_HUB_CLIENTS
             );
         }
         let runtime_id = parse_guid(&entry.runtime_id)
@@ -576,10 +800,16 @@ impl VmRegistry {
         &mut self,
         meta: ManagedVmMetadata,
         handle: Arc<crate::hcs_ffi::HcsComputeSystem>,
+        disk_lock: Option<VmLifetimeDiskLock>,
     ) {
         let id = meta.vm_id.clone();
         self.entries.insert(id.clone(), meta);
-        self.handles.insert(id, handle);
+        self.handles.insert(id.clone(), handle);
+        if let Some(lock) = disk_lock {
+            self.disk_locks.insert(id, lock);
+        } else {
+            self.disk_locks.remove(&id);
+        }
     }
 
     #[cfg(windows)]
@@ -587,7 +817,10 @@ impl VmRegistry {
         &mut self,
         vm_id: &str,
         runtime_id: &str,
-    ) -> Option<Arc<crate::hcs_ffi::HcsComputeSystem>> {
+    ) -> Option<(
+        Arc<crate::hcs_ffi::HcsComputeSystem>,
+        Option<VmLifetimeDiskLock>,
+    )> {
         let matches = self
             .entries
             .get(vm_id)
@@ -596,13 +829,23 @@ impl VmRegistry {
             return None;
         }
         self.entries.remove(vm_id);
-        self.handles.remove(vm_id)
+        let handle = self.handles.remove(vm_id)?;
+        let disk_lock = self.disk_locks.remove(vm_id);
+        Some((handle, disk_lock))
     }
 
     #[cfg(windows)]
-    pub fn take_handle(&mut self, vm_id: &str) -> Option<Arc<crate::hcs_ffi::HcsComputeSystem>> {
+    pub fn take_handle(
+        &mut self,
+        vm_id: &str,
+    ) -> Option<(
+        Arc<crate::hcs_ffi::HcsComputeSystem>,
+        Option<VmLifetimeDiskLock>,
+    )> {
         self.entries.remove(vm_id);
-        self.handles.remove(vm_id)
+        let handle = self.handles.remove(vm_id)?;
+        let disk_lock = self.disk_locks.remove(vm_id);
+        Some((handle, disk_lock))
     }
 }
 
@@ -795,6 +1038,7 @@ mod tests {
         let req = ControlRequest::OpenHvSocket {
             vm_id: "vm-alpha".into(),
             port: 5000,
+            expected_runtime_id: Some("11111111-2222-3333-4444-555555555555".into()),
         };
         let mut wire = Vec::new();
         write_control_frame(&mut wire, &req).unwrap();
@@ -1189,7 +1433,9 @@ mod tests {
             runtime_id: Some(rid.to_string()),
         };
 
-        // Idle + drifted + recycle_if_idle=true -> Recreate cleanly.
+        // Round 10 P1-2: Even when idle + drifted + recycle_if_idle=true, live
+        // Running multi-session VMs MUST NOT be force-recycled by the daemon
+        // without manager-mediated guest `__shutdown_ready__` confirmation!
         match reconcile_existing_vm_with_policy(
             &existing,
             "digest-new",
@@ -1197,14 +1443,11 @@ mod tests {
             0,
             true,
         ) {
-            ReconcileDecision::Recreate {
-                terminate_existing,
-                reason,
-            } => {
-                assert!(terminate_existing);
-                assert!(reason.contains("drifted"));
+            ReconcileDecision::SpecMismatch { message } => {
+                assert!(message.contains("mismatched spec digest"));
+                assert!(message.contains("manager-mediated graceful shutdown"));
             }
-            other => panic!("expected Recreate on idle drift, got {other:?}"),
+            other => panic!("expected SpecMismatch on live idle drift, got {other:?}"),
         }
 
         // Active session + drifted + recycle_if_idle=true -> FAIL CLOSED (Busy before any destructive decision)!
@@ -1231,7 +1474,7 @@ mod tests {
             ReconcileDecision::Busy { .. }
         ));
 
-        // Active session + matching digest -> Busy (fail-closed exclusivity)!
+        // Active session + matching digest -> ReuseRunning (multi-session hub sharing)!
         assert!(matches!(
             reconcile_existing_vm_with_policy(
                 &existing,
@@ -1240,7 +1483,7 @@ mod tests {
                 1,
                 true,
             ),
-            ReconcileDecision::Busy { .. }
+            ReconcileDecision::ReuseRunning { .. }
         ));
 
         // Idle + matching digest -> ReuseRunning!
@@ -1257,7 +1500,7 @@ mod tests {
     }
 
     #[test]
-    fn vm_registry_enforces_exclusive_connection_slots_and_releases_cleanly() {
+    fn vm_registry_allows_bounded_multi_session_slots_and_releases_cleanly() {
         let mut reg = VmRegistry::default();
         let rid = Uuid::new_v4();
         let mut ports = BTreeSet::new();
@@ -1278,19 +1521,45 @@ mod tests {
             prewarmed: true,
         });
 
-        let (got_rid, _) = reg.try_acquire_connection("vm-acct-1", 5000).unwrap();
+        let stale_rid = Uuid::new_v4().to_string();
+        let mismatch = reg
+            .try_acquire_connection("vm-acct-1", 5000, Some(&stale_rid))
+            .unwrap_err();
+        assert!(
+            mismatch.to_string().contains("runtime_id mismatch"),
+            "stale expected_runtime_id MUST be rejected before reserving slot: {mismatch}"
+        );
+        assert_eq!(reg.active_connections("vm-acct-1"), 0);
+
+        let (got_rid, _) = reg
+            .try_acquire_connection("vm-acct-1", 5000, Some(&rid.to_string().to_uppercase()))
+            .unwrap();
         assert_eq!(got_rid, rid);
         assert_eq!(reg.active_connections("vm-acct-1"), 1);
         assert!(!reg.get_metadata("vm-acct-1").unwrap().prewarmed);
 
-        // Second concurrent connection fails closed while first is active.
-        let err = reg.try_acquire_connection("vm-acct-1", 5000).unwrap_err();
+        // Concurrent sibling sessions succeed up to MAX_HUB_CLIENTS.
+        for expected in 2..=berth_protocol::MAX_HUB_CLIENTS {
+            let (rid_n, _) = reg
+                .try_acquire_connection("vm-acct-1", 5000, Some(&rid.to_string()))
+                .unwrap();
+            assert_eq!(rid_n, rid);
+            assert_eq!(reg.active_connections("vm-acct-1"), expected);
+        }
+
+        // Exceeding MAX_HUB_CLIENTS fails closed with "is busy".
+        let err = reg
+            .try_acquire_connection("vm-acct-1", 5000, None)
+            .unwrap_err();
         assert!(err.to_string().contains("is busy"));
 
-        // Release frees slot for sequential reattach.
+        // Release frees slots cleanly.
         reg.release_connection("vm-acct-1", &rid.to_string());
-        assert_eq!(reg.active_connections("vm-acct-1"), 0);
-        assert!(reg.try_acquire_connection("vm-acct-1", 5000).is_ok());
+        assert_eq!(
+            reg.active_connections("vm-acct-1"),
+            berth_protocol::MAX_HUB_CLIENTS - 1
+        );
+        assert!(reg.try_acquire_connection("vm-acct-1", 5000, None).is_ok());
     }
 
     #[test]
@@ -1356,6 +1625,112 @@ mod tests {
         assert!(!reloaded2.vms.contains_key("vm-acct-30"));
         assert_eq!(reloaded2.vms.len(), 2);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bridge_relay_handle_drains_queued_bytes_before_stopping_read_side() {
+        use tokio::io::AsyncWriteExt as _;
+
+        struct SlowWriteEndpoint {
+            written: StdMutex<Vec<u8>>,
+            cancelled: AtomicBool,
+        }
+
+        impl RelayEndpoint for SlowWriteEndpoint {
+            fn read_chunk(&self, _buf: &mut [u8], stop: &AtomicBool) -> io::Result<usize> {
+                while !stop.load(Ordering::Acquire) && !self.cancelled.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(0)
+            }
+
+            fn write_all(&self, data: &[u8], _stop: &AtomicBool) -> io::Result<()> {
+                std::thread::sleep(Duration::from_millis(40));
+                self.written
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend_from_slice(data);
+                Ok(())
+            }
+
+            fn cancel(&self) {
+                self.cancelled.store(true, Ordering::Release);
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ep = Arc::new(SlowWriteEndpoint {
+            written: StdMutex::new(Vec::new()),
+            cancelled: AtomicBool::new(false),
+        });
+        let (mut duplex, handle) =
+            bridge_relay_endpoint_to_duplex(Arc::clone(&ep), rt.handle().clone());
+        rt.block_on(async {
+            duplex.write_all(b"__shutdown_ready__").await.unwrap();
+            duplex.shutdown().await.unwrap();
+        });
+        drop(duplex);
+
+        handle.drain_writer_and_stop(Duration::from_secs(2));
+        assert_eq!(
+            ep.written.lock().unwrap().as_slice(),
+            b"__shutdown_ready__",
+            "drain_writer_and_stop MUST deliver all queued bytes before cancelling pipe I/O"
+        );
+        assert!(ep.cancelled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn vm_lifetime_disk_lock_excludes_concurrent_lockers_and_releases_on_drop() {
+        let dir = std::env::temp_dir().join(format!("berth-vm-disk-lock-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let home_vhdx = dir.join("home.vhdx");
+        std::fs::write(&home_vhdx, b"vhdx").unwrap();
+
+        let spec = LinuxKernelDirectVmSpec {
+            owner: "berth-vmhost".into(),
+            schema_version: crate::hcs_ffi::HcsSchemaVersion { major: 2, minor: 2 },
+            kernel_file_path: dir.join("vmlinux").to_string_lossy().into_owned(),
+            init_rd_path: None,
+            kernel_cmd_line: "console=hvc0".into(),
+            processor_count: 2,
+            memory_mb: 1024,
+            allow_overcommit: true,
+            scsi_attachments: LinuxKernelDirectVmSpec::three_layer_scsi(
+                dir.join("base.vhdx").to_string_lossy().into_owned(),
+                dir.join("agents.vhdx").to_string_lossy().into_owned(),
+                home_vhdx.to_string_lossy().into_owned(),
+            ),
+            hv_socket_system_id: None,
+            vsock_ports: vec![5000],
+            hv_socket_sddl: crate::hcs_ffi::DEFAULT_HVSOCKET_SDDL.into(),
+            com1_named_pipe: None,
+            generation_id: Some("gen-1".into()),
+            timezone: None,
+            locale: None,
+            country_code: None,
+            hostname: None,
+            base_template_vhdx: None,
+        };
+
+        let lock_path = home_disk_lock_path_from_spec(&spec).expect("home disk lock path");
+        assert_eq!(lock_path, dir.join("home.vhdx.lock"));
+        let session_lock_path = session_lock_path_from_spec(&spec).expect("session disk lock path");
+        assert_eq!(session_lock_path, dir.join("home.vhdx.session.lock"));
+
+        let lock1 = VmLifetimeDiskLock::acquire_lock_path(&lock_path).expect("acquire lock 1");
+        let err = VmLifetimeDiskLock::acquire_lock_path(&lock_path)
+            .err()
+            .expect("second exclusive lock must fail while held");
+        assert!(err.to_string().contains("is busy"));
+
+        drop(lock1);
+        let _lock2 = VmLifetimeDiskLock::acquire_lock_path(&lock_path)
+            .expect("lock must succeed after drop");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

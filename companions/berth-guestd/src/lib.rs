@@ -131,6 +131,7 @@ pub struct GuestDaemon {
     next_event_id: AtomicU64,
     control_writer: Mutex<Option<Arc<MuxStreamWriter>>>,
     pre_drained_sessions: AtomicUsize,
+    tracked_stream_tasks: AtomicUsize,
     shutdown_requested: AtomicBool,
     shutdown_params: Mutex<Option<ShutdownTrigger>>,
     shutdown_notify: Notify,
@@ -242,6 +243,7 @@ impl GuestDaemon {
             next_event_id: AtomicU64::new(1_000_000),
             control_writer: Mutex::new(None),
             pre_drained_sessions: AtomicUsize::new(0),
+            tracked_stream_tasks: AtomicUsize::new(0),
             shutdown_requested: AtomicBool::new(false),
             shutdown_params: Mutex::new(None),
             shutdown_notify: Notify::new(),
@@ -266,6 +268,12 @@ impl GuestDaemon {
     #[must_use]
     pub fn fuse_watchdog(&self) -> &Arc<FuseWatchdog> {
         &self.fuse_watchdog
+    }
+
+    /// Returns the live count of tracked stream handler tasks inside [`Self::serve_mux`].
+    #[must_use]
+    pub fn tracked_stream_task_count(&self) -> usize {
+        self.tracked_stream_tasks.load(Ordering::SeqCst)
     }
 
     /// Runs the server event loop over any `AsyncRead + AsyncWrite` byte stream
@@ -303,23 +311,41 @@ impl GuestDaemon {
             })
         };
 
-        let mut stream_tasks: Vec<JoinHandle<()>> = Vec::new();
+        let mut stream_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+        self.tracked_stream_tasks.store(0, Ordering::SeqCst);
 
         loop {
+            let shutdown_notified = self.shutdown_notify.notified();
+            tokio::pin!(shutdown_notified);
+            shutdown_notified.as_mut().enable();
+            if self.shutdown_requested.load(Ordering::SeqCst) {
+                info!("graceful Shutdown requested");
+                break;
+            }
             tokio::select! {
+                biased;
+                () = &mut shutdown_notified => {
+                    info!("graceful Shutdown requested");
+                    break;
+                }
+                Some(_) = stream_tasks.join_next(), if !stream_tasks.is_empty() => {
+                    self.tracked_stream_tasks
+                        .store(stream_tasks.len(), Ordering::SeqCst);
+                }
                 maybe_stream = mux.accept_stream() => {
+                    while stream_tasks.try_join_next().is_some() {}
                     let Some(stream) = maybe_stream else {
+                        self.tracked_stream_tasks
+                            .store(stream_tasks.len(), Ordering::SeqCst);
                         info!("StreamMux closed by remote transport");
                         break;
                     };
                     let daemon = Arc::clone(self);
-                    stream_tasks.push(tokio::spawn(async move {
+                    stream_tasks.spawn(async move {
                         daemon.dispatch_stream(stream).await;
-                    }));
-                }
-                () = self.shutdown_notify.notified() => {
-                    info!("graceful Shutdown requested");
-                    break;
+                    });
+                    self.tracked_stream_tasks
+                        .store(stream_tasks.len(), Ordering::SeqCst);
                 }
             }
         }
@@ -454,9 +480,8 @@ impl GuestDaemon {
             }
         };
 
-        for handle in stream_tasks {
-            handle.abort();
-        }
+        stream_tasks.abort_all();
+        self.tracked_stream_tasks.store(0, Ordering::SeqCst);
         if let Some(h) = exit_forwarder {
             h.abort();
         }

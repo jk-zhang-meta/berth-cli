@@ -3399,6 +3399,8 @@ fn cmd_berth(command: BerthCommand, json_mode: bool) -> anyhow::Result<ExitCode>
             let req = berth::berth::LeaseRequest {
                 agent: canonical_agent.to_string(),
                 work_session_id: session_id,
+                account_id: None,
+                landing_node_id: None,
                 account_preference: accounts,
                 zone_preference: effective_zone,
                 isolation_mode: effective_iso.wire_lease_mode(),
@@ -4654,11 +4656,18 @@ impl Drop for OwnedLeaseGuard {
 }
 
 /// Optional lease re-acquisition recipe used by [`LeaseRenewalHandle`] when a host sleeps past
-/// the 15-minute lease TTL and the server returns `404`/`409`/`410` on renewal.
+/// the 15-minute lease TTL and the server returns `404`/`409`/`410` or structured
+/// `403 EDGE_LEASE_REVOKED` on renewal.
+///
+/// Immutable identity pins (`pinned_account_id`, `pinned_cage_id`, `pinned_landing_node_id`,
+/// `expected_region`) guarantee renewal and reacquisition NEVER silently switch account, cage,
+/// landing node, or regional profile inside a running Micro-VM.
 struct LeaseReacquireSpec {
     lease_id_slot: std::sync::Arc<std::sync::Mutex<String>>,
     base_request: berth::berth::LeaseRequest,
     pinned_account_id: Option<i64>,
+    pinned_cage_id: Option<String>,
+    pinned_landing_node_id: Option<i64>,
     /// Expected `(timezone, locale, country_code)` bound to the running VM.
     /// Any renewal or re-acquisition returning a different region revokes the
     /// lease token fail-closed so the guest never silently drifts out of sync.
@@ -4672,13 +4681,122 @@ fn lease_region_drifted(
     cage.timezone != expected.0 || cage.locale != expected.1 || cage.country_code != expected.2
 }
 
+impl LeaseReacquireSpec {
+    /// Returns a reason string if any required immutable VM identity pin is missing,
+    /// enforcing fail-closed behavior so automatic reacquisition can never run unpinned.
+    fn missing_immutable_pins(&self) -> Option<&'static str> {
+        if !self.pinned_account_id.is_some_and(|id| id > 0) {
+            return Some("missing pinned_account_id");
+        }
+        if !self
+            .pinned_cage_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Some("missing pinned_cage_id");
+        }
+        if !self.pinned_landing_node_id.is_some_and(|id| id > 0) {
+            return Some("missing pinned_landing_node_id");
+        }
+        None
+    }
+}
+
+/// Verifies that a renewed or reacquired lease preserves every immutable identity pin
+/// (account, cage, landing node, and regional cohort) bound to the running VM.
+fn lease_identity_drift_reason(
+    spec: &LeaseReacquireSpec,
+    resp: &berth::berth::LeaseResponse,
+) -> Option<String> {
+    if let Some(missing) = spec.missing_immutable_pins() {
+        return Some(missing.to_string());
+    }
+    let expected_acct = spec.pinned_account_id.unwrap();
+    if resp.account_id != Some(expected_acct) {
+        return Some(format!(
+            "account_id shifted ({expected_acct} -> {:?})",
+            resp.account_id
+        ));
+    }
+    let expected_cage = spec.pinned_cage_id.as_deref().unwrap().trim();
+    if resp.cage.cage_id.trim() != expected_cage {
+        return Some(format!(
+            "cage_id shifted ({expected_cage} -> {})",
+            resp.cage.cage_id
+        ));
+    }
+    let expected_landing = spec.pinned_landing_node_id.unwrap();
+    if resp.landing_node_id() != Some(expected_landing) {
+        return Some(format!(
+            "landing_node_id shifted ({expected_landing} -> {:?})",
+            resp.landing_node_id()
+        ));
+    }
+    if let Some(ref expected_region) = spec.expected_region
+        && lease_region_drifted(expected_region, &resp.cage)
+    {
+        return Some(format!(
+            "regional profile shifted ({} / {} / {} -> {} / {} / {})",
+            expected_region.0,
+            expected_region.1,
+            expected_region.2,
+            resp.cage.timezone,
+            resp.cage.locale,
+            resp.cage.country_code
+        ));
+    }
+    None
+}
+
+/// Returns true ONLY when a 403 renewal body carries the structured `EDGE_LEASE_REVOKED` reason
+/// (never matching `EDGE_LEASE_FORBIDDEN` or unstructured text).
+fn is_structured_lease_revoked_403(body: &str) -> bool {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
+        return false;
+    };
+    let matches_revoked = |s: &str| s.trim().eq_ignore_ascii_case("EDGE_LEASE_REVOKED");
+    if json
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .is_some_and(matches_revoked)
+        || json
+            .get("code")
+            .and_then(|v| v.as_str())
+            .is_some_and(matches_revoked)
+    {
+        return true;
+    }
+    if let Some(err_obj) = json.get("error").and_then(|v| v.as_object()) {
+        return err_obj
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .is_some_and(matches_revoked)
+            || err_obj
+                .get("code")
+                .and_then(|v| v.as_str())
+                .is_some_and(matches_revoked);
+    }
+    false
+}
+
+struct RenewalWakeState {
+    stop: bool,
+    failover_requested: bool,
+    exclude_ingress_node_id: Option<i64>,
+    last_failed_node_id: Option<i64>,
+    failover_generation: u64,
+    last_failover_switched: bool,
+    last_failover_at: Option<std::time::Instant>,
+}
+
 /// Background lease-renewal loop that keeps long-running interactive and `exec` agent sessions
-/// alive across Berth Central's 15-minute lease expiry (and across host sleep/wake cycles) by
-/// checking wall-clock UTC deadlines on short wake intervals, renewing before expiry, and
-/// automatically re-acquiring a fresh lease on the same account if the previous lease expired
-/// while the host was asleep.
+/// alive across Berth Central's 15-minute lease expiry, host sleep/wake cycles, and pre-landing
+/// ingress node failures by checking wall-clock UTC deadlines on short wake intervals, renewing
+/// before expiry, hot-swapping both the lease token and ingress endpoint atomically, and
+/// servicing single-flight reactive failover requests from [`CageShim`].
 struct LeaseRenewalHandle {
-    stop: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    wake: std::sync::Arc<(std::sync::Mutex<RenewalWakeState>, std::sync::Condvar)>,
+    updater: berth::cage_shim::LeaseTokenUpdater,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -4691,16 +4809,33 @@ impl LeaseRenewalHandle {
         updater: berth::cage_shim::LeaseTokenUpdater,
         reacquire: Option<LeaseReacquireSpec>,
     ) -> anyhow::Result<Self> {
-        let stop = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-        let stop_bg = std::sync::Arc::clone(&stop);
+        let wake = std::sync::Arc::new((
+            std::sync::Mutex::new(RenewalWakeState {
+                stop: false,
+                failover_requested: false,
+                exclude_ingress_node_id: None,
+                last_failed_node_id: None,
+                failover_generation: 0,
+                last_failover_switched: false,
+                last_failover_at: None,
+            }),
+            std::sync::Condvar::new(),
+        ));
+
+        let wake_bg = std::sync::Arc::clone(&wake);
+        let updater_bg = updater.clone();
         let thread = std::thread::Builder::new()
             .name("ags-lease-renew".into())
             .spawn(move || {
+                let parse_expiry = |exp_str: &str| -> Option<chrono::DateTime<chrono::Utc>> {
+                    chrono::DateTime::parse_from_rfc3339(exp_str.trim())
+                        .ok()
+                        .map(|dt| dt.with_timezone(&chrono::Utc))
+                };
                 let compute_deadline = |exp_str: &str| -> chrono::DateTime<chrono::Utc> {
                     let now = chrono::Utc::now();
-                    let rem_secs = chrono::DateTime::parse_from_rfc3339(exp_str.trim())
-                        .ok()
-                        .map(|dt| (dt.with_timezone(&chrono::Utc) - now).num_seconds())
+                    let rem_secs = parse_expiry(exp_str)
+                        .map(|dt| (dt - now).num_seconds())
                         .unwrap_or(900);
                     let wait_secs = if rem_secs <= 0 {
                         0i64
@@ -4715,162 +4850,351 @@ impl LeaseRenewalHandle {
                     };
                     now + chrono::Duration::seconds(wait_secs)
                 };
+                let finish_failover = |is_failover: bool, switched: bool| {
+                    if !is_failover {
+                        return;
+                    }
+                    let (lock, cvar) = &*wake_bg;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.last_failed_node_id = guard.exclude_ingress_node_id;
+                    guard.failover_requested = false;
+                    guard.exclude_ingress_node_id = None;
+                    guard.last_failover_switched = switched;
+                    guard.last_failover_at = Some(std::time::Instant::now());
+                    guard.failover_generation = guard.failover_generation.wrapping_add(1);
+                    cvar.notify_all();
+                };
+                let release_unwanted_lease = |lease_id: &str| -> bool {
+                    for attempt in 0..3 {
+                        if berth::berth::release_lease_with_token(
+                            &config,
+                            &bearer_token,
+                            lease_id,
+                        )
+                        .is_ok()
+                        {
+                            return true;
+                        }
+                        if attempt < 2 {
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                        }
+                    }
+                    false
+                };
+                let apply_lease_update = |resp: &berth::berth::LeaseResponse| -> Result<bool, ()> {
+                    if resp.lease_id.trim().is_empty() || resp.lease_token.trim().is_empty() {
+                        eprintln!(
+                            "[berth] warning: lease response missing lease_id or lease_token; refusing partial credential install"
+                        );
+                        return Err(());
+                    }
+                    let Some((url, id, name)) = resp.primary_ingress() else {
+                        eprintln!(
+                            "[berth] warning: lease response missing valid ingress candidate; refusing partial credential install"
+                        );
+                        return Err(());
+                    };
+                    match updater_bg.update_lease_and_ingress(
+                        resp.lease_id.trim().to_string(),
+                        resp.lease_token.trim().to_string(),
+                        resp.account_id,
+                        Some((url, id)),
+                    ) {
+                        Ok(switched) => {
+                            if switched {
+                                let safe_origin = berth::berth::redact_url_origin(url);
+                                if name.is_empty() {
+                                    eprintln!(
+                                        "[berth] switched pre-landing ingress -> {safe_origin}"
+                                    );
+                                } else {
+                                    eprintln!(
+                                        "[berth] switched pre-landing ingress -> {name} ({safe_origin})"
+                                    );
+                                }
+                            }
+                            Ok(switched)
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[berth] warning: rejected invalid renewed ingress endpoint ({err}); refusing partial credential install"
+                            );
+                            Err(())
+                        }
+                    }
+                };
                 let mut current_lease_id = initial_lease_id;
-                let mut pinned_account_id = reacquire.as_ref().and_then(|r| r.pinned_account_id);
+                struct OrphanReleaseGuard {
+                    config: berth::berth::BerthConfig,
+                    bearer_token: String,
+                    wake: std::sync::Arc<(
+                        std::sync::Mutex<RenewalWakeState>,
+                        std::sync::Condvar,
+                    )>,
+                    ids: Vec<String>,
+                }
+                impl OrphanReleaseGuard {
+                    fn retry_once(&mut self) {
+                        self.ids.retain(|orphan_id| {
+                            berth::berth::release_lease_with_token(
+                                &self.config,
+                                &self.bearer_token,
+                                orphan_id,
+                            )
+                            .is_err()
+                        });
+                    }
+                    fn push_unique(&mut self, id: String) {
+                        if !id.is_empty() && !self.ids.iter().any(|existing| existing == &id) {
+                            self.ids.push(id);
+                        }
+                    }
+                }
+                impl Drop for OrphanReleaseGuard {
+                    fn drop(&mut self) {
+                        // Unconditionally mark wake state stopped and notify any concurrent
+                        // reactive failover waiters on every terminal worker exit.
+                        let (lock, cvar) = &*self.wake;
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.stop = true;
+                        guard.failover_requested = false;
+                        guard.exclude_ingress_node_id = None;
+                        guard.last_failover_switched = false;
+                        cvar.notify_all();
+                        drop(guard);
+                        for orphan_id in &self.ids {
+                            for attempt in 0..3 {
+                                if berth::berth::release_lease_with_token(
+                                    &self.config,
+                                    &self.bearer_token,
+                                    orphan_id,
+                                )
+                                .is_ok()
+                                {
+                                    break;
+                                }
+                                if attempt < 2 {
+                                    std::thread::sleep(std::time::Duration::from_millis(250));
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut pending_orphans = OrphanReleaseGuard {
+                    config: config.clone(),
+                    bearer_token: bearer_token.clone(),
+                    wake: std::sync::Arc::clone(&wake_bg),
+                    ids: Vec::new(),
+                };
                 let mut renew_deadline = compute_deadline(&initial_expires_at);
                 // Cap each Condvar sleep to 15s so wall-clock UTC checks notice macOS/laptop sleep
                 // immediately upon wake instead of waiting out the paused monotonic timer.
                 const MAX_SLEEP_CHUNK: std::time::Duration = std::time::Duration::from_secs(15);
                 loop {
-                    loop {
+                    // Best-effort retry releasing any previously rejected replacement leases
+                    // whose initial DELETE attempts failed due to transient network errors.
+                    if !pending_orphans.ids.is_empty() {
+                        pending_orphans.retry_once();
+                    }
+                    let (is_failover, exclude_ingress_id) = loop {
+                        let (lock, cvar) = &*wake_bg;
+                        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.stop {
+                            return;
+                        }
+                        if guard.failover_requested {
+                            break (true, guard.exclude_ingress_node_id);
+                        }
                         let now = chrono::Utc::now();
                         if now >= renew_deadline {
-                            break;
+                            break (false, None);
                         }
                         let rem = (renew_deadline - now)
                             .to_std()
                             .unwrap_or(std::time::Duration::ZERO);
                         let sleep_for = rem.min(MAX_SLEEP_CHUNK);
-                        let (lock, cvar) = &*stop_bg;
-                        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        if *guard {
-                            return;
-                        }
                         let (guard_after, _) = cvar
                             .wait_timeout(guard, sleep_for)
                             .unwrap_or_else(|e| e.into_inner());
-                        if *guard_after {
+                        if guard_after.stop {
                             return;
                         }
+                        if guard_after.failover_requested {
+                            break (true, guard_after.exclude_ingress_node_id);
+                        }
+                    };
+                    // If a concurrent periodic renewal already switched us away from the
+                    // failed ingress node, satisfy the coalesced failover request immediately.
+                    if is_failover
+                        && let (Some(failed), Some(cur)) = (
+                            exclude_ingress_id.filter(|&id| id > 0),
+                            updater_bg.current_ingress_node_id(),
+                        )
+                        && cur != failed
+                    {
+                        finish_failover(true, true);
+                        continue;
                     }
-                    match berth::berth::renew_lease_with_token(
+                    let mut renew_opts = berth::berth::RenewLeaseRequest::default();
+                    if let Some(ex_id) = exclude_ingress_id.filter(|&id| id > 0) {
+                        renew_opts.exclude_ingress_node_ids.push(ex_id);
+                    }
+                    if let Some(ref spec) = reacquire {
+                        let zp = spec.base_request.zone_preference.trim();
+                        if !zp.is_empty() && !zp.eq_ignore_ascii_case("auto") {
+                            renew_opts.preferred_zone_slug = Some(zp.to_string());
+                        }
+                    }
+                    match berth::berth::renew_lease_with_options(
                         &config,
                         &bearer_token,
                         &current_lease_id,
+                        &renew_opts,
                     ) {
                         Ok(renewed) => {
-                            if let Some(expected) = reacquire
-                                .as_ref()
-                                .and_then(|r| r.expected_region.as_ref())
-                                && lease_region_drifted(expected, &renewed.cage)
+                            if let Some(ref spec) = reacquire
+                                && let Some(reason) = lease_identity_drift_reason(spec, &renewed)
                             {
-                                updater.revoke_lease_token();
-                                let mut released = false;
-                                for attempt in 0..3 {
-                                    if berth::berth::release_lease_with_token(
-                                        &config,
-                                        &bearer_token,
-                                        &renewed.lease_id,
-                                    )
-                                    .is_ok()
-                                    {
-                                        released = true;
-                                        break;
-                                    }
-                                    if attempt < 2 {
-                                        std::thread::sleep(std::time::Duration::from_millis(250));
-                                    }
-                                }
+                                updater_bg.revoke_lease_token();
+                                finish_failover(is_failover, false);
+                                let released = release_unwanted_lease(&renewed.lease_id);
                                 if !released
-                                    && let Some(ref spec) = reacquire
                                     && let Ok(mut slot) = spec.lease_id_slot.lock()
                                 {
                                     *slot = renewed.lease_id.clone();
                                 }
                                 eprintln!(
-                                    "[berth] error: lease regional profile shifted during renewal ({} / {} / {} -> {} / {} / {}); lease token revoked to prevent timezone/locale split — re-launch session",
-                                    expected.0,
-                                    expected.1,
-                                    expected.2,
-                                    renewed.cage.timezone,
-                                    renewed.cage.locale,
-                                    renewed.cage.country_code
+                                    "[berth] error: lease identity drifted during renewal ({reason}); lease token revoked fail-closed — re-launch session"
                                 );
                                 return;
                             }
-                            current_lease_id = renewed.lease_id.clone();
-                            if renewed.account_id.is_some() {
-                                pinned_account_id = renewed.account_id;
+                            match apply_lease_update(&renewed) {
+                                Ok(switched) => {
+                                    current_lease_id = renewed.lease_id.clone();
+                                    if let Some(ref spec) = reacquire
+                                        && let Ok(mut slot) = spec.lease_id_slot.lock()
+                                    {
+                                        *slot = current_lease_id.clone();
+                                    }
+                                    renew_deadline = compute_deadline(&renewed.expires_at);
+                                    let effective_switched = switched
+                                        || exclude_ingress_id.filter(|&id| id > 0).is_some_and(
+                                            |ex| {
+                                                updater_bg
+                                                    .current_ingress_node_id()
+                                                    .is_some_and(|cur| cur != ex)
+                                            },
+                                        );
+                                    finish_failover(is_failover, effective_switched);
+                                }
+                                Err(()) => {
+                                    finish_failover(is_failover, false);
+                                    renew_deadline =
+                                        chrono::Utc::now() + chrono::Duration::seconds(5);
+                                }
                             }
-                            if let Some(ref spec) = reacquire
-                                && let Ok(mut slot) = spec.lease_id_slot.lock()
-                            {
-                                *slot = current_lease_id.clone();
-                            }
-                            updater.update_lease(
-                                renewed.lease_id,
-                                renewed.lease_token,
-                                renewed.account_id,
-                            );
-                            renew_deadline = compute_deadline(&renewed.expires_at);
                         }
                         Err(berth::berth::BerthError::ApiStatus { status, body, .. })
-                            if matches!(status, 404 | 409 | 410) =>
+                            if matches!(status, 404 | 409 | 410)
+                                || (status == 403 && is_structured_lease_revoked_403(&body)) =>
                         {
-                            // Lease expired or was evicted (commonly after laptop sleep): try
-                            // transparent re-acquisition pinned to the current account before revoking.
+                            // Lease expired or was evicted (commonly after laptop sleep or an
+                            // extended pre-landing network blip): try transparent re-acquisition
+                            // strictly pinned to the EXACT same account, cage, landing, and region.
                             if let Some(ref spec) = reacquire {
-                                let mut req = spec.base_request.clone();
-                                if let Some(acc_id) = pinned_account_id.filter(|&id| id > 0) {
-                                    req.account_preference = vec![acc_id.to_string()];
+                                if let Some(missing) = spec.missing_immutable_pins() {
+                                    updater_bg.revoke_lease_token();
+                                    finish_failover(is_failover, false);
+                                    eprintln!(
+                                        "[berth] error: refusing unpinned lease re-acquisition ({missing}); lease token revoked fail-closed — re-launch session"
+                                    );
+                                    return;
                                 }
+                                if !pending_orphans.ids.is_empty() {
+                                    pending_orphans.retry_once();
+                                    if !pending_orphans.ids.is_empty() {
+                                        // Do not allocate additional leases while a previously
+                                        // rejected replacement lease has not been released yet.
+                                        finish_failover(is_failover, false);
+                                        renew_deadline =
+                                            chrono::Utc::now() + chrono::Duration::seconds(5);
+                                        continue;
+                                    }
+                                }
+                                let acc_id = spec.pinned_account_id.unwrap();
+                                let land_id = spec.pinned_landing_node_id.unwrap();
+                                let mut req = spec.base_request.clone();
+                                req.account_id = Some(acc_id);
+                                req.account_preference = vec![acc_id.to_string()];
+                                req.landing_node_id = Some(land_id);
                                 match berth::berth::acquire_lease_with_token(
                                     &config,
                                     &bearer_token,
                                     &req,
                                 ) {
                                     Ok(fresh) => {
-                                        if let Some(ref expected) = spec.expected_region
-                                            && lease_region_drifted(expected, &fresh.cage)
+                                        if let Some(reason) =
+                                            lease_identity_drift_reason(spec, &fresh)
                                         {
-                                            updater.revoke_lease_token();
-                                            let mut released = false;
-                                            for attempt in 0..3 {
-                                                if berth::berth::release_lease_with_token(
-                                                    &config,
-                                                    &bearer_token,
-                                                    &fresh.lease_id,
-                                                )
-                                                .is_ok()
-                                                {
-                                                    released = true;
-                                                    break;
-                                                }
-                                                if attempt < 2 {
-                                                    std::thread::sleep(
-                                                        std::time::Duration::from_millis(250),
-                                                    );
-                                                }
-                                            }
+                                            updater_bg.revoke_lease_token();
+                                            finish_failover(is_failover, false);
+                                            let released = release_unwanted_lease(&fresh.lease_id);
                                             if !released
                                                 && let Ok(mut slot) = spec.lease_id_slot.lock()
                                             {
                                                 *slot = fresh.lease_id.clone();
                                             }
                                             eprintln!(
-                                                "[berth] error: re-acquired lease shifted regional profile ({} / {} / {} -> {} / {} / {}); lease token revoked to prevent timezone/locale split — re-launch session",
-                                                expected.0,
-                                                expected.1,
-                                                expected.2,
-                                                fresh.cage.timezone,
-                                                fresh.cage.locale,
-                                                fresh.cage.country_code
+                                                "[berth] error: re-acquired lease identity drifted ({reason}); lease token revoked fail-closed — re-launch session"
                                             );
                                             return;
                                         }
-                                        current_lease_id = fresh.lease_id.clone();
-                                        if fresh.account_id.is_some() {
-                                            pinned_account_id = fresh.account_id;
+                                        match apply_lease_update(&fresh) {
+                                            Ok(switched) => {
+                                                current_lease_id = fresh.lease_id.clone();
+                                                if let Ok(mut slot) = spec.lease_id_slot.lock() {
+                                                    *slot = current_lease_id.clone();
+                                                }
+                                                renew_deadline =
+                                                    compute_deadline(&fresh.expires_at);
+                                                let effective_switched = switched
+                                                    || exclude_ingress_id
+                                                        .filter(|&id| id > 0)
+                                                        .is_some_and(|ex| {
+                                                            updater_bg
+                                                                .current_ingress_node_id()
+                                                                .is_some_and(|cur| cur != ex)
+                                                        });
+                                                finish_failover(is_failover, effective_switched);
+                                            }
+                                            Err(()) => {
+                                                // Immediately release rejected replacement lease;
+                                                // treat an unidentified (blank) replacement lease_id
+                                                // as terminal fail-closed so we never repeatedly
+                                                // allocate untracked leases on Central.
+                                                let fresh_id = fresh.lease_id.trim();
+                                                if fresh_id.is_empty() {
+                                                    updater_bg.revoke_lease_token();
+                                                    finish_failover(is_failover, false);
+                                                    eprintln!(
+                                                        "[berth] error: re-acquired lease returned empty lease_id; refusing further re-acquisition and revoking token fail-closed — re-launch session"
+                                                    );
+                                                    return;
+                                                }
+                                                if !release_unwanted_lease(fresh_id) {
+                                                    pending_orphans
+                                                        .push_unique(fresh_id.to_string());
+                                                    if let Ok(mut slot) =
+                                                        spec.lease_id_slot.lock()
+                                                    {
+                                                        *slot = fresh_id.to_string();
+                                                    }
+                                                }
+                                                finish_failover(is_failover, false);
+                                                renew_deadline = chrono::Utc::now()
+                                                    + chrono::Duration::seconds(5);
+                                            }
                                         }
-                                        if let Ok(mut slot) = spec.lease_id_slot.lock() {
-                                            *slot = current_lease_id.clone();
-                                        }
-                                        updater.update_lease(
-                                            fresh.lease_id,
-                                            fresh.lease_token,
-                                            fresh.account_id,
-                                        );
-                                        renew_deadline = compute_deadline(&fresh.expires_at);
                                         continue;
                                     }
                                     Err(berth::berth::BerthError::ApiStatus {
@@ -4878,21 +5202,37 @@ impl LeaseRenewalHandle {
                                         body: ra_body,
                                         ..
                                     }) if matches!(ra_status, 401 | 403) => {
-                                        updater.revoke_lease_token();
+                                        updater_bg.revoke_lease_token();
+                                        finish_failover(is_failover, false);
                                         eprintln!(
                                             "[berth] error: lease expired (HTTP {status}) and re-acquisition rejected permanently (HTTP {ra_status}: {ra_body}); lease token revoked — re-launch session"
                                         );
                                         return;
                                     }
+                                    Err(berth::berth::BerthError::Json(decode_err)) => {
+                                        // A 2xx re-acquisition response that failed JSON decoding
+                                        // (e.g. omitted or null lease_id) may already have allocated
+                                        // a server-side lease we cannot identify to release; fail
+                                        // closed permanently instead of retrying and leaking more.
+                                        updater_bg.revoke_lease_token();
+                                        finish_failover(is_failover, false);
+                                        eprintln!(
+                                            "[berth] error: re-acquired lease response could not be decoded ({decode_err}); refusing further re-acquisition and revoking token fail-closed — re-launch session"
+                                        );
+                                        return;
+                                    }
                                     Err(_) => {
-                                        // Transient error right after wake (e.g. Wi-Fi reconnecting): retry soon.
+                                        // Transient error right after wake or landing temporarily stale:
+                                        // fail closed on landing (never switch account) and retry soon.
+                                        finish_failover(is_failover, false);
                                         renew_deadline =
                                             chrono::Utc::now() + chrono::Duration::seconds(5);
                                         continue;
                                     }
                                 }
                             }
-                            updater.revoke_lease_token();
+                            updater_bg.revoke_lease_token();
+                            finish_failover(is_failover, false);
                             eprintln!(
                                 "[berth] error: background lease renewal rejected permanently (HTTP {status}: {body}); lease token revoked — re-launch session"
                             );
@@ -4901,30 +5241,122 @@ impl LeaseRenewalHandle {
                         Err(berth::berth::BerthError::ApiStatus { status, body, .. })
                             if matches!(status, 401 | 403) =>
                         {
-                            updater.revoke_lease_token();
+                            updater_bg.revoke_lease_token();
+                            finish_failover(is_failover, false);
                             eprintln!(
                                 "[berth] error: background lease renewal rejected permanently (HTTP {status}: {body}); lease token revoked — re-launch session"
                             );
                             return;
                         }
                         Err(_) => {
-                            // Transient network error: retry promptly before expiry.
+                            // Transient network error or 503 EDGE_NODE_STALE: retry promptly.
+                            finish_failover(is_failover, false);
                             renew_deadline = chrono::Utc::now() + chrono::Duration::seconds(5);
                         }
                     }
                 }
             })
             .map_err(|err| anyhow::anyhow!("failed to spawn background lease renewal thread: {err}"))?;
+
+        // Wire single-flight reactive ingress failover hook ONLY after thread spawn succeeds,
+        // guaranteeing no leaked Arc cycle on spawn error.
+        let wake_hook = std::sync::Arc::clone(&wake);
+        let updater_hook = updater.clone();
+        updater.set_ingress_failover_hook(std::sync::Arc::new(move |failed_node_id, wait| {
+            const FAILOVER_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(2);
+            const FAILOVER_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+            let failed_pos = failed_node_id.filter(|&id| id > 0);
+            let deadline = std::time::Instant::now() + FAILOVER_WAIT_TIMEOUT;
+            let (lock, cvar) = &*wake_hook;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if guard.stop {
+                    return false;
+                }
+                // Unconditionally detect when another sibling request or periodic renewal already
+                // switched us away from `failed_pos`, even outside the short cooldown window.
+                let cur_id = updater_hook.current_ingress_node_id();
+                if let (Some(failed), Some(cur)) = (failed_pos, cur_id)
+                    && cur != failed
+                {
+                    return true;
+                }
+                if !guard.failover_requested {
+                    if let Some(last_at) = guard.last_failover_at
+                        && last_at.elapsed() < FAILOVER_COOLDOWN
+                        && guard.last_failed_node_id == failed_pos
+                    {
+                        return guard.last_failover_switched
+                            && (failed_pos.is_none() || cur_id != failed_pos);
+                    }
+                    let target_gen = guard.failover_generation.wrapping_add(1);
+                    guard.failover_requested = true;
+                    guard.exclude_ingress_node_id = failed_pos;
+                    cvar.notify_all();
+                    if !wait {
+                        return false;
+                    }
+                    while !guard.stop && guard.failover_generation < target_gen {
+                        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now())
+                        else {
+                            return false;
+                        };
+                        let (next_guard, timeout_res) = cvar
+                            .wait_timeout(guard, rem)
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = next_guard;
+                        if timeout_res.timed_out() {
+                            return false;
+                        }
+                    }
+                    return !guard.stop
+                        && guard.failover_generation >= target_gen
+                        && guard.last_failover_switched;
+                }
+
+                // Another failover is already in flight. Coalesce ONLY on exact target
+                // equality (`Option<i64> == Option<i64>`, never treating `None` as a wildcard);
+                // otherwise wait for the in-flight generation and re-evaluate on the next pass.
+                let same_target = guard.exclude_ingress_node_id == failed_pos;
+                if !wait {
+                    return false;
+                }
+                let target_gen = guard.failover_generation.wrapping_add(1);
+                while !guard.stop && guard.failover_generation < target_gen {
+                    let Some(rem) = deadline.checked_duration_since(std::time::Instant::now())
+                    else {
+                        return false;
+                    };
+                    let (next_guard, timeout_res) = cvar
+                        .wait_timeout(guard, rem)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next_guard;
+                    if timeout_res.timed_out() {
+                        return false;
+                    }
+                }
+                if same_target {
+                    return !guard.stop
+                        && guard.failover_generation >= target_gen
+                        && guard.last_failover_switched;
+                }
+                // Different target finished; loop around to check if `cur_id` moved off
+                // `failed_pos` or initiate a fresh failover excluding `failed_pos`.
+            }
+        }));
+
         Ok(Self {
-            stop,
+            wake,
+            updater,
             thread: Some(thread),
         })
     }
 
     fn stop(&mut self) {
-        let (lock, cvar) = &*self.stop;
+        self.updater.clear_ingress_failover_hook();
+        let (lock, cvar) = &*self.wake;
         if let Ok(mut g) = lock.lock() {
-            *g = true;
+            g.stop = true;
             cvar.notify_all();
         }
         if let Some(t) = self.thread.take() {
@@ -5954,6 +6386,8 @@ fn cmd_berth_launch_inner(
         let req = berth::berth::LeaseRequest {
             agent: canonical_agent.to_string(),
             work_session_id: current_session_id.clone(),
+            account_id: None,
+            landing_node_id: None,
             account_preference: next_accounts.clone(),
             zone_preference: effective_zone.clone(),
             isolation_mode: isolation_mode.wire_lease_mode(),
@@ -6008,6 +6442,15 @@ fn cmd_berth_launch_inner(
             initial_account_id: lease.account_id,
             platform: platform_name,
         })?;
+        shim.set_ingress_node_id(
+            selected
+                .candidate
+                .node_id
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|&id| id > 0),
+        );
 
         let account_home = berth::cage_fs::prepare_account_cage_home(
             &paths.state_dir,
@@ -6391,6 +6834,8 @@ fn cmd_berth_launch_inner(
                     ..req.clone()
                 },
                 pinned_account_id: lease.account_id,
+                pinned_cage_id: Some(lease.cage.cage_id.clone()),
+                pinned_landing_node_id: lease.landing_node_id(),
                 expected_region: Some((
                     lease.cage.timezone.clone(),
                     lease.cage.locale.clone(),
@@ -14395,6 +14840,8 @@ fn cmd_exec(args: ExecCliArgs, json_mode: bool) -> anyhow::Result<ExitCode> {
     let lease_req = berth::berth::LeaseRequest {
         agent: spec.id.to_string(),
         work_session_id: args.resume.clone(),
+        account_id: None,
+        landing_node_id: None,
         account_preference: accounts,
         zone_preference: effective_zone,
         isolation_mode: berth::berth::IsolationMode::Vm.wire_lease_mode(),
@@ -14434,6 +14881,15 @@ fn cmd_exec(args: ExecCliArgs, json_mode: bool) -> anyhow::Result<ExitCode> {
         initial_account_id: lease.account_id,
         platform: spec.platform.to_string(),
     })?;
+    shim.set_ingress_node_id(
+        selected
+            .candidate
+            .node_id
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|&id| id > 0),
+    );
     let mut lease_renewer = LeaseRenewalHandle::start(
         config.clone(),
         resolved_auth.bearer_token.clone(),
@@ -14447,6 +14903,8 @@ fn cmd_exec(args: ExecCliArgs, json_mode: bool) -> anyhow::Result<ExitCode> {
                 ..lease_req.clone()
             },
             pinned_account_id: lease.account_id,
+            pinned_cage_id: Some(lease.cage.cage_id.clone()),
+            pinned_landing_node_id: lease.landing_node_id(),
             expected_region: Some((
                 lease.cage.timezone.clone(),
                 lease.cage.locale.clone(),
@@ -17607,6 +18065,7 @@ mod pool_account_tests {
                             },
                             "zone": {
                                 "zone_id": "us",
+                                "landing_node_id": 10,
                                 "ingress_candidates": [{
                                     "node_id": "edge-1",
                                     "url": "https://edge.example.test",
@@ -17671,6 +18130,8 @@ mod pool_account_tests {
                 base_request: berth::berth::LeaseRequest {
                     agent: "claude".into(),
                     work_session_id: Some("ws-sleep-test".into()),
+                    account_id: None,
+                    landing_node_id: None,
                     account_preference: Vec::new(),
                     zone_preference: "auto".into(),
                     isolation_mode: berth::berth::IsolationMode::Vm,
@@ -17679,6 +18140,8 @@ mod pool_account_tests {
                     ags_version: berth::berth::AGS_VERSION_HEADER_VALUE.into(),
                 },
                 pinned_account_id: Some(26),
+                pinned_cage_id: Some("cage-26".to_string()),
+                pinned_landing_node_id: Some(10),
                 expected_region: Some((
                     "UTC".to_string(),
                     "en_US.UTF-8".to_string(),
@@ -17826,6 +18289,8 @@ mod pool_account_tests {
                 base_request: berth::berth::LeaseRequest {
                     agent: "claude".into(),
                     work_session_id: Some("ws-drift-test".into()),
+                    account_id: None,
+                    landing_node_id: None,
                     account_preference: Vec::new(),
                     zone_preference: "auto".into(),
                     isolation_mode: berth::berth::IsolationMode::Vm,
@@ -17834,6 +18299,8 @@ mod pool_account_tests {
                     ags_version: berth::berth::AGS_VERSION_HEADER_VALUE.into(),
                 },
                 pinned_account_id: Some(26),
+                pinned_cage_id: Some("cage-26".to_string()),
+                pinned_landing_node_id: Some(10),
                 expected_region: Some((
                     "Asia/Singapore".to_string(),
                     "en_SG.UTF-8".to_string(),
@@ -17875,6 +18342,858 @@ mod pool_account_tests {
         shim.shutdown();
         // Prevent guard drop from hitting closed listener.
         std::mem::forget(guard);
+    }
+
+    #[test]
+    fn lease_renewal_handle_hot_swaps_ingress_on_reactive_failover_and_403_revoked_reacquire() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        // Deterministic gate: Mock Central waits until Ingress B has received and verified
+        // `tok-on-b` before serving the 403/reacquire step, preventing race flakes.
+        let (ing_b_verified_tx, ing_b_verified_rx) = std::sync::mpsc::channel::<()>();
+
+        // Healthy Ingress B
+        let ing_b = TcpListener::bind("127.0.0.1:0").expect("bind ingress B");
+        let ing_b_port = ing_b.local_addr().unwrap().port();
+        let ing_b_url = format!("http://127.0.0.1:{ing_b_port}");
+        let ing_b_srv = std::thread::spawn(move || {
+            let (mut s, _) = ing_b.accept().expect("accept B");
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(
+                req.contains("Authorization: Bearer tok-on-b"),
+                "Ingress B must receive renewed token: {req}"
+            );
+            let body = r#"{"ok":true,"via":"po0-gz"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+            let _ = ing_b_verified_tx.send(());
+        });
+
+        // Dead Ingress A port (immediately closed so connect fails)
+        let dead_a = TcpListener::bind("127.0.0.1:0").expect("bind dead A");
+        let dead_a_url = format!("http://127.0.0.1:{}", dead_a.local_addr().unwrap().port());
+        drop(dead_a);
+
+        // Mock Berth Central:
+        // 1) POST /renew with exclude_ingress_node_ids:[2] -> switches ingress to Ingress B!
+        // 2) Next POST /renew (gated after Ingress B verifies `tok-on-b`) -> returns 403 EDGE_LEASE_REVOKED
+        // 3) POST /api/v1/ags/leases -> reacquires pinned account 26 on Ingress B!
+        let central = TcpListener::bind("127.0.0.1:0").expect("bind mock central");
+        let central_port = central.local_addr().unwrap().port();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_bg = std::sync::Arc::clone(&captured);
+        let ing_b_url_bg = ing_b_url.clone();
+
+        let central_srv = std::thread::spawn(move || {
+            let mut renew_count = 0usize;
+            for _ in 0..3 {
+                let (mut stream, _) = central.accept().expect("accept central");
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                captured_bg.lock().unwrap().push(text.clone());
+                let resp = if text.contains("/renew") {
+                    renew_count += 1;
+                    if renew_count == 1 {
+                        // Immediate expiry so step 2 connects promptly; step 2 blocks on
+                        // `ing_b_verified_rx` so `tok-reacquired-b` cannot race `tok-on-b`.
+                        let near_exp =
+                            (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+                        let body = serde_json::json!({
+                            "lease_id": "lease-1",
+                            "lease_token": "tok-on-b",
+                            "work_session_id": "ws-failover-test",
+                            "account_id": 26,
+                            "expires_at": near_exp,
+                            "cage": {
+                                "cage_id": "cage-26",
+                                "timezone": "America/Chicago",
+                                "country_code": "US",
+                                "locale": "en_US.UTF-8",
+                                "strict_mode": true
+                            },
+                            "zone": {
+                                "zone_slug": "cn_mainland",
+                                "landing_node_id": 10,
+                                "ingress_candidates": [{
+                                    "node_id": "1",
+                                    "name": "po0-gz",
+                                    "url": ing_b_url_bg,
+                                    "weight": 100
+                                }]
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        let _ = ing_b_verified_rx.recv_timeout(std::time::Duration::from_secs(5));
+                        let body = r#"{"code":403,"reason":"EDGE_LEASE_REVOKED","message":"Edge session lease has been revoked"}"#;
+                        format!(
+                            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                } else {
+                    let far_exp = (chrono::Utc::now() + chrono::Duration::minutes(15)).to_rfc3339();
+                    let body = serde_json::json!({
+                        "lease_id": "lease-reacquired-after-403",
+                        "lease_token": "tok-reacquired-b",
+                        "work_session_id": "ws-failover-test",
+                        "account_id": 26,
+                        "expires_at": far_exp,
+                        "cage": {
+                            "cage_id": "cage-26",
+                            "timezone": "America/Chicago",
+                            "country_code": "US",
+                            "locale": "en_US.UTF-8",
+                            "strict_mode": true
+                        },
+                        "zone": {
+                            "zone_slug": "cn_mainland",
+                            "landing_node_id": 10,
+                            "ingress_candidates": [{
+                                "node_id": "1",
+                                "name": "po0-gz",
+                                "url": ing_b_url_bg,
+                                "weight": 100
+                            }]
+                        }
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let cfg = berth::berth::BerthConfig {
+            schema: berth::berth::BERTH_CONFIG_SCHEMA.to_string(),
+            central_url: format!("http://127.0.0.1:{central_port}"),
+            api_key: String::new(),
+            platform_keys: std::collections::BTreeMap::new(),
+            user_session: None,
+            mgmt_entries: Vec::new(),
+            zone_preference: "cn_mainland".to_string(),
+            allow_insecure_http_for_tests: true,
+        };
+        let mut shim = berth::cage_shim::CageShim::start(berth::cage_shim::CageShimConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            ingress_url: dead_a_url,
+            lease_id: "lease-1".to_string(),
+            lease_token: "tok-on-a".to_string(),
+            work_session_id: "ws-failover-test".to_string(),
+            cage_tz: "America/Chicago".to_string(),
+            cage_country: "US".to_string(),
+            cage_strict: true,
+            rebind_file: None,
+            ready_file: None,
+            upstream_timeout: std::time::Duration::from_secs(5),
+            abort_retries_on_rebind: false,
+            exec_os: "Linux".to_string(),
+            exec_os_version: "Debian 13".to_string(),
+            exec_arch: "x86_64".to_string(),
+            initial_account_id: Some(26),
+            platform: "anthropic".to_string(),
+        })
+        .expect("start shim");
+        shim.set_ingress_node_id(Some(2));
+
+        let guard = OwnedLeaseGuard::new(cfg.clone(), "tok-bearer".into(), "lease-1".into());
+        let far_exp = (chrono::Utc::now() + chrono::Duration::minutes(15)).to_rfc3339();
+        let mut renewer = LeaseRenewalHandle::start(
+            cfg,
+            "tok-bearer".into(),
+            "lease-1".into(),
+            far_exp,
+            shim.lease_token_updater(),
+            Some(LeaseReacquireSpec {
+                lease_id_slot: guard.lease_id_handle(),
+                base_request: berth::berth::LeaseRequest {
+                    agent: "claude".into(),
+                    work_session_id: Some("ws-failover-test".into()),
+                    account_id: None,
+                    landing_node_id: None,
+                    account_preference: Vec::new(),
+                    zone_preference: "cn_mainland".into(),
+                    isolation_mode: berth::berth::IsolationMode::Vm,
+                    cohort_hint: None,
+                    rebind_ref: None,
+                    ags_version: berth::berth::AGS_VERSION_HEADER_VALUE.into(),
+                },
+                pinned_account_id: Some(26),
+                pinned_cage_id: Some("cage-26".to_string()),
+                pinned_landing_node_id: Some(10),
+                expected_region: Some((
+                    "America/Chicago".to_string(),
+                    "en_US.UTF-8".to_string(),
+                    "US".to_string(),
+                )),
+            }),
+        )
+        .expect("start renewer");
+
+        // Trigger request through CageShim while initial ingress A is dead -> reactive failover MUST switch to B!
+        let mut conn = std::net::TcpStream::connect(shim.listen_addr()).expect("connect shim");
+        let port = shim.listen_addr().port();
+        let shim_tok = shim.shim_token();
+        let raw_req = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {shim_tok}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        conn.write_all(raw_req.as_bytes()).unwrap();
+        let mut resp_buf = String::new();
+        conn.read_to_string(&mut resp_buf).unwrap();
+        assert!(
+            resp_buf.starts_with("HTTP/1.1 200 ") && resp_buf.contains("po0-gz"),
+            "request should transparently succeed via Ingress B: {resp_buf}"
+        );
+        assert_eq!(shim.current_ingress_url(), ing_b_url);
+
+        // Wait for step 2+3 (403 EDGE_LEASE_REVOKED -> pinned same-account reacquire!)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if guard.lease_id_handle().lock().unwrap().as_str() == "lease-reacquired-after-403" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert_eq!(
+            guard.lease_id_handle().lock().unwrap().as_str(),
+            "lease-reacquired-after-403",
+            "403 EDGE_LEASE_REVOKED must transparently reacquire pinned account 26"
+        );
+
+        renewer.stop();
+        shim.shutdown();
+        ing_b_srv.join().expect("ingress B thread");
+        central_srv.join().expect("central thread");
+        let reqs = captured.lock().unwrap();
+        assert_eq!(
+            reqs.len(),
+            3,
+            "expected failover renew + 403 renew + reacquire"
+        );
+        assert!(
+            reqs[0].contains("\"exclude_ingress_node_ids\":[2]"),
+            "reactive failover renew must exclude failed ingress node 2: {}",
+            reqs[0]
+        );
+        assert!(
+            reqs[2].contains("\"account_id\":26") && reqs[2].contains("\"landing_node_id\":10"),
+            "403 reacquire must hard-pin account 26 and landing 10: {}",
+            reqs[2]
+        );
+        std::mem::forget(guard);
+    }
+
+    #[test]
+    fn lease_renewal_handle_rejects_same_region_account_or_landing_drift_fail_closed() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock central");
+        let port = listener.local_addr().unwrap().port();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_bg = std::sync::Arc::clone(&captured);
+
+        let srv = std::thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first = req.lines().next().unwrap_or("").to_string();
+                    captured_bg.lock().unwrap().push(first.clone());
+                    let resp = if first.contains("/renew") {
+                        let body =
+                            r#"{"code":403,"reason":"EDGE_LEASE_REVOKED","message":"revoked"}"#;
+                        format!(
+                            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else if first.starts_with("DELETE ") {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string()
+                    } else {
+                        // Server erroneously returns Account 42 in the EXACT SAME timezone/locale/country!
+                        let far_exp =
+                            (chrono::Utc::now() + chrono::Duration::minutes(15)).to_rfc3339();
+                        let body = serde_json::json!({
+                            "lease_id": "lease-wrong-acct-42",
+                            "lease_token": "tok-wrong-42",
+                            "work_session_id": "ws-id-drift",
+                            "account_id": 42,
+                            "expires_at": far_exp,
+                            "cage": {
+                                "cage_id": "cage-42",
+                                "timezone": "America/Chicago",
+                                "country_code": "US",
+                                "locale": "en_US.UTF-8",
+                                "strict_mode": true
+                            },
+                            "zone": {
+                                "zone_slug": "cn_mainland",
+                                "landing_node_id": 11,
+                                "ingress_candidates": [{
+                                    "node_id": "1",
+                                    "url": "http://127.0.0.1:19443",
+                                    "weight": 100
+                                }]
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let cfg = berth::berth::BerthConfig {
+            schema: berth::berth::BERTH_CONFIG_SCHEMA.to_string(),
+            central_url: format!("http://127.0.0.1:{port}"),
+            api_key: String::new(),
+            platform_keys: std::collections::BTreeMap::new(),
+            user_session: None,
+            mgmt_entries: Vec::new(),
+            zone_preference: "cn_mainland".to_string(),
+            allow_insecure_http_for_tests: true,
+        };
+        let mut shim = berth::cage_shim::CageShim::start(berth::cage_shim::CageShimConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            ingress_url: format!("http://127.0.0.1:{port}"),
+            lease_id: "lease-acct-26".to_string(),
+            lease_token: "tok-acct-26".to_string(),
+            work_session_id: "ws-id-drift".to_string(),
+            cage_tz: "America/Chicago".to_string(),
+            cage_country: "US".to_string(),
+            cage_strict: true,
+            rebind_file: None,
+            ready_file: None,
+            upstream_timeout: std::time::Duration::from_secs(5),
+            abort_retries_on_rebind: false,
+            exec_os: "Linux".to_string(),
+            exec_os_version: "Debian 13".to_string(),
+            exec_arch: "x86_64".to_string(),
+            initial_account_id: Some(26),
+            platform: "anthropic".to_string(),
+        })
+        .expect("start shim");
+
+        let guard = OwnedLeaseGuard::new(cfg.clone(), "tok-bearer".into(), "lease-acct-26".into());
+        let expired_at = (chrono::Utc::now() - chrono::Duration::seconds(5)).to_rfc3339();
+        let mut renewer = LeaseRenewalHandle::start(
+            cfg,
+            "tok-bearer".into(),
+            "lease-acct-26".into(),
+            expired_at,
+            shim.lease_token_updater(),
+            Some(LeaseReacquireSpec {
+                lease_id_slot: guard.lease_id_handle(),
+                base_request: berth::berth::LeaseRequest {
+                    agent: "claude".into(),
+                    work_session_id: Some("ws-id-drift".into()),
+                    account_id: None,
+                    landing_node_id: None,
+                    account_preference: Vec::new(),
+                    zone_preference: "cn_mainland".into(),
+                    isolation_mode: berth::berth::IsolationMode::Vm,
+                    cohort_hint: None,
+                    rebind_ref: None,
+                    ags_version: berth::berth::AGS_VERSION_HEADER_VALUE.into(),
+                },
+                pinned_account_id: Some(26),
+                pinned_cage_id: Some("cage-26".to_string()),
+                pinned_landing_node_id: Some(10),
+                expected_region: Some((
+                    "America/Chicago".to_string(),
+                    "en_US.UTF-8".to_string(),
+                    "US".to_string(),
+                )),
+            }),
+        )
+        .expect("start renewer");
+
+        srv.join().expect("central server");
+        renewer.stop();
+        let reqs = captured.lock().unwrap();
+        assert_eq!(
+            reqs.len(),
+            3,
+            "expected renew + reacquire + release: {reqs:?}"
+        );
+        assert!(
+            reqs[2].contains("lease-wrong-acct-42"),
+            "must immediately release mismatched account 42 lease: {}",
+            reqs[2]
+        );
+        assert_eq!(
+            guard.lease_id_handle().lock().unwrap().as_str(),
+            "lease-acct-26",
+            "mismatched account/landing lease must NEVER replace active lease_id"
+        );
+        shim.shutdown();
+        std::mem::forget(guard);
+    }
+
+    #[test]
+    fn lease_renewal_handle_refuses_unpinned_reacquire_and_releases_bad_ingress_lease() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        // Part 1: Missing `pinned_landing_node_id` -> refuses automatic reacquire fail-closed
+        // (only 1 request: POST /renew -> 403 EDGE_LEASE_REVOKED; zero POST /api/v1/ags/leases).
+        let listener1 = TcpListener::bind("127.0.0.1:0").expect("bind mock central 1");
+        let port1 = listener1.local_addr().unwrap().port();
+        let seen1 = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen1_bg = std::sync::Arc::clone(&seen1);
+        let srv1 = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener1.accept() {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let first = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                seen1_bg.lock().unwrap().push(first);
+                let body = r#"{"code":403,"reason":"EDGE_LEASE_REVOKED","message":"revoked"}"#;
+                let resp = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let cfg1 = berth::berth::BerthConfig {
+            schema: berth::berth::BERTH_CONFIG_SCHEMA.to_string(),
+            central_url: format!("http://127.0.0.1:{port1}"),
+            api_key: String::new(),
+            platform_keys: std::collections::BTreeMap::new(),
+            user_session: None,
+            mgmt_entries: Vec::new(),
+            zone_preference: "cn_mainland".to_string(),
+            allow_insecure_http_for_tests: true,
+        };
+        let mut shim1 = berth::cage_shim::CageShim::start(berth::cage_shim::CageShimConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            ingress_url: format!("http://127.0.0.1:{port1}"),
+            lease_id: "lease-unpinned".to_string(),
+            lease_token: "tok-unpinned".to_string(),
+            work_session_id: "ws-unpinned".to_string(),
+            cage_tz: "America/Chicago".to_string(),
+            cage_country: "US".to_string(),
+            cage_strict: true,
+            rebind_file: None,
+            ready_file: None,
+            upstream_timeout: std::time::Duration::from_secs(5),
+            abort_retries_on_rebind: false,
+            exec_os: "Linux".to_string(),
+            exec_os_version: "Debian 13".to_string(),
+            exec_arch: "x86_64".to_string(),
+            initial_account_id: Some(26),
+            platform: "anthropic".to_string(),
+        })
+        .expect("start shim1");
+        let guard1 =
+            OwnedLeaseGuard::new(cfg1.clone(), "tok-bearer".into(), "lease-unpinned".into());
+        let expired = (chrono::Utc::now() - chrono::Duration::seconds(5)).to_rfc3339();
+        let mut renewer1 = LeaseRenewalHandle::start(
+            cfg1,
+            "tok-bearer".into(),
+            "lease-unpinned".into(),
+            expired.clone(),
+            shim1.lease_token_updater(),
+            Some(LeaseReacquireSpec {
+                lease_id_slot: guard1.lease_id_handle(),
+                base_request: berth::berth::LeaseRequest {
+                    agent: "claude".into(),
+                    work_session_id: Some("ws-unpinned".into()),
+                    account_id: None,
+                    landing_node_id: None,
+                    account_preference: Vec::new(),
+                    zone_preference: "cn_mainland".into(),
+                    isolation_mode: berth::berth::IsolationMode::Vm,
+                    cohort_hint: None,
+                    rebind_ref: None,
+                    ags_version: berth::berth::AGS_VERSION_HEADER_VALUE.into(),
+                },
+                pinned_account_id: Some(26),
+                pinned_cage_id: Some("cage-26".to_string()),
+                pinned_landing_node_id: None,
+                expected_region: None,
+            }),
+        )
+        .expect("start renewer1");
+        srv1.join().expect("srv1");
+        // Wait briefly for the worker thread to exit fail-closed without calling acquire.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        renewer1.stop();
+        assert_eq!(seen1.lock().unwrap().len(), 1);
+        shim1.shutdown();
+        std::mem::forget(guard1);
+
+        // Part 2: Reacquire returns empty ingress_candidates -> MUST refuse partial install AND
+        // immediately DELETE the freshly minted replacement lease (zero lease leak).
+        let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind mock central 2");
+        let port2 = listener2.local_addr().unwrap().port();
+        let seen2 = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen2_bg = std::sync::Arc::clone(&seen2);
+        let srv2 = std::thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((mut stream, _)) = listener2.accept() {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let first = String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    seen2_bg.lock().unwrap().push(first.clone());
+                    let resp = if first.contains("/renew") {
+                        let body =
+                            r#"{"code":403,"reason":"EDGE_LEASE_REVOKED","message":"revoked"}"#;
+                        format!(
+                            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else if first.starts_with("DELETE ") {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string()
+                    } else {
+                        let far_exp =
+                            (chrono::Utc::now() + chrono::Duration::minutes(15)).to_rfc3339();
+                        let body = serde_json::json!({
+                            "lease_id": "lease-empty-ingress",
+                            "lease_token": "tok-empty-ingress",
+                            "work_session_id": "ws-empty-ingress",
+                            "account_id": 26,
+                            "expires_at": far_exp,
+                            "cage": {
+                                "cage_id": "cage-26",
+                                "timezone": "America/Chicago",
+                                "country_code": "US",
+                                "locale": "en_US.UTF-8",
+                                "strict_mode": true
+                            },
+                            "zone": {
+                                "zone_slug": "cn_mainland",
+                                "landing_node_id": 10,
+                                "ingress_candidates": []
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+        let cfg2 = berth::berth::BerthConfig {
+            schema: berth::berth::BERTH_CONFIG_SCHEMA.to_string(),
+            central_url: format!("http://127.0.0.1:{port2}"),
+            api_key: String::new(),
+            platform_keys: std::collections::BTreeMap::new(),
+            user_session: None,
+            mgmt_entries: Vec::new(),
+            zone_preference: "cn_mainland".to_string(),
+            allow_insecure_http_for_tests: true,
+        };
+        let mut shim2 = berth::cage_shim::CageShim::start(berth::cage_shim::CageShimConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            ingress_url: format!("http://127.0.0.1:{port2}"),
+            lease_id: "lease-orig".to_string(),
+            lease_token: "tok-orig".to_string(),
+            work_session_id: "ws-empty-ingress".to_string(),
+            cage_tz: "America/Chicago".to_string(),
+            cage_country: "US".to_string(),
+            cage_strict: true,
+            rebind_file: None,
+            ready_file: None,
+            upstream_timeout: std::time::Duration::from_secs(5),
+            abort_retries_on_rebind: false,
+            exec_os: "Linux".to_string(),
+            exec_os_version: "Debian 13".to_string(),
+            exec_arch: "x86_64".to_string(),
+            initial_account_id: Some(26),
+            platform: "anthropic".to_string(),
+        })
+        .expect("start shim2");
+        let guard2 = OwnedLeaseGuard::new(cfg2.clone(), "tok-bearer".into(), "lease-orig".into());
+        let mut renewer2 = LeaseRenewalHandle::start(
+            cfg2,
+            "tok-bearer".into(),
+            "lease-orig".into(),
+            expired,
+            shim2.lease_token_updater(),
+            Some(LeaseReacquireSpec {
+                lease_id_slot: guard2.lease_id_handle(),
+                base_request: berth::berth::LeaseRequest {
+                    agent: "claude".into(),
+                    work_session_id: Some("ws-empty-ingress".into()),
+                    account_id: None,
+                    landing_node_id: None,
+                    account_preference: Vec::new(),
+                    zone_preference: "cn_mainland".into(),
+                    isolation_mode: berth::berth::IsolationMode::Vm,
+                    cohort_hint: None,
+                    rebind_ref: None,
+                    ags_version: berth::berth::AGS_VERSION_HEADER_VALUE.into(),
+                },
+                pinned_account_id: Some(26),
+                pinned_cage_id: Some("cage-26".to_string()),
+                pinned_landing_node_id: Some(10),
+                expected_region: Some((
+                    "America/Chicago".to_string(),
+                    "en_US.UTF-8".to_string(),
+                    "US".to_string(),
+                )),
+            }),
+        )
+        .expect("start renewer2");
+        srv2.join().expect("srv2");
+        renewer2.stop();
+        let reqs2 = seen2.lock().unwrap();
+        assert_eq!(
+            reqs2.len(),
+            3,
+            "expected renew + acquire + DELETE: {reqs2:?}"
+        );
+        assert!(
+            reqs2[2].starts_with("DELETE ") && reqs2[2].contains("lease-empty-ingress"),
+            "rejected replacement lease must be released immediately: {}",
+            reqs2[2]
+        );
+        assert_eq!(
+            guard2.lease_id_handle().lock().unwrap().as_str(),
+            "lease-orig",
+            "rejected empty-ingress lease must NOT replace active lease_id"
+        );
+        shim2.shutdown();
+        std::mem::forget(guard2);
+
+        // Part 3: Reacquire returns whitespace-only, null, or omitted lease_id ->
+        // MUST terminate renewal worker promptly fail-closed, revoke cached shim token,
+        // and NEVER issue a second POST /api/v1/ags/leases.
+        for (case_name, acquire_body) in [
+            (
+                "blank_lease_id",
+                serde_json::json!({
+                    "lease_id": "   ",
+                    "lease_token": "tok-blank-id",
+                    "work_session_id": "ws-blank-id",
+                    "account_id": 26,
+                    "expires_at": (chrono::Utc::now() + chrono::Duration::minutes(15)).to_rfc3339(),
+                    "cage": {
+                        "cage_id": "cage-26",
+                        "timezone": "America/Chicago",
+                        "country_code": "US",
+                        "locale": "en_US.UTF-8",
+                        "strict_mode": true
+                    },
+                    "zone": {
+                        "zone_slug": "cn_mainland",
+                        "landing_node_id": 10,
+                        "ingress_candidates": [{
+                            "node_id": "1",
+                            "url": "http://127.0.0.1:19443",
+                            "weight": 100
+                        }]
+                    }
+                })
+                .to_string(),
+            ),
+            (
+                "null_lease_id",
+                serde_json::json!({
+                    "lease_id": serde_json::Value::Null,
+                    "lease_token": "tok-null-id",
+                    "work_session_id": "ws-null-id",
+                    "account_id": 26
+                })
+                .to_string(),
+            ),
+            (
+                "omitted_lease_id",
+                serde_json::json!({
+                    "lease_token": "tok-omitted-id",
+                    "work_session_id": "ws-omitted-id",
+                    "account_id": 26
+                })
+                .to_string(),
+            ),
+        ] {
+            let listener3 = TcpListener::bind("127.0.0.1:0").expect("bind mock central 3");
+            let port3 = listener3.local_addr().unwrap().port();
+            listener3.set_nonblocking(true).expect("nonblocking");
+            let seen3 = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let seen3_bg = std::sync::Arc::clone(&seen3);
+            let stop3 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop3_bg = std::sync::Arc::clone(&stop3);
+            let srv3 = std::thread::spawn(move || {
+                while !stop3_bg.load(std::sync::atomic::Ordering::Acquire) {
+                    match listener3.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let mut buf = [0u8; 4096];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let first = String::from_utf8_lossy(&buf[..n])
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .to_string();
+                            seen3_bg.lock().unwrap().push(first.clone());
+                            let resp = if first.contains("/renew") {
+                                let body = r#"{"code":403,"reason":"EDGE_LEASE_REVOKED","message":"revoked"}"#;
+                                format!(
+                                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            } else {
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{acquire_body}",
+                                    acquire_body.len()
+                                )
+                            };
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            let cfg3 = berth::berth::BerthConfig {
+                schema: berth::berth::BERTH_CONFIG_SCHEMA.to_string(),
+                central_url: format!("http://127.0.0.1:{port3}"),
+                api_key: String::new(),
+                platform_keys: std::collections::BTreeMap::new(),
+                user_session: None,
+                mgmt_entries: Vec::new(),
+                zone_preference: "cn_mainland".to_string(),
+                allow_insecure_http_for_tests: true,
+            };
+            let mut shim3 = berth::cage_shim::CageShim::start(berth::cage_shim::CageShimConfig {
+                bind_addr: "127.0.0.1:0".to_string(),
+                ingress_url: format!("http://127.0.0.1:{port3}"),
+                lease_id: "lease-orig-3".to_string(),
+                lease_token: "tok-orig-3".to_string(),
+                work_session_id: "ws-blank-id".to_string(),
+                cage_tz: "America/Chicago".to_string(),
+                cage_country: "US".to_string(),
+                cage_strict: true,
+                rebind_file: None,
+                ready_file: None,
+                upstream_timeout: std::time::Duration::from_secs(5),
+                abort_retries_on_rebind: false,
+                exec_os: "Linux".to_string(),
+                exec_os_version: "Debian 13".to_string(),
+                exec_arch: "x86_64".to_string(),
+                initial_account_id: Some(26),
+                platform: "anthropic".to_string(),
+            })
+            .expect("start shim3");
+            let guard3 =
+                OwnedLeaseGuard::new(cfg3.clone(), "tok-bearer".into(), "lease-orig-3".into());
+            let expired3 = (chrono::Utc::now() - chrono::Duration::seconds(5)).to_rfc3339();
+            let mut renewer3 = LeaseRenewalHandle::start(
+                cfg3,
+                "tok-bearer".into(),
+                "lease-orig-3".into(),
+                expired3,
+                shim3.lease_token_updater(),
+                Some(LeaseReacquireSpec {
+                    lease_id_slot: guard3.lease_id_handle(),
+                    base_request: berth::berth::LeaseRequest {
+                        agent: "claude".into(),
+                        work_session_id: Some("ws-blank-id".into()),
+                        account_id: None,
+                        landing_node_id: None,
+                        account_preference: Vec::new(),
+                        zone_preference: "cn_mainland".into(),
+                        isolation_mode: berth::berth::IsolationMode::Vm,
+                        cohort_hint: None,
+                        rebind_ref: None,
+                        ags_version: berth::berth::AGS_VERSION_HEADER_VALUE.into(),
+                    },
+                    pinned_account_id: Some(26),
+                    pinned_cage_id: Some("cage-26".to_string()),
+                    pinned_landing_node_id: Some(10),
+                    expected_region: Some((
+                        "America/Chicago".to_string(),
+                        "en_US.UTF-8".to_string(),
+                        "US".to_string(),
+                    )),
+                }),
+            )
+            .expect("start renewer3");
+
+            // Bounded termination wait (never hangs if a regression reintroduces retry loops).
+            let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut finished = false;
+            while std::time::Instant::now() < wait_deadline {
+                if renewer3.thread.as_ref().is_some_and(|t| t.is_finished()) {
+                    finished = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(
+                finished,
+                "{case_name}: worker thread must exit promptly fail-closed instead of looping"
+            );
+            // Explicitly verify shim's cached lease token was revoked fail-closed BEFORE
+            // shutting down the mock server (so a 502 connect error can never mask failure).
+            let mut probe =
+                std::net::TcpStream::connect(shim3.listen_addr()).expect("connect shim3");
+            let shim_tok = shim3.shim_token();
+            let probe_req = format!(
+                "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {shim_tok}\r\nConnection: close\r\n\r\n",
+                shim3.listen_addr().port()
+            );
+            let _ = probe.write_all(probe_req.as_bytes());
+            let mut resp_buf = Vec::new();
+            let _ = probe.read_to_end(&mut resp_buf);
+            let resp_str = String::from_utf8_lossy(&resp_buf);
+            assert!(
+                resp_str.starts_with("HTTP/1.1 503 ") && resp_str.contains("lease_token_revoked"),
+                "{case_name}: revoked shim must return 503 lease_token_revoked, got: {resp_str}"
+            );
+            renewer3.stop();
+            stop3.store(true, std::sync::atomic::Ordering::Release);
+            srv3.join().expect("srv3");
+            let reqs3 = seen3.lock().unwrap();
+            assert_eq!(
+                reqs3.len(),
+                2,
+                "{case_name}: must NOT issue a second acquire: {reqs3:?}"
+            );
+            shim3.shutdown();
+            std::mem::forget(guard3);
+        }
     }
 }
 

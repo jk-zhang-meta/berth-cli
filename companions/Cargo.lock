@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "berth-bridge"
-version = "8.10.0"
+version = "8.11.0"
 dependencies = [
  "anyhow",
  "rand 0.8.8",
@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "berth-guestd"
-version = "8.10.0"
+version = "8.11.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "berth-protocol"
-version = "8.10.0"
+version = "8.11.0"
 dependencies = [
  "bytes",
  "serde",
@@ -155,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "berth-sshfs"
-version = "8.10.0"
+version = "8.11.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -171,14 +171,16 @@ dependencies = [
 
 [[package]]
 name = "berth-vmhost"
-version = "8.10.0"
+version = "8.11.0"
 dependencies = [
  "anyhow",
+ "berth-protocol",
  "rand 0.8.8",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror",
+ "tokio",
  "tracing",
  "tracing-subscriber",
  "uuid",

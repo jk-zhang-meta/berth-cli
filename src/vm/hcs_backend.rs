@@ -337,6 +337,8 @@ pub enum HcsControlRequest {
     OpenHvSocket {
         vm_id: String,
         port: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_runtime_id: Option<String>,
     },
     ShutdownVm {
         vm_id: String,
@@ -1228,6 +1230,7 @@ where
 #[derive(Debug, Clone)]
 struct VmHostProbeCache {
     warm_vm_v1: bool,
+    multi_session_v1: bool,
     owner_sid: String,
 }
 
@@ -1253,11 +1256,13 @@ impl HcsBackend {
     }
 
     fn probe_vmhost_capabilities(&self) -> Option<VmHostProbeCache> {
-        if let Ok(guard) = self.vmhost_probe_cache.lock()
-            && let Some(ref cached) = *guard
-        {
-            return Some(cached.clone());
-        }
+        // Round 14 P2-2: Always probe live capabilities so neither a legacy ->
+        // multi-session upgrade nor a multi-session -> legacy replacement can
+        // ever reuse stale cached capabilities when choosing locking or transport.
+        self.probe_vmhost_capabilities_fresh()
+    }
+
+    fn probe_vmhost_capabilities_fresh(&self) -> Option<VmHostProbeCache> {
         if self.execution_mode() == HcsExecutionMode::Unsupported {
             return None;
         }
@@ -1278,6 +1283,7 @@ impl HcsBackend {
         }
         let cache = VmHostProbeCache {
             warm_vm_v1: features.iter().any(|f| f == "warm_vm_v1"),
+            multi_session_v1: features.iter().any(|f| f == "multi_session_v1"),
             owner_sid,
         };
         if let Ok(mut guard) = self.vmhost_probe_cache.lock() {
@@ -1673,6 +1679,52 @@ impl VmBackend for HcsBackend {
             .is_some_and(|c| c.warm_vm_v1)
     }
 
+    fn supports_multi_session_vmhost(&self) -> bool {
+        if warm_vm_disabled_by_env() {
+            return false;
+        }
+        self.probe_vmhost_capabilities()
+            .is_some_and(|c| c.multi_session_v1)
+    }
+
+    fn acquisition_strategy_snapshot(&self) -> Result<crate::vm::VmHostStrategySnapshot, VmError> {
+        // Round 15 P1-1: Derive all acquisition strategy flags from ONE live
+        // capability probe so transient daemon hiccups can never produce a
+        // split-brain shared-lock + direct-mode acquisition!
+        let caps = self
+            .probe_vmhost_capabilities_fresh()
+            .ok_or_else(|| VmError::Backend {
+                backend: BACKEND_NAME,
+                message: "HCS vmhost capability probe failed before acquisition; aborting cleanly without mutating locks or pins".into(),
+            })?;
+        let no_warm = warm_vm_disabled_by_env();
+        let persistent_warm = !no_warm && caps.warm_vm_v1;
+        let multi_session_vmhost = persistent_warm && caps.multi_session_v1;
+        Ok(crate::vm::VmHostStrategySnapshot {
+            persistent_warm,
+            multi_session_vmhost,
+            owns_vm_lifetime_disk_lock: caps.multi_session_v1,
+            manages_writable_root_clone: persistent_warm,
+        })
+    }
+
+    fn confirmed_single_session_vmhost(&self) -> bool {
+        // Round 12 P1-2: Always revalidate live capabilities before destructive
+        // paths so a cached legacy capability can never survive a daemon upgrade.
+        self.probe_vmhost_capabilities_fresh()
+            .is_some_and(|c| !c.multi_session_v1)
+    }
+
+    fn owns_vm_lifetime_disk_lock(&self) -> bool {
+        // `berth-vmhost` advertising `multi_session_v1` ALWAYS acquires and holds
+        // `<home.vhdx>.lock` for every VM's full lifetime (both warm and
+        // `BERTH_VM_NO_WARM=1` direct-mode launches), so all CLI clients MUST
+        // use `.session.lock` + daemon preflight consistently rather than
+        // self-conflicting on `<home.vhdx>.lock` or bypassing warm-VM protection.
+        self.probe_vmhost_capabilities()
+            .is_some_and(|c| c.multi_session_v1)
+    }
+
     fn manages_writable_root_clone(&self) -> bool {
         self.supports_persistent_warm_vm()
     }
@@ -2014,6 +2066,8 @@ impl VmBackend for HcsBackend {
                     let open_req = HcsControlRequest::OpenHvSocket {
                         vm_id: handle.vm_id.clone(),
                         port: handle.vsock_port,
+                        expected_runtime_id: (!handle.runtime_id.is_empty())
+                            .then(|| handle.runtime_id.clone()),
                     };
 
                     let (tx, rx) = std::sync::mpsc::channel::<
@@ -2058,7 +2112,21 @@ impl VmBackend for HcsBackend {
                     };
 
                     match resp {
-                        Some(HcsControlResponse::StreamReady { .. }) => {
+                        Some(HcsControlResponse::StreamReady {
+                            vm_id: resp_vm_id,
+                            runtime_id: resp_runtime_id,
+                            ..
+                        }) => {
+                            if !resp_vm_id.eq_ignore_ascii_case(&handle.vm_id)
+                                || (!handle.runtime_id.is_empty()
+                                    && !resp_runtime_id.eq_ignore_ascii_case(&handle.runtime_id))
+                            {
+                                guard.kill_and_reap();
+                                return Err(VmError::LockConflict(format!(
+                                    "HCS StreamReady identity mismatch (expected vm_id='{}' runtime_id='{}', got vm_id='{}' runtime_id='{}')",
+                                    handle.vm_id, handle.runtime_id, resp_vm_id, resp_runtime_id
+                                )));
+                            }
                             break (guard, stdin, stdout);
                         }
                         Some(HcsControlResponse::Error { message }) => {
@@ -2071,7 +2139,8 @@ impl VmBackend for HcsBackend {
                                 std::thread::sleep(HCS_BOOT_RETRY_INTERVAL.min(remaining));
                                 continue;
                             }
-                            if message.to_ascii_lowercase().contains("is busy") {
+                            let lower = message.to_ascii_lowercase();
+                            if lower.contains("is busy") || lower.contains("runtime_id mismatch") {
                                 return Err(VmError::LockConflict(message));
                             }
                             return Err(VmError::Backend {
@@ -2149,6 +2218,8 @@ impl VmBackend for HcsBackend {
                     let open_req = HcsControlRequest::OpenHvSocket {
                         vm_id: handle.vm_id.clone(),
                         port: handle.vsock_port,
+                        expected_runtime_id: (!handle.runtime_id.is_empty())
+                            .then(|| handle.runtime_id.clone()),
                     };
 
                     let pipe = block_on_tokio_handle(&rt_handle, async move {
@@ -2178,7 +2249,25 @@ impl VmBackend for HcsBackend {
                             })??;
 
                             match attempt {
-                                Some(HcsControlResponse::StreamReady { .. }) => {
+                                Some(HcsControlResponse::StreamReady {
+                                    vm_id: resp_vm_id,
+                                    runtime_id: resp_runtime_id,
+                                    ..
+                                }) => {
+                                    if !resp_vm_id.eq_ignore_ascii_case(&handle.vm_id)
+                                        || (!handle.runtime_id.is_empty()
+                                            && !resp_runtime_id
+                                                .eq_ignore_ascii_case(&handle.runtime_id))
+                                    {
+                                        drop((pipe_rd, pipe_wr));
+                                        return Err(VmError::LockConflict(format!(
+                                            "HCS StreamReady identity mismatch (expected vm_id='{}' runtime_id='{}', got vm_id='{}' runtime_id='{}')",
+                                            handle.vm_id,
+                                            handle.runtime_id,
+                                            resp_vm_id,
+                                            resp_runtime_id
+                                        )));
+                                    }
                                     return Ok::<_, VmError>(pipe_rd.unsplit(pipe_wr));
                                 }
                                 Some(HcsControlResponse::Error { message }) => {
@@ -2192,7 +2281,10 @@ impl VmBackend for HcsBackend {
                                             .await;
                                         continue;
                                     }
-                                    if message.to_ascii_lowercase().contains("is busy") {
+                                    let lower = message.to_ascii_lowercase();
+                                    if lower.contains("is busy")
+                                        || lower.contains("runtime_id mismatch")
+                                    {
                                         return Err(VmError::LockConflict(message));
                                     }
                                     return Err(VmError::Backend {

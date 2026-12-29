@@ -17,7 +17,7 @@
 //!   invokes `backend.shutdown_graceful(handle, true, grace)`, and releases
 //!   both the `home.img` lock and any pinned [`ImageStore`] reference.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -32,7 +32,7 @@ use crate::vm::backend::{
     VmBackend, VmError, VmHandle,
 };
 use crate::vm::image_store::ImageStore;
-use crate::vm::transport::GuestTransport;
+use crate::vm::transport::{GuestTransport, ShutdownWaitError};
 
 /// Configuration for [`VmManager`].
 #[derive(Debug, Clone)]
@@ -98,13 +98,15 @@ pub struct ManagedVmSnapshot {
     pub idle_timeout: Duration,
 }
 
-/// Single-writer exclusive lock guard for an account's `home.img` disk (or
-/// `<home_disk>.session.lock` when a persistent Unix daemon owns `<home_disk>.lock`
-/// for the VM's full lifetime).
+/// Single-writer exclusive or multi-session shared lock guard for an account's
+/// `home.img` disk (or `<home_disk>.session.lock` when a persistent host daemon
+/// owns `<home_disk>.lock` / `home.vhdx` for the VM's full lifetime).
 pub struct HomeDiskLock {
     lock_path: PathBuf,
     home_disk_path: PathBuf,
     owner_token: Option<String>,
+    shared: bool,
+    released: bool,
     file: File,
 }
 
@@ -123,12 +125,182 @@ impl HomeDiskLock {
         Self::acquire_at(lock_path, home_disk_path, Some(token))
     }
 
+    /// Acquires a shared CLI-session lock (`<home_disk>.session.lock`) for
+    /// `multi_session_v1` hosts so multiple concurrent sibling CLI processes on
+    /// the same account coexist cleanly while blocking exclusive `berth vm stop`
+    /// and direct-backend launches.
+    pub fn acquire_session_shared(home_disk_path: &Path) -> Result<Self, VmError> {
+        let lock_path = session_lock_path_for_home_disk(home_disk_path);
+        if let Some(parent) = lock_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        {
+            let mut active = in_process_disk_locks()
+                .lock()
+                .expect("home disk lock table poisoned");
+            match active.get_mut(&lock_path) {
+                Some(InProcessLockMode::Exclusive) => {
+                    return Err(VmError::LockConflict(format!(
+                        "home disk '{}' is exclusively locked by another active VM/session",
+                        home_disk_path.display()
+                    )));
+                }
+                Some(InProcessLockMode::Shared(count)) => {
+                    *count += 1;
+                }
+                None => {
+                    active.insert(lock_path.clone(), InProcessLockMode::Shared(1));
+                }
+            }
+        }
+
+        let file_res = (|| -> Result<File, VmError> {
+            let mut opts = OpenOptions::new();
+            opts.create(true).read(true).write(true).truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let file = opts.open(&lock_path)?;
+            file.try_lock_shared().map_err(|_| {
+                VmError::LockConflict(format!(
+                    "home disk '{}' is exclusively locked by another process ({})",
+                    home_disk_path.display(),
+                    lock_path.display()
+                ))
+            })?;
+            Ok(file)
+        })();
+
+        match file_res {
+            Ok(file) => Ok(Self {
+                lock_path,
+                home_disk_path: home_disk_path.to_path_buf(),
+                owner_token: None,
+                shared: true,
+                released: false,
+                file,
+            }),
+            Err(err) => {
+                release_in_process_shared_lock(&lock_path);
+                Err(err)
+            }
+        }
+    }
+
+    pub fn is_shared(&self) -> bool {
+        self.shared
+    }
+
+    pub fn has_exclusive_lock(&self) -> bool {
+        !self.shared && !self.released
+    }
+
     pub fn owner_token(&self) -> Option<&str> {
         self.owner_token.as_deref()
     }
 
     pub fn home_disk_path(&self) -> &Path {
         &self.home_disk_path
+    }
+
+    /// Downgrades an exclusive session lock into shared mode after an exclusive
+    /// drift-recycle / cold-boot transition finishes so sibling sessions can attach.
+    ///
+    /// Fails closed if the OS downgrade fails (including Windows unlock+relock
+    /// contention) and accurately marks the lock released if OS ownership was lost
+    /// so callers NEVER publish a lease or execute destructive rollback without
+    /// confirmed OS locking.
+    pub(crate) fn downgrade_to_shared(&mut self) -> Result<(), VmError> {
+        use std::io::{Seek, SeekFrom, Write};
+
+        if self.released {
+            return Err(VmError::LockConflict(format!(
+                "session lock '{}' was already released",
+                self.lock_path.display()
+            )));
+        }
+        if self.shared {
+            return Ok(());
+        }
+        let prev_token = self.owner_token.take();
+        if prev_token.is_some() {
+            let _ = self.file.set_len(0);
+        }
+        #[cfg(windows)]
+        {
+            if let Err(err) = self.file.unlock() {
+                if let Some(ref tok) = prev_token {
+                    let _ = self.file.set_len(0);
+                    let _ = self.file.seek(SeekFrom::Start(0));
+                    let _ = self.file.write_all(tok.as_bytes());
+                    let _ = self.file.flush();
+                }
+                self.owner_token = prev_token;
+                return Err(VmError::Io(err));
+            }
+            if self.file.try_lock_shared().is_err() {
+                if self.file.try_lock().is_ok() {
+                    if let Some(ref tok) = prev_token {
+                        let _ = self.file.set_len(0);
+                        let _ = self.file.seek(SeekFrom::Start(0));
+                        let _ = self.file.write_all(tok.as_bytes());
+                        let _ = self.file.flush();
+                    }
+                    self.owner_token = prev_token;
+                    return Err(VmError::LockConflict(format!(
+                        "failed downgrading session lock '{}' to shared mode (restored exclusive)",
+                        self.lock_path.display()
+                    )));
+                }
+                in_process_disk_locks()
+                    .lock()
+                    .expect("home disk lock table poisoned")
+                    .remove(&self.lock_path);
+                self.released = true;
+                return Err(VmError::LockConflict(format!(
+                    "failed downgrading session lock '{}' to shared mode; lock acquired by concurrent peer",
+                    self.lock_path.display()
+                )));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if self.file.try_lock_shared().is_err() {
+                // Linux `flock(LOCK_SH|LOCK_NB)` on an already-exclusive fd is NOT guaranteed
+                // atomic; explicitly re-verify exclusive ownership before assuming we still own it.
+                if self.file.try_lock().is_ok() {
+                    if let Some(ref tok) = prev_token {
+                        let _ = self.file.set_len(0);
+                        let _ = self.file.seek(SeekFrom::Start(0));
+                        let _ = self.file.write_all(tok.as_bytes());
+                        let _ = self.file.flush();
+                    }
+                    self.owner_token = prev_token;
+                    return Err(VmError::LockConflict(format!(
+                        "failed downgrading session lock '{}' to shared mode (restored exclusive)",
+                        self.lock_path.display()
+                    )));
+                }
+                in_process_disk_locks()
+                    .lock()
+                    .expect("home disk lock table poisoned")
+                    .remove(&self.lock_path);
+                self.released = true;
+                return Err(VmError::LockConflict(format!(
+                    "failed downgrading session lock '{}' to shared mode; lock lost to concurrent peer",
+                    self.lock_path.display()
+                )));
+            }
+        }
+        in_process_disk_locks()
+            .lock()
+            .expect("home disk lock table poisoned")
+            .insert(self.lock_path.clone(), InProcessLockMode::Shared(1));
+        self.shared = true;
+        Ok(())
     }
 
     fn acquire_at(
@@ -146,13 +318,13 @@ impl HomeDiskLock {
             let mut active = in_process_disk_locks()
                 .lock()
                 .expect("home disk lock table poisoned");
-            if active.contains(&lock_path) {
+            if active.contains_key(&lock_path) {
                 return Err(VmError::LockConflict(format!(
-                    "home disk '{}' is already exclusively locked by another active VM/session",
+                    "home disk '{}' is already locked by another active VM/session",
                     home_disk_path.display()
                 )));
             }
-            active.insert(lock_path.clone());
+            active.insert(lock_path.clone(), InProcessLockMode::Exclusive);
         }
 
         let file_res = (|| -> Result<File, VmError> {
@@ -166,7 +338,7 @@ impl HomeDiskLock {
             let mut file = opts.open(&lock_path)?;
             file.try_lock().map_err(|_| {
                 VmError::LockConflict(format!(
-                    "home disk '{}' is exclusively locked by another process ({})",
+                    "home disk '{}' is locked by another process ({})",
                     home_disk_path.display(),
                     lock_path.display()
                 ))
@@ -185,6 +357,8 @@ impl HomeDiskLock {
                 lock_path,
                 home_disk_path: home_disk_path.to_path_buf(),
                 owner_token,
+                shared: false,
+                released: false,
                 file,
             }),
             Err(err) => {
@@ -200,7 +374,10 @@ impl HomeDiskLock {
 
 impl Drop for HomeDiskLock {
     fn drop(&mut self) {
-        if self.owner_token.is_some() {
+        if self.released {
+            return;
+        }
+        if !self.shared && self.owner_token.is_some() {
             let _ = self.file.set_len(0);
         }
         // Explicitly release the OS advisory lock before closing the fd so a
@@ -208,10 +385,14 @@ impl Drop for HomeDiskLock {
         // another thread can never transiently keep the flock alive across an
         // immediate idle-VM retirement and cold re-acquire.
         let _ = self.file.unlock();
-        in_process_disk_locks()
-            .lock()
-            .expect("home disk lock table poisoned")
-            .remove(&self.lock_path);
+        if self.shared {
+            release_in_process_shared_lock(&self.lock_path);
+        } else {
+            in_process_disk_locks()
+                .lock()
+                .expect("home disk lock table poisoned")
+                .remove(&self.lock_path);
+        }
     }
 }
 
@@ -219,7 +400,18 @@ pub(crate) fn is_lock_path_held_in_process(lock_path: &Path) -> bool {
     in_process_disk_locks()
         .lock()
         .expect("home disk lock table poisoned")
-        .contains(lock_path)
+        .contains_key(lock_path)
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn is_lock_path_held_exclusively_in_process(lock_path: &Path) -> bool {
+    matches!(
+        in_process_disk_locks()
+            .lock()
+            .expect("home disk lock table poisoned")
+            .get(lock_path),
+        Some(InProcessLockMode::Exclusive)
+    )
 }
 
 pub(crate) fn session_lock_path_for_home_disk(home_disk_path: &Path) -> PathBuf {
@@ -347,9 +539,32 @@ pub fn clear_unpreserved_projection_marker(home_disk_path: &Path) {
     let _ = std::fs::remove_file(unpreserved_projection_marker_path(home_disk_path));
 }
 
-fn in_process_disk_locks() -> &'static StdMutex<HashSet<PathBuf>> {
-    static LOCKS: OnceLock<StdMutex<HashSet<PathBuf>>> = OnceLock::new();
-    LOCKS.get_or_init(|| StdMutex::new(HashSet::new()))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InProcessLockMode {
+    Exclusive,
+    Shared(usize),
+}
+
+fn in_process_disk_locks() -> &'static StdMutex<HashMap<PathBuf, InProcessLockMode>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<PathBuf, InProcessLockMode>>> = OnceLock::new();
+    LOCKS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn release_in_process_shared_lock(lock_path: &Path) {
+    let mut active = in_process_disk_locks()
+        .lock()
+        .expect("home disk lock table poisoned");
+    let remove_entry = match active.get_mut(lock_path) {
+        Some(InProcessLockMode::Shared(count)) if *count > 1 => {
+            *count -= 1;
+            false
+        }
+        Some(InProcessLockMode::Shared(_)) => true,
+        _ => false,
+    };
+    if remove_entry {
+        active.remove(lock_path);
+    }
 }
 
 fn lock_path_for_home_disk(home_disk: &Path) -> PathBuf {
@@ -421,6 +636,50 @@ impl VmResourceLease {
 
     fn home_disk_path(&self) -> Option<&Path> {
         self.home_lock.as_ref().map(HomeDiskLock::home_disk_path)
+    }
+
+    fn has_confirmed_exclusive_home_lock(&self) -> bool {
+        self.home_lock
+            .as_ref()
+            .is_some_and(HomeDiskLock::has_exclusive_lock)
+    }
+
+    fn try_upgrade_shared_home_lock(&mut self) -> Result<(), VmError> {
+        let Some(ref lock) = self.home_lock else {
+            return Err(VmError::LockConflict(
+                "cannot confirm exclusive session lock ownership: home disk lock is absent".into(),
+            ));
+        };
+        if lock.released {
+            return Err(VmError::LockConflict(format!(
+                "cannot confirm exclusive session lock ownership: lock '{}' was released",
+                lock.lock_path.display()
+            )));
+        }
+        if !lock.is_shared() {
+            return Ok(());
+        }
+        let home_disk_path = lock.home_disk_path().to_path_buf();
+        drop(self.home_lock.take());
+        match HomeDiskLock::acquire_session(&home_disk_path) {
+            Ok(excl) => {
+                self.home_lock = Some(excl);
+                Ok(())
+            }
+            Err(err) => {
+                self.home_lock = HomeDiskLock::acquire_session_shared(&home_disk_path).ok();
+                Err(err)
+            }
+        }
+    }
+
+    fn downgrade_home_lock_to_shared(&mut self) -> Result<(), VmError> {
+        match self.home_lock.as_mut() {
+            Some(lock) => lock.downgrade_to_shared(),
+            None => Err(VmError::LockConflict(
+                "cannot downgrade absent session lock to shared mode".into(),
+            )),
+        }
     }
 
     fn detach_preserving_vm_resources(mut self) {
@@ -622,9 +881,20 @@ struct RetainedUnconfirmedVm {
     /// volatile phantom session data; `retry_retained_for_account` MUST NOT
     /// escalate to `force_kill` while set!
     protected_unpreserved_reason: Option<String>,
+    /// True ONLY when this VM was freshly cold-booted by this manager and
+    /// failed before ever being published to `self.vms` or shared with any sibling.
+    unpublished_cold_rollback: bool,
 }
 
-type InFlightHandlesMap = HashMap<String, (VmHandle, Option<GuestTransport>)>;
+type InFlightHandlesMap = HashMap<
+    String,
+    (
+        VmHandle,
+        Option<GuestTransport>,
+        Option<PathBuf>,
+        Arc<tokio::sync::RwLock<bool>>,
+    ),
+>;
 
 /// Platform-agnostic Micro-VM lifecycle orchestrator managing 1 shared VM per `account_key`.
 pub struct VmManager {
@@ -684,10 +954,14 @@ impl VmManager {
             .lock()
             .expect("in_flight_handles lock poisoned")
             .values()
-            .any(|(_, tr)| {
+            .any(|(_, tr, home_disk, _)| {
                 tr.as_ref().is_some_and(|t| {
                     t.projection_unresolved() || t.unpreserved_data_refusal().is_some()
-                })
+                }) || (home_disk
+                    .as_deref()
+                    .and_then(read_unpreserved_projection_marker)
+                    .is_some()
+                    && !tr.as_ref().is_some_and(|t| t.shutdown_confirmed_ready()))
             })
         {
             return true;
@@ -869,21 +1143,42 @@ impl VmManager {
                 return;
             }
 
-            // Cold path: coordinate CLI admission identically across direct and
-            // daemon modes using consistent lock order (`.session.lock` FIRST,
-            // `.lock` SECOND) so a direct launch can NEVER slip into the daemon
-            // handoff window and race `ImagePin::acquire`!
-            let use_session_lock = backend.owns_vm_lifetime_disk_lock();
-            let direct_pair_session_lock = cfg!(unix)
-                && !use_session_lock
-                && backend.name() != "hcs"
-                && !backend.supports_persistent_warm_vm();
+            // Cold path: capture ONE coherent capability snapshot BEFORE touching
+            // locks, pins, or disk so transient capability probe failures can never
+            // mix incompatible lock/preflight/root-clone strategies (Round 15 P1-1)!
+            let strategy_backend = Arc::clone(&backend);
+            let strategy = match tokio::task::spawn_blocking(move || {
+                strategy_backend.acquisition_strategy_snapshot()
+            })
+            .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(err)) => {
+                    let _ = reply_tx.send(Err(err));
+                    return;
+                }
+                Err(join_err) => {
+                    let _ = reply_tx.send(Err(VmError::Backend {
+                        backend: backend.name(),
+                        message: format!("acquisition strategy probe task failed: {join_err}"),
+                    }));
+                    return;
+                }
+            };
+            let multi_session_vmhost = strategy.multi_session_vmhost;
+            let use_session_lock = strategy.owns_vm_lifetime_disk_lock;
+            let persistent_warm = strategy.persistent_warm;
+            let direct_pair_session_lock =
+                cfg!(unix) && !use_session_lock && backend.name() != "hcs" && !persistent_warm;
             let lock_deadline = Instant::now() + config.home_lock_wait_timeout;
-            let (home_lock, direct_session_lock) = loop {
+            let (mut home_lock, direct_session_lock) = loop {
                 if reply_tx.is_closed() {
                     return;
                 }
-                let acq = if use_session_lock {
+                let acq = if multi_session_vmhost {
+                    HomeDiskLock::acquire_session_shared(&spec_owned.layers.home_disk_path)
+                        .map(|l| (l, None))
+                } else if use_session_lock {
                     HomeDiskLock::acquire_session(&spec_owned.layers.home_disk_path)
                         .map(|l| (l, None))
                 } else if direct_pair_session_lock {
@@ -930,339 +1225,586 @@ impl VmManager {
                     }
                 }
             };
-            let session_owner_token = home_lock.owner_token().map(str::to_string);
+            let mut session_owner_token = home_lock.owner_token().map(str::to_string);
             // Persistent warm-VM preflight: inspect any already-running warm VM
-            // in the host daemon, wait/fail-closed if another client is actively
-            // connected, cleanly recycle idle VMs whose generation/region/spec
-            // drifted, and release stale refs ONLY when absence is affirmatively confirmed.
+            // in the host daemon, allow sibling sessions with matching spec when
+            // `multi_session_v1` is supported, wait/fail-closed on drift or
+            // single-session contention, cleanly recycle idle VMs whose
+            // generation/region/spec drifted, and release stale refs ONLY when
+            // absence is affirmatively confirmed.
             let mut warm_reattach_candidate = false;
-            // Held across stale-pin release + `ImagePin::acquire` when the daemon
-            // owns `<home>.lock` so a direct-first launch can NEVER race pin updates.
+            // Held across stale-pin release + `ImagePin::acquire` (and direct
+            // writable-root clone when `!manages_writable_root_clone()`) when
+            // the daemon owns `<home>.lock` so a direct-first launch can NEVER
+            // race pin updates or writable-root preparation.
             let mut lifetime_pin_guard: Option<HomeDiskLock> = None;
-            let persistent_warm = backend.supports_persistent_warm_vm();
             if persistent_warm {
-                let mut inspection_confirmed_absent = false;
-                let warm_info = loop {
-                    if reply_tx.is_closed() {
-                        drop(home_lock);
-                        return;
-                    }
-                    let inspect_backend = Arc::clone(&backend);
-                    let inspect_vm_id = spec_owned.vm_id.clone();
-                    let inspect_token = session_owner_token.clone();
-                    let inspect_res = tokio::task::spawn_blocking(move || {
-                        inspect_backend
-                            .inspect_warm_vm_for_owner(&inspect_vm_id, inspect_token.as_deref())
-                    })
-                    .await;
-                    match inspect_res {
-                        Ok(Ok(Some(warm))) if warm.active_connections > 0 => {
-                            if !config.home_lock_wait_timeout.is_zero()
-                                && Instant::now() < lock_deadline
-                            {
-                                let rem = lock_deadline.saturating_duration_since(Instant::now());
-                                tokio::select! {
-                                    biased;
-                                    _ = reply_tx.closed() => {
-                                        drop(home_lock);
-                                        return;
-                                    }
-                                    _ = tokio::time::sleep(rem.min(Duration::from_millis(100))) => {}
-                                }
-                                continue;
-                            }
+                'preflight: loop {
+                    let mut inspection_confirmed_absent = false;
+                    let warm_info = loop {
+                        if reply_tx.is_closed() {
                             drop(home_lock);
-                            let _ = reply_tx.send(Err(VmError::LockConflict(format!(
-                                "warm VM '{}' has {} active session(s) connected; wait for it to finish or select another account with `--account`",
-                                spec_owned.vm_id, warm.active_connections
-                            ))));
                             return;
                         }
-                        Ok(Ok(Some(warm))) if warm.state.eq_ignore_ascii_case("Prewarming") => {
-                            // An in-flight startup pre-warm holds `<home>.lock` inside the
-                            // daemon; wait cleanly until it finishes or fails rather than
-                            // mistaking it for a competing direct VM.
-                            if !config.home_lock_wait_timeout.is_zero()
-                                && Instant::now() < lock_deadline
-                            {
-                                let rem = lock_deadline.saturating_duration_since(Instant::now());
-                                tokio::select! {
-                                    biased;
-                                    _ = reply_tx.closed() => {
-                                        drop(home_lock);
-                                        return;
-                                    }
-                                    _ = tokio::time::sleep(rem.min(Duration::from_millis(100))) => {}
-                                }
-                                continue;
-                            }
-                            drop(home_lock);
-                            let _ = reply_tx.send(Err(VmError::LockConflict(format!(
-                                "warm VM '{}' is currently pre-warming on the host daemon; retry shortly",
-                                spec_owned.vm_id
-                            ))));
-                            return;
-                        }
-                        Ok(Ok(Some(warm))) => break Some(warm),
-                        Ok(Ok(None)) => {
-                            inspection_confirmed_absent = true;
-                            break None;
-                        }
-                        Ok(Err(err)) => {
-                            // Fail closed on inconclusive warm-VM inspection so we NEVER
-                            // fall through to EnsureVm or bypass projection markers.
-                            drop(home_lock);
-                            let _ = reply_tx.send(Err(err));
-                            return;
-                        }
-                        Err(join_err) => {
-                            drop(home_lock);
-                            let _ = reply_tx.send(Err(VmError::Backend {
-                                backend: backend.name(),
-                                message: format!("warm VM inspection task failed: {join_err}"),
-                            }));
-                            return;
-                        }
-                    }
-                };
-
-                if let Some(warm) = warm_info {
-                    let match_backend = Arc::clone(&backend);
-                    let match_warm = warm.clone();
-                    let match_spec = spec_owned.clone();
-                    let matches = match tokio::task::spawn_blocking(move || {
-                        match_backend.warm_vm_matches_spec(&match_warm, &match_spec)
-                    })
-                    .await
-                    {
-                        Ok(Ok(m)) => m,
-                        Ok(Err(err)) => {
-                            // Never misclassify a spec-comparison error as drift and
-                            // trigger destructive recycling; fail closed preserving VM.
-                            drop(home_lock);
-                            let _ = reply_tx.send(Err(err));
-                            return;
-                        }
-                        Err(join_err) => {
-                            drop(home_lock);
-                            let _ = reply_tx.send(Err(VmError::Backend {
-                                backend: backend.name(),
-                                message: format!("warm_vm_matches_spec task failed: {join_err}"),
-                            }));
-                            return;
-                        }
-                    };
-
-                    if matches {
-                        warm_reattach_candidate = true;
-                    } else if warm.state.eq_ignore_ascii_case("Running") {
-                        if let Some(marker_reason) =
-                            read_unpreserved_projection_marker(&spec_owned.layers.home_disk_path)
-                        {
-                            drop(home_lock);
-                            let _ = reply_tx.send(Err(VmError::SessionSync(format!(
-                                "refusing to recycle warm VM '{}' due to unresolved projection marker: {marker_reason}",
-                                spec_owned.vm_id
-                            ))));
-                            return;
-                        }
-                        tracing::info!(
-                            vm_id = %spec_owned.vm_id,
-                            old_gen = ?warm.generation_id,
-                            new_gen = %spec_owned.generation_id,
-                            "idle warm VM drifted (generation/region/spec); recycling cleanly"
-                        );
-                        let old_handle = VmHandle {
-                            vm_id: warm.vm_id.clone(),
-                            account_key: spec_owned.account_key.clone(),
-                            backend_name: backend.name().to_string(),
-                            generation_id: warm
-                                .generation_id
-                                .clone()
-                                .unwrap_or_else(|| spec_owned.generation_id.clone()),
-                            runtime_id: warm.runtime_id.clone(),
-                            control_endpoint: warm.control_endpoint.clone().unwrap_or_default(),
-                            vsock_cid: spec_owned.vsock_cid,
-                            vsock_port: spec_owned.vsock_port,
-                            pid: None,
-                            created_at_unix: warm.last_used_unix,
-                        };
-                        // Send graceful guest Shutdown (with fstrim) and wait strictly
-                        // beyond guestd's 13s refusal window before recycling!
-                        if backend.name() == "hcs"
-                            || (!old_handle.control_endpoint.is_empty() && backend.name() != "fake")
-                        {
-                            let ob = Arc::clone(&backend);
-                            let oh = old_handle.clone();
-                            let rt_h = tokio::runtime::Handle::current();
-                            let open_res = tokio::task::spawn_blocking(move || {
-                                let _enter = rt_h.enter();
-                                ob.open_transport(&oh)
-                            })
-                            .await;
-                            let old_tr = match open_res {
-                                Ok(Ok(tr)) => tr,
-                                Ok(Err(err)) => {
-                                    drop(home_lock);
-                                    let _ = reply_tx.send(Err(err));
-                                    return;
-                                }
-                                Err(join_err) => {
-                                    drop(home_lock);
-                                    let _ = reply_tx.send(Err(VmError::Backend {
-                                        backend: backend.name(),
-                                        message: format!(
-                                            "recycle open_transport task failed: {join_err}"
-                                        ),
-                                    }));
-                                    return;
-                                }
-                            };
-                            let send_res = tokio::time::timeout(
-                                Duration::from_secs(3),
-                                old_tr.send_control(ControlMessage::Shutdown {
-                                    grace_ms: 2_000,
-                                    fstrim: true,
-                                }),
-                            )
-                            .await;
-                            if !matches!(send_res, Ok(Ok(_))) {
-                                old_tr.close().await;
-                                drop(home_lock);
-                                let _ = reply_tx.send(Err(VmError::SessionSync(format!(
-                                    "refusing to recycle warm VM '{}': failed delivering graceful Shutdown to guest",
-                                    spec_owned.vm_id
-                                ))));
-                                return;
-                            }
-                            // Require EXPLICIT affirmative `__shutdown_ready__` confirmation
-                            // so unexpected disconnect/EOF/mux errors can NEVER be mistaken
-                            // for completed guest recovery!
-                            let outcome = old_tr
-                                .wait_for_shutdown_confirmed_or_refused(Duration::from_secs(16))
-                                .await;
-                            let explicit_refusal = old_tr.unpreserved_data_refusal();
-                            if outcome.is_ok() {
-                                let _ = old_tr.wait_for_closed(Duration::from_secs(3)).await;
-                            }
-                            old_tr.close().await;
-                            if let Err(reason) = outcome {
-                                let mut marker_note = String::new();
-                                if let Some(refusal) = explicit_refusal
-                                    && let Err(m_err) = write_unpreserved_projection_marker(
-                                        &spec_owned.layers.home_disk_path,
-                                        &spec_owned.vm_id,
-                                        &refusal,
-                                    )
-                                {
-                                    marker_note = format!("; warning: {m_err}");
-                                }
-                                drop(home_lock);
-                                let _ = reply_tx.send(Err(VmError::SessionSync(format!(
-                                    "refusing to recycle warm VM '{}': guest did not confirm safe Shutdown ({reason}{marker_note}); use `berth vm stop --force` if safe",
-                                    spec_owned.vm_id
-                                ))));
-                                return;
-                            }
-                            clear_unpreserved_projection_marker(&spec_owned.layers.home_disk_path);
-                        }
-                        let rb = Arc::clone(&backend);
-                        let rh = old_handle.clone();
-                        let rt_tok = session_owner_token.clone();
-                        let grace = config.shutdown_grace.min(Duration::from_secs(5));
-                        let recycle_res = tokio::task::spawn_blocking(move || {
-                            rb.shutdown_graceful_for_owner(&rh, true, grace, rt_tok.as_deref())
-                        })
-                        .await
-                        .map_err(|e| VmError::Backend {
-                            backend: backend.name(),
-                            message: format!("warm VM recycle shutdown task failed: {e}"),
-                        })
-                        .and_then(|r| r);
-                        if let Err(err) = recycle_res {
-                            drop(home_lock);
-                            let _ = reply_tx.send(Err(err));
-                            return;
-                        }
-                        if backend.owns_vm_lifetime_disk_lock()
-                            && spec_owned
-                                .layers
-                                .home_disk_path
-                                .parent()
-                                .is_some_and(Path::is_dir)
-                        {
-                            match HomeDiskLock::acquire(&spec_owned.layers.home_disk_path) {
-                                Ok(guard) => lifetime_pin_guard = Some(guard),
-                                Err(err) => {
-                                    drop(home_lock);
-                                    let _ = reply_tx.send(Err(err));
-                                    return;
-                                }
-                            }
-                        }
-                        if let Some(ref store) = image_store {
-                            let _ = store.release_ref(&spec_owned.vm_id);
-                        }
-                    } else {
-                        // Persisted non-running record whose generation or spec drifted:
-                        // hold the actual VM-lifetime `<home>.lock` atomically across
-                        // stale-entry cancellation + pin replacement so a direct-first
-                        // VM can NEVER lose its pin or race acquisition!
-                        if backend.owns_vm_lifetime_disk_lock()
-                            && spec_owned
-                                .layers
-                                .home_disk_path
-                                .parent()
-                                .is_some_and(Path::is_dir)
-                        {
-                            match HomeDiskLock::acquire(&spec_owned.layers.home_disk_path) {
-                                Ok(guard) => lifetime_pin_guard = Some(guard),
-                                Err(err) => {
-                                    drop(home_lock);
-                                    let _ = reply_tx.send(Err(err));
-                                    return;
-                                }
-                            }
-                        }
-                        let stale_handle = VmHandle {
-                            vm_id: warm.vm_id.clone(),
-                            account_key: spec_owned.account_key.clone(),
-                            backend_name: backend.name().to_string(),
-                            generation_id: warm
-                                .generation_id
-                                .clone()
-                                .unwrap_or_else(|| spec_owned.generation_id.clone()),
-                            runtime_id: warm.runtime_id.clone(),
-                            control_endpoint: String::new(),
-                            vsock_cid: spec_owned.vsock_cid,
-                            vsock_port: spec_owned.vsock_port,
-                            pid: None,
-                            created_at_unix: warm.last_used_unix,
-                        };
-                        let rb = Arc::clone(&backend);
-                        let clear_res = tokio::task::spawn_blocking(move || {
-                            rb.cancel_persisted_warm_vm(&stale_handle)
+                        let inspect_backend = Arc::clone(&backend);
+                        let inspect_vm_id = spec_owned.vm_id.clone();
+                        let inspect_token = session_owner_token.clone();
+                        let inspect_res = tokio::task::spawn_blocking(move || {
+                            inspect_backend
+                                .inspect_warm_vm_for_owner(&inspect_vm_id, inspect_token.as_deref())
                         })
                         .await;
-                        // Require confirmed successful cancellation before touching pins!
-                        match clear_res {
-                            Ok(Ok(())) => {}
+                        match inspect_res {
+                            Ok(Ok(Some(warm))) if warm.active_connections > 0 => {
+                                if multi_session_vmhost
+                                    && warm.state.eq_ignore_ascii_case("Running")
+                                {
+                                    let match_backend = Arc::clone(&backend);
+                                    let match_warm = warm.clone();
+                                    let match_spec = spec_owned.clone();
+                                    let match_res = tokio::task::spawn_blocking(move || {
+                                        match_backend.warm_vm_matches_spec(&match_warm, &match_spec)
+                                    })
+                                    .await;
+                                    match match_res {
+                                        Ok(Ok(true)) => break Some(warm),
+                                        Ok(Ok(false)) => {
+                                            if !config.home_lock_wait_timeout.is_zero()
+                                                && Instant::now() < lock_deadline
+                                            {
+                                                let rem = lock_deadline
+                                                    .saturating_duration_since(Instant::now());
+                                                tokio::select! {
+                                                    biased;
+                                                    _ = reply_tx.closed() => {
+                                                        drop(home_lock);
+                                                        return;
+                                                    }
+                                                    _ = tokio::time::sleep(rem.min(Duration::from_millis(100))) => {}
+                                                }
+                                                continue;
+                                            }
+                                            drop(home_lock);
+                                            let _ = reply_tx.send(Err(VmError::LockConflict(format!(
+                                                "warm VM '{}' has {} active sibling session(s) connected with a different generation/region; close active sessions or select another account with `--account`",
+                                                spec_owned.vm_id, warm.active_connections
+                                            ))));
+                                            return;
+                                        }
+                                        Ok(Err(err)) => {
+                                            drop(home_lock);
+                                            let _ = reply_tx.send(Err(err));
+                                            return;
+                                        }
+                                        Err(join_err) => {
+                                            drop(home_lock);
+                                            let _ = reply_tx.send(Err(VmError::Backend {
+                                                backend: backend.name(),
+                                                message: format!(
+                                                    "warm_vm_matches_spec task failed: {join_err}"
+                                                ),
+                                            }));
+                                            return;
+                                        }
+                                    }
+                                }
+                                if !config.home_lock_wait_timeout.is_zero()
+                                    && Instant::now() < lock_deadline
+                                {
+                                    let rem =
+                                        lock_deadline.saturating_duration_since(Instant::now());
+                                    tokio::select! {
+                                        biased;
+                                        _ = reply_tx.closed() => {
+                                            drop(home_lock);
+                                            return;
+                                        }
+                                        _ = tokio::time::sleep(rem.min(Duration::from_millis(100))) => {}
+                                    }
+                                    continue;
+                                }
+                                drop(home_lock);
+                                let _ = reply_tx.send(Err(VmError::LockConflict(format!(
+                                    "warm VM '{}' has {} active session(s) connected; wait for it to finish or select another account with `--account`",
+                                    spec_owned.vm_id, warm.active_connections
+                                ))));
+                                return;
+                            }
+                            Ok(Ok(Some(warm))) if warm.state.eq_ignore_ascii_case("Prewarming") => {
+                                // An in-flight startup pre-warm holds `<home>.lock` inside the
+                                // daemon; wait cleanly until it finishes or fails rather than
+                                // mistaking it for a competing direct VM.
+                                if !config.home_lock_wait_timeout.is_zero()
+                                    && Instant::now() < lock_deadline
+                                {
+                                    let rem =
+                                        lock_deadline.saturating_duration_since(Instant::now());
+                                    tokio::select! {
+                                        biased;
+                                        _ = reply_tx.closed() => {
+                                            drop(home_lock);
+                                            return;
+                                        }
+                                        _ = tokio::time::sleep(rem.min(Duration::from_millis(100))) => {}
+                                    }
+                                    continue;
+                                }
+                                drop(home_lock);
+                                let _ = reply_tx.send(Err(VmError::LockConflict(format!(
+                                    "warm VM '{}' is currently pre-warming on the host daemon; retry shortly",
+                                    spec_owned.vm_id
+                                ))));
+                                return;
+                            }
+                            Ok(Ok(Some(warm))) => break Some(warm),
+                            Ok(Ok(None)) => {
+                                inspection_confirmed_absent = true;
+                                break None;
+                            }
                             Ok(Err(err)) => {
-                                drop(lifetime_pin_guard);
+                                // Fail closed on inconclusive warm-VM inspection so we NEVER
+                                // fall through to EnsureVm or bypass projection markers.
                                 drop(home_lock);
                                 let _ = reply_tx.send(Err(err));
                                 return;
                             }
                             Err(join_err) => {
-                                drop(lifetime_pin_guard);
+                                drop(home_lock);
+                                let _ = reply_tx.send(Err(VmError::Backend {
+                                    backend: backend.name(),
+                                    message: format!("warm VM inspection task failed: {join_err}"),
+                                }));
+                                return;
+                            }
+                        }
+                    };
+
+                    if let Some(warm) = warm_info {
+                        let match_backend = Arc::clone(&backend);
+                        let match_warm = warm.clone();
+                        let match_spec = spec_owned.clone();
+                        let matches = match tokio::task::spawn_blocking(move || {
+                            match_backend.warm_vm_matches_spec(&match_warm, &match_spec)
+                        })
+                        .await
+                        {
+                            Ok(Ok(m)) => m,
+                            Ok(Err(err)) => {
+                                // Never misclassify a spec-comparison error as drift and
+                                // trigger destructive recycling; fail closed preserving VM.
+                                drop(home_lock);
+                                let _ = reply_tx.send(Err(err));
+                                return;
+                            }
+                            Err(join_err) => {
                                 drop(home_lock);
                                 let _ = reply_tx.send(Err(VmError::Backend {
                                     backend: backend.name(),
                                     message: format!(
-                                        "persisted warm VM cancellation task failed: {join_err}"
+                                        "warm_vm_matches_spec task failed: {join_err}"
                                     ),
                                 }));
                                 return;
+                            }
+                        };
+
+                        if matches {
+                            warm_reattach_candidate = true;
+                            break 'preflight;
+                        }
+
+                        // Any mutating transition (idle drift recycle or persisted-record
+                        // cancellation) requires EXCLUSIVE `.session.lock` ownership BEFORE
+                        // modifying pins, recycling, or cold-booting (P1-1).
+                        if home_lock.is_shared() {
+                            drop(home_lock);
+                            match HomeDiskLock::acquire_session(&spec_owned.layers.home_disk_path) {
+                                Ok(excl) => {
+                                    session_owner_token = excl.owner_token().map(str::to_string);
+                                    home_lock = excl;
+                                    // Re-inspect under exclusive ownership in case a sibling
+                                    // transitioned or booted the VM while we upgraded.
+                                    continue 'preflight;
+                                }
+                                Err(VmError::LockConflict(_))
+                                    if !config.home_lock_wait_timeout.is_zero()
+                                        && Instant::now() < lock_deadline =>
+                                {
+                                    let rem =
+                                        lock_deadline.saturating_duration_since(Instant::now());
+                                    tokio::select! {
+                                        biased;
+                                        _ = reply_tx.closed() => return,
+                                        _ = tokio::time::sleep(rem.min(Duration::from_millis(100))) => {}
+                                    }
+                                    // Re-acquire shared lock and re-inspect (sibling may have
+                                    // finished booting/recycling and downgraded to shared!).
+                                    home_lock = loop {
+                                        if reply_tx.is_closed() {
+                                            return;
+                                        }
+                                        match HomeDiskLock::acquire_session_shared(
+                                            &spec_owned.layers.home_disk_path,
+                                        ) {
+                                            Ok(sh) => break sh,
+                                            Err(VmError::LockConflict(_))
+                                                if Instant::now() < lock_deadline =>
+                                            {
+                                                let rem2 = lock_deadline
+                                                    .saturating_duration_since(Instant::now());
+                                                tokio::select! {
+                                                    biased;
+                                                    _ = reply_tx.closed() => return,
+                                                    _ = tokio::time::sleep(rem2.min(Duration::from_millis(100))) => {}
+                                                }
+                                            }
+                                            Err(err) => {
+                                                let _ = reply_tx.send(Err(err));
+                                                return;
+                                            }
+                                        }
+                                    };
+                                    session_owner_token = None;
+                                    continue 'preflight;
+                                }
+                                Err(VmError::LockConflict(_)) => {
+                                    let _ = reply_tx.send(Err(VmError::LockConflict(format!(
+                                        "warm VM '{}' became busy with another active session before idle drift recycle; close active sessions or select another account with `--account`",
+                                        spec_owned.vm_id
+                                    ))));
+                                    return;
+                                }
+                                Err(err) => {
+                                    let _ = reply_tx.send(Err(err));
+                                    return;
+                                }
+                            }
+                        }
+
+                        if warm.state.eq_ignore_ascii_case("Running") {
+                            if let Some(marker_reason) = read_unpreserved_projection_marker(
+                                &spec_owned.layers.home_disk_path,
+                            ) {
+                                drop(home_lock);
+                                let _ = reply_tx.send(Err(VmError::SessionSync(format!(
+                                    "refusing to recycle warm VM '{}' due to unresolved projection marker: {marker_reason}",
+                                    spec_owned.vm_id
+                                ))));
+                                return;
+                            }
+                            tracing::info!(
+                                vm_id = %spec_owned.vm_id,
+                                old_gen = ?warm.generation_id,
+                                new_gen = %spec_owned.generation_id,
+                                "idle warm VM drifted (generation/region/spec); recycling cleanly"
+                            );
+                            let old_handle = VmHandle {
+                                vm_id: warm.vm_id.clone(),
+                                account_key: spec_owned.account_key.clone(),
+                                backend_name: backend.name().to_string(),
+                                generation_id: warm
+                                    .generation_id
+                                    .clone()
+                                    .unwrap_or_else(|| spec_owned.generation_id.clone()),
+                                runtime_id: warm.runtime_id.clone(),
+                                control_endpoint: warm.control_endpoint.clone().unwrap_or_default(),
+                                vsock_cid: spec_owned.vsock_cid,
+                                vsock_port: spec_owned.vsock_port,
+                                pid: None,
+                                created_at_unix: warm.last_used_unix,
+                            };
+                            // Send graceful guest Shutdown (with fstrim) and wait strictly
+                            // beyond guestd's 13s refusal window before recycling!
+                            if backend.name() == "hcs"
+                                || (!old_handle.control_endpoint.is_empty()
+                                    && backend.name() != "fake")
+                            {
+                                let ob = Arc::clone(&backend);
+                                let oh = old_handle.clone();
+                                let rt_h = tokio::runtime::Handle::current();
+                                let open_res = tokio::task::spawn_blocking(move || {
+                                    let _enter = rt_h.enter();
+                                    ob.open_transport(&oh)
+                                })
+                                .await;
+                                let old_tr = match open_res {
+                                    Ok(Ok(tr)) => tr,
+                                    Ok(Err(err)) => {
+                                        drop(home_lock);
+                                        let _ = reply_tx.send(Err(err));
+                                        return;
+                                    }
+                                    Err(join_err) => {
+                                        drop(home_lock);
+                                        let _ = reply_tx.send(Err(VmError::Backend {
+                                            backend: backend.name(),
+                                            message: format!(
+                                                "recycle open_transport task failed: {join_err}"
+                                            ),
+                                        }));
+                                        return;
+                                    }
+                                };
+                                let send_res = tokio::time::timeout(
+                                    Duration::from_secs(3),
+                                    old_tr.send_control(ControlMessage::Shutdown {
+                                        grace_ms: 2_000,
+                                        fstrim: true,
+                                    }),
+                                )
+                                .await;
+                                if !matches!(send_res, Ok(Ok(_))) {
+                                    old_tr.close().await;
+                                    drop(home_lock);
+                                    let _ = reply_tx.send(Err(VmError::SessionSync(format!(
+                                        "refusing to recycle warm VM '{}': failed delivering graceful Shutdown to guest",
+                                        spec_owned.vm_id
+                                    ))));
+                                    return;
+                                }
+                                // Require EXPLICIT affirmative `__shutdown_ready__` confirmation
+                                // while distinguishing `E_VM_BUSY` from unpreserved volatile data!
+                                let outcome = old_tr
+                                    .wait_for_shutdown_confirmed_or_refused_outcome(
+                                        Duration::from_secs(16),
+                                    )
+                                    .await;
+                                if outcome.is_ok() {
+                                    let _ = old_tr.wait_for_closed(Duration::from_secs(3)).await;
+                                }
+                                old_tr.close().await;
+                                match outcome {
+                                    Ok(()) => {}
+                                    Err(ShutdownWaitError::VmBusy(reason)) => {
+                                        drop(home_lock);
+                                        let _ = reply_tx.send(Err(VmError::LockConflict(format!(
+                                            "refusing to recycle warm VM '{}': shared VM is busy ({reason})",
+                                            spec_owned.vm_id
+                                        ))));
+                                        return;
+                                    }
+                                    Err(ShutdownWaitError::UnpreservedData(refusal)) => {
+                                        let mut marker_note = String::new();
+                                        if let Err(m_err) = write_unpreserved_projection_marker(
+                                            &spec_owned.layers.home_disk_path,
+                                            &spec_owned.vm_id,
+                                            &refusal,
+                                        ) {
+                                            marker_note = format!("; warning: {m_err}");
+                                        }
+                                        drop(home_lock);
+                                        let _ = reply_tx.send(Err(VmError::SessionSync(format!(
+                                            "refusing to recycle warm VM '{}': guest refused Shutdown to protect volatile data ({refusal}{marker_note}); use `berth vm stop --force` if safe",
+                                            spec_owned.vm_id
+                                        ))));
+                                        return;
+                                    }
+                                    Err(ShutdownWaitError::Unconfirmed(reason)) => {
+                                        drop(home_lock);
+                                        let _ = reply_tx.send(Err(VmError::SessionSync(format!(
+                                            "refusing to recycle warm VM '{}': guest did not confirm safe Shutdown ({reason}); use `berth vm stop --force` if safe",
+                                            spec_owned.vm_id
+                                        ))));
+                                        return;
+                                    }
+                                }
+                                clear_unpreserved_projection_marker(
+                                    &spec_owned.layers.home_disk_path,
+                                );
+                            }
+                            let rb = Arc::clone(&backend);
+                            let rh = old_handle.clone();
+                            let rt_tok = session_owner_token.clone();
+                            let grace = config.shutdown_grace.min(Duration::from_secs(5));
+                            let recycle_res = tokio::task::spawn_blocking(move || {
+                                rb.shutdown_graceful_for_owner(&rh, true, grace, rt_tok.as_deref())
+                            })
+                            .await
+                            .map_err(|e| VmError::Backend {
+                                backend: backend.name(),
+                                message: format!("warm VM recycle shutdown task failed: {e}"),
+                            })
+                            .and_then(|r| r);
+                            if let Err(err) = recycle_res {
+                                drop(home_lock);
+                                let _ = reply_tx.send(Err(err));
+                                return;
+                            }
+                            if use_session_lock
+                                && spec_owned
+                                    .layers
+                                    .home_disk_path
+                                    .parent()
+                                    .is_some_and(Path::is_dir)
+                            {
+                                match HomeDiskLock::acquire(&spec_owned.layers.home_disk_path) {
+                                    Ok(guard) => lifetime_pin_guard = Some(guard),
+                                    Err(err) => {
+                                        drop(home_lock);
+                                        let _ = reply_tx.send(Err(err));
+                                        return;
+                                    }
+                                }
+                            }
+                            if let Some(ref store) = image_store {
+                                let _ = store.release_ref(&spec_owned.vm_id);
+                            }
+                            break 'preflight;
+                        } else {
+                            // Persisted non-running record whose generation or spec drifted:
+                            // hold the actual VM-lifetime `<home>.lock` atomically across
+                            // stale-entry cancellation + pin replacement so a direct-first
+                            // VM can NEVER lose its pin or race acquisition!
+                            if use_session_lock
+                                && spec_owned
+                                    .layers
+                                    .home_disk_path
+                                    .parent()
+                                    .is_some_and(Path::is_dir)
+                            {
+                                match HomeDiskLock::acquire(&spec_owned.layers.home_disk_path) {
+                                    Ok(guard) => lifetime_pin_guard = Some(guard),
+                                    Err(err) => {
+                                        drop(home_lock);
+                                        let _ = reply_tx.send(Err(err));
+                                        return;
+                                    }
+                                }
+                            }
+                            let stale_handle = VmHandle {
+                                vm_id: warm.vm_id.clone(),
+                                account_key: spec_owned.account_key.clone(),
+                                backend_name: backend.name().to_string(),
+                                generation_id: warm
+                                    .generation_id
+                                    .clone()
+                                    .unwrap_or_else(|| spec_owned.generation_id.clone()),
+                                runtime_id: warm.runtime_id.clone(),
+                                control_endpoint: String::new(),
+                                vsock_cid: spec_owned.vsock_cid,
+                                vsock_port: spec_owned.vsock_port,
+                                pid: None,
+                                created_at_unix: warm.last_used_unix,
+                            };
+                            let rb = Arc::clone(&backend);
+                            let clear_res = tokio::task::spawn_blocking(move || {
+                                rb.cancel_persisted_warm_vm(&stale_handle)
+                            })
+                            .await;
+                            // Require confirmed successful cancellation before touching pins!
+                            match clear_res {
+                                Ok(Ok(())) => {}
+                                Ok(Err(err)) => {
+                                    drop(lifetime_pin_guard);
+                                    drop(home_lock);
+                                    let _ = reply_tx.send(Err(err));
+                                    return;
+                                }
+                                Err(join_err) => {
+                                    drop(lifetime_pin_guard);
+                                    drop(home_lock);
+                                    let _ = reply_tx.send(Err(VmError::Backend {
+                                        backend: backend.name(),
+                                        message: format!(
+                                            "persisted warm VM cancellation task failed: {join_err}"
+                                        ),
+                                    }));
+                                    return;
+                                }
+                            }
+                            if let Some(ref store) = image_store
+                                && let Ok(refs) = store.list_refs()
+                                && let Some(pinned_gen) = refs.get(&spec_owned.vm_id)
+                                && pinned_gen != &spec_owned.generation_id
+                            {
+                                let _ = store.release_ref(&spec_owned.vm_id);
+                            }
+                            break 'preflight;
+                        }
+                    } else if inspection_confirmed_absent {
+                        // Cold boot path: MUST hold EXCLUSIVE `.session.lock` BEFORE
+                        // touching pins, launching `ensure_vm_for_owner`, opening
+                        // transport, or entering any cold-boot rollback so no sibling
+                        // can attach to a freshly-booted VM mid-initialization (P1-1)!
+                        if home_lock.is_shared() {
+                            drop(home_lock);
+                            match HomeDiskLock::acquire_session(&spec_owned.layers.home_disk_path) {
+                                Ok(excl) => {
+                                    session_owner_token = excl.owner_token().map(str::to_string);
+                                    home_lock = excl;
+                                    // Re-inspect under exclusive ownership in case a sibling
+                                    // finished cold-booting while we waited to upgrade!
+                                    continue 'preflight;
+                                }
+                                Err(VmError::LockConflict(_))
+                                    if !config.home_lock_wait_timeout.is_zero()
+                                        && Instant::now() < lock_deadline =>
+                                {
+                                    let rem =
+                                        lock_deadline.saturating_duration_since(Instant::now());
+                                    tokio::select! {
+                                        biased;
+                                        _ = reply_tx.closed() => return,
+                                        _ = tokio::time::sleep(rem.min(Duration::from_millis(100))) => {}
+                                    }
+                                    home_lock = loop {
+                                        if reply_tx.is_closed() {
+                                            return;
+                                        }
+                                        match HomeDiskLock::acquire_session_shared(
+                                            &spec_owned.layers.home_disk_path,
+                                        ) {
+                                            Ok(sh) => break sh,
+                                            Err(VmError::LockConflict(_))
+                                                if Instant::now() < lock_deadline =>
+                                            {
+                                                let rem2 = lock_deadline
+                                                    .saturating_duration_since(Instant::now());
+                                                tokio::select! {
+                                                    biased;
+                                                    _ = reply_tx.closed() => return,
+                                                    _ = tokio::time::sleep(rem2.min(Duration::from_millis(100))) => {}
+                                                }
+                                            }
+                                            Err(err) => {
+                                                let _ = reply_tx.send(Err(err));
+                                                return;
+                                            }
+                                        }
+                                    };
+                                    session_owner_token = None;
+                                    continue 'preflight;
+                                }
+                                Err(VmError::LockConflict(_)) => {
+                                    let _ = reply_tx.send(Err(VmError::LockConflict(format!(
+                                        "warm VM '{}' is busy with another session during cold boot; retry or select another account with `--account`",
+                                        spec_owned.vm_id
+                                    ))));
+                                    return;
+                                }
+                                Err(err) => {
+                                    let _ = reply_tx.send(Err(err));
+                                    return;
+                                }
+                            }
+                        }
+                        // Hold `<home>.lock` atomically across stale-pin release and
+                        // `ImagePin::acquire` so a direct-first VM can NEVER lose its
+                        // generation pin or race in between!
+                        if use_session_lock
+                            && spec_owned
+                                .layers
+                                .home_disk_path
+                                .parent()
+                                .is_some_and(Path::is_dir)
+                        {
+                            match HomeDiskLock::acquire(&spec_owned.layers.home_disk_path) {
+                                Ok(guard) => lifetime_pin_guard = Some(guard),
+                                Err(err) => {
+                                    drop(home_lock);
+                                    let _ = reply_tx.send(Err(err));
+                                    return;
+                                }
                             }
                         }
                         if let Some(ref store) = image_store
@@ -1270,37 +1812,72 @@ impl VmManager {
                             && let Some(pinned_gen) = refs.get(&spec_owned.vm_id)
                             && pinned_gen != &spec_owned.generation_id
                         {
+                            // Confirmed no live VM with this vm_id is running; release stale
+                            // pin left by a prior warm VM before acquiring the new generation pin.
                             let _ = store.release_ref(&spec_owned.vm_id);
                         }
+                        break 'preflight;
+                    } else {
+                        break 'preflight;
                     }
-                } else if inspection_confirmed_absent {
-                    // Hold `<home>.lock` atomically across stale-pin release and
-                    // `ImagePin::acquire` so a direct-first VM can NEVER lose its
-                    // generation pin or race in between!
-                    if backend.owns_vm_lifetime_disk_lock()
-                        && spec_owned
-                            .layers
-                            .home_disk_path
-                            .parent()
-                            .is_some_and(Path::is_dir)
+                }
+            } else if use_session_lock {
+                // Direct-mode launch (`BERTH_VM_NO_WARM=1`) against a daemon that
+                // owns `<home>.lock` (P1-8): verify with the daemon AND acquire
+                // `<home>.lock` temporarily across `ImagePin::acquire` + writable
+                // rootfs cloning so direct mode can NEVER clobber a running/prewarming
+                // warm VM's rootfs or generation pin (works across BOTH native OS
+                // locks and WSL2 <-> Windows Named Pipe!).
+                let inspect_backend = Arc::clone(&backend);
+                let inspect_vm_id = spec_owned.vm_id.clone();
+                let inspect_token = session_owner_token.clone();
+                match tokio::task::spawn_blocking(move || {
+                    inspect_backend
+                        .inspect_warm_vm_for_owner(&inspect_vm_id, inspect_token.as_deref())
+                })
+                .await
+                {
+                    Ok(Ok(Some(warm)))
+                        if warm.state.eq_ignore_ascii_case("Running")
+                            || warm.state.eq_ignore_ascii_case("Prewarming") =>
                     {
-                        match HomeDiskLock::acquire(&spec_owned.layers.home_disk_path) {
-                            Ok(guard) => lifetime_pin_guard = Some(guard),
-                            Err(err) => {
-                                drop(home_lock);
-                                let _ = reply_tx.send(Err(err));
-                                return;
-                            }
+                        drop(home_lock);
+                        let _ = reply_tx.send(Err(VmError::LockConflict(format!(
+                            "warm VM '{}' is already {} on the host daemon; stop it with `berth vm stop` before launching with BERTH_VM_NO_WARM=1",
+                            spec_owned.vm_id, warm.state
+                        ))));
+                        return;
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        drop(home_lock);
+                        let _ = reply_tx.send(Err(err));
+                        return;
+                    }
+                    Err(join_err) => {
+                        drop(home_lock);
+                        let _ = reply_tx.send(Err(VmError::Backend {
+                            backend: backend.name(),
+                            message: format!(
+                                "direct-mode warm VM inspection task failed: {join_err}"
+                            ),
+                        }));
+                        return;
+                    }
+                }
+                if spec_owned
+                    .layers
+                    .home_disk_path
+                    .parent()
+                    .is_some_and(Path::is_dir)
+                {
+                    match HomeDiskLock::acquire(&spec_owned.layers.home_disk_path) {
+                        Ok(guard) => lifetime_pin_guard = Some(guard),
+                        Err(err) => {
+                            drop(home_lock);
+                            let _ = reply_tx.send(Err(err));
+                            return;
                         }
-                    }
-                    if let Some(ref store) = image_store
-                        && let Ok(refs) = store.list_refs()
-                        && let Some(pinned_gen) = refs.get(&spec_owned.vm_id)
-                        && pinned_gen != &spec_owned.generation_id
-                    {
-                        // Confirmed no live VM with this vm_id is running; release stale
-                        // pin left by a prior warm VM before acquiring the new generation pin.
-                        let _ = store.release_ref(&spec_owned.vm_id);
                     }
                 }
             }
@@ -1319,10 +1896,8 @@ impl VmManager {
                 }
                 None => None,
             };
-            // Pin transition is now committed on disk; release `<home>.lock` right
-            // before handing off to the daemon's `ensure_vm_for_owner` which acquires it.
-            drop(lifetime_pin_guard);
             if reply_tx.is_closed() {
+                drop(lifetime_pin_guard);
                 let resources =
                     VmResourceLease::new(home_lock, direct_session_lock, image_pin, None);
                 if warm_reattach_candidate {
@@ -1342,13 +1917,14 @@ impl VmManager {
             // legacy HCS). Persistent host daemons (`berth-vmhost` / `unix_vmhost`)
             // clone natively ONLY on cold boot / recycle / pre-warm so warm attach
             // never copies or clobbers an open root disk.
-            if !backend.manages_writable_root_clone()
+            if !strategy.manages_writable_root_clone
                 && ensure_spec.layers.effective_base_fs_format() == "ext4"
                 && ensure_spec.layers.initrd_path.is_none()
                 && ensure_spec.layers.base_layer_path.is_file()
             {
                 #[cfg(unix)]
                 if crate::vm::unix_vmhost::has_live_hypervisor_socket_in(&ensure_spec.runtime_dir) {
+                    drop(lifetime_pin_guard);
                     let resources =
                         VmResourceLease::new(home_lock, direct_session_lock, image_pin, None);
                     resources.detach_preserving_vm_resources();
@@ -1374,6 +1950,7 @@ impl VmManager {
                         disposable_root_path = Some(clone_path);
                     }
                     Ok(Err(err)) => {
+                        drop(lifetime_pin_guard);
                         let resources =
                             VmResourceLease::new(home_lock, direct_session_lock, image_pin, None);
                         resources.release_confirmed();
@@ -1381,6 +1958,7 @@ impl VmManager {
                         return;
                     }
                     Err(join_err) => {
+                        drop(lifetime_pin_guard);
                         let resources =
                             VmResourceLease::new(home_lock, direct_session_lock, image_pin, None);
                         resources.release_confirmed();
@@ -1392,8 +1970,13 @@ impl VmManager {
                     }
                 }
             }
+            // Pin transition and any direct rootfs preparation are committed;
+            // release `<home>.lock` right before handing off to the daemon's
+            // `ensure_vm_for_owner` which acquires it while we still hold
+            // EXCLUSIVE `.session.lock`!
+            drop(lifetime_pin_guard);
 
-            let resources = VmResourceLease::new(
+            let mut resources = VmResourceLease::new(
                 home_lock,
                 direct_session_lock,
                 image_pin,
@@ -1497,6 +2080,8 @@ impl VmManager {
                         true,
                         resources,
                         &retained,
+                        None,
+                        true,
                     )
                     .await;
                 }
@@ -1543,8 +2128,26 @@ impl VmManager {
                         ))));
                         return;
                     }
-                    // Before self-healing, affirmatively confirm the warm VM is idle
-                    // (failed activity reinspection MUST fail closed, never assume idle!).
+                    // Upgrade to exclusive session lock FIRST, then affirmatively
+                    // confirm the warm VM is idle, matches the exact `runtime_id`,
+                    // and has no durable projection marker under exclusive ownership
+                    // before self-healing via `force_kill`.
+                    if let Err(err) = resources.try_upgrade_shared_home_lock() {
+                        resources.detach_preserving_vm_resources();
+                        let _ = reply_tx.send(Err(err));
+                        return;
+                    }
+                    if let Some(marker_reason) =
+                        read_unpreserved_projection_marker(&spec_owned.layers.home_disk_path)
+                    {
+                        resources.detach_preserving_vm_resources();
+                        let _ = reply_tx.send(Err(VmError::SessionSync(format!(
+                            "refusing self-heal force_kill on warm VM '{}' due to unresolved projection marker: {marker_reason}",
+                            handle.vm_id
+                        ))));
+                        return;
+                    }
+                    session_owner_token = resources.session_owner_token().map(str::to_string);
                     let check_backend = Arc::clone(&backend);
                     let check_vm_id = handle.vm_id.clone();
                     let check_token = session_owner_token.clone();
@@ -1553,46 +2156,93 @@ impl VmManager {
                             .inspect_warm_vm_for_owner(&check_vm_id, check_token.as_deref())
                     })
                     .await;
-                    let confirmed_idle_or_absent = match reinspect {
-                        Ok(Ok(None)) => true,
-                        Ok(Ok(Some(w))) => w.activity_known && w.active_connections == 0,
-                        Ok(Err(_)) | Err(_) => false,
-                    };
-                    if !confirmed_idle_or_absent {
-                        resources.detach_preserving_vm_resources();
-                        let _ = reply_tx.send(Err(VmError::LockConflict(format!(
-                            "warm VM '{}' is busy or activity could not be confirmed idle after transport error ({first_err}); preserving live VM",
-                            handle.vm_id
-                        ))));
-                        return;
+                    enum SelfHealAction {
+                        ColdBootAlreadyAbsent,
+                        ForceKillThenColdBoot,
+                        Refuse(VmError),
                     }
+                    let self_heal_action = match reinspect {
+                        Ok(Ok(None)) => SelfHealAction::ColdBootAlreadyAbsent,
+                        Ok(Ok(Some(w))) => {
+                            let identity_and_idle_ok = w.activity_known
+                                && w.active_connections == 0
+                                && !w.has_unpreserved_projection
+                                && !w.runtime_id.is_empty()
+                                && w.runtime_id == handle.runtime_id;
+                            if !identity_and_idle_ok {
+                                SelfHealAction::Refuse(VmError::LockConflict(format!(
+                                    "warm VM '{}' is busy, replaced, or activity could not be confirmed idle after transport error ({first_err}); preserving live VM",
+                                    handle.vm_id
+                                )))
+                            } else if !backend.confirmed_single_session_vmhost() {
+                                // Round 9/10 P1-1: On multi-session VM hosts (or whenever
+                                // capability discovery could not affirmatively confirm a
+                                // legacy single-session daemon), a crashed sibling may still
+                                // have guest-side phantom recovery running inside
+                                // `berth-guestd`'s reaper barrier without setting a host
+                                // marker; prohibit automatic self-heal `force_kill` while the
+                                // VM is live without explicit guest `__shutdown_ready__`!
+                                SelfHealAction::Refuse(VmError::SessionSync(format!(
+                                    "refusing automatic self-heal force_kill on live multi-session warm VM '{}' after transport error ({first_err}) without explicit guest shutdown confirmation; keeping VM alive to protect sibling recovery (use `berth vm stop --force` to discard)",
+                                    handle.vm_id
+                                )))
+                            } else {
+                                SelfHealAction::ForceKillThenColdBoot
+                            }
+                        }
+                        Ok(Err(_)) | Err(_) => {
+                            SelfHealAction::Refuse(VmError::LockConflict(format!(
+                                "warm VM '{}' activity could not be confirmed after transport error ({first_err}); preserving live VM",
+                                handle.vm_id
+                            )))
+                        }
+                    };
 
-                    // Self-heal once if an idle warm VM stopped responding on vsock:
-                    // require confirmed force-kill before performing one fresh cold boot.
-                    tracing::warn!(
-                        vm_id = %handle.vm_id,
-                        error = %first_err,
-                        "open_transport failed on idle warm VM; recycling cleanly onto fresh cold boot"
-                    );
-                    let kill_backend = Arc::clone(&backend);
-                    let kill_handle = handle.clone();
-                    let kill_res =
-                        tokio::task::spawn_blocking(move || kill_backend.force_kill(&kill_handle))
-                            .await;
-                    match kill_res {
-                        Ok(Ok(())) => {}
-                        Ok(Err(kill_err)) => {
+                    match self_heal_action {
+                        SelfHealAction::Refuse(err) => {
                             resources.detach_preserving_vm_resources();
-                            let _ = reply_tx.send(Err(kill_err));
+                            let _ = reply_tx.send(Err(err));
                             return;
                         }
-                        Err(join_err) => {
-                            resources.detach_preserving_vm_resources();
-                            let _ = reply_tx.send(Err(VmError::Backend {
-                                backend: backend.name(),
-                                message: format!("force_kill retry task failed: {join_err}"),
-                            }));
-                            return;
+                        SelfHealAction::ColdBootAlreadyAbsent => {
+                            tracing::warn!(
+                                vm_id = %handle.vm_id,
+                                error = %first_err,
+                                "open_transport failed on warm VM that already exited; performing fresh cold boot"
+                            );
+                        }
+                        SelfHealAction::ForceKillThenColdBoot => {
+                            // Self-heal once if a single-session idle warm VM stopped responding on
+                            // vsock: require confirmed force-kill before one fresh cold boot.
+                            tracing::warn!(
+                                vm_id = %handle.vm_id,
+                                error = %first_err,
+                                "open_transport failed on idle warm VM; recycling cleanly onto fresh cold boot"
+                            );
+                            let kill_backend = Arc::clone(&backend);
+                            let kill_handle = handle.clone();
+                            let kill_res = tokio::task::spawn_blocking(move || {
+                                kill_backend.force_kill(&kill_handle)
+                            })
+                            .await;
+                            match kill_res {
+                                Ok(Ok(())) => {}
+                                Ok(Err(kill_err)) => {
+                                    resources.detach_preserving_vm_resources();
+                                    let _ = reply_tx.send(Err(kill_err));
+                                    return;
+                                }
+                                Err(join_err) => {
+                                    resources.detach_preserving_vm_resources();
+                                    let _ = reply_tx.send(Err(VmError::Backend {
+                                        backend: backend.name(),
+                                        message: format!(
+                                            "force_kill retry task failed: {join_err}"
+                                        ),
+                                    }));
+                                    return;
+                                }
+                            }
                         }
                     }
                     let cold_backend = Arc::clone(&backend);
@@ -1616,6 +2266,13 @@ impl VmManager {
                             .await
                             {
                                 Ok(Ok(t)) => t,
+                                Ok(Err(
+                                    err @ (VmError::LockConflict(_) | VmError::SessionSync(_)),
+                                )) => {
+                                    resources.detach_preserving_vm_resources();
+                                    let _ = reply_tx.send(Err(err));
+                                    return;
+                                }
                                 Ok(Err(err)) => {
                                     let _ = terminate_and_release_or_retain(
                                         &backend,
@@ -1626,6 +2283,8 @@ impl VmManager {
                                         true,
                                         resources,
                                         &retained,
+                                        None,
+                                        true,
                                     )
                                     .await;
                                     let _ = reply_tx.send(Err(err));
@@ -1641,6 +2300,8 @@ impl VmManager {
                                         true,
                                         resources,
                                         &retained,
+                                        None,
+                                        true,
                                     )
                                     .await;
                                     let _ = reply_tx.send(Err(VmError::Backend {
@@ -1685,6 +2346,11 @@ impl VmManager {
                         }
                     }
                 }
+                Ok(Err(err @ (VmError::LockConflict(_) | VmError::SessionSync(_)))) => {
+                    resources.detach_preserving_vm_resources();
+                    let _ = reply_tx.send(Err(err));
+                    return;
+                }
                 Ok(Err(err)) => {
                     let _ = terminate_and_release_or_retain(
                         &backend,
@@ -1695,6 +2361,8 @@ impl VmManager {
                         true,
                         resources,
                         &retained,
+                        None,
+                        true,
                     )
                     .await;
                     let _ = reply_tx.send(Err(err));
@@ -1713,6 +2381,8 @@ impl VmManager {
                             true,
                             resources,
                             &retained,
+                            None,
+                            true,
                         )
                         .await;
                     }
@@ -1738,9 +2408,37 @@ impl VmManager {
                         true,
                         resources,
                         &retained,
+                        None,
+                        true,
                     )
                     .await;
                 }
+                return;
+            }
+
+            // Downgrade Exclusive -> Shared ONLY AFTER `open_transport` +
+            // admission checks succeed, failing closed if the OS downgrade fails
+            // (P1-1 + P2-2).
+            if multi_session_vmhost && let Err(err) = resources.downgrade_home_lock_to_shared() {
+                transport.close().await;
+                if !warm_reattach_candidate && resources.has_confirmed_exclusive_home_lock() {
+                    let _ = terminate_and_release_or_retain(
+                        &backend,
+                        &handle,
+                        None,
+                        false,
+                        Duration::ZERO,
+                        true,
+                        resources,
+                        &retained,
+                        None,
+                        true,
+                    )
+                    .await;
+                } else {
+                    resources.detach_preserving_vm_resources();
+                }
+                let _ = reply_tx.send(Err(err));
                 return;
             }
 
@@ -1929,11 +2627,8 @@ impl VmManager {
                 .await?;
             Ok(true)
         } else {
-            let cleared =
-                retry_retained_for_account(&self.backend, &self.retained_unconfirmed, account_key)
-                    .await?;
-            drop(acct_guard);
-            Ok(cleared)
+            self.retry_retained_supervised(account_key, acct_guard)
+                .await
         }
     }
 
@@ -2061,14 +2756,59 @@ impl VmManager {
     pub async fn force_shutdown_all(&self) -> Result<usize, VmError> {
         let mut count = 0usize;
         let mut first_err: Option<VmError> = None;
-        let in_flight: Vec<(VmHandle, Option<GuestTransport>)> = self
+        let in_flight: Vec<(
+            VmHandle,
+            Option<GuestTransport>,
+            Option<PathBuf>,
+            Arc<tokio::sync::RwLock<bool>>,
+        )> = self
             .in_flight_handles
             .lock()
             .expect("in_flight_handles lock poisoned")
             .values()
             .cloned()
             .collect();
-        for (handle, opt_transport) in in_flight {
+        for (handle, opt_transport, opt_home_disk, exclusive_confirmed) in in_flight {
+            // Acquire the ownership read guard FIRST, then validate BOTH durable marker
+            // and transport protection under that guard so a concurrent teardown cannot
+            // publish protection and upgrade between our checks and guard acquisition!
+            let excl_guard = Arc::clone(&exclusive_confirmed).read_owned().await;
+            if !*excl_guard {
+                if first_err.is_none() {
+                    first_err = Some(VmError::LockConflict(format!(
+                        "refusing force_kill for VM '{}' without confirmed exclusive session ownership",
+                        handle.vm_id
+                    )));
+                }
+                continue;
+            }
+            if let Some(ref home_disk) = opt_home_disk
+                && let Some(marker_reason) = read_unpreserved_projection_marker(home_disk)
+                && !opt_transport
+                    .as_ref()
+                    .is_some_and(|t| t.shutdown_confirmed_ready())
+            {
+                if first_err.is_none() {
+                    first_err = Some(VmError::SessionSync(format!(
+                        "refusing force_kill for VM '{}' while durable projection recovery marker is active ({marker_reason})",
+                        handle.vm_id
+                    )));
+                }
+                continue;
+            }
+            if !self.backend.confirmed_single_session_vmhost()
+                && !opt_transport
+                    .as_ref()
+                    .is_some_and(|t| t.shutdown_confirmed_ready())
+            {
+                if first_err.is_none() {
+                    first_err = Some(VmError::SessionSync(format!(
+                        "refusing force_kill for shared multi-session VM '{}' without explicit guest `__shutdown_ready__` confirmation",
+                        handle.vm_id
+                    )));
+                }
+                continue;
+            }
             if let Some(ref tr) = opt_transport {
                 if let Some(reason) = tr.unpreserved_data_refusal() {
                     if first_err.is_none() {
@@ -2079,7 +2819,7 @@ impl VmManager {
                     }
                     continue;
                 }
-                if tr.projection_unresolved() {
+                if tr.projection_unresolved() && !tr.shutdown_confirmed_ready() {
                     if first_err.is_none() {
                         first_err = Some(VmError::SessionSync(format!(
                             "refusing force_kill for VM '{}' while session projection drain/recovery is still unresolved",
@@ -2088,9 +2828,69 @@ impl VmManager {
                     }
                     continue;
                 }
+                if let Some(reason) = tr.shutdown_busy_refusal() {
+                    if first_err.is_none() {
+                        first_err = Some(VmError::LockConflict(format!(
+                            "refusing force_kill for shared VM '{}' with active sibling clients ({reason})",
+                            handle.vm_id
+                        )));
+                    }
+                    continue;
+                }
             }
             let b = Arc::clone(&self.backend);
-            match tokio::task::spawn_blocking(move || b.force_kill(&handle)).await {
+            let home_disk_bg = opt_home_disk.clone();
+            let transport_bg = opt_transport.clone();
+            let kill_res = tokio::task::spawn_blocking(move || {
+                let _excl_guard = excl_guard;
+                // Revalidate BOTH durable marker and transport protection immediately
+                // before invoking `force_kill` inside the blocking closure so a delayed
+                // queued kill can NEVER bypass newly arrived guest refusals or markers!
+                if let Some(ref home_disk) = home_disk_bg
+                    && let Some(marker_reason) = read_unpreserved_projection_marker(home_disk)
+                    && !transport_bg
+                        .as_ref()
+                        .is_some_and(|t| t.shutdown_confirmed_ready())
+                {
+                    return Err(VmError::SessionSync(format!(
+                        "refusing force_kill for VM '{}' while durable projection recovery marker is active ({marker_reason})",
+                        handle.vm_id
+                    )));
+                }
+                if !b.confirmed_single_session_vmhost()
+                    && !transport_bg
+                        .as_ref()
+                        .is_some_and(|t| t.shutdown_confirmed_ready())
+                {
+                    return Err(VmError::SessionSync(format!(
+                        "refusing force_kill for shared multi-session VM '{}' without explicit guest `__shutdown_ready__` confirmation",
+                        handle.vm_id
+                    )));
+                }
+                if let Some(ref tr) = transport_bg {
+                    if let Some(reason) = tr.unpreserved_data_refusal() {
+                        return Err(VmError::SessionSync(format!(
+                            "refusing force_kill for VM '{}' while unpreserved session data remains in volatile guest tmpfs ({reason})",
+                            handle.vm_id
+                        )));
+                    }
+                    if tr.projection_unresolved() && !tr.shutdown_confirmed_ready() {
+                        return Err(VmError::SessionSync(format!(
+                            "refusing force_kill for VM '{}' while session projection drain/recovery is still unresolved",
+                            handle.vm_id
+                        )));
+                    }
+                    if let Some(reason) = tr.shutdown_busy_refusal() {
+                        return Err(VmError::LockConflict(format!(
+                            "refusing force_kill for shared VM '{}' with active sibling clients ({reason})",
+                            handle.vm_id
+                        )));
+                    }
+                }
+                b.force_kill(&handle)
+            })
+            .await;
+            match kill_res {
                 Ok(Ok(())) => count += 1,
                 Ok(Err(err)) => {
                     if first_err.is_none() {
@@ -2136,30 +2936,15 @@ impl VmManager {
                 vms.remove(&acct)
             };
             if let Some(entry) = entry {
-                let vm_id = entry.handle.vm_id.clone();
-                self.in_flight_handles
-                    .lock()
-                    .expect("in_flight_handles lock poisoned")
-                    .insert(
-                        vm_id.clone(),
-                        (entry.handle.clone(), Some(entry.transport.clone())),
-                    );
-                let res = terminate_and_release_or_retain(
-                    &self.backend,
-                    &entry.handle,
-                    Some(&entry.transport),
-                    false,
-                    Duration::ZERO,
-                    true,
-                    entry.resources,
-                    &self.retained_unconfirmed,
-                )
-                .await;
-                self.in_flight_handles
-                    .lock()
-                    .expect("in_flight_handles lock poisoned")
-                    .remove(&vm_id);
-                drop(acct_guard);
+                let res = self
+                    .teardown_vm_entry_supervised_mode(
+                        entry,
+                        false,
+                        Duration::ZERO,
+                        true,
+                        acct_guard,
+                    )
+                    .await;
                 match res {
                     Ok(()) => count += 1,
                     Err(err) => {
@@ -2169,10 +2954,7 @@ impl VmManager {
                     }
                 }
             } else {
-                let cleared =
-                    retry_retained_for_account(&self.backend, &self.retained_unconfirmed, &acct)
-                        .await;
-                drop(acct_guard);
+                let cleared = self.retry_retained_supervised(&acct, acct_guard).await;
                 match cleared {
                     Ok(true) => count += 1,
                     Ok(false) => {}
@@ -2196,25 +2978,86 @@ impl VmManager {
         fstrim: bool,
         acct_guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<(), VmError> {
+        self.teardown_vm_entry_supervised_mode(
+            entry,
+            fstrim,
+            self.config.shutdown_grace,
+            false,
+            acct_guard,
+        )
+        .await
+    }
+
+    async fn retry_retained_supervised(
+        &self,
+        account_key: &str,
+        acct_guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<bool, VmError> {
+        let backend = Arc::clone(&self.backend);
+        let retained = Arc::clone(&self.retained_unconfirmed);
+        let acct = account_key.to_string();
+        // Cancellation-safe detached supervisor: even if the caller (`force_shutdown_all`
+        // or `shutdown_account`) drops this future mid-kill, the supervisor holds
+        // `acct_guard` and `RetainedUnconfirmedVm.resources` through completion.
+        let handle = tokio::spawn(async move {
+            let _acct_guard = acct_guard;
+            retry_retained_for_account(&backend, &retained, &acct).await
+        });
+        handle.await.map_err(|e| VmError::Backend {
+            backend: self.backend.name(),
+            message: format!("retained VM retry supervisor failed: {e}"),
+        })?
+    }
+
+    async fn teardown_vm_entry_supervised_mode(
+        &self,
+        entry: ManagedAccountVm,
+        fstrim: bool,
+        grace: Duration,
+        force_only: bool,
+        acct_guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(), VmError> {
         let backend = Arc::clone(&self.backend);
         let retained = Arc::clone(&self.retained_unconfirmed);
         let in_flight = Arc::clone(&self.in_flight_handles);
-        let grace = self.config.shutdown_grace;
         let vm_id = entry.handle.vm_id.clone();
+        let home_disk = entry.resources.home_disk_path().map(Path::to_path_buf);
+        let excl_flag = Arc::new(tokio::sync::RwLock::new(
+            entry.resources.has_confirmed_exclusive_home_lock(),
+        ));
         in_flight
             .lock()
             .expect("in_flight_handles lock poisoned")
             .insert(
                 vm_id.clone(),
-                (entry.handle.clone(), Some(entry.transport.clone())),
+                (
+                    entry.handle.clone(),
+                    Some(entry.transport.clone()),
+                    home_disk,
+                    Arc::clone(&excl_flag),
+                ),
             );
 
         // Cancellation-safe detached teardown supervisor: even if the caller drops
-        // this future mid-shutdown, the supervisor holds `acct_guard`, `HomeDiskLock`,
-        // and `ImagePin` until termination is confirmed (or retained on failure).
+        // this future mid-shutdown (including `force_shutdown_all`), the supervisor
+        // holds `acct_guard`, `HomeDiskLock`, and `ImagePin` until termination is
+        // confirmed (or retained on failure), clears `excl_flag`, and cleans
+        // `in_flight_handles`.
         let handle = tokio::spawn(async move {
             let _acct_guard = acct_guard;
-            let res = teardown_entry_owned(backend, entry, fstrim, grace, retained).await;
+            let res = terminate_and_release_or_retain(
+                &backend,
+                &entry.handle,
+                Some(&entry.transport),
+                fstrim,
+                grace,
+                force_only,
+                entry.resources,
+                &retained,
+                Some(&excl_flag),
+                false,
+            )
+            .await;
             in_flight
                 .lock()
                 .expect("in_flight_handles lock poisoned")
@@ -2245,6 +3088,7 @@ fn release_session_in_map(
     removed
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn terminate_vm_confirmed(
     backend: &Arc<dyn VmBackend>,
     handle: &VmHandle,
@@ -2254,14 +3098,22 @@ async fn terminate_vm_confirmed(
     force_only: bool,
     session_owner_token: Option<&str>,
     durable_projection_marker: Option<&str>,
+    require_guest_shutdown_confirm: bool,
 ) -> Result<(), VmError> {
-    if let Some(marker_reason) = durable_projection_marker {
-        if force_only || transport.is_none() || transport.is_some_and(|t| t.is_closed()) {
-            return Err(VmError::SessionSync(format!(
+    if (durable_projection_marker.is_some() || require_guest_shutdown_confirm)
+        && (force_only || transport.is_none() || transport.is_some_and(|t| t.is_closed()))
+        && !transport.is_some_and(|t| t.shutdown_confirmed_ready())
+    {
+        return Err(VmError::SessionSync(match durable_projection_marker {
+            Some(marker_reason) => format!(
                 "refusing to terminate VM '{}' without explicit guest shutdown confirmation while unresolved projection marker is active: {marker_reason}",
                 handle.vm_id
-            )));
-        }
+            ),
+            None => format!(
+                "refusing to terminate shared multi-session VM '{}' without explicit guest `__shutdown_ready__` confirmation; VM kept alive to protect sibling recovery",
+                handle.vm_id
+            ),
+        }));
     }
     if let Some(tr) = transport {
         if let Some(reason) = tr.unpreserved_data_refusal() {
@@ -2276,6 +3128,12 @@ async fn terminate_vm_confirmed(
                 handle.vm_id
             )));
         }
+        if let Some(reason) = tr.shutdown_busy_refusal() {
+            return Err(VmError::LockConflict(format!(
+                "refusing to terminate shared VM '{}' while sibling clients are connected ({reason})",
+                handle.vm_id
+            )));
+        }
     }
     if let Some(tr) = transport
         && !tr.is_closed()
@@ -2284,8 +3142,13 @@ async fn terminate_vm_confirmed(
             // Coordinate deadlines so host wait ALWAYS outlasts guest session
             // draining (6s) + phantom reaper barrier (13s) + recovery I/O
             // + fstrim + /home/dev unmount + explicit `__shutdown_ready__`.
-            let unresolved_proj = (tr.projection_unresolved()
-                || durable_projection_marker.is_some())
+            // On shared multi-session VM hosts, a crashed sibling may still have
+            // guest-side phantom recovery running inside `berth-guestd`'s reaper
+            // barrier without setting this client's local `projection_unresolved`
+            // flag or writing a host marker; require explicit `__shutdown_ready__`!
+            let require_affirmative_shutdown = (tr.projection_unresolved()
+                || durable_projection_marker.is_some()
+                || require_guest_shutdown_confirm)
                 && !tr.shutdown_confirmed_ready();
             let guest_grace = grace.min(Duration::from_secs(6));
             let grace_ms = u64::try_from(guest_grace.as_millis()).unwrap_or(u64::MAX);
@@ -2297,7 +3160,7 @@ async fn terminate_vm_confirmed(
             .await
             .is_ok_and(|res| res.is_ok());
             if sent {
-                let drain_wait = if unresolved_proj {
+                let drain_wait = if require_affirmative_shutdown {
                     if backend.name() == "fake" {
                         guest_grace.min(Duration::from_millis(500))
                     } else {
@@ -2308,10 +3171,13 @@ async fn terminate_vm_confirmed(
                 } else {
                     guest_grace.saturating_add(Duration::from_secs(3))
                 };
-                if unresolved_proj {
+                if require_affirmative_shutdown {
                     // Require EXPLICIT affirmative `__shutdown_ready__` confirmation!
                     // Unexpected EOF, transport error, refusal, or timeout ALL fail closed!
-                    match tr.wait_for_shutdown_confirmed_or_refused(drain_wait).await {
+                    match tr
+                        .wait_for_shutdown_confirmed_or_refused_outcome(drain_wait)
+                        .await
+                    {
                         Ok(()) => {
                             let post_confirm_wait = if backend.name() == "fake" {
                                 Duration::from_millis(150)
@@ -2320,7 +3186,16 @@ async fn terminate_vm_confirmed(
                             };
                             let _ = tr.wait_for_closed(post_confirm_wait).await;
                         }
-                        Err(reason) => {
+                        Err(ShutdownWaitError::VmBusy(reason)) => {
+                            return Err(VmError::LockConflict(format!(
+                                "refusing to terminate shared VM '{}' while sibling clients are connected ({reason})",
+                                handle.vm_id
+                            )));
+                        }
+                        Err(
+                            ShutdownWaitError::UnpreservedData(reason)
+                            | ShutdownWaitError::Unconfirmed(reason),
+                        ) => {
                             return Err(VmError::SessionSync(format!(
                                 "refusing to terminate VM '{}' while session projection recovery is unresolved ({reason}); VM kept alive to protect volatile tmpfs",
                                 handle.vm_id
@@ -2328,7 +3203,10 @@ async fn terminate_vm_confirmed(
                         }
                     }
                 } else {
-                    match tr.wait_for_closed_or_shutdown_refused(drain_wait).await {
+                    match tr
+                        .wait_for_closed_or_shutdown_refused_outcome(drain_wait)
+                        .await
+                    {
                         Ok(true) => {}
                         Ok(false) => {
                             tracing::warn!(
@@ -2337,7 +3215,16 @@ async fn terminate_vm_confirmed(
                                 "guest did not close control transport before shutdown drain deadline; closing transport"
                             );
                         }
-                        Err(reason) => {
+                        Err(ShutdownWaitError::VmBusy(reason)) => {
+                            return Err(VmError::LockConflict(format!(
+                                "refusing to terminate shared VM '{}' while sibling clients are connected ({reason})",
+                                handle.vm_id
+                            )));
+                        }
+                        Err(
+                            ShutdownWaitError::UnpreservedData(reason)
+                            | ShutdownWaitError::Unconfirmed(reason),
+                        ) => {
                             return Err(VmError::SessionSync(format!(
                                 "guest refused Shutdown for VM '{}' to protect unpreserved volatile session data ({reason}); VM kept alive for manual recovery",
                                 handle.vm_id
@@ -2345,9 +3232,9 @@ async fn terminate_vm_confirmed(
                         }
                     }
                 }
-            } else if unresolved_proj {
+            } else if require_affirmative_shutdown {
                 return Err(VmError::SessionSync(format!(
-                    "failed delivering Shutdown to VM '{}' while session projection recovery is unresolved; keeping VM alive to protect volatile tmpfs",
+                    "failed delivering Shutdown to VM '{}' while affirmative guest shutdown confirmation is required; keeping VM alive to protect volatile tmpfs",
                     handle.vm_id
                 )));
             }
@@ -2357,12 +3244,13 @@ async fn terminate_vm_confirmed(
 
     // Ironclad final invariant immediately before ANY backend shutdown or
     // force_kill: independently of transport closure races, unresolved
-    // projections (live OR durable marker) REQUIRE explicit guest `__shutdown_ready__`!
-    if durable_projection_marker.is_some()
+    // projections (live OR durable marker) and shared multi-session VMs REQUIRE
+    // explicit guest `__shutdown_ready__`!
+    if (durable_projection_marker.is_some() || require_guest_shutdown_confirm)
         && !transport.is_some_and(|t| t.shutdown_confirmed_ready())
     {
         return Err(VmError::SessionSync(format!(
-            "refusing backend termination of VM '{}' because durable projection marker has not received explicit guest shutdown confirmation; VM kept alive to protect volatile tmpfs",
+            "refusing backend termination of VM '{}' because explicit guest `__shutdown_ready__` confirmation was not received; VM kept alive to protect volatile tmpfs",
             handle.vm_id
         )));
     }
@@ -2387,6 +3275,11 @@ async fn terminate_vm_confirmed(
         .await
         {
             Ok(Ok(())) => return Ok(()),
+            // NEVER escalate an active-session conflict (`LockConflict` / `E_VM_BUSY`)
+            // or unpreserved-data refusal (`SessionSync`) to `force_kill` (P1-2)!
+            Ok(Err(err @ (VmError::LockConflict(_) | VmError::SessionSync(_)))) => {
+                return Err(err);
+            }
             Ok(Err(err)) => {
                 tracing::warn!(
                     vm_id = %handle.vm_id,
@@ -2429,6 +3322,23 @@ async fn terminate_vm_confirmed(
     }
 }
 
+fn unresolved_projection_reason_for_preservation(
+    vm_id: &str,
+    transport: Option<&GuestTransport>,
+    home_disk: Option<&Path>,
+    context_err: &VmError,
+) -> Option<String> {
+    if let Some(reason) = transport.and_then(GuestTransport::unpreserved_data_refusal) {
+        return Some(reason);
+    }
+    if transport.is_some_and(|t| t.projection_unresolved() && !t.shutdown_confirmed_ready()) {
+        return Some(format!(
+            "unresolved session projection recovery for VM '{vm_id}' while relinquishing shared ownership ({context_err})"
+        ));
+    }
+    home_disk.and_then(read_unpreserved_projection_marker)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn terminate_and_release_or_retain(
     backend: &Arc<dyn VmBackend>,
@@ -2437,15 +3347,124 @@ async fn terminate_and_release_or_retain(
     fstrim: bool,
     grace: Duration,
     force_only: bool,
-    resources: VmResourceLease,
+    mut resources: VmResourceLease,
     retained: &Arc<StdMutex<HashMap<String, RetainedUnconfirmedVm>>>,
+    exclusive_confirmed: Option<&Arc<tokio::sync::RwLock<bool>>>,
+    unpublished_cold_rollback: bool,
 ) -> Result<(), VmError> {
-    let owner_token = resources.session_owner_token().map(str::to_string);
     let home_disk = resources.home_disk_path().map(Path::to_path_buf);
+
+    // Publish durable unresolved-projection protection BEFORE `try_upgrade_shared_home_lock`
+    // momentarily releases the shared lock so NO concurrent sibling can acquire exclusive
+    // ownership and run `force_kill` in the unlock-then-lock window (Round 5 P1-2)!
+    // If durable marker publication fails while we only hold a shared lock, DO NOT drop
+    // the shared lock via `try_upgrade_shared_home_lock` — retain the live shared lock +
+    // resources fail-closed in `retained` so no sibling can acquire exclusive ownership!
+    if let Some(ref home_path) = home_disk
+        && let Some(tr) = transport
+        && (tr.unpreserved_data_refusal().is_some()
+            || (tr.projection_unresolved() && !tr.shutdown_confirmed_ready()))
+    {
+        let pre_reason = tr.unpreserved_data_refusal().unwrap_or_else(|| {
+            format!(
+                "unresolved session projection recovery for VM '{}'",
+                handle.vm_id
+            )
+        });
+        if let Err(m_err) =
+            write_unpreserved_projection_marker(home_path, &handle.vm_id, &pre_reason)
+        {
+            tracing::error!(
+                vm_id = %handle.vm_id,
+                error = %m_err,
+                "pre-upgrade durable projection marker write failed; retaining shared lock and VM protection without attempting lock upgrade"
+            );
+            if let Some(flag) = exclusive_confirmed {
+                *flag.write().await = false;
+            }
+            retained
+                .lock()
+                .expect("retained_unconfirmed lock poisoned")
+                .insert(
+                    handle.vm_id.clone(),
+                    RetainedUnconfirmedVm {
+                        account_key: handle.account_key.clone(),
+                        handle: handle.clone(),
+                        resources,
+                        protected_unpreserved_reason: Some(pre_reason.clone()),
+                        unpublished_cold_rollback: false,
+                    },
+                );
+            tr.close().await;
+            return Err(VmError::SessionSync(pre_reason));
+        }
+    }
+
+    // Round 11 P1-1: Track unpublished cold-boot rollback explicitly instead of
+    // inferring from lock mode! Even if an exclusive lock was held (e.g. after a
+    // transient initial capability probe failure), ANY previously running or
+    // published VM on a non-confirmed-single-session backend MUST receive
+    // explicit guest `__shutdown_ready__` confirmation before termination.
+    let require_guest_shutdown_confirm =
+        !backend.confirmed_single_session_vmhost() && !unpublished_cold_rollback;
+
+    // Require confirmed exclusive lock ownership before ANY automatic teardown
+    // or destructive rollback (both `force_only == false` AND `force_only == true`, P1-1).
+    if let Err(err) = resources.try_upgrade_shared_home_lock() {
+        if let Some(flag) = exclusive_confirmed {
+            *flag.write().await = false;
+        }
+        // Persist unresolved-projection recovery state BEFORE closing transport or
+        // relinquishing ownership (P1-10)!
+        if let Some(reason) = unresolved_projection_reason_for_preservation(
+            &handle.vm_id,
+            transport,
+            home_disk.as_deref(),
+            &err,
+        ) {
+            if let Some(ref home_path) = home_disk
+                && let Err(m_err) =
+                    write_unpreserved_projection_marker(home_path, &handle.vm_id, &reason)
+            {
+                tracing::error!(
+                    vm_id = %handle.vm_id,
+                    error = %m_err,
+                    "durable projection marker write failed during lock-contention teardown; retaining VM protection in memory"
+                );
+            }
+            retained
+                .lock()
+                .expect("retained_unconfirmed lock poisoned")
+                .insert(
+                    handle.vm_id.clone(),
+                    RetainedUnconfirmedVm {
+                        account_key: handle.account_key.clone(),
+                        handle: handle.clone(),
+                        resources,
+                        protected_unpreserved_reason: Some(reason.clone()),
+                        unpublished_cold_rollback: false,
+                    },
+                );
+            if let Some(tr) = transport {
+                tr.close().await;
+            }
+            return Err(VmError::SessionSync(reason));
+        }
+        if let Some(tr) = transport {
+            tr.close().await;
+        }
+        resources.detach_preserving_vm_resources();
+        return Err(err);
+    }
+    if let Some(flag) = exclusive_confirmed {
+        *flag.write().await = true;
+    }
+
+    let owner_token = resources.session_owner_token().map(str::to_string);
     let durable_marker = home_disk
         .as_deref()
         .and_then(read_unpreserved_projection_marker);
-    match terminate_vm_confirmed(
+    let term_res = terminate_vm_confirmed(
         backend,
         handle,
         transport,
@@ -2454,9 +3473,18 @@ async fn terminate_and_release_or_retain(
         force_only,
         owner_token.as_deref(),
         durable_marker.as_deref(),
+        require_guest_shutdown_confirm,
     )
-    .await
-    {
+    .await;
+
+    // Revoke in-flight exclusivity BEFORE releasing, detaching, or transferring
+    // `resources` so a delayed `force_shutdown_all` can NEVER invoke `force_kill`
+    // after exclusive lock ownership has ended (or been moved into `retained`).
+    if let Some(flag) = exclusive_confirmed {
+        *flag.write().await = false;
+    }
+
+    match term_res {
         Ok(()) => {
             if let Some(ref home_path) = home_disk
                 && (durable_marker.is_none()
@@ -2466,6 +3494,50 @@ async fn terminate_and_release_or_retain(
             }
             resources.release_confirmed();
             Ok(())
+        }
+        Err(err @ VmError::LockConflict(_)) => {
+            // Active-session / `E_VM_BUSY` conflict: NEVER retain for future
+            // `force_kill` escalation (P1-2); still persist unresolved projection
+            // recovery state if present (P1-10) before detaching!
+            if let Some(reason) = unresolved_projection_reason_for_preservation(
+                &handle.vm_id,
+                transport,
+                home_disk.as_deref(),
+                &err,
+            ) {
+                if let Some(ref home_path) = home_disk
+                    && let Err(m_err) =
+                        write_unpreserved_projection_marker(home_path, &handle.vm_id, &reason)
+                {
+                    tracing::error!(
+                        vm_id = %handle.vm_id,
+                        error = %m_err,
+                        "durable projection marker write failed during busy shutdown; retaining VM protection in memory"
+                    );
+                }
+                retained
+                    .lock()
+                    .expect("retained_unconfirmed lock poisoned")
+                    .insert(
+                        handle.vm_id.clone(),
+                        RetainedUnconfirmedVm {
+                            account_key: handle.account_key.clone(),
+                            handle: handle.clone(),
+                            resources,
+                            protected_unpreserved_reason: Some(reason.clone()),
+                            unpublished_cold_rollback: false,
+                        },
+                    );
+                if let Some(tr) = transport {
+                    tr.close().await;
+                }
+                return Err(VmError::SessionSync(reason));
+            }
+            if let Some(tr) = transport {
+                tr.close().await;
+            }
+            resources.detach_preserving_vm_resources();
+            Err(err)
         }
         Err(err) => {
             let protected_unpreserved_reason = match &err {
@@ -2494,6 +3566,7 @@ async fn terminate_and_release_or_retain(
                         handle: handle.clone(),
                         resources,
                         protected_unpreserved_reason,
+                        unpublished_cold_rollback,
                     },
                 );
             Err(err)
@@ -2517,6 +3590,8 @@ async fn teardown_entry_owned(
         false,
         entry.resources,
         &retained,
+        None,
+        false,
     )
     .await
 }
@@ -2554,12 +3629,24 @@ async fn reconcile_failed_ensure_resources(
         return;
     }
 
+    // Round 12/13 P1-1/P1-2: On daemon-backed or non-confirmed-single-session
+    // backends, an inconclusive/timed-out `ensure_vm` provides NO verified
+    // `runtime_id` and the daemon's cold-boot RPC may STILL be executing before
+    // registration (when `inspect` would return `Ok(None)`), or a replacement
+    // VM B may already be running. ALWAYS fail closed by preserving generation
+    // pins and disposable resources via `detach_preserving_vm_resources()`
+    // without ever issuing an unverified empty-runtime `force_kill`!
+    if backend.owns_vm_lifetime_disk_lock() || !backend.confirmed_single_session_vmhost() {
+        resources.detach_preserving_vm_resources();
+        return;
+    }
+
     let synthetic_handle = VmHandle {
         vm_id: spec.vm_id.clone(),
         account_key: spec.account_key.clone(),
         backend_name: backend.name().to_string(),
         generation_id: spec.generation_id.clone(),
-        runtime_id: spec.vm_id.clone(),
+        runtime_id: String::new(),
         control_endpoint: String::new(),
         vsock_cid: spec.vsock_cid,
         vsock_port: spec.vsock_port,
@@ -2575,6 +3662,8 @@ async fn reconcile_failed_ensure_resources(
         true,
         resources,
         retained,
+        None,
+        true,
     )
     .await;
 }
@@ -2620,6 +3709,8 @@ async fn retry_retained_for_account(
             true,
             item.resources,
             retained,
+            None,
+            item.unpublished_cold_rollback,
         )
         .await
             && first_err.is_none()

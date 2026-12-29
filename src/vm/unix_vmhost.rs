@@ -23,11 +23,12 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex;
+#[cfg(unix)]
+use std::sync::RwLock;
 use std::sync::atomic::AtomicBool;
 #[cfg(unix)]
 use std::sync::atomic::Ordering;
-#[cfg(unix)]
-use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -43,7 +44,8 @@ use crate::vm::backend::{
 use crate::vm::firecracker::FirecrackerBackend;
 #[cfg(unix)]
 use crate::vm::manager::{
-    HomeDiskLock, prepare_disposable_ext4_root_clone, read_unpreserved_projection_marker,
+    HomeDiskLock, is_lock_path_held_exclusively_in_process, prepare_disposable_ext4_root_clone,
+    read_unpreserved_projection_marker,
 };
 use crate::vm::manager::{is_lock_path_held_in_process, session_lock_path_for_home_disk};
 use crate::vm::transport::GuestTransport;
@@ -52,7 +54,12 @@ use crate::vm::transport::GuestTransport;
 pub const MAX_UNIX_VMHOST_FRAME_BYTES: usize = 1024 * 1024;
 
 /// Protocol feature capabilities advertised in `UnixVmHostResponse::Pong`.
-pub const UNIX_VMHOST_FEATURES: &[&str] = &["warm_vm_v1", "recycle_idle_v1", "prewarm_registry_v1"];
+pub const UNIX_VMHOST_FEATURES: &[&str] = &[
+    "warm_vm_v1",
+    "recycle_idle_v1",
+    "prewarm_registry_v1",
+    "multi_session_v1",
+];
 
 /// Schema version for Unix `warm-vms.json`.
 pub const UNIX_WARM_REGISTRY_SCHEMA_VERSION: u32 = 1;
@@ -188,6 +195,11 @@ pub enum UnixVmHostRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_owner_token: Option<String>,
     },
+    OpenTransport {
+        vm_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_runtime_id: Option<String>,
+    },
     ConfigureMemory {
         handle: VmHandle,
         policy: MemoryPolicy,
@@ -204,6 +216,8 @@ pub enum UnixVmHostRequest {
         persisted_only: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_owner_token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_runtime_id: Option<String>,
     },
     ListVms {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -289,6 +303,10 @@ pub enum UnixVmHostResponse {
         handle: VmHandle,
         #[serde(default)]
         reused_warm: bool,
+    },
+    StreamReady {
+        vm_id: String,
+        runtime_id: String,
     },
     Ok,
     VmStopped {
@@ -595,6 +613,49 @@ pub fn is_home_disk_lock_held(home_disk_path: &Path) -> bool {
     is_lock_file_held(&lock_path)
 }
 
+/// Checks non-blockingly whether any process (or this process) currently holds
+/// an EXCLUSIVE OS advisory `flock` (`LOCK_EX`) on `lock_path`.
+#[cfg(unix)]
+fn is_exclusive_lock_file_held(lock_path: &Path) -> bool {
+    if is_lock_path_held_exclusively_in_process(lock_path) {
+        return true;
+    }
+    if !lock_path.exists() {
+        return false;
+    }
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(lock_path) else {
+        return true;
+    };
+    match file.try_lock_shared() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(_) => true,
+    }
+}
+
+/// Checks non-blockingly whether ANY CLI session OTHER than `caller_token`
+/// currently holds an EXCLUSIVE (`LOCK_EX`) lock on `<home_disk>.session.lock`.
+#[cfg(unix)]
+fn is_exclusive_session_lock_held_by_other(
+    home_disk_path: &Path,
+    caller_token: Option<&str>,
+) -> bool {
+    let lock_path = session_lock_path_for_home_disk(home_disk_path);
+    if !is_exclusive_lock_file_held(&lock_path) {
+        return false;
+    }
+    if let Some(expected) = caller_token
+        && !expected.is_empty()
+        && let Ok(raw) = fs::read_to_string(&lock_path)
+        && raw.trim() == expected
+    {
+        return false;
+    }
+    true
+}
+
 /// Checks non-blockingly whether ANY CLI session OTHER than `caller_token`
 /// currently holds `<home_disk>.session.lock`.
 pub fn is_session_lock_held_by_other(home_disk_path: &Path, caller_token: Option<&str>) -> bool {
@@ -641,11 +702,32 @@ struct ManagedUnixDaemonVm {
     spec_digest: String,
     last_used_unix: i64,
     prewarmed: bool,
+    active_transports: usize,
     disposable_root_path: Option<PathBuf>,
     /// VM-lifetime single-writer `<home_disk>.lock` held for as long as the
     /// daemon owns this running VM so direct-backend fallbacks (`BERTH_VM_NO_WARM=1`
     /// or probe hiccups) ALWAYS fail closed with `LockConflict`.
     _home_disk_lock: HomeDiskLock,
+}
+
+#[cfg(unix)]
+struct UnixActiveTransportGuard {
+    state: Arc<UnixDaemonState>,
+    vm_id: String,
+    runtime_id: String,
+}
+
+#[cfg(unix)]
+impl Drop for UnixActiveTransportGuard {
+    fn drop(&mut self) {
+        let mut map = self.state.vms.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&self.vm_id)
+            && entry.handle.runtime_id == self.runtime_id
+        {
+            entry.active_transports = entry.active_transports.saturating_sub(1);
+            entry.last_used_unix = now_unix_secs();
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -680,6 +762,8 @@ impl Drop for UnixPrewarmInFlightGuard {
 #[cfg(unix)]
 struct UnixDaemonState {
     backend: Arc<dyn VmBackend>,
+    rt: Arc<tokio::runtime::Runtime>,
+    hubs: Mutex<HashMap<String, (String, Arc<berth_protocol::VmMuxHub>)>>,
     vms: Mutex<HashMap<String, ManagedUnixDaemonVm>>,
     vm_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     warm_registry_path: PathBuf,
@@ -702,6 +786,226 @@ impl UnixDaemonState {
             map.entry(vm_id.to_string())
                 .or_insert_with(|| Arc::new(Mutex::new(()))),
         )
+    }
+
+    fn hub_active_clients_with_transports(&self, vm_id: &str, active_transports: usize) -> usize {
+        let hub_clients = {
+            let map = self.hubs.lock().unwrap_or_else(|e| e.into_inner());
+            match map.get(vm_id) {
+                Some((_, hub)) if !hub.is_drained_and_idle() => hub.active_clients(),
+                _ => 0,
+            }
+        };
+        hub_clients.max(active_transports)
+    }
+
+    fn hub_active_clients(&self, vm_id: &str) -> usize {
+        let active_transports = self
+            .vms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(vm_id)
+            .map_or(0, |e| e.active_transports);
+        self.hub_active_clients_with_transports(vm_id, active_transports)
+    }
+
+    fn wait_briefly_for_idle_hub(&self, vm_id: &str, budget: Duration) -> usize {
+        let deadline = Instant::now() + budget;
+        loop {
+            let active = self.hub_active_clients(vm_id);
+            if active == 0 || Instant::now() >= deadline {
+                return active;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn close_hub(&self, vm_id: &str) {
+        let removed = self
+            .hubs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(vm_id);
+        if let Some((_, hub)) = removed {
+            self.rt.block_on(hub.close());
+        }
+    }
+
+    /// Waits boundedly for a shutting-down hub to finish draining buffered
+    /// terminal envelopes (e.g. `__shutdown_ready__`) before closing it.
+    fn close_hub_after_bounded_drain(&self, vm_id: &str, max_wait: Duration) {
+        let maybe_hub = self
+            .hubs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(vm_id)
+            .map(|(_, h)| Arc::clone(h));
+        if let Some(hub) = maybe_hub
+            && hub.is_shutting_down()
+            && !hub.is_drained_and_idle()
+        {
+            let deadline = Instant::now() + max_wait;
+            while !hub.is_drained_and_idle() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        self.close_hub(vm_id);
+    }
+
+    /// Reaps a dead VM's hub during non-blocking `list_vms()` reconciliation:
+    /// closes immediately on genuine out-of-band crashes, while allowing a
+    /// bounded async terminal drain when graceful shutdown is in progress so
+    /// buffered `__shutdown_ready__` confirmation reaches the shutdown owner.
+    fn reap_dead_vm_hub(self: &Arc<Self>, vm_id: &str) {
+        // Round 16 P2-1: Atomically detach the old hub from `self.hubs` so a
+        // replacement VM booting immediately for the same `vm_id` gets a clean
+        // slot and NEVER calls `close_hub()` on the draining original hub!
+        let removed = self
+            .hubs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(vm_id);
+        let Some((_, hub)) = removed else {
+            return;
+        };
+        if hub.is_shutting_down() && !hub.is_drained_and_idle() {
+            self.rt.spawn(async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while !hub.is_drained_and_idle() && tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                hub.close().await;
+            });
+        } else {
+            self.rt.block_on(hub.close());
+        }
+    }
+
+    fn prepare_hub_for_client(
+        self: &Arc<Self>,
+        vm_id: &str,
+        expected_runtime_id: Option<&str>,
+    ) -> Result<
+        (
+            String,
+            Arc<berth_protocol::VmMuxHub>,
+            berth_protocol::HubAdmissionGuard,
+            UnixActiveTransportGuard,
+        ),
+        String,
+    > {
+        let (handle, active_transports) = {
+            let map = self.vms.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = map.get(vm_id) else {
+                return Err(format!("VM '{vm_id}' is not managed by this daemon"));
+            };
+            if !self.is_entry_alive(entry) {
+                return Err(format!("VM '{vm_id}' is not running"));
+            }
+            if let Some(expected) = expected_runtime_id
+                && !expected.is_empty()
+                && entry.handle.runtime_id != expected
+            {
+                return Err(format!(
+                    "VM '{vm_id}' runtime_id mismatch (expected '{expected}', live '{}'); refusing to attach to replaced VM",
+                    entry.handle.runtime_id
+                ));
+            }
+            (entry.handle.clone(), entry.active_transports)
+        };
+
+        if active_transports >= berth_protocol::MAX_HUB_CLIENTS {
+            return Err(format!(
+                "VM '{vm_id}' is busy ({active_transports} active session(s) connected; max {})",
+                berth_protocol::MAX_HUB_CLIENTS
+            ));
+        }
+
+        enum HubAction {
+            Reuse(Arc<berth_protocol::VmMuxHub>),
+            Busy(String),
+            OpenFresh,
+        }
+
+        let action = {
+            let map = self.hubs.lock().unwrap_or_else(|e| e.into_inner());
+            match map.get(vm_id) {
+                Some((rid, hub)) if rid == &handle.runtime_id => {
+                    if hub.is_drained_and_idle() {
+                        HubAction::OpenFresh
+                    } else if hub.is_shutting_down() || hub.is_upstream_closed() {
+                        HubAction::Busy(format!(
+                            "VM '{vm_id}' is busy (graceful shutdown or terminal frame drain in progress)"
+                        ))
+                    } else if hub.active_clients() >= berth_protocol::MAX_HUB_CLIENTS {
+                        HubAction::Busy(format!(
+                            "VM '{vm_id}' is busy ({} active session(s) connected; max {})",
+                            hub.active_clients(),
+                            berth_protocol::MAX_HUB_CLIENTS
+                        ))
+                    } else {
+                        HubAction::Reuse(Arc::clone(hub))
+                    }
+                }
+                _ => HubAction::OpenFresh,
+            }
+        };
+
+        let hub = match action {
+            HubAction::Reuse(h) => h,
+            HubAction::Busy(msg) => return Err(msg),
+            HubAction::OpenFresh => {
+                self.close_hub(vm_id);
+                let tr = {
+                    let _enter = self.rt.enter();
+                    self.backend
+                        .open_transport(&handle)
+                        .map_err(|e| e.to_string())?
+                };
+                let new_hub = berth_protocol::VmMuxHub::from_arc(Arc::clone(tr.mux()));
+                self.hubs.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                    vm_id.to_string(),
+                    (handle.runtime_id.clone(), Arc::clone(&new_hub)),
+                );
+                new_hub
+            }
+        };
+
+        // Reserve hub admission atomically UNDER `vm_lock` BEFORE returning
+        // and sending `StreamReady` (Round 12 P2-1), blocking concurrent
+        // graceful `Shutdown` in the `StreamReady` -> `serve_reserved_client` window!
+        let reservation = hub
+            .reserve_client()
+            .map_err(|err| format!("VM '{vm_id}' is busy (hub admission rejected: {err})"))?;
+
+        {
+            let mut map = self.vms.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = map.get_mut(vm_id) else {
+                return Err(format!("VM '{vm_id}' disappeared before transport attach"));
+            };
+            if entry.handle.runtime_id != handle.runtime_id {
+                return Err(format!(
+                    "VM '{vm_id}' runtime changed concurrently before transport attach"
+                ));
+            }
+            if entry.active_transports >= berth_protocol::MAX_HUB_CLIENTS {
+                return Err(format!(
+                    "VM '{vm_id}' is busy ({} active session(s) connected; max {})",
+                    entry.active_transports,
+                    berth_protocol::MAX_HUB_CLIENTS
+                ));
+            }
+            entry.active_transports += 1;
+            entry.last_used_unix = now_unix_secs();
+            entry.prewarmed = false;
+        }
+
+        let guard = UnixActiveTransportGuard {
+            state: Arc::clone(self),
+            vm_id: vm_id.to_string(),
+            runtime_id: handle.runtime_id.clone(),
+        };
+        Ok((handle.runtime_id, hub, reservation, guard))
     }
 
     fn is_entry_alive(&self, entry: &ManagedUnixDaemonVm) -> bool {
@@ -756,23 +1060,24 @@ impl UnixDaemonState {
             }
         };
 
-        let existing = {
+        let probe_existing = {
             let mut map = self.vms.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = map.get(&spec.vm_id) {
                 let alive = self.is_entry_alive(entry);
-                let busy_by_other = is_session_lock_held_by_other(
-                    &entry.spec.layers.home_disk_path,
-                    session_owner_token,
-                );
-                if alive && busy_by_other {
+                let digest_match = entry.spec_digest == desired_digest;
+                if alive
+                    && is_exclusive_session_lock_held_by_other(
+                        &entry.spec.layers.home_disk_path,
+                        session_owner_token,
+                    )
+                {
                     return UnixVmHostResponse::Error {
                         message: format!(
-                            "VM '{}' is busy (another active session holds the session lock)",
+                            "VM '{}' is busy (another active session holds the exclusive session lock)",
                             spec.vm_id
                         ),
                     };
                 }
-                let digest_match = entry.spec_digest == desired_digest;
                 if alive && digest_match {
                     let handle = entry.handle.clone();
                     if let Some(e) = map.get_mut(&spec.vm_id) {
@@ -795,33 +1100,58 @@ impl UnixDaemonState {
                         reused_warm: true,
                     };
                 }
-                if alive && !digest_match {
-                    if let Some(marker_reason) =
-                        read_unpreserved_projection_marker(&entry.spec.layers.home_disk_path)
-                    {
-                        return UnixVmHostResponse::Error {
-                            message: format!(
-                                "refusing to recycle warm VM '{}' due to unresolved projection marker: {marker_reason}",
-                                spec.vm_id
-                            ),
-                        };
-                    }
-                    if !recycle_if_idle {
-                        return UnixVmHostResponse::Error {
-                            message: format!(
-                                "VM '{}' is already Running with mismatched spec digest; shut it down or enable recycle_if_idle",
-                                spec.vm_id
-                            ),
-                        };
-                    }
-                }
-                map.remove(&spec.vm_id)
+                Some((alive, entry.spec.layers.home_disk_path.clone()))
             } else {
                 None
             }
         };
 
+        let existing = if let Some((alive, home_disk_path)) = probe_existing {
+            if alive {
+                let active_hub =
+                    self.wait_briefly_for_idle_hub(&spec.vm_id, Duration::from_millis(500));
+                let busy_by_other =
+                    is_session_lock_held_by_other(&home_disk_path, session_owner_token);
+                if active_hub > 0 || busy_by_other {
+                    return UnixVmHostResponse::Error {
+                        message: format!(
+                            "VM '{}' is busy ({} active session(s) connected); close active sessions before switching generation/region",
+                            spec.vm_id,
+                            active_hub.max(usize::from(busy_by_other))
+                        ),
+                    };
+                }
+                if let Some(marker_reason) = read_unpreserved_projection_marker(&home_disk_path) {
+                    return UnixVmHostResponse::Error {
+                        message: format!(
+                            "refusing to recycle warm VM '{}' due to unresolved projection marker: {marker_reason}",
+                            spec.vm_id
+                        ),
+                    };
+                }
+                // Round 10 P1-2: Never silently force-recycle a live Running VM
+                // inside `EnsureVm` (even if a caller passes `recycle_if_idle: true`),
+                // because a crashed sibling may still have guest-side phantom recovery
+                // running inside `berth-guestd`'s reaper barrier after `active_hub`
+                // drops to 0. Require manager-mediated graceful shutdown first!
+                let _ = recycle_if_idle;
+                return UnixVmHostResponse::Error {
+                    message: format!(
+                        "VM '{}' is already Running with mismatched spec digest; daemon-side force recycling is disabled on multi-session hosts — perform manager-mediated graceful shutdown first",
+                        spec.vm_id
+                    ),
+                };
+            }
+            self.vms
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&spec.vm_id)
+        } else {
+            None
+        };
+
         if let Some(old) = existing {
+            self.close_hub_after_bounded_drain(&spec.vm_id, Duration::from_secs(2));
             let stop_res = self
                 .backend
                 .shutdown_graceful(&old.handle, false, Duration::from_secs(5))
@@ -964,6 +1294,7 @@ impl UnixDaemonState {
                         spec_digest: desired_digest,
                         last_used_unix: now_unix_secs(),
                         prewarmed: is_prewarm,
+                        active_transports: 0,
                         disposable_root_path,
                         _home_disk_lock: home_disk_lock,
                     },
@@ -1021,6 +1352,7 @@ impl UnixDaemonState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_shutdown_vm(
         &self,
         vm_id: &str,
@@ -1029,6 +1361,7 @@ impl UnixDaemonState {
         force: bool,
         persisted_only: bool,
         session_owner_token: Option<&str>,
+        expected_runtime_id: Option<&str>,
     ) -> UnixVmHostResponse {
         let entry = {
             let map = self.vms.lock().unwrap_or_else(|e| e.into_inner());
@@ -1074,13 +1407,32 @@ impl UnixDaemonState {
             };
         };
 
-        if !force && is_session_lock_held_by_other(&home_disk_path, session_owner_token) {
+        if let Some(expected) = expected_runtime_id
+            && !expected.is_empty()
+            && handle.runtime_id != expected
+        {
             return UnixVmHostResponse::Error {
                 message: format!(
-                    "VM '{vm_id}' is busy (active session holds session lock); close the session or pass force=true"
+                    "VM '{vm_id}' runtime_id mismatch (expected '{expected}', live '{}'); refusing to terminate replacement VM",
+                    handle.runtime_id
                 ),
             };
         }
+
+        if !force {
+            let active_hub = self.wait_briefly_for_idle_hub(vm_id, Duration::from_millis(500));
+            let busy_lock = is_session_lock_held_by_other(&home_disk_path, session_owner_token);
+            if active_hub > 0 || busy_lock {
+                return UnixVmHostResponse::Error {
+                    message: format!(
+                        "VM '{vm_id}' is busy ({} active session(s) connected); close active sessions or pass force=true",
+                        active_hub.max(usize::from(busy_lock))
+                    ),
+                };
+            }
+        }
+
+        self.close_hub(vm_id);
 
         let res = if force {
             self.backend.force_kill(&handle)
@@ -1121,7 +1473,10 @@ impl UnixDaemonState {
         }
     }
 
-    fn list_vms(&self, session_owner_token: Option<&str>) -> Result<Vec<WarmVmInfo>, String> {
+    fn list_vms(
+        self: &Arc<Self>,
+        session_owner_token: Option<&str>,
+    ) -> Result<Vec<WarmVmInfo>, String> {
         if let Some(ref load_err) = self.registry_load_error {
             return Err(format!(
                 "warm VM registry '{}' failed to load on startup ({load_err}); cannot confirm VM list or absence until repaired or removed",
@@ -1146,7 +1501,12 @@ impl UnixDaemonState {
                         continue;
                     };
                     if !self.is_entry_alive(entry) {
-                        if let Some(removed) = map.remove(&vm_id) {
+                        let removed = map.remove(&vm_id);
+                        drop(map);
+                        // Allow bounded terminal draining for graceful shutdowns while
+                        // promptly reaping hubs from genuine out-of-band crashes (P2-3 + Round 15 P2-1).
+                        self.reap_dead_vm_hub(&vm_id);
+                        if let Some(removed) = removed {
                             let _ = self.backend.force_kill(&removed.handle);
                             if let Some(ref root_clone) = removed.disposable_root_path {
                                 let _ = fs::remove_file(root_clone);
@@ -1155,10 +1515,13 @@ impl UnixDaemonState {
                         }
                         continue;
                     }
-                    let active_connections = usize::from(is_session_lock_held_by_other(
+                    let hub_active =
+                        self.hub_active_clients_with_transports(&vm_id, entry.active_transports);
+                    let legacy_exclusive = is_exclusive_session_lock_held_by_other(
                         &entry.spec.layers.home_disk_path,
                         session_owner_token,
-                    ));
+                    );
+                    let active_connections = hub_active.max(usize::from(legacy_exclusive));
                     let has_unpreserved_projection =
                         read_unpreserved_projection_marker(&entry.spec.layers.home_disk_path)
                             .is_some();
@@ -1182,10 +1545,13 @@ impl UnixDaemonState {
                     // conservatively without probing/reaping.
                     let map = self.vms.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(entry) = map.get(&vm_id) {
-                        let active_connections = usize::from(is_session_lock_held_by_other(
+                        let hub_active = self
+                            .hub_active_clients_with_transports(&vm_id, entry.active_transports);
+                        let legacy_exclusive = is_exclusive_session_lock_held_by_other(
                             &entry.spec.layers.home_disk_path,
                             session_owner_token,
-                        ));
+                        );
+                        let active_connections = hub_active.max(usize::from(legacy_exclusive));
                         let has_unpreserved_projection =
                             read_unpreserved_projection_marker(&entry.spec.layers.home_disk_path)
                                 .is_some();
@@ -1248,7 +1614,7 @@ impl UnixDaemonState {
         Ok(out)
     }
 
-    fn handle_quiesce(&self, enable: bool) -> UnixVmHostResponse {
+    fn handle_quiesce(self: &Arc<Self>, enable: bool) -> UnixVmHostResponse {
         if !enable {
             self.admissions_quiesced.store(false, Ordering::Release);
             return UnixVmHostResponse::Ok;
@@ -1299,29 +1665,70 @@ impl UnixDaemonState {
             let mut map = self.vms.lock().unwrap_or_else(|e| e.into_inner());
             map.drain().map(|(_, v)| v).collect()
         };
+        let mut preserved_active_hub_ids = BTreeSet::new();
         for entry in entries {
             // Never destroy a warm VM with an active session or unresolved
             // volatile projection marker during daemon exit; preserve its
-            // disposable root clone and guest process for recovery!
-            if read_unpreserved_projection_marker(&entry.spec.layers.home_disk_path).is_some()
-                || is_session_lock_held_by_other(&entry.spec.layers.home_disk_path, None)
-            {
+            // disposable root clone, guest process, and any active upstream hub!
+            let active_hub_clients = self
+                .hub_active_clients_with_transports(&entry.handle.vm_id, entry.active_transports);
+            let has_marker =
+                read_unpreserved_projection_marker(&entry.spec.layers.home_disk_path).is_some();
+            let other_session_lock =
+                is_session_lock_held_by_other(&entry.spec.layers.home_disk_path, None);
+            if active_hub_clients > 0 || has_marker || other_session_lock {
                 tracing::error!(
                     vm_id = %entry.handle.vm_id,
+                    active_hub_clients,
+                    has_marker,
+                    other_session_lock,
                     "preserving running warm VM on daemon exit because active session or unpreserved projection marker is present"
                 );
+                // Do NOT tear down an upstream VmMuxHub that still has active
+                // client sessions (which would abort guest FUSE & drain sessions!).
+                if active_hub_clients > 0 {
+                    preserved_active_hub_ids.insert(entry.handle.vm_id.clone());
+                } else {
+                    self.close_hub(&entry.handle.vm_id);
+                }
                 drop(entry);
                 continue;
             }
             // For real hypervisor guests (non-memory://), require explicit guest
             // `__shutdown_ready__` confirmation before terminating on SIGTERM/SIGINT
             // so in-flight guest projection recovery is never silently destroyed.
+            // If an idle VmMuxHub is open for this VM, route Shutdown directly
+            // through it so `berth-guestd` is never deadlocked waiting on the
+            // existing upstream connection.
             if !entry.handle.control_endpoint.starts_with("memory://") {
-                let confirmed = confirm_unix_guest_shutdown_before_exit(
-                    self.backend.name(),
-                    &entry.handle,
-                    &entry.spec.layers.home_disk_path,
-                );
+                let existing_hub = {
+                    let map = self.hubs.lock().unwrap_or_else(|e| e.into_inner());
+                    map.get(&entry.handle.vm_id).and_then(|(rid, hub)| {
+                        (rid == &entry.handle.runtime_id && !hub.is_upstream_closed())
+                            .then(|| Arc::clone(hub))
+                    })
+                };
+                let confirmed = if let Some(hub) = existing_hub {
+                    let ok = confirm_unix_guest_shutdown_via_hub(
+                        &self.rt,
+                        &hub,
+                        &entry.handle,
+                        &entry.spec.layers.home_disk_path,
+                    );
+                    if hub.active_clients() == 0 {
+                        self.close_hub(&entry.handle.vm_id);
+                    } else {
+                        preserved_active_hub_ids.insert(entry.handle.vm_id.clone());
+                    }
+                    ok
+                } else {
+                    self.close_hub(&entry.handle.vm_id);
+                    confirm_unix_guest_shutdown_before_exit(
+                        self.backend.name(),
+                        &entry.handle,
+                        &entry.spec.layers.home_disk_path,
+                    )
+                };
                 if !confirmed {
                     tracing::error!(
                         vm_id = %entry.handle.vm_id,
@@ -1330,6 +1737,8 @@ impl UnixDaemonState {
                     drop(entry);
                     continue;
                 }
+            } else {
+                self.close_hub(&entry.handle.vm_id);
             }
             let stop_res = self
                 .backend
@@ -1347,6 +1756,25 @@ impl UnixDaemonState {
                 );
             }
             drop(entry);
+        }
+        // Close ONLY idle leftover hubs cleanly on daemon exit; never tear down
+        // any hub still actively serving live client sessions.
+        let leftover: Vec<Arc<berth_protocol::VmMuxHub>> = {
+            let mut map = self.hubs.lock().unwrap_or_else(|e| e.into_inner());
+            let idle_keys: Vec<String> = map
+                .iter()
+                .filter(|(k, (_, hub))| {
+                    !preserved_active_hub_ids.contains(*k) && hub.active_clients() == 0
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            idle_keys
+                .into_iter()
+                .filter_map(|k| map.remove(&k).map(|(_, hub)| hub))
+                .collect()
+        };
+        for hub in leftover {
+            self.rt.block_on(hub.close());
         }
     }
 
@@ -1423,6 +1851,55 @@ pub(crate) fn has_live_hypervisor_socket_in(runtime_dir: &Path) -> bool {
         }
     }
     false
+}
+
+/// Sends graceful `ControlMessage::Shutdown` through an already-open idle
+/// `VmMuxHub` and requires explicit `__shutdown_ready__` confirmation.
+#[cfg(unix)]
+fn confirm_unix_guest_shutdown_via_hub(
+    rt: &tokio::runtime::Runtime,
+    hub: &Arc<berth_protocol::VmMuxHub>,
+    handle: &VmHandle,
+    home_disk_path: &Path,
+) -> bool {
+    rt.block_on(async {
+        let (client_io, hub_io) = tokio::io::duplex(64 * 1024);
+        let hub_clone = Arc::clone(hub);
+        let serve_task = tokio::spawn(async move {
+            let _ = hub_clone.serve_client(hub_io).await;
+        });
+        let transport = GuestTransport::new(berth_protocol::StreamMux::new_client(client_io));
+        let sent = tokio::time::timeout(
+            Duration::from_secs(3),
+            transport.send_control(berth_protocol::ControlMessage::Shutdown {
+                grace_ms: 2_000,
+                fstrim: true,
+            }),
+        )
+        .await
+        .is_ok_and(|r| r.is_ok());
+        if !sent {
+            transport.close().await;
+            let _ = serve_task.await;
+            return false;
+        }
+        let outcome = transport
+            .wait_for_shutdown_confirmed_or_refused_outcome(Duration::from_secs(16))
+            .await;
+        if outcome.is_ok() {
+            let _ = transport.wait_for_closed(Duration::from_secs(2)).await;
+        }
+        transport.close().await;
+        let _ = serve_task.await;
+        if let Err(crate::vm::transport::ShutdownWaitError::UnpreservedData(ref reason)) = outcome {
+            let _ = crate::vm::write_unpreserved_projection_marker(
+                home_disk_path,
+                &handle.vm_id,
+                reason,
+            );
+        }
+        outcome.is_ok()
+    })
 }
 
 /// Sends graceful `ControlMessage::Shutdown` to a Unix guest and requires
@@ -1652,8 +2129,20 @@ pub fn run_unix_vmhost_daemon(
         reconcile_orphaned_unix_children(&warm_registry);
     }
 
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| VmError::Backend {
+                backend: "unix-vmhost",
+                message: format!("create multi-thread tokio runtime for VmMuxHub: {e}"),
+            })?,
+    );
+
     let state = Arc::new(UnixDaemonState {
         backend,
+        rt,
+        hubs: Mutex::new(HashMap::new()),
         vms: Mutex::new(HashMap::new()),
         vm_locks: Mutex::new(BTreeMap::new()),
         warm_registry_path: cfg.warm_registry_path.clone(),
@@ -1825,6 +2314,51 @@ pub fn run_unix_vmhost_daemon(
                                     )
                                 }
                             }
+                            UnixVmHostRequest::OpenTransport {
+                                vm_id,
+                                expected_runtime_id,
+                            } => {
+                                let lock = st.vm_lock(&vm_id);
+                                let prepared = {
+                                    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.prepare_hub_for_client(
+                                        &vm_id,
+                                        expected_runtime_id.as_deref(),
+                                    )
+                                };
+                                match prepared {
+                                    Ok((runtime_id, hub, reservation, _transport_guard)) => {
+                                        let ready = UnixVmHostResponse::StreamReady {
+                                            vm_id: vm_id.clone(),
+                                            runtime_id,
+                                        };
+                                        if write_unix_vmhost_frame(&mut stream, &ready).is_err() {
+                                            break;
+                                        }
+                                        let _ = stream.set_read_timeout(None);
+                                        let _ = stream.set_write_timeout(None);
+                                        if stream.set_nonblocking(true).is_err() {
+                                            break;
+                                        }
+                                        // Do NOT cancel `hub.serve_reserved_client` when `stop_flag`
+                                        // is set: daemon shutdown removes the listening socket to
+                                        // quiesce new admissions and defers exiting until active
+                                        // sessions finish cleanly, keeping upstream transport alive!
+                                        st.rt.block_on(async {
+                                            let Ok(async_stream) =
+                                                tokio::net::UnixStream::from_std(stream)
+                                            else {
+                                                return;
+                                            };
+                                            let _ = hub
+                                                .serve_reserved_client(reservation, async_stream)
+                                                .await;
+                                        });
+                                        break;
+                                    }
+                                    Err(message) => UnixVmHostResponse::Error { message },
+                                }
+                            }
                             UnixVmHostRequest::ConfigureMemory { handle, policy } => {
                                 match st.backend.configure_memory(&handle, &policy) {
                                     Ok(()) => UnixVmHostResponse::Ok,
@@ -1840,6 +2374,7 @@ pub fn run_unix_vmhost_daemon(
                                 force,
                                 persisted_only,
                                 session_owner_token,
+                                expected_runtime_id,
                             } => {
                                 let lock = st.vm_lock(&vm_id);
                                 let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1850,6 +2385,7 @@ pub fn run_unix_vmhost_daemon(
                                     force,
                                     persisted_only,
                                     session_owner_token.as_deref(),
+                                    expected_runtime_id.as_deref(),
                                 )
                             }
                             UnixVmHostRequest::ListVms {
@@ -1879,8 +2415,9 @@ pub fn run_unix_vmhost_daemon(
 
     let _ = fs::remove_file(&cfg.socket_path);
     drop(listener);
-    // Join all in-flight worker and pre-warm threads BEFORE draining/shutting down
-    // VMs so no late EnsureVm completion can outlive daemon shutdown.
+    // Join all in-flight worker, active-transport, and pre-warm threads BEFORE
+    // draining/shutting down VMs so active sessions finish cleanly without
+    // severing their upstream `VmMuxHub` transport!
     for handle in worker_threads {
         let _ = handle.join();
     }
@@ -1907,6 +2444,7 @@ pub struct UnixVmHostPingInfo {
     pub backend_name: String,
     pub pid: u32,
     pub warm_vm_v1: bool,
+    pub multi_session_v1: bool,
 }
 
 /// Probes whether a live Unix warm-VM daemon is listening on `socket_path`.
@@ -1942,6 +2480,7 @@ pub fn probe_unix_vmhost_socket(socket_path: &Path) -> Option<UnixVmHostPingInfo
             backend_name,
             pid,
             warm_vm_v1: features.iter().any(|f| f == "warm_vm_v1"),
+            multi_session_v1: features.iter().any(|f| f == "multi_session_v1"),
         }),
         _ => None,
     }
@@ -1962,6 +2501,7 @@ pub struct UnixVmHostBackend {
     socket_path: PathBuf,
     #[cfg_attr(not(unix), allow(dead_code))]
     rpc_timeout: Duration,
+    ping_cache: Mutex<Option<UnixVmHostPingInfo>>,
     #[cfg(test)]
     transport_override: Option<TransportOverrideFn>,
 }
@@ -1972,9 +2512,22 @@ impl UnixVmHostBackend {
             backend_name,
             socket_path,
             rpc_timeout: Duration::from_secs(30),
+            ping_cache: Mutex::new(None),
             #[cfg(test)]
             transport_override: None,
         }
+    }
+
+    fn probe_cached_ping(&self) -> Option<UnixVmHostPingInfo> {
+        // Round 13 P1-1: Always probe the live local Unix socket (<0.1ms) rather
+        // than returning a stale cached capability across daemon upgrades, so
+        // `supports_multi_session_vmhost()`, `confirmed_single_session_vmhost()`,
+        // and `open_transport()` all immediately observe a restarted daemon!
+        let info = probe_unix_vmhost_socket(&self.socket_path)?;
+        if let Ok(mut guard) = self.ping_cache.lock() {
+            *guard = Some(info.clone());
+        }
+        Some(info)
     }
 
     #[cfg(test)]
@@ -2066,6 +2619,43 @@ impl VmBackend for UnixVmHostBackend {
 
     fn supports_persistent_warm_vm(&self) -> bool {
         !warm_vm_disabled_by_env()
+    }
+
+    fn supports_multi_session_vmhost(&self) -> bool {
+        self.supports_persistent_warm_vm()
+            && self.probe_cached_ping().is_some_and(|p| p.multi_session_v1)
+    }
+
+    fn acquisition_strategy_snapshot(&self) -> Result<crate::vm::VmHostStrategySnapshot, VmError> {
+        let info = self.probe_cached_ping().ok_or_else(|| VmError::Backend {
+            backend: self.backend_name,
+            message: format!(
+                "unix vmhost capability probe failed on {} before acquisition; aborting cleanly without mutating locks or pins",
+                self.socket_path.display()
+            ),
+        })?;
+        let persistent_warm = self.supports_persistent_warm_vm();
+        Ok(crate::vm::VmHostStrategySnapshot {
+            persistent_warm,
+            multi_session_vmhost: persistent_warm && info.multi_session_v1,
+            owns_vm_lifetime_disk_lock: true,
+            manages_writable_root_clone: persistent_warm,
+        })
+    }
+
+    fn confirmed_single_session_vmhost(&self) -> bool {
+        // Round 12 P1-2: Always revalidate live capabilities over the socket so a
+        // cached legacy single-session capability can NEVER survive a daemon restart
+        // that upgrades the socket to a multi-session `berth` daemon!
+        match probe_unix_vmhost_socket(&self.socket_path) {
+            Some(info) => {
+                if let Ok(mut guard) = self.ping_cache.lock() {
+                    *guard = Some(info.clone());
+                }
+                !info.multi_session_v1
+            }
+            None => false,
+        }
     }
 
     fn manages_writable_root_clone(&self) -> bool {
@@ -2201,6 +2791,105 @@ impl VmBackend for UnixVmHostBackend {
         if let Some(ref f) = self.transport_override {
             return f(handle);
         }
+        // Round 14 P1-1: Distinguish transient capability probe failures (`None`)
+        // from affirmatively confirmed legacy daemons (`multi_session_v1 == false`).
+        // Direct hypervisor UDS fallback is ONLY permitted after affirmative legacy
+        // confirmation (or when persistent warm mode is explicitly disabled).
+        let use_hub = if self.supports_persistent_warm_vm() {
+            match self.probe_cached_ping() {
+                Some(info) => info.multi_session_v1,
+                None => {
+                    return Err(VmError::Backend {
+                        backend: self.backend_name,
+                        message: format!(
+                            "unix vmhost capability probe failed on {} before open_transport; refusing unsafe direct UDS fallback",
+                            self.socket_path.display()
+                        ),
+                    });
+                }
+            }
+        } else {
+            false
+        };
+        if use_hub {
+            #[cfg(unix)]
+            {
+                use std::os::unix::net::UnixStream as StdUnixStream;
+
+                if tokio::runtime::Handle::try_current().is_err() {
+                    return Err(VmError::Backend {
+                        backend: self.backend_name,
+                        message: "tokio runtime is required to open GuestTransport".into(),
+                    });
+                }
+                let mut stream =
+                    StdUnixStream::connect(&self.socket_path).map_err(|e| VmError::Backend {
+                        backend: self.backend_name,
+                        message: format!(
+                            "connect unix vmhost socket {}: {e}",
+                            self.socket_path.display()
+                        ),
+                    })?;
+                stream.set_read_timeout(Some(self.rpc_timeout)).ok();
+                stream.set_write_timeout(Some(self.rpc_timeout)).ok();
+                write_unix_vmhost_frame(
+                    &mut stream,
+                    &UnixVmHostRequest::OpenTransport {
+                        vm_id: handle.vm_id.clone(),
+                        expected_runtime_id: (!handle.runtime_id.is_empty())
+                            .then(|| handle.runtime_id.clone()),
+                    },
+                )?;
+                match read_unix_vmhost_frame::<_, UnixVmHostResponse>(&mut stream)? {
+                    Some(UnixVmHostResponse::StreamReady {
+                        vm_id: resp_vm_id,
+                        runtime_id: resp_runtime_id,
+                    }) => {
+                        if resp_vm_id != handle.vm_id
+                            || (!handle.runtime_id.is_empty()
+                                && resp_runtime_id != handle.runtime_id)
+                        {
+                            return Err(VmError::LockConflict(format!(
+                                "unix vmhost StreamReady identity mismatch (expected vm_id='{}' runtime_id='{}', got vm_id='{}' runtime_id='{}')",
+                                handle.vm_id, handle.runtime_id, resp_vm_id, resp_runtime_id
+                            )));
+                        }
+                    }
+                    Some(UnixVmHostResponse::Error { message }) => {
+                        let lower = message.to_ascii_lowercase();
+                        if lower.contains("is busy") || lower.contains("runtime_id mismatch") {
+                            return Err(VmError::LockConflict(message));
+                        }
+                        return Err(VmError::Backend {
+                            backend: self.backend_name,
+                            message,
+                        });
+                    }
+                    other => {
+                        return Err(VmError::Backend {
+                            backend: self.backend_name,
+                            message: format!(
+                                "unexpected unix vmhost OpenTransport response: {other:?}"
+                            ),
+                        });
+                    }
+                }
+                stream.set_read_timeout(None)?;
+                stream.set_write_timeout(None)?;
+                stream.set_nonblocking(true)?;
+                let async_stream = tokio::net::UnixStream::from_std(stream)?;
+                return Ok(GuestTransport::new(berth_protocol::StreamMux::new_client(
+                    async_stream,
+                )));
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(VmError::HostUnsupported {
+                    backend: self.backend_name,
+                    reason: "UnixVmHostBackend is only supported on macOS and Linux".into(),
+                });
+            }
+        }
         match self.backend_name {
             "apple-vz" => AppleVzBackend::open_transport_uds(handle),
             "firecracker" => FirecrackerBackend::open_transport_uds(handle),
@@ -2253,10 +2942,12 @@ impl VmBackend for UnixVmHostBackend {
             force: false,
             persisted_only: false,
             session_owner_token: session_owner_token.map(str::to_string),
+            expected_runtime_id: (!handle.runtime_id.is_empty()).then(|| handle.runtime_id.clone()),
         })? {
             UnixVmHostResponse::VmStopped { .. } => Ok(()),
             UnixVmHostResponse::Error { message } => {
-                if message.to_ascii_lowercase().contains("is busy") {
+                let lower = message.to_ascii_lowercase();
+                if lower.contains("is busy") || lower.contains("runtime_id mismatch") {
                     Err(VmError::LockConflict(message))
                 } else {
                     Err(VmError::Backend {
@@ -2280,6 +2971,7 @@ impl VmBackend for UnixVmHostBackend {
             force: false,
             persisted_only: true,
             session_owner_token: None,
+            expected_runtime_id: None,
         })? {
             UnixVmHostResponse::VmStopped { .. } => Ok(()),
             UnixVmHostResponse::Error { message } => {
@@ -2307,12 +2999,20 @@ impl VmBackend for UnixVmHostBackend {
             force: true,
             persisted_only: false,
             session_owner_token: None,
+            expected_runtime_id: (!handle.runtime_id.is_empty()).then(|| handle.runtime_id.clone()),
         })? {
             UnixVmHostResponse::VmStopped { .. } => Ok(()),
-            UnixVmHostResponse::Error { message } => Err(VmError::Backend {
-                backend: self.backend_name,
-                message,
-            }),
+            UnixVmHostResponse::Error { message } => {
+                let lower = message.to_ascii_lowercase();
+                if lower.contains("is busy") || lower.contains("runtime_id mismatch") {
+                    Err(VmError::LockConflict(message))
+                } else {
+                    Err(VmError::Backend {
+                        backend: self.backend_name,
+                        message,
+                    })
+                }
+            }
             other => Err(VmError::Backend {
                 backend: self.backend_name,
                 message: format!("unexpected unix vmhost ShutdownVm(force) response: {other:?}"),

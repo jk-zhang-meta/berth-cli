@@ -2517,3 +2517,495 @@ async fn phantom_double_fault_refuses_shutdown_until_emergency_recovery_acks() {
     let report = daemon_task.await.expect("join").expect("ok");
     assert!(report.graceful);
 }
+
+#[tokio::test]
+async fn two_clients_through_vm_mux_hub_run_isolated_concurrent_guest_sessions() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg = make_daemon_config(tmp.path());
+    fs::create_dir_all(&cfg.home_dir).expect("mkdir home");
+
+    let mock_ops = Arc::new(MockGuestOsOps::new().with_fstrim_bytes(8192));
+    let daemon = GuestDaemon::new(cfg.clone(), mock_ops.clone());
+
+    // Wire ONE GuestDaemon <-> ONE VmMuxHub over an in-memory duplex transport.
+    let (hub_up_io, guest_io) = tokio::io::duplex(256 * 1024);
+    let daemon_task = {
+        let d = Arc::clone(&daemon);
+        tokio::spawn(async move { d.serve_transport(guest_io).await })
+    };
+    let hub = berth_protocol::VmMuxHub::new(StreamMux::new_client(hub_up_io));
+
+    // Attach TWO independent CLI clients concurrently through the shared hub.
+    let (cli_a_io, hub_a_io) = tokio::io::duplex(128 * 1024);
+    let (cli_b_io, hub_b_io) = tokio::io::duplex(128 * 1024);
+    let serve_a = {
+        let h = Arc::clone(&hub);
+        tokio::spawn(async move { h.serve_client(hub_a_io).await })
+    };
+    let serve_b = {
+        let h = Arc::clone(&hub);
+        tokio::spawn(async move { h.serve_client(hub_b_io).await })
+    };
+
+    let mux_a = StreamMux::new_client(cli_a_io);
+    let mux_b = StreamMux::new_client(cli_b_io);
+    let ctrl_a = mux_a
+        .open_stream(ChannelKind::Control)
+        .await
+        .expect("ctrl_a");
+    let ctrl_b = mux_b
+        .open_stream(ChannelKind::Control)
+        .await
+        .expect("ctrl_b");
+
+    // 1. Both clients send Hello with colliding req_id=1 and receive independent HelloAcks.
+    for (ctrl, nonce) in [(&ctrl_a, "nonce-a"), (&ctrl_b, "nonce-b")] {
+        ctrl.send_control(&ControlEnvelope::new(
+            1,
+            ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                vm_epoch: 42,
+                account_key: "acct-26".to_string(),
+                client_nonce: nonce.to_string(),
+            },
+        ))
+        .await
+        .expect("send hello");
+    }
+    let ack_a = ctrl_a.recv_control().await.expect("recv a").expect("ack a");
+    let ack_b = ctrl_b.recv_control().await.expect("recv b").expect("ack b");
+    assert_eq!(ack_a.id, 1);
+    assert_eq!(ack_b.id, 1);
+    assert!(matches!(
+        ack_a.payload,
+        ControlMessage::HelloAck { vm_epoch: 42, .. }
+    ));
+    assert!(matches!(
+        ack_b.payload,
+        ControlMessage::HelloAck { vm_epoch: 42, .. }
+    ));
+    assert_eq!(hub.active_clients(), 2);
+
+    // 2. Start two concurrent sessions (claude on client A, codex on client B) with colliding req_id=2.
+    let start_a = start_session_msg(
+        "hub-sess-a",
+        vec!["/bin/sh", "-c", "echo READY_A; sleep 30"],
+        Some("prompt-a"),
+    );
+    let mut start_b = start_session_msg(
+        "hub-sess-b",
+        vec![
+            "/bin/sh",
+            "-c",
+            "echo READY_B; sleep 0.4; echo DONE_B; exit 0",
+        ],
+        Some("prompt-b"),
+    );
+    if let ControlMessage::StartSession { ref mut agent, .. } = start_b {
+        *agent = "codex".to_string();
+    }
+
+    ctrl_a
+        .send_control(&ControlEnvelope::new(2, start_a))
+        .await
+        .expect("start a");
+    ctrl_b
+        .send_control(&ControlEnvelope::new(2, start_b))
+        .await
+        .expect("start b");
+
+    let st_a = ctrl_a.recv_control().await.expect("recv").expect("st_a");
+    let st_b = ctrl_b.recv_control().await.expect("recv").expect("st_b");
+    assert_eq!(st_a.id, 2);
+    assert_eq!(st_b.id, 2);
+    assert!(matches!(
+        st_a.payload,
+        ControlMessage::SessionStarted { ref session_id, pid } if session_id == "hub-sess-a" && pid > 0
+    ));
+    assert!(matches!(
+        st_b.payload,
+        ControlMessage::SessionStarted { ref session_id, pid } if session_id == "hub-sess-b" && pid > 0
+    ));
+
+    // 3. WorkflowAssetSync (claude + codex) + Hello completion fence on both clients!
+    let claude_rules = b"# Claude Hub Rules\n";
+    let codex_rules = b"# Codex Hub Rules\n";
+    ctrl_a
+        .send_control(&ControlEnvelope::new(
+            3,
+            ControlMessage::WorkflowAssetSync {
+                session_id: "hub-sess-a".to_string(),
+                generation: 1,
+                files: vec![SyncedAssetFile {
+                    rel_path: ".claude/CLAUDE.md".to_string(),
+                    sha256_hex: sha256_hex(claude_rules),
+                    data_b64: BASE64_STD.encode(claude_rules),
+                    mode: Some(0o444),
+                }],
+            },
+        ))
+        .await
+        .expect("sync a");
+    ctrl_a
+        .send_control(&ControlEnvelope::new(
+            4,
+            ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                vm_epoch: 42,
+                account_key: "acct-26".to_string(),
+                client_nonce: "fence-a".to_string(),
+            },
+        ))
+        .await
+        .expect("fence a");
+
+    ctrl_b
+        .send_control(&ControlEnvelope::new(
+            3,
+            ControlMessage::WorkflowAssetSync {
+                session_id: "hub-sess-b".to_string(),
+                generation: 1,
+                files: vec![SyncedAssetFile {
+                    rel_path: ".codex/AGENTS.md".to_string(),
+                    sha256_hex: sha256_hex(codex_rules),
+                    data_b64: BASE64_STD.encode(codex_rules),
+                    mode: Some(0o444),
+                }],
+            },
+        ))
+        .await
+        .expect("sync b");
+    ctrl_b
+        .send_control(&ControlEnvelope::new(
+            4,
+            ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                vm_epoch: 42,
+                account_key: "acct-26".to_string(),
+                client_nonce: "fence-b".to_string(),
+            },
+        ))
+        .await
+        .expect("fence b");
+
+    let fence_a = ctrl_a.recv_control().await.expect("recv").expect("fence a");
+    let fence_b = ctrl_b.recv_control().await.expect("recv").expect("fence b");
+    assert_eq!(fence_a.id, 4);
+    assert_eq!(fence_b.id, 4);
+    assert!(matches!(fence_a.payload, ControlMessage::HelloAck { .. }));
+    assert!(matches!(fence_b.payload, ControlMessage::HelloAck { .. }));
+
+    let ctx_a = daemon.session_manager().get("hub-sess-a").expect("ctx a");
+    let ctx_b = daemon.session_manager().get("hub-sess-b").expect("ctx b");
+
+    // Both clients' WorkflowAssetSync completed strictly before their respective Hello fences!
+    assert_eq!(
+        fs::read(ctx_a.paths.workflow_dir.join("current/.claude/CLAUDE.md")).expect("claude rules"),
+        claude_rules
+    );
+    assert!(
+        !ctx_a
+            .paths
+            .workflow_dir
+            .join("current/.codex/AGENTS.md")
+            .exists()
+    );
+    assert_eq!(
+        fs::read(ctx_b.paths.workflow_dir.join("current/.codex/AGENTS.md")).expect("codex rules"),
+        codex_rules
+    );
+    assert!(
+        !ctx_b
+            .paths
+            .workflow_dir
+            .join("current/.claude/CLAUDE.md")
+            .exists()
+    );
+
+    // 4. Push distinct StatusSnapshots over separate StatusPush streams.
+    let status_a = mux_a
+        .open_stream(ChannelKind::StatusPush)
+        .await
+        .expect("status_a");
+    let status_b = mux_b
+        .open_stream(ChannelKind::StatusPush)
+        .await
+        .expect("status_b");
+    status_a
+        .send_control(&ControlEnvelope::new(
+            10,
+            ControlMessage::StatusSnapshot {
+                schema_version: 2,
+                session_id: "hub-sess-a".to_string(),
+                lease_generation: 1,
+                sequence: 1,
+                updated_at_unix: 1_760_000_000,
+                expires_at_unix: None,
+                stale: false,
+                account_label: "acct-26-a".to_string(),
+                workspace_label: "ws-a".to_string(),
+                platform: "linux".to_string(),
+                account_type: "oauth".to_string(),
+                auth_mode: "gateway".to_string(),
+                payload_json: json!({"quota_pct": 88}),
+            },
+        ))
+        .await
+        .expect("push a");
+    status_b
+        .send_control(&ControlEnvelope::new(
+            10,
+            ControlMessage::StatusSnapshot {
+                schema_version: 2,
+                session_id: "hub-sess-b".to_string(),
+                lease_generation: 1,
+                sequence: 1,
+                updated_at_unix: 1_760_000_000,
+                expires_at_unix: None,
+                stale: false,
+                account_label: "acct-26-b".to_string(),
+                workspace_label: "ws-b".to_string(),
+                platform: "linux".to_string(),
+                account_type: "oauth".to_string(),
+                auth_mode: "gateway".to_string(),
+                payload_json: json!({"quota_pct": 44}),
+            },
+        ))
+        .await
+        .expect("push b");
+
+    let quota_a_path = ctx_a.paths.sys_state_dir.join(QUOTA_FILENAME);
+    let quota_b_path = ctx_b.paths.sys_state_dir.join(QUOTA_FILENAME);
+    for _ in 0..50 {
+        if quota_a_path.exists() && quota_b_path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let rec_a: PublishedStatusRecord =
+        serde_json::from_str(&fs::read_to_string(&quota_a_path).expect("qa")).expect("pa");
+    let rec_b: PublishedStatusRecord =
+        serde_json::from_str(&fs::read_to_string(&quota_b_path).expect("qb")).expect("pb");
+    assert_eq!(rec_a.account_label, "acct-26-a");
+    assert_eq!(rec_a.payload["quota_pct"], 88);
+    assert_eq!(rec_b.account_label, "acct-26-b");
+    assert_eq!(rec_b.payload["quota_pct"], 44);
+
+    // 5. Attach independent PTY streams and verify isolated output.
+    let pty_a = mux_a.open_stream(ChannelKind::Pty).await.expect("pty_a");
+    pty_a
+        .send_message(
+            StreamBind {
+                session_id: "hub-sess-a".to_string(),
+            }
+            .encode_bytes()
+            .expect("bind a"),
+        )
+        .await
+        .expect("send bind a");
+
+    let pty_b = mux_b.open_stream(ChannelKind::Pty).await.expect("pty_b");
+    pty_b
+        .send_message(
+            StreamBind {
+                session_id: "hub-sess-b".to_string(),
+            }
+            .encode_bytes()
+            .expect("bind b"),
+        )
+        .await
+        .expect("send bind b");
+
+    let mut out_a = String::new();
+    while !out_a.contains("READY_A") {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), pty_a.recv())
+            .await
+            .expect("pty_a timeout")
+            .expect("pty_a ok")
+            .expect("pty_a bytes");
+        out_a.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(!out_a.contains("READY_B"));
+
+    let mut out_b = String::new();
+    while !out_b.contains("READY_B") {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), pty_b.recv())
+            .await
+            .expect("pty_b timeout")
+            .expect("pty_b ok")
+            .expect("pty_b bytes");
+        out_b.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(!out_b.contains("READY_A"));
+
+    // 6. Client A trying to shut down the shared VM while Client B is connected gets E_VM_BUSY!
+    ctrl_a
+        .send_control(&ControlEnvelope::new(
+            5,
+            ControlMessage::Shutdown {
+                grace_ms: 500,
+                fstrim: false,
+            },
+        ))
+        .await
+        .expect("send busy shutdown");
+    let busy_reply = ctrl_a
+        .recv_control()
+        .await
+        .expect("recv busy")
+        .expect("busy env");
+    assert_eq!(busy_reply.id, 5);
+    assert!(matches!(
+        busy_reply.payload,
+        ControlMessage::Error { ref code, .. } if code == "E_VM_BUSY"
+    ));
+
+    // 7. Crash Client A abruptly -> VmMuxHub sends CancelSession("hub-sess-a") ONLY,
+    //    leaving Client B's session running to clean completion!
+    drop(pty_a);
+    drop(status_a);
+    drop(ctrl_a);
+    mux_a.close().await;
+    let _ = serve_a.await;
+    assert_eq!(hub.active_clients(), 1);
+    assert!(!hub.is_upstream_closed());
+
+    // Wait for hub-sess-a to be cancelled and cleaned up inside GuestDaemon.
+    for _ in 0..100 {
+        if daemon.session_manager().get("hub-sess-a").is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        daemon.session_manager().get("hub-sess-a").is_none(),
+        "crashed Client A's session MUST be cancelled inside GuestDaemon"
+    );
+
+    // Client B's PTY finishes cleanly with DONE_B and ctrl_b receives SessionExited(exit_code=0)!
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), pty_b.recv())
+        .await
+        .expect("pty_b eof timeout")
+        .expect("pty_b ok")
+    {
+        out_b.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(out_b.contains("DONE_B"), "got out_b={out_b:?}");
+
+    let exited_b = tokio::time::timeout(Duration::from_secs(5), ctrl_b.recv_control())
+        .await
+        .expect("exited_b timeout")
+        .expect("exited_b ok")
+        .expect("exited_b env");
+    assert!(matches!(
+        exited_b.payload,
+        ControlMessage::SessionExited {
+            ref session_id,
+            exit_code: 0,
+            ..
+        } if session_id == "hub-sess-b"
+    ));
+
+    // 8. Sole remaining Client B requests graceful Shutdown with fstrim -> succeeds cleanly!
+    ctrl_b
+        .send_control(&ControlEnvelope::new(
+            99,
+            ControlMessage::Shutdown {
+                grace_ms: 1_000,
+                fstrim: true,
+            },
+        ))
+        .await
+        .expect("send shutdown b");
+    let report = daemon_task.await.expect("join daemon").expect("daemon ok");
+    assert!(report.graceful);
+    assert!(report.fstrim_invoked);
+    assert_eq!(report.fstrim_trimmed_bytes, 8192);
+    drop(pty_b);
+    drop(status_b);
+    drop(ctrl_b);
+    mux_b.close().await;
+    let _ = serve_b.await;
+}
+
+#[tokio::test]
+async fn guest_daemon_reaps_completed_stream_tasks_across_repeated_hub_reattachments() {
+    // Regression test for Round 11 P2-1: across repeated client attach/disconnect
+    // cycles over one persistent VmMuxHub <-> GuestDaemon upstream transport,
+    // completed stream tasks MUST be reaped promptly so bookkeeping stays bounded.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg = make_daemon_config(tmp.path());
+    fs::create_dir_all(&cfg.home_dir).expect("mkdir home");
+
+    let mock_ops = Arc::new(MockGuestOsOps::new());
+    let daemon = GuestDaemon::new(cfg, mock_ops);
+
+    let (hub_up_io, guest_io) = tokio::io::duplex(256 * 1024);
+    let daemon_task = {
+        let d = Arc::clone(&daemon);
+        tokio::spawn(async move { d.serve_transport(guest_io).await })
+    };
+    let hub = berth_protocol::VmMuxHub::new(StreamMux::new_client(hub_up_io));
+
+    for idx in 0..10u64 {
+        let (cli_io, hub_cli_io) = tokio::io::duplex(64 * 1024);
+        let serve = {
+            let h = Arc::clone(&hub);
+            tokio::spawn(async move { h.serve_client(hub_cli_io).await })
+        };
+        let mux = StreamMux::new_client(cli_io);
+        let ctrl = mux.open_stream(ChannelKind::Control).await.expect("ctrl");
+        ctrl.send_control(&ControlEnvelope::new(
+            1,
+            ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                vm_epoch: 1,
+                account_key: "acct-reap".to_string(),
+                client_nonce: format!("nonce-{idx}"),
+            },
+        ))
+        .await
+        .expect("hello");
+        let _ = ctrl.recv_control().await.expect("ack").expect("ack env");
+
+        // Open and cleanly close an auxiliary SessionSync stream on every cycle.
+        let aux = mux
+            .open_stream(ChannelKind::SessionSync)
+            .await
+            .expect("aux");
+        aux.send_control(&ControlEnvelope::new(
+            2,
+            ControlMessage::SessionSyncRequest {
+                account_key: "acct-reap".to_string(),
+                provider: "claude".to_string(),
+                since_generation: 0,
+            },
+        ))
+        .await
+        .expect("sync req");
+        aux.finish().await.expect("aux finish");
+        while let Ok(Some(_)) = aux.recv_control().await {}
+        drop(aux);
+        drop(ctrl);
+        mux.close().await;
+        let _ = serve.await;
+    }
+
+    // Wait briefly for JoinSet to reap the last finished auxiliary stream task;
+    // only the persistent shared upstream Control stream task (<= 1) should remain!
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if daemon.tracked_stream_task_count() <= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        daemon.tracked_stream_task_count() <= 1,
+        "guest stream task bookkeeping leaked across warm reattachments: count={}",
+        daemon.tracked_stream_task_count()
+    );
+
+    hub.close().await;
+    let _ = daemon_task.await;
+}

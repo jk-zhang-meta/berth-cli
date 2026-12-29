@@ -376,6 +376,17 @@ pub struct WarmVmInfo {
     pub control_endpoint: Option<String>,
 }
 
+/// Coherent point-in-time strategy snapshot used by [`VmManager::acquire_session`]
+/// so transient capability probe failures can never mix incompatible locking,
+/// preflight, and rootfs-cloning modes across a single acquisition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmHostStrategySnapshot {
+    pub persistent_warm: bool,
+    pub multi_session_vmhost: bool,
+    pub owns_vm_lifetime_disk_lock: bool,
+    pub manages_writable_root_clone: bool,
+}
+
 /// Compact platform-agnostic Micro-VM hypervisor seam.
 ///
 /// Every concrete hypervisor implementation (`FirecrackerBackend`, `HcsBackend`,
@@ -390,6 +401,44 @@ pub trait VmBackend: Send + Sync {
     /// after a CLI session cleanly detaches.
     fn supports_persistent_warm_vm(&self) -> bool {
         false
+    }
+
+    /// Returns `true` when the persistent host daemon advertises `multi_session_v1`
+    /// (`VmMuxHub` session multiplexing), allowing multiple concurrent CLI sessions
+    /// on the same account to share one running warm Micro-VM.
+    fn supports_multi_session_vmhost(&self) -> bool {
+        false
+    }
+
+    /// Returns one coherent capability snapshot for `acquire_session` strategy
+    /// selection so transient capability probes can never yield an inconsistent
+    /// mix (e.g. `multi_session_vmhost == true` with `persistent_warm == false`).
+    fn acquisition_strategy_snapshot(&self) -> Result<VmHostStrategySnapshot, VmError> {
+        let persistent_warm = self.supports_persistent_warm_vm();
+        let multi_session_vmhost = self.supports_multi_session_vmhost();
+        let owns_vm_lifetime_disk_lock = self.owns_vm_lifetime_disk_lock();
+        let manages_writable_root_clone = self.manages_writable_root_clone();
+        if multi_session_vmhost && (!persistent_warm || !owns_vm_lifetime_disk_lock) {
+            return Err(VmError::Backend {
+                backend: self.name(),
+                message: "inconsistent multi-session capability snapshot; aborting acquisition before mutating locks or pins".into(),
+            });
+        }
+        Ok(VmHostStrategySnapshot {
+            persistent_warm,
+            multi_session_vmhost,
+            owns_vm_lifetime_disk_lock,
+            manages_writable_root_clone,
+        })
+    }
+
+    /// Returns `true` ONLY when the backend affirmatively confirmed it is NOT a
+    /// multi-session VM host (distinguishing confirmed legacy single-session
+    /// daemons from transient capability probe failures). Destructive automatic
+    /// self-heal/teardown paths MUST require this to be `true` before proceeding
+    /// without explicit guest `__shutdown_ready__` confirmation.
+    fn confirmed_single_session_vmhost(&self) -> bool {
+        !self.supports_multi_session_vmhost()
     }
 
     /// Returns `true` when the backend itself materializes/refreshes any writable

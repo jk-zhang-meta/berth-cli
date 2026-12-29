@@ -322,6 +322,44 @@ pub enum ControlMessage {
     },
 }
 
+impl ControlMessage {
+    /// Returns the target `session_id` for any session-scoped control message.
+    #[must_use]
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::StartSession { session_id, .. }
+            | Self::SessionStarted { session_id, .. }
+            | Self::PtyResize { session_id, .. }
+            | Self::SessionSignal { session_id, .. }
+            | Self::CancelSession { session_id }
+            | Self::SessionExited { session_id, .. }
+            | Self::MountGrant { session_id, .. }
+            | Self::MountGrantAck { session_id, .. }
+            | Self::RevokeGrant { session_id, .. }
+            | Self::RevokeGrantAck { session_id, .. }
+            | Self::WorkstationBarrier { session_id, .. }
+            | Self::BarrierAck { session_id, .. }
+            | Self::StatusSnapshot { session_id, .. }
+            | Self::InboxDeliver { session_id, .. }
+            | Self::InboxDeliverAck { session_id, .. }
+            | Self::InboxPurge { session_id }
+            | Self::WorkflowAssetSync { session_id, .. }
+            | Self::SeedHomeFileChunk { session_id, .. }
+            | Self::SeedHomeFileAck { session_id, .. }
+            | Self::SessionProjectionWatch { session_id, .. }
+            | Self::SessionProjectionReady { session_id, .. }
+            | Self::SessionProjectionDrained { session_id, .. } => Some(session_id.as_str()),
+            Self::Hello { .. }
+            | Self::HelloAck { .. }
+            | Self::SessionSyncRequest { .. }
+            | Self::SessionSyncChunk { .. }
+            | Self::SessionSyncAck { .. }
+            | Self::Shutdown { .. }
+            | Self::Error { .. } => None,
+        }
+    }
+}
+
 impl fmt::Debug for ControlMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

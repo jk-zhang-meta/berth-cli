@@ -797,6 +797,10 @@ pub struct LeaseRequest {
     pub agent: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing_node_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub account_preference: Vec<String>,
     #[serde(default = "default_zone_preference")]
@@ -867,6 +871,13 @@ impl IngressCandidate {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseNodeSummary {
+    pub id: i64,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseZonePlan {
     #[serde(alias = "zone_id", alias = "zone", alias = "slug")]
     pub zone_slug: String,
@@ -876,6 +887,10 @@ pub struct LeaseZonePlan {
     pub ingress_candidates: Vec<IngressCandidate>,
     #[serde(default)]
     pub mgmt_entries: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing_node_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing_node_name: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -891,6 +906,55 @@ pub struct LeaseResponse {
     pub expires_at: String,
     pub cage: LeaseCageProfile,
     pub zone: LeaseZonePlan,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing_node: Option<LeaseNodeSummary>,
+}
+
+impl LeaseResponse {
+    /// Returns `(url, parsed_node_id, name)` for the primary ingress candidate bound to this lease.
+    pub fn primary_ingress(&self) -> Option<(&str, Option<i64>, &str)> {
+        self.zone
+            .ingress_candidates
+            .iter()
+            .find(|c| !c.url.trim().is_empty())
+            .map(|c| {
+                let id = c.node_id.trim().parse::<i64>().ok().filter(|&v| v > 0);
+                (c.url.trim(), id, c.name.trim())
+            })
+    }
+
+    /// Returns the authoritative bound landing node ID if advertised by Berth Central.
+    pub fn landing_node_id(&self) -> Option<i64> {
+        self.zone.landing_node_id.filter(|&id| id > 0).or_else(|| {
+            self.landing_node
+                .as_ref()
+                .map(|n| n.id)
+                .filter(|&id| id > 0)
+        })
+    }
+}
+
+/// Redacts a URL down to `scheme://host[:port]` (stripping userinfo, path, query, and fragment)
+/// so diagnostic logs never disclose signed query tokens or credentials.
+pub fn redact_url_origin(raw: &str) -> String {
+    match ParsedUrl::parse(raw) {
+        Ok(parsed) => {
+            let scheme = if parsed.is_https { "https" } else { "http" };
+            format!("{scheme}://{}", parsed.host_header())
+        }
+        Err(_) => "<invalid-url>".to_string(),
+    }
+}
+
+/// Optional body sent on `POST /api/v1/ags/leases/{lease_id}/renew` to hint client-observed
+/// unreachable ingress nodes so Berth Central can seamlessly fail over pre-landing ingress
+/// while preserving the exact same account, cage, and pinned landing node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenewLeaseRequest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_ingress_node_ids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_zone_slug: Option<String>,
 }
 
 impl fmt::Debug for LeaseResponse {
@@ -1302,7 +1366,17 @@ impl ClientTransport {
         };
         let conn = ClientConnection::new(tls_config, server_name)
             .map_err(|e| BerthError::Transport(format!("TLS init error: {e}")))?;
-        Ok(Self::Tls(Box::new(StreamOwned::new(conn, tcp))))
+        let mut stream = StreamOwned::new(conn, tcp);
+        // Complete the TLS handshake eagerly before returning so handshake failures
+        // occur strictly pre-write (allowing transparent ingress failover before any
+        // HTTP request bytes are sent).
+        while stream.conn.is_handshaking() {
+            stream
+                .conn
+                .complete_io(&mut stream.sock)
+                .map_err(|e| BerthError::Transport(format!("TLS handshake error: {e}")))?;
+        }
+        Ok(Self::Tls(Box::new(stream)))
     }
 }
 
@@ -2899,16 +2973,19 @@ pub fn acquire_lease(
     acquire_lease_with_token(config, &config.api_key, req)
 }
 
-/// Renew an active Berth v2 Lease via `POST /api/v1/ags/leases/{lease_id}/renew` with an explicit Bearer token.
-pub fn renew_lease_with_token(
+/// Renew an active Berth v2 Lease via `POST /api/v1/ags/leases/{lease_id}/renew` with optional
+/// pre-landing ingress failover hints and an explicit Bearer token.
+pub fn renew_lease_with_options(
     config: &BerthConfig,
     bearer_token: &str,
     lease_id: &str,
+    opts: &RenewLeaseRequest,
 ) -> Result<LeaseResponse, BerthError> {
     let encoded_id = urlencoding::encode(lease_id);
     let path = format!("/api/v1/ags/leases/{encoded_id}/renew");
+    let payload = serde_json::to_vec(opts)?;
     let resp =
-        central_http_request_with_token(config, Some(bearer_token), "POST", &path, Some(b"{}"))?;
+        central_http_request_with_token(config, Some(bearer_token), "POST", &path, Some(&payload))?;
     if !(200..300).contains(&resp.status) {
         return Err(BerthError::ApiStatus {
             status: resp.status,
@@ -2916,6 +2993,20 @@ pub fn renew_lease_with_token(
         });
     }
     decode_lease_response(&resp.body)
+}
+
+/// Renew an active Berth v2 Lease via `POST /api/v1/ags/leases/{lease_id}/renew` with an explicit Bearer token.
+pub fn renew_lease_with_token(
+    config: &BerthConfig,
+    bearer_token: &str,
+    lease_id: &str,
+) -> Result<LeaseResponse, BerthError> {
+    renew_lease_with_options(
+        config,
+        bearer_token,
+        lease_id,
+        &RenewLeaseRequest::default(),
+    )
 }
 
 /// Renew an active Berth v2 Lease via `POST /api/v1/ags/leases/{lease_id}/renew`.
@@ -4621,6 +4712,8 @@ mod tests {
             &LeaseRequest {
                 agent: "codex".into(),
                 work_session_id: Some("ws_42".into()),
+                account_id: None,
+                landing_node_id: None,
                 account_preference: vec!["a@example.com".into()],
                 zone_preference: "auto".into(),
                 isolation_mode: IsolationMode::Vm,

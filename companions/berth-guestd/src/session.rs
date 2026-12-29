@@ -6462,7 +6462,11 @@ pub(crate) fn project_workflow_assets_to_home_dir(
         }
 
         // Stale cleanup: remove only regular files recorded in the persisted
-        // manifest that are no longer active AND still match their recorded SHA-256.
+        // manifest belonging to THIS agent's config directory that are no longer
+        // active AND still match their recorded SHA-256. Preserve sibling agents'
+        // entries untouched so concurrent `claude` + `codex` sessions on the same
+        // account VM never prune each other's projected workflow assets.
+        let current_agent_dir = agent_config_dir_for_agent(agent);
         for (old_key, old_entry) in &loaded_manifest.entries {
             if next_manifest.entries.contains_key(old_key) {
                 continue;
@@ -6482,6 +6486,12 @@ pub(crate) fn project_workflow_assets_to_home_dir(
                 || is_forbidden_credential_path(&old_rel)
                 || is_protected_session_history_path(&old_rel)
             {
+                continue;
+            }
+            if current_agent_dir.is_none_or(|agent_dir| first_comp != agent_dir) {
+                next_manifest
+                    .entries
+                    .insert(old_key.clone(), old_entry.clone());
                 continue;
             }
             let Some(old_parent_rel) = old_rel.parent() else {
@@ -9903,7 +9913,16 @@ sleep 30
             serde_json::from_slice(&fs::read(&manifest_path).expect("read rb manifest"))
                 .expect("parse rb manifest");
         assert_eq!(rb_manifest.entries[".claude/CLAUDE.md"].generation, 1);
-        assert_eq!(rb_manifest.entries.len(), 2);
+        assert!(
+            rb_manifest
+                .entries
+                .contains_key(".claude/skills/review/run.sh")
+        );
+        assert!(
+            rb_manifest.entries.contains_key(".codex/config.toml"),
+            "sibling agent (.codex) manifest entry must be preserved across claude syncs"
+        );
+        assert_eq!(rb_manifest.entries.len(), 3);
     }
 
     #[cfg(unix)]
@@ -10053,6 +10072,144 @@ sleep 30
             "pre-existing unmanaged guestd .claude/settings.json stays untouched"
         );
         assert!(!projected.contains(&home_dir.join(".claude/berth-mcp.json")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mixed_agent_workflow_projection_preserves_sibling_agent_assets() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_dir = tmp.path().join("home/dev");
+        fs::create_dir_all(&home_dir).expect("mkdir home");
+        let ops = MockGuestOsOps::new();
+
+        // 1. Project Claude workflow assets.
+        let claude_gen1 = write_staged_gen(
+            tmp.path(),
+            1,
+            &[
+                (".claude/CLAUDE.md", b"# Claude Rules\n", 0o444),
+                (".claude/skills/review/SKILL.md", b"# Review Skill\n", 0o444),
+            ],
+        );
+        let projected_claude = project_workflow_assets_to_home_dir(
+            &home_dir,
+            &claude_gen1,
+            "claude",
+            1,
+            &[
+                PathBuf::from(".claude/CLAUDE.md"),
+                PathBuf::from(".claude/skills/review/SKILL.md"),
+            ],
+            NamespaceMode::Simulated,
+            1000,
+            1000,
+            &ops,
+        );
+        assert_eq!(projected_claude.len(), 2);
+        assert!(home_dir.join(".claude/CLAUDE.md").is_file());
+        assert!(home_dir.join(".claude/skills/review/SKILL.md").is_file());
+
+        // 2. Concurrent Codex session projects `.codex/` assets -> MUST NOT prune `.claude/`!
+        let codex_gen1 = write_staged_gen(
+            tmp.path(),
+            2,
+            &[
+                (".codex/AGENTS.md", b"# Codex Rules\n", 0o444),
+                (".codex/skills/tdd/SKILL.md", b"# TDD Skill\n", 0o444),
+            ],
+        );
+        let projected_codex = project_workflow_assets_to_home_dir(
+            &home_dir,
+            &codex_gen1,
+            "codex",
+            2,
+            &[
+                PathBuf::from(".codex/AGENTS.md"),
+                PathBuf::from(".codex/skills/tdd/SKILL.md"),
+            ],
+            NamespaceMode::Simulated,
+            1000,
+            1000,
+            &ops,
+        );
+        assert_eq!(projected_codex.len(), 2);
+        assert!(home_dir.join(".codex/AGENTS.md").is_file());
+        assert!(home_dir.join(".codex/skills/tdd/SKILL.md").is_file());
+        assert_eq!(
+            fs::read(home_dir.join(".claude/CLAUDE.md")).expect("claude rules preserved"),
+            b"# Claude Rules\n"
+        );
+        assert_eq!(
+            fs::read(home_dir.join(".claude/skills/review/SKILL.md"))
+                .expect("claude skill preserved"),
+            b"# Review Skill\n"
+        );
+
+        // 3. Subsequent Claude projection drops `.claude/skills/review/SKILL.md`:
+        //    stale Claude asset IS pruned while sibling `.codex/` assets remain intact!
+        let claude_gen3 = write_staged_gen(
+            tmp.path(),
+            3,
+            &[(".claude/CLAUDE.md", b"# Claude Rules v2\n", 0o444)],
+        );
+        let _ = project_workflow_assets_to_home_dir(
+            &home_dir,
+            &claude_gen3,
+            "claude",
+            3,
+            &[PathBuf::from(".claude/CLAUDE.md")],
+            NamespaceMode::Simulated,
+            1000,
+            1000,
+            &ops,
+        );
+        assert_eq!(
+            fs::read(home_dir.join(".claude/CLAUDE.md")).expect("claude updated"),
+            b"# Claude Rules v2\n"
+        );
+        assert!(
+            !home_dir.join(".claude/skills/review/SKILL.md").exists(),
+            "stale asset belonging to current agent must still be pruned"
+        );
+        assert_eq!(
+            fs::read(home_dir.join(".codex/AGENTS.md")).expect("codex rules still preserved"),
+            b"# Codex Rules\n"
+        );
+        assert_eq!(
+            fs::read(home_dir.join(".codex/skills/tdd/SKILL.md"))
+                .expect("codex skill still preserved"),
+            b"# TDD Skill\n"
+        );
+
+        // 4. Unknown agent (`agent_config_dir_for_agent == None`) MUST preserve
+        //    all known sibling agent config dirs (`.claude/`, `.codex/`) instead of pruning!
+        let unknown_gen4 = write_staged_gen(tmp.path(), 4, &[]);
+        let _ = project_workflow_assets_to_home_dir(
+            &home_dir,
+            &unknown_gen4,
+            "unknown-custom-agent",
+            4,
+            &[],
+            NamespaceMode::Simulated,
+            1000,
+            1000,
+            &ops,
+        );
+        assert_eq!(
+            fs::read(home_dir.join(".claude/CLAUDE.md"))
+                .expect("unknown agent must preserve claude rules"),
+            b"# Claude Rules v2\n"
+        );
+        assert_eq!(
+            fs::read(home_dir.join(".codex/AGENTS.md"))
+                .expect("unknown agent must preserve codex rules"),
+            b"# Codex Rules\n"
+        );
+        assert_eq!(
+            fs::read(home_dir.join(".codex/skills/tdd/SKILL.md"))
+                .expect("unknown agent must preserve codex skill"),
+            b"# TDD Skill\n"
+        );
     }
 
     #[cfg(unix)]

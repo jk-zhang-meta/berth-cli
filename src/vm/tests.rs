@@ -5,8 +5,8 @@ use std::fs;
 use std::io::Cursor;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -38,9 +38,9 @@ use crate::vm::apple_vz::{
 };
 use crate::vm::assets::{AssetDiagnosticKind, AssetProjectionPolicy, WorkflowAssetProjector};
 use crate::vm::backend::{
-    AccountVmSpec, DEFAULT_GUESTD_VSOCK_PORT, LayerDiskSpec, MemoryPolicy, RegionalProfile,
-    VmBackend, VmError, VmHandle, build_verity_kernel_cmdline, detect_wsl2_from_signals,
-    sha256_bytes_hex,
+    AccountVmSpec, DEFAULT_GUESTD_VSOCK_PORT, HostVmCapabilities, LayerDiskSpec, MemoryPolicy,
+    RegionalProfile, VmBackend, VmError, VmHandle, WarmVmInfo, build_verity_kernel_cmdline,
+    detect_wsl2_from_signals, sha256_bytes_hex,
 };
 use crate::vm::downloader::{
     DownloadOptions, MAX_MANIFEST_BYTES, download_and_publish_generation,
@@ -298,6 +298,7 @@ fn hcs_backend_wave1_auth_codec_pipe_validation_and_spec() {
         HcsControlRequest::OpenHvSocket {
             vm_id: "vm-hcs-1".into(),
             port: 5000,
+            expected_runtime_id: Some("rt-hcs-1".into()),
         },
         HcsControlRequest::ShutdownVm {
             vm_id: "vm-hcs-1".into(),
@@ -4442,6 +4443,85 @@ sys.stdout.buffer.flush()
         "1",
         "non-transient OpenHvSocket error must fail immediately without retrying"
     );
+
+    // Round 9 P2-1: OpenHvSocket MUST send `expected_runtime_id`, reject mismatched
+    // `StreamReady.runtime_id`, and map daemon `runtime_id mismatch` errors to LockConflict!
+    let mismatch_req_file = tmp.path().join("seen_req.json");
+    let mismatch_script = tmp.path().join("mock-bridge-mismatch.py");
+    fs::write(
+        &mismatch_script,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, struct, sys
+hdr = sys.stdin.buffer.read(4)
+length = struct.unpack(">I", hdr)[0]
+req = json.loads(sys.stdin.buffer.read(length).decode("utf-8"))
+with open({req_path:?}, "w") as f:
+    json.dump(req, f)
+resp = {{"status": "stream_ready", "vm_id": "vm-retry", "runtime_id": "9999-replaced", "port": 5000, "service_guid": "00001388-facb-11e6-bd58-64006a7986d3"}}
+payload = json.dumps(resp).encode("utf-8")
+sys.stdout.buffer.write(struct.pack(">I", len(payload)) + payload)
+sys.stdout.buffer.flush()
+"#,
+            req_path = mismatch_req_file.display().to_string(),
+        ),
+    )
+    .unwrap();
+    let mut mperms = fs::metadata(&mismatch_script).unwrap().permissions();
+    mperms.set_mode(0o755);
+    fs::set_permissions(&mismatch_script, mperms).unwrap();
+
+    let mismatch_backend = HcsBackend::new(HcsConfig {
+        bridge_exe_path: Some(mismatch_script),
+        mode_override: Some(HcsExecutionMode::Wsl2Bridge),
+        connect_timeout_ms: 2_000,
+        boot_wait_timeout_ms: 3_000,
+        ..HcsConfig::default()
+    });
+    let mismatch_err = mismatch_backend.open_transport(&handle).unwrap_err();
+    assert!(
+        matches!(mismatch_err, VmError::LockConflict(_)),
+        "mismatched StreamReady runtime_id MUST fail closed with LockConflict: {mismatch_err:?}"
+    );
+    let seen_req: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&mismatch_req_file).unwrap()).unwrap();
+    assert_eq!(
+        seen_req.get("expected_runtime_id").and_then(|v| v.as_str()),
+        Some("1122"),
+        "OpenHvSocket MUST transmit handle.runtime_id as expected_runtime_id"
+    );
+
+    let daemon_reject_script = tmp.path().join("mock-bridge-daemon-reject.py");
+    fs::write(
+        &daemon_reject_script,
+        r#"#!/usr/bin/env python3
+import json, struct, sys
+hdr = sys.stdin.buffer.read(4)
+length = struct.unpack(">I", hdr)[0]
+_req = sys.stdin.buffer.read(length)
+resp = {"status": "error", "message": "VM 'vm-retry' runtime_id mismatch (expected '1122', live '9999'); refusing to attach to replaced VM"}
+payload = json.dumps(resp).encode("utf-8")
+sys.stdout.buffer.write(struct.pack(">I", len(payload)) + payload)
+sys.stdout.buffer.flush()
+"#,
+    )
+    .unwrap();
+    let mut rperms = fs::metadata(&daemon_reject_script).unwrap().permissions();
+    rperms.set_mode(0o755);
+    fs::set_permissions(&daemon_reject_script, rperms).unwrap();
+
+    let reject_backend = HcsBackend::new(HcsConfig {
+        bridge_exe_path: Some(daemon_reject_script),
+        mode_override: Some(HcsExecutionMode::Wsl2Bridge),
+        connect_timeout_ms: 2_000,
+        boot_wait_timeout_ms: 3_000,
+        ..HcsConfig::default()
+    });
+    let reject_err = reject_backend.open_transport(&handle).unwrap_err();
+    assert!(
+        matches!(reject_err, VmError::LockConflict(_)),
+        "daemon runtime_id mismatch MUST map to LockConflict: {reject_err:?}"
+    );
 }
 
 // =========================================================================
@@ -7246,6 +7326,28 @@ fn unix_vmhost_daemon_roundtrip_warm_reuse_prewarm_and_singleton_lock() {
         drift_err.to_string().contains("mismatched spec digest"),
         "got: {drift_err:?}"
     );
+    // Round 10 P1-2: Even if a caller explicitly sets `recycle_if_idle: true` on
+    // a live running VM, the multi-session daemon MUST refuse daemon-side force
+    // recycling and preserve the running VM until manager-mediated graceful shutdown!
+    let recycle_resp = client
+        .send_rpc(&crate::vm::UnixVmHostRequest::EnsureVm {
+            spec: Box::new(spec2.clone()),
+            recycle_if_idle: true,
+            persist_warm: true,
+            session_owner_token: None,
+        })
+        .unwrap();
+    match recycle_resp {
+        crate::vm::UnixVmHostResponse::Error { message } => {
+            assert!(
+                message.contains("mismatched spec digest")
+                    && message.contains("manager-mediated graceful shutdown"),
+                "unexpected recycle rejection message: {message}"
+            );
+        }
+        other => panic!("expected daemon recycle_if_idle rejection, got {other:?}"),
+    }
+    assert!(fake1.is_running(&spec.vm_id));
     client
         .shutdown_graceful(&h1, true, Duration::from_secs(3))
         .unwrap();
@@ -7274,14 +7376,14 @@ fn unix_vmhost_daemon_roundtrip_warm_reuse_prewarm_and_singleton_lock() {
     });
 
     let deadline2 = Instant::now() + Duration::from_secs(5);
-    loop {
+    let prewarmed_runtime_id = loop {
         if let Some(p) = probe_unix_vmhost_socket(&sock_path)
             && p.warm_vm_v1
         {
             let vms = client.list_warm_vms().unwrap_or_default();
-            if vms.iter().any(|v| v.vm_id == "vm-acct-u1" && v.prewarmed) {
-                assert_eq!(vms[0].generation_id.as_deref(), Some("gen-u2"));
-                break;
+            if let Some(v) = vms.iter().find(|v| v.vm_id == "vm-acct-u1" && v.prewarmed) {
+                assert_eq!(v.generation_id.as_deref(), Some("gen-u2"));
+                break v.runtime_id.clone();
             }
         }
         assert!(
@@ -7289,11 +7391,17 @@ fn unix_vmhost_daemon_roundtrip_warm_reuse_prewarm_and_singleton_lock() {
             "daemon 2 did not pre-warm vm-acct-u1 from warm-vms.json"
         );
         std::thread::sleep(Duration::from_millis(25));
-    }
+    };
 
-    // Explicit ShutdownVm removes VM from both daemon and persisted warm-vms.json.
+    // Stale handle `h3` from daemon 1 MUST be rejected by daemon 2; matching live handle succeeds!
+    assert!(matches!(
+        client.shutdown_graceful(&h3, true, Duration::from_secs(3)),
+        Err(VmError::LockConflict(_))
+    ));
+    let mut h3_live = h3.clone();
+    h3_live.runtime_id = prewarmed_runtime_id;
     client
-        .shutdown_graceful(&h3, true, Duration::from_secs(3))
+        .shutdown_graceful(&h3_live, true, Duration::from_secs(3))
         .unwrap();
     assert!(client.list_warm_vms().unwrap().is_empty());
     let persisted = UnixWarmVmRegistryFile::load(&reg_path).unwrap();
@@ -7496,18 +7604,34 @@ async fn vm_manager_with_unix_vmhost_daemon_reattaches_blocks_direct_fallback_an
         "sequential VmManager reattach must reuse exact warm runtime_id"
     );
 
-    // 4. Concurrent Session 3 while Session 2 is active fails closed with LockConflict!
+    // 4. With multi_session_v1, a concurrent sibling Session 3 on the SAME spec
+    //    reattaches cleanly while a mismatched generation fails closed with LockConflict!
     let mgr3 = VmManager::new(make_client(), VmManagerConfig::default())
         .with_image_store(Arc::clone(&store));
-    let concurrent_err = mgr3
+    let lease3 = mgr3
         .acquire_session(&spec, "s3")
         .await
-        .expect_err("concurrent VmManager session on same warm account must fail closed");
-    assert!(
-        matches!(concurrent_err, VmError::LockConflict(_)),
-        "got: {concurrent_err:?}"
+        .expect("concurrent same-spec session must share warm VM under multi_session_v1");
+    assert_eq!(
+        lease3.handle.runtime_id, rt1,
+        "concurrent sibling session must share the exact warm runtime_id"
     );
 
+    let mut spec_mismatch = spec.clone();
+    spec_mismatch.generation_id = "gen-u-2".into();
+    let mgr_mismatch = VmManager::new(make_client(), VmManagerConfig::default())
+        .with_image_store(Arc::clone(&store));
+    let mismatch_err = mgr_mismatch
+        .acquire_session(&spec_mismatch, "s-mismatch")
+        .await
+        .expect_err("concurrent session with mismatched generation must fail closed");
+    assert!(
+        matches!(mismatch_err, VmError::LockConflict(_)),
+        "got: {mismatch_err:?}"
+    );
+
+    drop(lease3);
+    assert_eq!(mgr3.detach_all_warm().await.unwrap(), 1);
     drop(lease2);
     assert_eq!(mgr2.detach_all_warm().await.unwrap(), 1);
 
@@ -7657,6 +7781,30 @@ async fn warm_vm_busy_open_transport_direct_first_and_persisted_drift_fail_close
     let lock_path = tmp.path().join("vmhost-p1.lock");
     let reg_path = tmp.path().join("warm-vms-p1.json");
     let fake_daemon = Arc::new(FakeVmBackend::new());
+    fake_daemon.set_guest_hook(Arc::new(|_handle, guest_tr| {
+        tokio::spawn(async move {
+            while let Some(stream) = guest_tr.accept_channel().await {
+                if stream.channel() == ChannelKind::Control {
+                    while let Ok(Some(env)) = stream.recv_control().await {
+                        if matches!(env.payload, berth_protocol::ControlMessage::Shutdown { .. }) {
+                            let _ = stream
+                                .send_control(&berth_protocol::ControlEnvelope::new(
+                                    env.id,
+                                    berth_protocol::ControlMessage::SessionProjectionDrained {
+                                        session_id: "__shutdown_ready__".to_string(),
+                                        synced_chunks: 0,
+                                        synced_files: 0,
+                                    },
+                                ))
+                                .await;
+                            guest_tr.close().await;
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+    }));
     let stop = Arc::new(AtomicBool::new(false));
     let mut pre_reg = UnixWarmVmRegistryFile::default();
     let mut spec_pers_old = sample_spec(
@@ -9201,4 +9349,3237 @@ unknown_tui_flag = true
         assert!(rels.contains("rules/safety.md"));
         assert!(rels.contains("skills/tdd/SKILL.md"));
     }
+}
+
+#[test]
+fn home_disk_lock_shared_allows_concurrent_sessions_and_blocks_exclusive() {
+    use crate::vm::HomeDiskLock;
+
+    let tmp = TempDir::new().unwrap();
+    let home_disk = tmp.path().join("acct-26").join("home.img");
+    fs::create_dir_all(home_disk.parent().unwrap()).unwrap();
+    fs::write(&home_disk, b"home").unwrap();
+
+    // Multiple concurrent shared session locks succeed.
+    let s1 = HomeDiskLock::acquire_session_shared(&home_disk).expect("shared lock 1");
+    let s2 = HomeDiskLock::acquire_session_shared(&home_disk).expect("shared lock 2");
+    assert!(s1.is_shared());
+    assert!(s2.is_shared());
+    assert_eq!(s1.owner_token(), None);
+
+    // Exclusive session lock (used by `berth vm stop` / legacy clients) fails closed.
+    let excl_err1 = HomeDiskLock::acquire_session(&home_disk)
+        .err()
+        .expect("exclusive lock must fail while two shared locks are held");
+    assert!(matches!(excl_err1, VmError::LockConflict(_)));
+
+    // Dropping only one shared lock still blocks exclusive acquisition.
+    drop(s1);
+    let excl_err2 = HomeDiskLock::acquire_session(&home_disk)
+        .err()
+        .expect("exclusive lock must still fail while one shared lock remains");
+    assert!(matches!(excl_err2, VmError::LockConflict(_)));
+
+    // Dropping all shared locks allows exclusive acquisition again.
+    drop(s2);
+    let e1 = HomeDiskLock::acquire_session(&home_disk)
+        .expect("exclusive lock must succeed once all shared locks drop");
+    assert!(!e1.is_shared());
+    assert!(e1.owner_token().is_some());
+
+    // While exclusive lock is held, shared session lock MUST fail closed.
+    let shared_err = HomeDiskLock::acquire_session_shared(&home_disk)
+        .err()
+        .expect("shared lock must fail while exclusive lock is held");
+    assert!(matches!(shared_err, VmError::LockConflict(_)));
+
+    drop(e1);
+    let _s3 = HomeDiskLock::acquire_session_shared(&home_disk)
+        .expect("shared lock must succeed after exclusive lock drops");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_vmhost_multi_session_shares_vm_mux_hub_across_two_vm_managers() {
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let store_dir = tmp.path().join("images");
+    let store = Arc::new(ImageStore::open(&store_dir));
+    for g in ["gen-ms-1", "gen-ms-2"] {
+        fs::create_dir_all(store.generations_dir().join(g)).unwrap();
+        fs::write(store.generations_dir().join(g).join("manifest.json"), b"{}").unwrap();
+    }
+    fs::create_dir_all(store.refs_dir()).unwrap();
+
+    let sock_path = tmp.path().join("vmhost-ms.sock");
+    let lock_path = tmp.path().join("vmhost-ms.lock");
+    let reg_path = tmp.path().join("warm-vms-ms.json");
+
+    let fake = Arc::new(FakeVmBackend::new());
+    fake.set_guest_hook(Arc::new(|_handle, guest_tr| {
+        tokio::spawn(async move {
+            while let Some(stream) = guest_tr.accept_channel().await {
+                if stream.channel() == ChannelKind::Control {
+                    let (rd, wr) = stream.split();
+                    tokio::spawn(async move {
+                        while let Ok(Some(env)) = rd.recv_control().await {
+                            match env.payload {
+                                ControlMessage::Hello { client_nonce, .. } => {
+                                    let _ = wr
+                                        .send_control(&ControlEnvelope::new(
+                                            env.id,
+                                            ControlMessage::HelloAck {
+                                                vm_epoch: 7,
+                                                guest_version: format!("echo:{client_nonce}"),
+                                                capabilities: vec!["session-projection-v1".into()],
+                                            },
+                                        ))
+                                        .await;
+                                }
+                                ControlMessage::StartSession { session_id, .. } => {
+                                    let _ = wr
+                                        .send_control(&ControlEnvelope::new(
+                                            env.id,
+                                            ControlMessage::SessionStarted {
+                                                session_id,
+                                                pid: 1234,
+                                            },
+                                        ))
+                                        .await;
+                                }
+                                ControlMessage::Shutdown { .. } => {
+                                    let _ = wr
+                                        .send_control(&ControlEnvelope::new(
+                                            9_999,
+                                            ControlMessage::SessionProjectionDrained {
+                                                session_id: "__shutdown_ready__".into(),
+                                                synced_chunks: 0,
+                                                synced_files: 0,
+                                            },
+                                        ))
+                                        .await;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                }
+            }
+        });
+    }));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let cfg = UnixVmHostDaemonConfig {
+        socket_path: sock_path.clone(),
+        lock_path,
+        warm_registry_path: reg_path,
+        no_prewarm: true,
+        max_prewarm: 4,
+    };
+    let d_backend = Arc::clone(&fake) as Arc<dyn VmBackend>;
+    let d_stop = Arc::clone(&stop);
+    let d_thread = std::thread::spawn(move || {
+        run_unix_vmhost_daemon(d_backend, cfg, d_stop, false).unwrap();
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let ping = loop {
+        if let Some(p) = probe_unix_vmhost_socket(&sock_path) {
+            break p;
+        }
+        assert!(Instant::now() < deadline, "daemon did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(ping.warm_vm_v1);
+    assert!(ping.multi_session_v1);
+
+    // Real UnixVmHostBackend (NO transport_override!) exercises real OpenTransport + VmMuxHub over UDS.
+    let make_real_client =
+        || Arc::new(UnixVmHostBackend::new("fake", sock_path.clone())) as Arc<dyn VmBackend>;
+    let rpc_client = UnixVmHostBackend::new("fake", sock_path.clone());
+    assert!(rpc_client.supports_multi_session_vmhost());
+
+    let mut spec = sample_spec(
+        &state_dir,
+        "acct-26",
+        "vm-acct-26",
+        Duration::from_secs(600),
+    );
+    spec.generation_id = "gen-ms-1".into();
+    spec.regional_profile = Some(RegionalProfile {
+        timezone: "America/Los_Angeles".into(),
+        locale: "en_US.UTF-8".into(),
+        country_code: "US".into(),
+    });
+    fs::create_dir_all(spec.layers.home_disk_path.parent().unwrap()).unwrap();
+    fs::write(&spec.layers.kernel_path, b"k").unwrap();
+    fs::write(&spec.layers.base_layer_path, b"b").unwrap();
+    fs::write(&spec.layers.agents_layer_path, b"a").unwrap();
+    fs::write(&spec.layers.home_disk_path, b"h").unwrap();
+
+    // 1. Two separate VmManager instances concurrently acquire sessions on the SAME account `acct-26`!
+    let mgr1 = VmManager::new(make_real_client(), VmManagerConfig::default())
+        .with_image_store(Arc::clone(&store));
+    let lease1 = mgr1.acquire_session(&spec, "cli-1").await.unwrap();
+
+    let mgr2 = VmManager::new(make_real_client(), VmManagerConfig::default())
+        .with_image_store(Arc::clone(&store));
+    let lease2 = mgr2.acquire_session(&spec, "cli-2").await.unwrap();
+
+    assert_eq!(lease1.handle.runtime_id, lease2.handle.runtime_id);
+    assert_eq!(fake.ensure_count("vm-acct-26"), 1);
+    assert_eq!(
+        fake.transport_count("vm-acct-26"),
+        1,
+        "both VmManager clients must multiplex over ONE upstream VmMuxHub transport"
+    );
+
+    let vms_two = rpc_client.list_warm_vms().unwrap();
+    assert_eq!(vms_two.len(), 1);
+    assert_eq!(vms_two[0].active_connections, 2);
+
+    // Both clients independently round-trip Hello over their multiplexed transports!
+    let id1 = lease1
+        .transport
+        .send_control(ControlMessage::Hello {
+            protocol_version: 1,
+            vm_epoch: 0,
+            account_key: "acct-26".into(),
+            client_nonce: "c1".into(),
+        })
+        .await
+        .unwrap();
+    let id2 = lease2
+        .transport
+        .send_control(ControlMessage::Hello {
+            protocol_version: 1,
+            vm_epoch: 0,
+            account_key: "acct-26".into(),
+            client_nonce: "c2".into(),
+        })
+        .await
+        .unwrap();
+    let r1 = lease1.transport.recv_control().await.unwrap().unwrap();
+    let r2 = lease2.transport.recv_control().await.unwrap().unwrap();
+    assert_eq!(r1.id, id1);
+    assert_eq!(r2.id, id2);
+    assert!(matches!(
+        r1.payload,
+        ControlMessage::HelloAck { ref guest_version, .. } if guest_version == "echo:c1"
+    ));
+    assert!(matches!(
+        r2.payload,
+        ControlMessage::HelloAck { ref guest_version, .. } if guest_version == "echo:c2"
+    ));
+
+    // 2. Non-forced ShutdownVm fails closed with LockConflict while sessions are active!
+    let stop_busy = rpc_client
+        .shutdown_graceful(&lease1.handle, true, Duration::from_secs(2))
+        .expect_err("non-forced shutdown must fail closed while 2 sessions are active");
+    assert!(
+        matches!(stop_busy, VmError::LockConflict(_)),
+        "got: {stop_busy:?}"
+    );
+
+    // 3. A 3rd VmManager with a mismatched generation or region fails closed with LockConflict!
+    let mut spec_diff_gen = spec.clone();
+    spec_diff_gen.generation_id = "gen-ms-2".into();
+    let mgr3_gen = VmManager::new(make_real_client(), VmManagerConfig::default())
+        .with_image_store(Arc::clone(&store));
+    let err_gen = mgr3_gen
+        .acquire_session(&spec_diff_gen, "cli-3-gen")
+        .await
+        .expect_err("mismatched generation must fail closed while sibling sessions are active");
+    assert!(
+        matches!(err_gen, VmError::LockConflict(_)),
+        "got: {err_gen:?}"
+    );
+
+    let mut spec_diff_region = spec.clone();
+    spec_diff_region.regional_profile = Some(RegionalProfile {
+        timezone: "Asia/Tokyo".into(),
+        locale: "ja_JP.UTF-8".into(),
+        country_code: "JP".into(),
+    });
+    let mgr3_reg = VmManager::new(make_real_client(), VmManagerConfig::default())
+        .with_image_store(Arc::clone(&store));
+    let err_reg = mgr3_reg
+        .acquire_session(&spec_diff_region, "cli-3-reg")
+        .await
+        .expect_err("mismatched region must fail closed while sibling sessions are active");
+    assert!(
+        matches!(err_reg, VmError::LockConflict(_)),
+        "got: {err_reg:?}"
+    );
+
+    // 4. Closing Session 1 drops active_connections to 1 while Session 2 stays 100% functional!
+    let handle_for_stop = lease1.handle.clone();
+    drop(lease1);
+    assert_eq!(mgr1.detach_all_warm().await.unwrap(), 1);
+
+    let drop1_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let vms = rpc_client.list_warm_vms().unwrap();
+        if vms.len() == 1 && vms[0].active_connections == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < drop1_deadline,
+            "active_connections did not drop to 1 after Session 1 detached: {vms:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Session 2's transport continues operating seamlessly after Session 1 detached!
+    let id2_after = lease2
+        .transport
+        .send_control(ControlMessage::Hello {
+            protocol_version: 1,
+            vm_epoch: 0,
+            account_key: "acct-26".into(),
+            client_nonce: "c2-after-c1-exit".into(),
+        })
+        .await
+        .unwrap();
+    let r2_after = lease2.transport.recv_control().await.unwrap().unwrap();
+    assert_eq!(r2_after.id, id2_after);
+    assert!(matches!(
+        r2_after.payload,
+        ControlMessage::HelloAck { ref guest_version, .. }
+            if guest_version == "echo:c2-after-c1-exit"
+    ));
+
+    // ShutdownVm still fails closed while Session 2 is active!
+    let stop_busy2 = rpc_client
+        .shutdown_graceful(&handle_for_stop, true, Duration::from_secs(2))
+        .expect_err("non-forced shutdown must still fail closed while Session 2 is active");
+    assert!(matches!(stop_busy2, VmError::LockConflict(_)));
+
+    // 5. Closing Session 2 drops active_connections to 0, keeps warm VM running,
+    //    and explicit ShutdownVm then succeeds cleanly!
+    drop(lease2);
+    assert_eq!(mgr2.detach_all_warm().await.unwrap(), 1);
+
+    let drop0_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let vms = rpc_client.list_warm_vms().unwrap();
+        if vms.len() == 1 && vms[0].active_connections == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < drop0_deadline,
+            "active_connections did not drop to 0 after Session 2 detached: {vms:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(fake.is_running("vm-acct-26"));
+
+    rpc_client
+        .shutdown_graceful(&handle_for_stop, true, Duration::from_secs(3))
+        .expect("explicit ShutdownVm must succeed once all sessions detached");
+    assert!(rpc_client.list_warm_vms().unwrap().is_empty());
+    assert!(!fake.is_running("vm-acct-26"));
+
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    d_thread.join().unwrap();
+}
+
+#[tokio::test]
+async fn cold_boot_holds_exclusive_session_lock_through_open_transport_and_rollback() {
+    // Regression test for P1-1 & P2-2:
+    // 1. Cold boot on a multi_session_v1 backend MUST hold EXCLUSIVE `.session.lock`
+    //    across `ensure_vm_for_owner`, `open_transport`, and any cold-boot rollback.
+    // 2. Downgrade Exclusive -> Shared happens ONLY after `open_transport` + admission succeed.
+    // 3. `force_shutdown_all()` MUST confirm exclusive ownership before calling `force_kill`.
+    use crate::vm::HomeDiskLock;
+    use std::sync::atomic::AtomicBool;
+
+    struct ColdBootGateBackend {
+        inner: Arc<FakeVmBackend>,
+        fail_open_once: AtomicBool,
+        open_entered_tx: StdMutex<Option<std::sync::mpsc::Sender<()>>>,
+        open_release_rx: StdMutex<Option<std::sync::mpsc::Receiver<()>>>,
+        force_kills: AtomicUsize,
+    }
+
+    impl VmBackend for ColdBootGateBackend {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn probe_host(&self) -> HostVmCapabilities {
+            self.inner.probe_host()
+        }
+        fn supports_persistent_warm_vm(&self) -> bool {
+            true
+        }
+        fn supports_multi_session_vmhost(&self) -> bool {
+            true
+        }
+        fn owns_vm_lifetime_disk_lock(&self) -> bool {
+            true
+        }
+        fn manages_writable_root_clone(&self) -> bool {
+            true
+        }
+        fn inspect_warm_vm_for_owner(
+            &self,
+            vm_id: &str,
+            _token: Option<&str>,
+        ) -> Result<Option<WarmVmInfo>, VmError> {
+            if !self.inner.is_running(vm_id) {
+                return Ok(None);
+            }
+            Ok(Some(WarmVmInfo {
+                vm_id: vm_id.to_string(),
+                runtime_id: "rt-live".to_string(),
+                state: "Running".to_string(),
+                generation_id: Some("gen-p11".to_string()),
+                regional_profile: None,
+                spec_digest: "d1".to_string(),
+                active_connections: 0,
+                activity_known: true,
+                last_used_unix: 0,
+                prewarmed: false,
+                has_unpreserved_projection: false,
+                control_endpoint: None,
+            }))
+        }
+        fn warm_vm_matches_spec(
+            &self,
+            warm: &WarmVmInfo,
+            spec: &AccountVmSpec,
+        ) -> Result<bool, VmError> {
+            Ok(warm.generation_id.as_deref() == Some(spec.generation_id.as_str()))
+        }
+        fn ensure_vm(&self, spec: &AccountVmSpec) -> Result<VmHandle, VmError> {
+            self.inner.ensure_vm(spec)
+        }
+        fn open_transport(&self, handle: &VmHandle) -> Result<GuestTransport, VmError> {
+            if let Some(tx) = self.open_entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.open_release_rx.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            if self.fail_open_once.swap(false, Ordering::SeqCst) {
+                return Err(VmError::Backend {
+                    backend: "fake",
+                    message: "simulated cold-boot open_transport failure".into(),
+                });
+            }
+            self.inner.open_transport(handle)
+        }
+        fn configure_memory(
+            &self,
+            handle: &VmHandle,
+            policy: &MemoryPolicy,
+        ) -> Result<(), VmError> {
+            self.inner.configure_memory(handle, policy)
+        }
+        fn shutdown_graceful(
+            &self,
+            handle: &VmHandle,
+            fstrim: bool,
+            grace: Duration,
+        ) -> Result<(), VmError> {
+            self.inner.shutdown_graceful(handle, fstrim, grace)
+        }
+        fn force_kill(&self, handle: &VmHandle) -> Result<(), VmError> {
+            self.force_kills.fetch_add(1, Ordering::SeqCst);
+            self.inner.force_kill(handle)
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let mut spec = sample_spec(tmp.path(), "acct-p11", "vm-p11", Duration::from_secs(600));
+    spec.generation_id = "gen-p11".into();
+    fs::create_dir_all(spec.layers.home_disk_path.parent().unwrap()).unwrap();
+    fs::write(&spec.layers.home_disk_path, b"home").unwrap();
+
+    // 1. Hold open_transport mid-cold-boot and verify a sibling CANNOT acquire shared lock!
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let fake = Arc::new(FakeVmBackend::new());
+    let backend = Arc::new(ColdBootGateBackend {
+        inner: Arc::clone(&fake),
+        fail_open_once: AtomicBool::new(true),
+        open_entered_tx: StdMutex::new(Some(entered_tx)),
+        open_release_rx: StdMutex::new(Some(release_rx)),
+        force_kills: AtomicUsize::new(0),
+    });
+    let mgr = Arc::new(VmManager::new(
+        Arc::clone(&backend) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    ));
+
+    let mgr_task = Arc::clone(&mgr);
+    let spec_task = spec.clone();
+    let boot_handle = tokio::spawn(async move { mgr_task.acquire_session(&spec_task, "s1").await });
+
+    // Wait until cold boot is inside open_transport (after ensure_vm succeeded!).
+    tokio::task::spawn_blocking(move || {
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("open_transport entered")
+    })
+    .await
+    .unwrap();
+
+    // Sibling MUST be blocked from acquiring a shared session lock during cold boot!
+    let sibling_attempt = HomeDiskLock::acquire_session_shared(&spec.layers.home_disk_path);
+    assert!(
+        matches!(sibling_attempt, Err(VmError::LockConflict(_))),
+        "sibling MUST NOT attach during cold boot before open_transport succeeds"
+    );
+
+    // Release open_transport -> fails once -> rolls back cleanly with confirmed exclusivity!
+    release_tx.send(()).unwrap();
+    let err = boot_handle
+        .await
+        .unwrap()
+        .expect_err("open_transport fails");
+    assert!(matches!(err, VmError::Backend { .. }));
+    assert_eq!(backend.force_kills.load(Ordering::SeqCst), 1);
+    assert!(!fake.is_running("vm-p11"));
+
+    // 2. Now cold boot succeeds -> Exclusive downgrades to Shared AFTER admission!
+    let lease = mgr.acquire_session(&spec, "s2").await.unwrap();
+    let sibling_shared = HomeDiskLock::acquire_session_shared(&spec.layers.home_disk_path)
+        .expect("after successful cold boot admission, lock must be downgraded to Shared");
+    assert!(sibling_shared.is_shared());
+    assert!(!sibling_shared.has_exclusive_lock());
+
+    // 3. While sibling holds shared lock, force_shutdown_all() MUST NOT force_kill the shared VM!
+    let kills_before = backend.force_kills.load(Ordering::SeqCst);
+    let force_res = mgr.force_shutdown_all().await;
+    assert!(
+        matches!(force_res, Err(VmError::LockConflict(_))),
+        "force_shutdown_all without exclusive lock must fail closed with LockConflict, got: {force_res:?}"
+    );
+    assert_eq!(
+        backend.force_kills.load(Ordering::SeqCst),
+        kills_before,
+        "force_shutdown_all MUST NOT call force_kill when sibling holds shared lock"
+    );
+    assert!(fake.is_running("vm-p11"));
+
+    drop(sibling_shared);
+    drop(lease);
+    fake.force_kill(&VmHandle {
+        vm_id: "vm-p11".into(),
+        account_key: "acct-p11".into(),
+        backend_name: "fake".into(),
+        generation_id: "gen-p11".into(),
+        runtime_id: "rt-live".into(),
+        control_endpoint: String::new(),
+        vsock_cid: None,
+        vsock_port: 5000,
+        pid: None,
+        created_at_unix: 0,
+    })
+    .unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_refusal_e_vm_busy_and_backend_lock_conflict_never_escalate_to_force_kill() {
+    // Regression test for P1-2:
+    // 1. Hub `E_VM_BUSY` propagates immediately through GuestTransport as
+    //    `ShutdownWaitError::VmBusy` -> `VmError::LockConflict` without timing out
+    //    or calling `shutdown_graceful` / `force_kill`.
+    // 2. Backend `shutdown_graceful_for_owner` returning `VmError::LockConflict`
+    //    NEVER escalates to `force_kill` and NEVER retains VM for future force_kill.
+    use crate::vm::transport::ShutdownWaitError;
+
+    // Part A: E_VM_BUSY over Control stream -> immediate VmBusy & zero force_kill!
+    let fake_a = Arc::new(FakeVmBackend::new());
+    fake_a.set_guest_hook(Arc::new(|_handle, guest_tr| {
+        tokio::spawn(async move {
+            if let Some(ctrl) = guest_tr.accept_channel().await {
+                while let Ok(Some(env)) = ctrl.recv_control().await {
+                    if matches!(env.payload, ControlMessage::Shutdown { .. }) {
+                        let _ = ctrl
+                            .send_control(&ControlEnvelope::new(
+                                env.id,
+                                ControlMessage::Error {
+                                    code: "E_VM_BUSY".into(),
+                                    message: "cannot shut down shared Micro-VM: 2 active client(s) connected".into(),
+                                },
+                            ))
+                            .await;
+                    }
+                }
+            }
+        });
+    }));
+
+    struct CountingShutdownBackend {
+        inner: Arc<FakeVmBackend>,
+        graceful_returns_busy: bool,
+        graceful_calls: AtomicUsize,
+        force_kill_calls: AtomicUsize,
+    }
+
+    impl VmBackend for CountingShutdownBackend {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn probe_host(&self) -> HostVmCapabilities {
+            self.inner.probe_host()
+        }
+        fn ensure_vm(&self, spec: &AccountVmSpec) -> Result<VmHandle, VmError> {
+            self.inner.ensure_vm(spec)
+        }
+        fn open_transport(&self, handle: &VmHandle) -> Result<GuestTransport, VmError> {
+            self.inner.open_transport(handle)
+        }
+        fn configure_memory(
+            &self,
+            handle: &VmHandle,
+            policy: &MemoryPolicy,
+        ) -> Result<(), VmError> {
+            self.inner.configure_memory(handle, policy)
+        }
+        fn shutdown_graceful(
+            &self,
+            handle: &VmHandle,
+            fstrim: bool,
+            grace: Duration,
+        ) -> Result<(), VmError> {
+            self.graceful_calls.fetch_add(1, Ordering::SeqCst);
+            if self.graceful_returns_busy {
+                return Err(VmError::LockConflict(
+                    "VM is busy (2 active sessions)".into(),
+                ));
+            }
+            self.inner.shutdown_graceful(handle, fstrim, grace)
+        }
+        fn force_kill(&self, handle: &VmHandle) -> Result<(), VmError> {
+            self.force_kill_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.force_kill(handle)
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let spec_a = sample_spec(
+        tmp.path(),
+        "acct-busy-a",
+        "vm-busy-a",
+        Duration::from_secs(600),
+    );
+    fs::create_dir_all(spec_a.layers.home_disk_path.parent().unwrap()).unwrap();
+    fs::write(&spec_a.layers.home_disk_path, b"home-a").unwrap();
+
+    let backend_a = Arc::new(CountingShutdownBackend {
+        inner: Arc::clone(&fake_a),
+        graceful_returns_busy: false,
+        graceful_calls: AtomicUsize::new(0),
+        force_kill_calls: AtomicUsize::new(0),
+    });
+    let mgr_a = VmManager::new(
+        Arc::clone(&backend_a) as Arc<dyn VmBackend>,
+        VmManagerConfig {
+            shutdown_grace: Duration::from_secs(5),
+            ..VmManagerConfig::default()
+        },
+    );
+    let lease_a = mgr_a.acquire_session(&spec_a, "s-a").await.unwrap();
+    // Verify GuestTransport's typed waiter wakes immediately on E_VM_BUSY!
+    let t0 = Instant::now();
+    lease_a
+        .transport
+        .send_control(ControlMessage::Shutdown {
+            grace_ms: 1000,
+            fstrim: false,
+        })
+        .await
+        .unwrap();
+    let wait_res = lease_a
+        .transport
+        .wait_for_closed_or_shutdown_refused_outcome(Duration::from_secs(5))
+        .await;
+    assert!(
+        matches!(wait_res, Err(ShutdownWaitError::VmBusy(ref m)) if m.contains("E_VM_BUSY")),
+        "expected ShutdownWaitError::VmBusy, got {wait_res:?}"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "E_VM_BUSY must wake immediately without waiting for timeout"
+    );
+    assert!(
+        lease_a.transport.unpreserved_data_refusal().is_none(),
+        "E_VM_BUSY must stay distinct from unpreserved_data_refusal"
+    );
+
+    // VmManager::shutdown_account MUST return LockConflict with ZERO backend shutdown/force_kill!
+    let err_a = mgr_a
+        .shutdown_account("acct-busy-a", false)
+        .await
+        .expect_err("E_VM_BUSY must fail closed with LockConflict");
+    assert!(
+        matches!(err_a, VmError::LockConflict(_)),
+        "expected VmError::LockConflict, got {err_a:?}"
+    );
+    assert_eq!(backend_a.graceful_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(backend_a.force_kill_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(mgr_a.retained_unconfirmed_count(), 0);
+    assert!(fake_a.is_running("vm-busy-a"));
+
+    // Part B: Backend `shutdown_graceful_for_owner` returns LockConflict -> ZERO force_kill!
+    let fake_b = Arc::new(FakeVmBackend::new());
+    let backend_b = Arc::new(CountingShutdownBackend {
+        inner: Arc::clone(&fake_b),
+        graceful_returns_busy: true,
+        graceful_calls: AtomicUsize::new(0),
+        force_kill_calls: AtomicUsize::new(0),
+    });
+    let spec_b = sample_spec(
+        tmp.path(),
+        "acct-busy-b",
+        "vm-busy-b",
+        Duration::from_secs(600),
+    );
+    fs::write(&spec_b.layers.home_disk_path, b"home-b").unwrap();
+
+    let mgr_b = VmManager::new(
+        Arc::clone(&backend_b) as Arc<dyn VmBackend>,
+        VmManagerConfig {
+            shutdown_grace: Duration::from_millis(50),
+            ..VmManagerConfig::default()
+        },
+    );
+    let _lease_b = mgr_b.acquire_session(&spec_b, "s-b").await.unwrap();
+    let err_b = mgr_b
+        .shutdown_account("acct-busy-b", false)
+        .await
+        .expect_err("LockConflict from shutdown_graceful must not escalate");
+    assert!(matches!(err_b, VmError::LockConflict(_)));
+    assert_eq!(backend_b.graceful_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        backend_b.force_kill_calls.load(Ordering::SeqCst),
+        0,
+        "LockConflict from backend shutdown_graceful MUST NEVER escalate to force_kill"
+    );
+    assert_eq!(
+        mgr_b.retained_unconfirmed_count(),
+        0,
+        "LockConflict MUST NOT retain VM for future force_kill retry"
+    );
+    assert!(fake_b.is_running("vm-busy-b"));
+}
+
+#[tokio::test]
+async fn direct_mode_no_warm_blocks_against_warm_daemon_without_touching_pins_or_rootfs() {
+    // Regression test for P1-8: when `BERTH_VM_NO_WARM=1` (`!supports_persistent_warm_vm()`)
+    // runs against a daemon that owns `<home>.lock` (`owns_vm_lifetime_disk_lock() == true`),
+    // it MUST inspect the daemon and fail closed with `LockConflict` BEFORE touching
+    // `ImageStore` pins or cloning/clobbering the writable rootfs!
+    struct DirectNoWarmAgainstLiveDaemonBackend {
+        inner: Arc<FakeVmBackend>,
+    }
+
+    impl VmBackend for DirectNoWarmAgainstLiveDaemonBackend {
+        fn name(&self) -> &'static str {
+            "hcs"
+        }
+        fn probe_host(&self) -> HostVmCapabilities {
+            self.inner.probe_host()
+        }
+        fn supports_persistent_warm_vm(&self) -> bool {
+            false
+        }
+        fn supports_multi_session_vmhost(&self) -> bool {
+            false
+        }
+        fn owns_vm_lifetime_disk_lock(&self) -> bool {
+            true
+        }
+        fn manages_writable_root_clone(&self) -> bool {
+            false
+        }
+        fn inspect_warm_vm_for_owner(
+            &self,
+            vm_id: &str,
+            _token: Option<&str>,
+        ) -> Result<Option<WarmVmInfo>, VmError> {
+            Ok(Some(WarmVmInfo {
+                vm_id: vm_id.to_string(),
+                runtime_id: "warm-hcs-rt-1".to_string(),
+                state: "Running".to_string(),
+                generation_id: Some("gen-warm-1".to_string()),
+                regional_profile: None,
+                spec_digest: "warm-digest".to_string(),
+                active_connections: 0,
+                activity_known: true,
+                last_used_unix: 0,
+                prewarmed: false,
+                has_unpreserved_projection: false,
+                control_endpoint: None,
+            }))
+        }
+        fn ensure_vm(&self, spec: &AccountVmSpec) -> Result<VmHandle, VmError> {
+            self.inner.ensure_vm(spec)
+        }
+        fn open_transport(&self, handle: &VmHandle) -> Result<GuestTransport, VmError> {
+            self.inner.open_transport(handle)
+        }
+        fn configure_memory(
+            &self,
+            handle: &VmHandle,
+            policy: &MemoryPolicy,
+        ) -> Result<(), VmError> {
+            self.inner.configure_memory(handle, policy)
+        }
+        fn shutdown_graceful(
+            &self,
+            handle: &VmHandle,
+            fstrim: bool,
+            grace: Duration,
+        ) -> Result<(), VmError> {
+            self.inner.shutdown_graceful(handle, fstrim, grace)
+        }
+        fn force_kill(&self, handle: &VmHandle) -> Result<(), VmError> {
+            self.inner.force_kill(handle)
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(ImageStore::open(tmp.path().join("images")));
+    for g in ["gen-warm-1", "gen-direct-2"] {
+        fs::create_dir_all(store.generations_dir().join(g)).unwrap();
+        fs::write(store.generations_dir().join(g).join("manifest.json"), b"{}").unwrap();
+    }
+    fs::create_dir_all(store.refs_dir()).unwrap();
+    store.acquire_ref("vm-p18", Some("gen-warm-1")).unwrap();
+
+    let mut spec = sample_spec(tmp.path(), "acct-p18", "vm-p18", Duration::from_secs(600));
+    spec.generation_id = "gen-direct-2".into();
+    spec.layers.initrd_path = None;
+    spec.layers.base_fs_format = Some("ext4".into());
+    fs::create_dir_all(spec.layers.home_disk_path.parent().unwrap()).unwrap();
+    fs::write(&spec.layers.base_layer_path, b"new-golden-base").unwrap();
+    fs::write(&spec.layers.home_disk_path, b"home").unwrap();
+
+    let existing_clone = crate::vm::disposable_root_ext4_path_for_home(&spec.layers.home_disk_path);
+    fs::write(&existing_clone, b"live-warm-vm-rootfs").unwrap();
+
+    let fake = Arc::new(FakeVmBackend::new());
+    let mgr = VmManager::new(
+        Arc::new(DirectNoWarmAgainstLiveDaemonBackend {
+            inner: Arc::clone(&fake),
+        }),
+        VmManagerConfig::default(),
+    )
+    .with_image_store(Arc::clone(&store));
+
+    let err = mgr
+        .acquire_session(&spec, "direct-no-warm")
+        .await
+        .expect_err("BERTH_VM_NO_WARM=1 must fail closed against running warm VM");
+    assert!(
+        matches!(err, VmError::LockConflict(_)),
+        "expected LockConflict, got: {err:?}"
+    );
+    assert_eq!(fake.ensure_count("vm-p18"), 0);
+    assert_eq!(
+        store.list_refs().unwrap().get("vm-p18").map(String::as_str),
+        Some("gen-warm-1"),
+        "warm VM's generation pin MUST remain intact"
+    );
+    assert_eq!(
+        fs::read(&existing_clone).unwrap(),
+        b"live-warm-vm-rootfs",
+        "warm VM's writable rootfs clone MUST NOT be overwritten"
+    );
+}
+
+#[tokio::test]
+async fn failed_exclusive_upgrade_persists_unresolved_projection_marker_and_retains_protection() {
+    // Regression test for P1-10 (manager.rs): when a shared-lock teardown fails
+    // exclusive lock upgrade while unresolved projection recovery is active, the
+    // durable marker MUST be persisted BEFORE relinquishing ownership,
+    // `has_unresolved_projection()` MUST remain true, and `force_shutdown_all()`
+    // MUST refuse to kill the protected VM!
+    use crate::vm::HomeDiskLock;
+
+    struct MultiSessionMockBackend {
+        inner: Arc<FakeVmBackend>,
+        force_kills: AtomicUsize,
+    }
+
+    impl VmBackend for MultiSessionMockBackend {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn probe_host(&self) -> HostVmCapabilities {
+            self.inner.probe_host()
+        }
+        fn supports_persistent_warm_vm(&self) -> bool {
+            true
+        }
+        fn supports_multi_session_vmhost(&self) -> bool {
+            true
+        }
+        fn owns_vm_lifetime_disk_lock(&self) -> bool {
+            true
+        }
+        fn manages_writable_root_clone(&self) -> bool {
+            true
+        }
+        fn inspect_warm_vm_for_owner(
+            &self,
+            _vm_id: &str,
+            _token: Option<&str>,
+        ) -> Result<Option<WarmVmInfo>, VmError> {
+            Ok(None)
+        }
+        fn ensure_vm(&self, spec: &AccountVmSpec) -> Result<VmHandle, VmError> {
+            self.inner.ensure_vm(spec)
+        }
+        fn open_transport(&self, handle: &VmHandle) -> Result<GuestTransport, VmError> {
+            self.inner.open_transport(handle)
+        }
+        fn configure_memory(
+            &self,
+            handle: &VmHandle,
+            policy: &MemoryPolicy,
+        ) -> Result<(), VmError> {
+            self.inner.configure_memory(handle, policy)
+        }
+        fn shutdown_graceful(
+            &self,
+            handle: &VmHandle,
+            fstrim: bool,
+            grace: Duration,
+        ) -> Result<(), VmError> {
+            self.inner.shutdown_graceful(handle, fstrim, grace)
+        }
+        fn force_kill(&self, handle: &VmHandle) -> Result<(), VmError> {
+            self.force_kills.fetch_add(1, Ordering::SeqCst);
+            self.inner.force_kill(handle)
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let spec = sample_spec(tmp.path(), "acct-p10", "vm-p10", Duration::from_secs(600));
+    fs::create_dir_all(spec.layers.home_disk_path.parent().unwrap()).unwrap();
+    fs::write(&spec.layers.home_disk_path, b"home").unwrap();
+
+    let fake = Arc::new(FakeVmBackend::new());
+    let backend = Arc::new(MultiSessionMockBackend {
+        inner: Arc::clone(&fake),
+        force_kills: AtomicUsize::new(0),
+    });
+    let mgr = VmManager::new(
+        Arc::clone(&backend) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    );
+    let lease = mgr.acquire_session(&spec, "s-p10").await.unwrap();
+    lease.transport.mark_projection_unresolved("s-p10");
+
+    // Hold a sibling shared session lock so exclusive upgrade fails on teardown!
+    let sibling_lock = HomeDiskLock::acquire_session_shared(&spec.layers.home_disk_path).unwrap();
+
+    let err = mgr
+        .shutdown_account("acct-p10", false)
+        .await
+        .expect_err("teardown with unresolved projection on lock contention must fail closed");
+    assert!(
+        matches!(err, VmError::SessionSync(_)),
+        "expected VmError::SessionSync preserving recovery state, got: {err:?}"
+    );
+    assert!(
+        crate::vm::read_unpreserved_projection_marker(&spec.layers.home_disk_path).is_some(),
+        "durable projection marker MUST be persisted on disk before relinquishing ownership"
+    );
+    assert!(
+        mgr.has_unresolved_projection(),
+        "VmManager MUST retain unresolved projection protection in memory"
+    );
+
+    // Even after sibling drops lock, force_shutdown_all() MUST STILL refuse killing the protected VM!
+    drop(sibling_lock);
+    let force_err = mgr
+        .force_shutdown_all()
+        .await
+        .expect_err("force_shutdown_all must refuse killing retained protected VM");
+    assert!(matches!(force_err, VmError::SessionSync(_)));
+    assert_eq!(backend.force_kills.load(Ordering::SeqCst), 0);
+    assert!(fake.is_running("vm-p10"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_vmhost_open_transport_rejects_stale_runtime_id_after_vm_replacement() {
+    // Regression test for P1-9: if VM A is replaced by VM B with a new `runtime_id`,
+    // `OpenTransport` with VM A's handle MUST be rejected under the lifecycle lock
+    // and NEVER attach to VM B.
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let sock_path = tmp.path().join("vmhost-p19.sock");
+    let lock_path = tmp.path().join("vmhost-p19.lock");
+    let reg_path = tmp.path().join("warm-vms-p19.json");
+
+    let fake = Arc::new(FakeVmBackend::new());
+    let stop = Arc::new(AtomicBool::new(false));
+    let cfg = UnixVmHostDaemonConfig {
+        socket_path: sock_path.clone(),
+        lock_path,
+        warm_registry_path: reg_path,
+        no_prewarm: true,
+        max_prewarm: 0,
+    };
+    let d_backend = Arc::clone(&fake) as Arc<dyn VmBackend>;
+    let d_stop = Arc::clone(&stop);
+    let d_thread = std::thread::spawn(move || {
+        run_unix_vmhost_daemon(d_backend, cfg, d_stop, false).unwrap();
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while probe_unix_vmhost_socket(&sock_path).is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let client = UnixVmHostBackend::new("fake", sock_path.clone());
+    let spec = sample_spec(&state_dir, "acct-p19", "vm-p19", Duration::from_secs(600));
+    fs::create_dir_all(spec.layers.home_disk_path.parent().unwrap()).unwrap();
+    fs::write(&spec.layers.home_disk_path, b"home").unwrap();
+
+    // Boot VM A, stop VM A, then boot replacement VM B (different runtime_id).
+    let handle_a = client.ensure_vm(&spec).unwrap();
+    client
+        .shutdown_graceful(&handle_a, false, Duration::from_secs(2))
+        .unwrap();
+    let handle_b = client.ensure_vm(&spec).unwrap();
+    assert_ne!(handle_a.runtime_id, handle_b.runtime_id);
+
+    // Stale `handle_a` MUST fail closed and NEVER attach to VM B!
+    let stale_err = client
+        .open_transport(&handle_a)
+        .expect_err("OpenTransport with stale runtime_id MUST fail closed");
+    assert!(
+        stale_err.to_string().contains("runtime_id mismatch"),
+        "expected runtime_id mismatch error, got: {stale_err:?}"
+    );
+    let vms = client.list_warm_vms().unwrap();
+    assert_eq!(vms.len(), 1);
+    assert_eq!(
+        vms[0].active_connections, 0,
+        "rejected stale OpenTransport must leave VM B active_connections at 0"
+    );
+
+    // Matching `handle_b` attaches cleanly!
+    let tr_b = client.open_transport(&handle_b).unwrap();
+    tr_b.close().await;
+    let wait_zero = Instant::now() + Duration::from_secs(2);
+    while client.list_warm_vms().unwrap()[0].active_connections > 0 {
+        assert!(Instant::now() < wait_zero);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    client
+        .shutdown_graceful(&handle_b, false, Duration::from_secs(2))
+        .unwrap();
+    stop.store(true, Ordering::Release);
+    d_thread.join().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_vmhost_daemon_exit_defers_while_active_session_uses_hub_and_list_vms_reaps_dead_hub()
+{
+    // Regression test for P1-10 (unix_vmhost daemon exit) & P2-3 (list_vms stale hub cleanup).
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let sock_path = tmp.path().join("vmhost-p10-p23.sock");
+    let lock_path = tmp.path().join("vmhost-p10-p23.lock");
+    let reg_path = tmp.path().join("warm-vms-p10-p23.json");
+
+    let fake = Arc::new(FakeVmBackend::new());
+    fake.set_guest_hook(Arc::new(|_handle, guest_tr| {
+        tokio::spawn(async move {
+            while let Some(stream) = guest_tr.accept_channel().await {
+                if stream.channel() == ChannelKind::Control {
+                    tokio::spawn(async move {
+                        while let Ok(Some(env)) = stream.recv_control().await {
+                            if let ControlMessage::Hello { client_nonce, .. } = env.payload {
+                                let _ = stream
+                                    .send_control(&ControlEnvelope::new(
+                                        env.id,
+                                        ControlMessage::HelloAck {
+                                            vm_epoch: 9,
+                                            guest_version: format!("alive:{client_nonce}"),
+                                            capabilities: vec![],
+                                        },
+                                    ))
+                                    .await;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+    }));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let cfg = UnixVmHostDaemonConfig {
+        socket_path: sock_path.clone(),
+        lock_path,
+        warm_registry_path: reg_path,
+        no_prewarm: true,
+        max_prewarm: 0,
+    };
+    let d_backend = Arc::clone(&fake) as Arc<dyn VmBackend>;
+    let d_stop = Arc::clone(&stop);
+    let d_thread = std::thread::spawn(move || {
+        run_unix_vmhost_daemon(d_backend, cfg, d_stop, false).unwrap();
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while probe_unix_vmhost_socket(&sock_path).is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let client = UnixVmHostBackend::new("fake", sock_path.clone());
+
+    // Part 1 (P2-3): Boot VM "vm-dead", attach a hub client, kill the underlying VM
+    // out-of-band, and verify `list_warm_vms` reaps BOTH the dead VM AND its stale hub!
+    let spec_dead = sample_spec(&state_dir, "acct-dead", "vm-dead", Duration::from_secs(600));
+    fs::create_dir_all(spec_dead.layers.home_disk_path.parent().unwrap()).unwrap();
+    fs::write(&spec_dead.layers.home_disk_path, b"home-dead").unwrap();
+    let handle_dead = client.ensure_vm(&spec_dead).unwrap();
+    let tr_dead = client.open_transport(&handle_dead).unwrap();
+    tr_dead
+        .send_control(ControlMessage::Hello {
+            protocol_version: 1,
+            vm_epoch: 0,
+            account_key: "acct-dead".into(),
+            client_nonce: "pre-death".into(),
+        })
+        .await
+        .unwrap();
+    let _ = tr_dead.recv_control().await.unwrap().unwrap();
+
+    // Simulate out-of-band hypervisor crash so `is_vm_alive` becomes false while hub still exists!
+    fake.force_kill(&handle_dead).unwrap();
+    let listed = client.list_warm_vms().unwrap();
+    assert!(
+        !listed
+            .iter()
+            .any(|v| v.vm_id == "vm-dead" && v.state == "Running"),
+        "dead VM must be reaped by list_warm_vms: {listed:?}"
+    );
+    assert!(
+        tr_dead.wait_for_closed(Duration::from_secs(2)).await,
+        "list_vms reaping a dead VM MUST also close its stale VmMuxHub (P2-3)"
+    );
+    tr_dead.close().await;
+
+    // Part 2 (P1-10): Boot VM "vm-live", attach active session, signal daemon stop,
+    // and verify socket is quiesced WHILE the active session's upstream hub stays 100% alive!
+    let spec_live = sample_spec(&state_dir, "acct-live", "vm-live", Duration::from_secs(600));
+    fs::write(&spec_live.layers.home_disk_path, b"home-live").unwrap();
+    let handle_live = client.ensure_vm(&spec_live).unwrap();
+    let tr_live = client.open_transport(&handle_live).unwrap();
+
+    let id_before = tr_live
+        .send_control(ControlMessage::Hello {
+            protocol_version: 1,
+            vm_epoch: 0,
+            account_key: "acct-live".into(),
+            client_nonce: "before-stop".into(),
+        })
+        .await
+        .unwrap();
+    let ack_before = tr_live.recv_control().await.unwrap().unwrap();
+    assert_eq!(ack_before.id, id_before);
+
+    // Signal daemon exit!
+    stop.store(true, Ordering::Release);
+
+    // Wait until the listening socket is removed (admissions quiesced).
+    let sock_deadline = Instant::now() + Duration::from_secs(3);
+    while sock_path.exists() {
+        assert!(
+            Instant::now() < sock_deadline,
+            "daemon did not quiesce listener socket"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Active session's upstream VmMuxHub MUST still be alive & serving control traffic!
+    let id_after = tr_live
+        .send_control(ControlMessage::Hello {
+            protocol_version: 1,
+            vm_epoch: 0,
+            account_key: "acct-live".into(),
+            client_nonce: "during-deferred-exit".into(),
+        })
+        .await
+        .unwrap();
+    let ack_after = tokio::time::timeout(Duration::from_secs(2), tr_live.recv_control())
+        .await
+        .expect("active session MUST stay alive while daemon exit is deferred")
+        .unwrap()
+        .unwrap();
+    assert_eq!(ack_after.id, id_after);
+    assert!(matches!(
+        ack_after.payload,
+        ControlMessage::HelloAck { ref guest_version, .. }
+            if guest_version == "alive:during-deferred-exit"
+    ));
+
+    // Once the active client cleanly finishes & disconnects, daemon exits cleanly!
+    tr_live.close().await;
+    tokio::task::spawn_blocking(move || d_thread.join().unwrap())
+        .await
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_teardown_publishes_durable_projection_marker_before_lock_upgrade() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    struct CountingFakeBackend {
+        inner: Arc<FakeVmBackend>,
+        force_kills: AtomicUsize,
+    }
+    impl VmBackend for CountingFakeBackend {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn probe_host(&self) -> HostVmCapabilities {
+            self.inner.probe_host()
+        }
+        fn ensure_vm(&self, spec: &AccountVmSpec) -> Result<VmHandle, VmError> {
+            self.inner.ensure_vm(spec)
+        }
+        fn open_transport(&self, handle: &VmHandle) -> Result<GuestTransport, VmError> {
+            self.inner.open_transport(handle)
+        }
+        fn configure_memory(
+            &self,
+            handle: &VmHandle,
+            policy: &MemoryPolicy,
+        ) -> Result<(), VmError> {
+            self.inner.configure_memory(handle, policy)
+        }
+        fn shutdown_graceful(
+            &self,
+            handle: &VmHandle,
+            fstrim: bool,
+            grace: Duration,
+        ) -> Result<(), VmError> {
+            self.inner.shutdown_graceful(handle, fstrim, grace)
+        }
+        fn force_kill(&self, handle: &VmHandle) -> Result<(), VmError> {
+            self.force_kills.fetch_add(1, Ordering::SeqCst);
+            self.inner.force_kill(handle)
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let sock_path = tmp.path().join("vmhost-r5-p12.sock");
+    let lock_path = tmp.path().join("vmhost-r5-p12.lock");
+    let reg_path = tmp.path().join("warm-vms-r5-p12.json");
+
+    let fake = Arc::new(FakeVmBackend::new());
+    let counting = Arc::new(CountingFakeBackend {
+        inner: Arc::clone(&fake),
+        force_kills: AtomicUsize::new(0),
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let daemon_cfg = UnixVmHostDaemonConfig {
+        socket_path: sock_path.clone(),
+        lock_path,
+        warm_registry_path: reg_path,
+        no_prewarm: true,
+        max_prewarm: 0,
+    };
+    let d_backend = Arc::clone(&counting) as Arc<dyn VmBackend>;
+    let d_stop = Arc::clone(&stop);
+    let d_thread = std::thread::spawn(move || {
+        run_unix_vmhost_daemon(d_backend, daemon_cfg, d_stop, false).unwrap();
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while probe_unix_vmhost_socket(&sock_path).is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let spec = sample_spec(&state_dir, "acct-r5", "vm-r5", Duration::from_secs(600));
+    fs::create_dir_all(spec.layers.home_disk_path.parent().unwrap()).unwrap();
+    fs::write(&spec.layers.home_disk_path, b"home-r5").unwrap();
+
+    let cfg = VmManagerConfig {
+        default_idle_timeout: Duration::from_secs(600),
+        shutdown_grace: Duration::from_millis(200),
+        home_lock_wait_timeout: Duration::ZERO,
+        fstrim_on_idle_shutdown: false,
+    };
+    let mgr_a = VmManager::new(
+        Arc::new(UnixVmHostBackend::new("fake", sock_path.clone())),
+        cfg.clone(),
+    );
+    let mgr_b = VmManager::new(
+        Arc::new(UnixVmHostBackend::new("fake", sock_path.clone())),
+        cfg,
+    );
+
+    let lease_a = mgr_a.acquire_session(&spec, "sess-a").await.unwrap();
+    let handle_r5 = lease_a.handle.clone();
+    let lease_b = mgr_b.acquire_session(&spec, "sess-b").await.unwrap();
+
+    // Manager A has an unresolved projection on its transport, while Manager B's own
+    // transport has NO unresolved projection recorded locally.
+    lease_a.transport.mark_projection_unresolved("sess-a");
+
+    // Manager A attempts teardown while B still holds shared lock -> A MUST publish
+    // the durable projection marker BEFORE dropping/upgrading its shared lock!
+    drop(lease_a);
+    let err_a = mgr_a.shutdown_account("acct-r5", false).await.unwrap_err();
+    assert!(
+        matches!(err_a, VmError::SessionSync(_)),
+        "Manager A must preserve unresolved projection on lock contention: {err_a:?}"
+    );
+    assert!(
+        crate::vm::read_unpreserved_projection_marker(&spec.layers.home_disk_path).is_some(),
+        "Manager A must have published durable marker before lock upgrade"
+    );
+
+    // Now Manager B drops its session and runs `force_shutdown_all()` -> even though B's
+    // own transport had no unresolved flag, the durable marker published by A MUST block
+    // `force_kill` with `VmError::SessionSync`!
+    drop(lease_b);
+    let err_b = mgr_b.force_shutdown_all().await.unwrap_err();
+    assert!(
+        matches!(err_b, VmError::SessionSync(_)),
+        "Manager B force_shutdown_all MUST be blocked by A's pre-upgrade durable marker: {err_b:?}"
+    );
+    assert_eq!(
+        counting.force_kills.load(Ordering::SeqCst),
+        0,
+        "force_kill MUST NEVER run while durable projection marker protects the VM"
+    );
+    assert!(fake.is_running("vm-r5"));
+
+    // Cleanly stop daemon after clearing test marker.
+    crate::vm::clear_unpreserved_projection_marker(&spec.layers.home_disk_path);
+    let _ = fake.force_kill(&handle_r5);
+    stop.store(true, Ordering::Release);
+    tokio::task::spawn_blocking(move || d_thread.join().unwrap())
+        .await
+        .unwrap();
+
+    // Part 2 (Round 6 P1-3): Inject marker-write failure by replacing the marker path with a
+    // directory -> Manager A MUST retain its shared lock WITHOUT attempting upgrade, blocking
+    // Manager B's `force_shutdown_all()` from ever calling `force_kill`!
+    let tmp2 = TempDir::new().unwrap();
+    let state_dir2 = tmp2.path().join("state");
+    let sock_path2 = tmp2.path().join("vmhost-r6-p13.sock");
+    let lock_path2 = tmp2.path().join("vmhost-r6-p13.lock");
+    let reg_path2 = tmp2.path().join("warm-vms-r6-p13.json");
+
+    let fake2 = Arc::new(FakeVmBackend::new());
+    let counting2 = Arc::new(CountingFakeBackend {
+        inner: Arc::clone(&fake2),
+        force_kills: AtomicUsize::new(0),
+    });
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let daemon_cfg2 = UnixVmHostDaemonConfig {
+        socket_path: sock_path2.clone(),
+        lock_path: lock_path2,
+        warm_registry_path: reg_path2,
+        no_prewarm: true,
+        max_prewarm: 0,
+    };
+    let d_backend2 = Arc::clone(&counting2) as Arc<dyn VmBackend>;
+    let d_stop2 = Arc::clone(&stop2);
+    let d_thread2 = std::thread::spawn(move || {
+        run_unix_vmhost_daemon(d_backend2, daemon_cfg2, d_stop2, false).unwrap();
+    });
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    while probe_unix_vmhost_socket(&sock_path2).is_none() {
+        assert!(Instant::now() < deadline2);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let spec2 = sample_spec(&state_dir2, "acct-r6", "vm-r6", Duration::from_secs(600));
+    fs::create_dir_all(spec2.layers.home_disk_path.parent().unwrap()).unwrap();
+    fs::write(&spec2.layers.home_disk_path, b"home-r6").unwrap();
+
+    let cfg2 = VmManagerConfig {
+        default_idle_timeout: Duration::from_secs(600),
+        shutdown_grace: Duration::from_millis(200),
+        home_lock_wait_timeout: Duration::ZERO,
+        fstrim_on_idle_shutdown: false,
+    };
+    let mgr_a2 = VmManager::new(
+        Arc::new(UnixVmHostBackend::new("fake", sock_path2.clone())),
+        cfg2.clone(),
+    );
+    let mgr_b2 = VmManager::new(
+        Arc::new(UnixVmHostBackend::new("fake", sock_path2.clone())),
+        cfg2,
+    );
+
+    let lease_a2 = mgr_a2.acquire_session(&spec2, "sess-a2").await.unwrap();
+    let handle_r6 = lease_a2.handle.clone();
+    let lease_b2 = mgr_b2.acquire_session(&spec2, "sess-b2").await.unwrap();
+    lease_a2.transport.mark_projection_unresolved("sess-a2");
+
+    // Inject deterministic marker-write failure by placing a directory at the marker path.
+    let marker_path = crate::vm::unpreserved_projection_marker_path(&spec2.layers.home_disk_path);
+    fs::create_dir_all(&marker_path).unwrap();
+
+    drop(lease_a2);
+    let err_a2 = mgr_a2.shutdown_account("acct-r6", false).await.unwrap_err();
+    assert!(
+        matches!(err_a2, VmError::SessionSync(_)),
+        "failed marker publication must still return SessionSync fail-closed: {err_a2:?}"
+    );
+    // Remove the blocking directory so NO marker exists on disk at all — proving Manager B
+    // is genuinely blocked by Manager A's retained live shared lock (and NOT a readable marker)!
+    fs::remove_dir(&marker_path).unwrap();
+    assert!(
+        crate::vm::read_unpreserved_projection_marker(&spec2.layers.home_disk_path).is_none(),
+        "no marker file exists on disk"
+    );
+
+    // Manager B drops its session and runs `force_shutdown_all()` -> because Manager A
+    // retained its shared lock without calling `try_upgrade_shared_home_lock`, Manager B
+    // CANNOT upgrade to exclusive lock and MUST NOT call `force_kill`!
+    drop(lease_b2);
+    let err_b2 = mgr_b2.force_shutdown_all().await.unwrap_err();
+    assert!(
+        matches!(err_b2, VmError::LockConflict(_)),
+        "Manager B force_shutdown_all MUST be blocked by A's retained shared lock: {err_b2:?}"
+    );
+    assert_eq!(
+        counting2.force_kills.load(Ordering::SeqCst),
+        0,
+        "force_kill MUST NEVER run when A retained its shared lock after marker write failure"
+    );
+    assert!(fake2.is_running("vm-r6"));
+
+    let _ = fake2.force_kill(&handle_r6);
+    stop2.store(true, Ordering::Release);
+    tokio::task::spawn_blocking(move || d_thread2.join().unwrap())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn warm_attach_self_heal_rejects_stale_runtime_id_unpreserved_flag_and_durable_marker() {
+    // Regression test for Round 8 P1-1: warm-attach self-heal MUST verify under
+    // exclusive ownership that (1) no durable projection marker exists,
+    // (2) `reinspect.runtime_id == handle.runtime_id`, and
+    // (3) `!reinspect.has_unpreserved_projection`, before calling `force_kill`.
+    struct SelfHealGuardBackend {
+        inner: Arc<FakeVmBackend>,
+        expected_generation: String,
+        force_kills: AtomicUsize,
+        reinspect_runtime_id: StdMutex<String>,
+        reinspect_unpreserved: std::sync::atomic::AtomicBool,
+        inspect_calls: AtomicUsize,
+        write_marker_on_open: StdMutex<Option<PathBuf>>,
+    }
+
+    impl VmBackend for SelfHealGuardBackend {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn probe_host(&self) -> HostVmCapabilities {
+            self.inner.probe_host()
+        }
+        fn supports_persistent_warm_vm(&self) -> bool {
+            true
+        }
+        fn supports_multi_session_vmhost(&self) -> bool {
+            true
+        }
+        fn owns_vm_lifetime_disk_lock(&self) -> bool {
+            true
+        }
+        fn manages_writable_root_clone(&self) -> bool {
+            true
+        }
+        fn inspect_warm_vm_for_owner(
+            &self,
+            vm_id: &str,
+            _token: Option<&str>,
+        ) -> Result<Option<WarmVmInfo>, VmError> {
+            let call = self.inspect_calls.fetch_add(1, Ordering::SeqCst);
+            let runtime_id = if call == 0 {
+                "rt-initial".to_string()
+            } else {
+                self.reinspect_runtime_id.lock().unwrap().clone()
+            };
+            Ok(Some(WarmVmInfo {
+                vm_id: vm_id.to_string(),
+                runtime_id,
+                state: "Running".to_string(),
+                generation_id: Some(self.expected_generation.clone()),
+                regional_profile: None,
+                spec_digest: String::new(),
+                active_connections: 0,
+                activity_known: true,
+                last_used_unix: 0,
+                prewarmed: false,
+                has_unpreserved_projection: call > 0
+                    && self.reinspect_unpreserved.load(Ordering::SeqCst),
+                control_endpoint: None,
+            }))
+        }
+        fn warm_vm_matches_spec(
+            &self,
+            _warm: &WarmVmInfo,
+            _spec: &AccountVmSpec,
+        ) -> Result<bool, VmError> {
+            Ok(true)
+        }
+        fn ensure_vm(&self, spec: &AccountVmSpec) -> Result<VmHandle, VmError> {
+            let mut h = self.inner.ensure_vm(spec)?;
+            h.runtime_id = "rt-initial".to_string();
+            Ok(h)
+        }
+        fn open_transport(&self, handle: &VmHandle) -> Result<GuestTransport, VmError> {
+            if let Some(home) = self.write_marker_on_open.lock().unwrap().clone() {
+                crate::vm::write_unpreserved_projection_marker(
+                    &home,
+                    &handle.vm_id,
+                    "late sibling marker",
+                )
+                .unwrap();
+            }
+            Err(VmError::Backend {
+                backend: "fake",
+                message: "simulated transient vsock hang".to_string(),
+            })
+        }
+        fn configure_memory(
+            &self,
+            handle: &VmHandle,
+            policy: &MemoryPolicy,
+        ) -> Result<(), VmError> {
+            self.inner.configure_memory(handle, policy)
+        }
+        fn shutdown_graceful(
+            &self,
+            handle: &VmHandle,
+            fstrim: bool,
+            grace: Duration,
+        ) -> Result<(), VmError> {
+            self.inner.shutdown_graceful(handle, fstrim, grace)
+        }
+        fn force_kill(&self, handle: &VmHandle) -> Result<(), VmError> {
+            self.force_kills.fetch_add(1, Ordering::SeqCst);
+            self.inner.force_kill(handle)
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let spec = sample_spec(tmp.path(), "acct-r8-1", "vm-r8-1", Duration::from_secs(600));
+    fs::create_dir_all(spec.layers.home_disk_path.parent().unwrap()).unwrap();
+    fs::write(&spec.layers.home_disk_path, b"home").unwrap();
+
+    // Case A: Peer replaced warm VM (`rt-initial` -> `rt-replaced`) before reinspect.
+    let fake_a = Arc::new(FakeVmBackend::new());
+    let backend_a = Arc::new(SelfHealGuardBackend {
+        inner: Arc::clone(&fake_a),
+        expected_generation: spec.generation_id.clone(),
+        force_kills: AtomicUsize::new(0),
+        reinspect_runtime_id: StdMutex::new("rt-replaced".to_string()),
+        reinspect_unpreserved: std::sync::atomic::AtomicBool::new(false),
+        inspect_calls: AtomicUsize::new(0),
+        write_marker_on_open: StdMutex::new(None),
+    });
+    let mgr_a = VmManager::new(
+        Arc::clone(&backend_a) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    );
+    let err_a = mgr_a.acquire_session(&spec, "s-r8-a").await.unwrap_err();
+    assert!(
+        matches!(err_a, VmError::LockConflict(_)),
+        "replaced runtime_id on reinspect MUST block self-heal force_kill: {err_a:?}"
+    );
+    assert_eq!(backend_a.force_kills.load(Ordering::SeqCst), 0);
+
+    // Case B: `has_unpreserved_projection == true` on reinspect blocks self-heal.
+    let fake_b = Arc::new(FakeVmBackend::new());
+    let backend_b = Arc::new(SelfHealGuardBackend {
+        inner: Arc::clone(&fake_b),
+        expected_generation: spec.generation_id.clone(),
+        force_kills: AtomicUsize::new(0),
+        reinspect_runtime_id: StdMutex::new("rt-initial".to_string()),
+        reinspect_unpreserved: std::sync::atomic::AtomicBool::new(true),
+        inspect_calls: AtomicUsize::new(0),
+        write_marker_on_open: StdMutex::new(None),
+    });
+    let mgr_b = VmManager::new(
+        Arc::clone(&backend_b) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    );
+    let err_b = mgr_b.acquire_session(&spec, "s-r8-b").await.unwrap_err();
+    assert!(
+        matches!(err_b, VmError::LockConflict(_)),
+        "unpreserved projection flag on reinspect MUST block self-heal force_kill: {err_b:?}"
+    );
+    assert_eq!(backend_b.force_kills.load(Ordering::SeqCst), 0);
+
+    // Case C: Durable projection marker published before self-heal blocks force_kill with SessionSync.
+    let fake_c = Arc::new(FakeVmBackend::new());
+    let backend_c = Arc::new(SelfHealGuardBackend {
+        inner: Arc::clone(&fake_c),
+        expected_generation: spec.generation_id.clone(),
+        force_kills: AtomicUsize::new(0),
+        reinspect_runtime_id: StdMutex::new("rt-initial".to_string()),
+        reinspect_unpreserved: std::sync::atomic::AtomicBool::new(false),
+        inspect_calls: AtomicUsize::new(0),
+        write_marker_on_open: StdMutex::new(Some(spec.layers.home_disk_path.clone())),
+    });
+    let mgr_c = VmManager::new(
+        Arc::clone(&backend_c) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    );
+    let err_c = mgr_c.acquire_session(&spec, "s-r8-c").await.unwrap_err();
+    assert!(
+        matches!(err_c, VmError::SessionSync(_)),
+        "durable projection marker MUST block self-heal force_kill with SessionSync: {err_c:?}"
+    );
+    assert_eq!(backend_c.force_kills.load(Ordering::SeqCst), 0);
+
+    // Case D (Round 9 P1-1): Matching runtime_id, zero active_connections, absent
+    // durable marker, `has_unpreserved_projection == false`, and failed open_transport
+    // on a LIVE multi-session warm VM MUST STILL prohibit automatic self-heal force_kill
+    // (a crashed sibling may still be inside `berth-guestd`'s 13s reaper barrier)!
+    crate::vm::clear_unpreserved_projection_marker(&spec.layers.home_disk_path);
+    let fake_d = Arc::new(FakeVmBackend::new());
+    let backend_d = Arc::new(SelfHealGuardBackend {
+        inner: Arc::clone(&fake_d),
+        expected_generation: spec.generation_id.clone(),
+        force_kills: AtomicUsize::new(0),
+        reinspect_runtime_id: StdMutex::new("rt-initial".to_string()),
+        reinspect_unpreserved: std::sync::atomic::AtomicBool::new(false),
+        inspect_calls: AtomicUsize::new(0),
+        write_marker_on_open: StdMutex::new(None),
+    });
+    let mgr_d = VmManager::new(
+        Arc::clone(&backend_d) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    );
+    let err_d = mgr_d.acquire_session(&spec, "s-r9-d").await.unwrap_err();
+    assert!(
+        matches!(err_d, VmError::SessionSync(_)),
+        "live multi-session warm VM MUST prohibit automatic self-heal force_kill without guest shutdown confirmation: {err_d:?}"
+    );
+    assert_eq!(
+        backend_d.force_kills.load(Ordering::SeqCst),
+        0,
+        "force_kill MUST NEVER run during multi-session warm-attach self-heal"
+    );
+
+    // Case E (Round 10 P1-1): Transient capability probe failure (`supports_multi_session_vmhost()`
+    // returns `false` AND `confirmed_single_session_vmhost()` returns `false`) MUST ALSO fail
+    // closed and refuse automatic self-heal `force_kill`!
+    struct ProbeUnavailableBackend {
+        inner: Arc<SelfHealGuardBackend>,
+    }
+    impl VmBackend for ProbeUnavailableBackend {
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+        fn probe_host(&self) -> HostVmCapabilities {
+            self.inner.probe_host()
+        }
+        fn supports_persistent_warm_vm(&self) -> bool {
+            true
+        }
+        fn supports_multi_session_vmhost(&self) -> bool {
+            false
+        }
+        fn confirmed_single_session_vmhost(&self) -> bool {
+            false
+        }
+        fn owns_vm_lifetime_disk_lock(&self) -> bool {
+            true
+        }
+        fn manages_writable_root_clone(&self) -> bool {
+            true
+        }
+        fn inspect_warm_vm_for_owner(
+            &self,
+            vm_id: &str,
+            token: Option<&str>,
+        ) -> Result<Option<WarmVmInfo>, VmError> {
+            self.inner.inspect_warm_vm_for_owner(vm_id, token)
+        }
+        fn warm_vm_matches_spec(
+            &self,
+            warm: &WarmVmInfo,
+            spec: &AccountVmSpec,
+        ) -> Result<bool, VmError> {
+            self.inner.warm_vm_matches_spec(warm, spec)
+        }
+        fn ensure_vm(&self, spec: &AccountVmSpec) -> Result<VmHandle, VmError> {
+            self.inner.ensure_vm(spec)
+        }
+        fn open_transport(&self, handle: &VmHandle) -> Result<GuestTransport, VmError> {
+            self.inner.open_transport(handle)
+        }
+        fn configure_memory(
+            &self,
+            handle: &VmHandle,
+            policy: &MemoryPolicy,
+        ) -> Result<(), VmError> {
+            self.inner.configure_memory(handle, policy)
+        }
+        fn shutdown_graceful(
+            &self,
+            handle: &VmHandle,
+            fstrim: bool,
+            grace: Duration,
+        ) -> Result<(), VmError> {
+            self.inner.shutdown_graceful(handle, fstrim, grace)
+        }
+        fn force_kill(&self, handle: &VmHandle) -> Result<(), VmError> {
+            self.inner.force_kill(handle)
+        }
+    }
+
+    let fake_e = Arc::new(FakeVmBackend::new());
+    let inner_e = Arc::new(SelfHealGuardBackend {
+        inner: Arc::clone(&fake_e),
+        expected_generation: spec.generation_id.clone(),
+        force_kills: AtomicUsize::new(0),
+        reinspect_runtime_id: StdMutex::new("rt-initial".to_string()),
+        reinspect_unpreserved: std::sync::atomic::AtomicBool::new(false),
+        inspect_calls: AtomicUsize::new(0),
+        write_marker_on_open: StdMutex::new(None),
+    });
+    let mgr_e = VmManager::new(
+        Arc::new(ProbeUnavailableBackend {
+            inner: Arc::clone(&inner_e),
+        }) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    );
+    let err_e = mgr_e.acquire_session(&spec, "s-r10-e").await.unwrap_err();
+    assert!(
+        matches!(err_e, VmError::SessionSync(_)),
+        "transient capability probe failure MUST fail closed instead of force_killing live VM: {err_e:?}"
+    );
+    assert_eq!(
+        inner_e.force_kills.load(Ordering::SeqCst),
+        0,
+        "force_kill MUST NEVER run when single-session capability was not affirmatively confirmed"
+    );
+
+    // Case E2 (Round 11 P1-1): Even when initial capability probe fails (so
+    // `acquire_session` holds an EXCLUSIVE lock and skips downgrade) and warm
+    // attachment SUCCEEDS into `self.vms`, calling `force_shutdown_all()` MUST
+    // STILL require explicit `__shutdown_ready__` (returns `SessionSync`, ZERO `force_kill`)!
+    struct ProbeUnavailableWarmAttachBackend {
+        inner: Arc<FakeVmBackend>,
+        expected_generation: String,
+        force_kills: AtomicUsize,
+    }
+    impl VmBackend for ProbeUnavailableWarmAttachBackend {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn probe_host(&self) -> HostVmCapabilities {
+            self.inner.probe_host()
+        }
+        fn supports_persistent_warm_vm(&self) -> bool {
+            true
+        }
+        fn supports_multi_session_vmhost(&self) -> bool {
+            false
+        }
+        fn confirmed_single_session_vmhost(&self) -> bool {
+            false
+        }
+        fn owns_vm_lifetime_disk_lock(&self) -> bool {
+            true
+        }
+        fn manages_writable_root_clone(&self) -> bool {
+            true
+        }
+        fn inspect_warm_vm_for_owner(
+            &self,
+            vm_id: &str,
+            _token: Option<&str>,
+        ) -> Result<Option<WarmVmInfo>, VmError> {
+            Ok(Some(WarmVmInfo {
+                vm_id: vm_id.to_string(),
+                runtime_id: "rt-live-warm".to_string(),
+                state: "Running".to_string(),
+                generation_id: Some(self.expected_generation.clone()),
+                regional_profile: None,
+                spec_digest: String::new(),
+                active_connections: 0,
+                activity_known: true,
+                last_used_unix: 0,
+                prewarmed: false,
+                has_unpreserved_projection: false,
+                control_endpoint: None,
+            }))
+        }
+        fn warm_vm_matches_spec(
+            &self,
+            _warm: &WarmVmInfo,
+            _spec: &AccountVmSpec,
+        ) -> Result<bool, VmError> {
+            Ok(true)
+        }
+        fn ensure_vm(&self, spec: &AccountVmSpec) -> Result<VmHandle, VmError> {
+            self.inner.ensure_vm(spec)
+        }
+        fn open_transport(&self, handle: &VmHandle) -> Result<GuestTransport, VmError> {
+            self.inner.open_transport(handle)
+        }
+        fn configure_memory(
+            &self,
+            handle: &VmHandle,
+            policy: &MemoryPolicy,
+        ) -> Result<(), VmError> {
+            self.inner.configure_memory(handle, policy)
+        }
+        fn shutdown_graceful(
+            &self,
+            handle: &VmHandle,
+            fstrim: bool,
+            grace: Duration,
+        ) -> Result<(), VmError> {
+            self.inner.shutdown_graceful(handle, fstrim, grace)
+        }
+        fn force_kill(&self, handle: &VmHandle) -> Result<(), VmError> {
+            self.force_kills.fetch_add(1, Ordering::SeqCst);
+            self.inner.force_kill(handle)
+        }
+    }
+
+    let spec_e2 = sample_spec(
+        tmp.path(),
+        "acct-r11-e2",
+        "vm-r11-e2",
+        Duration::from_secs(600),
+    );
+    fs::create_dir_all(spec_e2.layers.home_disk_path.parent().unwrap()).unwrap();
+    fs::write(&spec_e2.layers.home_disk_path, b"home-e2").unwrap();
+    let fake_e2 = Arc::new(FakeVmBackend::new());
+    let backend_e2 = Arc::new(ProbeUnavailableWarmAttachBackend {
+        inner: Arc::clone(&fake_e2),
+        expected_generation: spec_e2.generation_id.clone(),
+        force_kills: AtomicUsize::new(0),
+    });
+    let mgr_e2 = VmManager::new(
+        Arc::clone(&backend_e2) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    );
+    let lease_e2 = mgr_e2.acquire_session(&spec_e2, "s-r11-e2").await.unwrap();
+    drop(lease_e2);
+    let force_err_e2 = mgr_e2.force_shutdown_all().await.unwrap_err();
+    assert!(
+        matches!(force_err_e2, VmError::SessionSync(_)),
+        "exclusive-lock warm-attached VM without confirmed single-session capability MUST refuse force_kill: {force_err_e2:?}"
+    );
+    assert_eq!(backend_e2.force_kills.load(Ordering::SeqCst), 0);
+    assert!(fake_e2.is_running("vm-r11-e2"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_vmhost_manager_cold_boot_rollback_preserves_replacement_vm_on_stale_runtime_id() {
+    // Regression test for Round 11 P1-2: if runtime A is replaced by runtime B
+    // between `ensure_vm` and `open_transport` inside `VmManager::acquire_session`,
+    // `UnixVmHostBackend::open_transport` MUST return `LockConflict` (skipping
+    // destructive cold-boot rollback), AND even a direct `force_kill(&handle_a)`
+    // against stale runtime A MUST be rejected by the daemon with `LockConflict`,
+    // keeping replacement VM B running and intact!
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let sock_path = state_dir.join("vmhost-r11.sock");
+    let lock_path = state_dir.join("vmhost-r11.lock");
+    let reg_path = state_dir.join("warm-r11.json");
+    let fake = Arc::new(FakeVmBackend::new());
+    let stop = Arc::new(AtomicBool::new(false));
+    let cfg = UnixVmHostDaemonConfig {
+        socket_path: sock_path.clone(),
+        lock_path,
+        warm_registry_path: reg_path,
+        no_prewarm: true,
+        max_prewarm: 0,
+    };
+    let d_backend = Arc::clone(&fake) as Arc<dyn VmBackend>;
+    let d_stop = Arc::clone(&stop);
+    let d_thread = std::thread::spawn(move || {
+        run_unix_vmhost_daemon(d_backend, cfg, d_stop, false).unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while probe_unix_vmhost_socket(&sock_path).is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    struct ReplaceBeforeOpenBackend {
+        client: Arc<UnixVmHostBackend>,
+        spec: AccountVmSpec,
+        replaced: AtomicBool,
+        handle_a: StdMutex<Option<VmHandle>>,
+        handle_b: StdMutex<Option<VmHandle>>,
+    }
+    impl VmBackend for ReplaceBeforeOpenBackend {
+        fn name(&self) -> &'static str {
+            self.client.name()
+        }
+        fn probe_host(&self) -> HostVmCapabilities {
+            self.client.probe_host()
+        }
+        fn supports_persistent_warm_vm(&self) -> bool {
+            self.client.supports_persistent_warm_vm()
+        }
+        fn supports_multi_session_vmhost(&self) -> bool {
+            self.client.supports_multi_session_vmhost()
+        }
+        fn confirmed_single_session_vmhost(&self) -> bool {
+            self.client.confirmed_single_session_vmhost()
+        }
+        fn owns_vm_lifetime_disk_lock(&self) -> bool {
+            self.client.owns_vm_lifetime_disk_lock()
+        }
+        fn manages_writable_root_clone(&self) -> bool {
+            self.client.manages_writable_root_clone()
+        }
+        fn inspect_warm_vm_for_owner(
+            &self,
+            vm_id: &str,
+            token: Option<&str>,
+        ) -> Result<Option<WarmVmInfo>, VmError> {
+            self.client.inspect_warm_vm_for_owner(vm_id, token)
+        }
+        fn ensure_vm(&self, spec: &AccountVmSpec) -> Result<VmHandle, VmError> {
+            self.ensure_vm_for_owner(spec, None)
+        }
+        fn ensure_vm_for_owner(
+            &self,
+            spec: &AccountVmSpec,
+            token: Option<&str>,
+        ) -> Result<VmHandle, VmError> {
+            let h = self.client.ensure_vm_for_owner(spec, token)?;
+            *self.handle_a.lock().unwrap() = Some(h.clone());
+            Ok(h)
+        }
+        fn open_transport(&self, handle: &VmHandle) -> Result<GuestTransport, VmError> {
+            if !self.replaced.swap(true, Ordering::SeqCst) {
+                // Simulate runtime A terminating and replacement runtime B booting
+                // under the exact same `vm_id` before A's `OpenTransport` arrives!
+                self.client.force_kill(handle)?;
+                let hb = self.client.ensure_vm(&self.spec)?;
+                assert_ne!(hb.runtime_id, handle.runtime_id);
+                *self.handle_b.lock().unwrap() = Some(hb);
+            }
+            self.client.open_transport(handle)
+        }
+        fn configure_memory(
+            &self,
+            handle: &VmHandle,
+            policy: &MemoryPolicy,
+        ) -> Result<(), VmError> {
+            self.client.configure_memory(handle, policy)
+        }
+        fn shutdown_graceful(
+            &self,
+            handle: &VmHandle,
+            fstrim: bool,
+            grace: Duration,
+        ) -> Result<(), VmError> {
+            self.client.shutdown_graceful(handle, fstrim, grace)
+        }
+        fn force_kill(&self, handle: &VmHandle) -> Result<(), VmError> {
+            self.client.force_kill(handle)
+        }
+    }
+
+    let spec = sample_spec(
+        &state_dir,
+        "acct-r11-p12",
+        "vm-r11-p12",
+        Duration::from_secs(600),
+    );
+    fs::create_dir_all(spec.layers.home_disk_path.parent().unwrap()).unwrap();
+    fs::write(&spec.layers.home_disk_path, b"home-r11-p12").unwrap();
+
+    let real_client = Arc::new(UnixVmHostBackend::new("fake", sock_path.clone()));
+    let wrapper = Arc::new(ReplaceBeforeOpenBackend {
+        client: Arc::clone(&real_client),
+        spec: spec.clone(),
+        replaced: AtomicBool::new(false),
+        handle_a: StdMutex::new(None),
+        handle_b: StdMutex::new(None),
+    });
+    let mgr = VmManager::new(
+        Arc::clone(&wrapper) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    );
+    let err = mgr
+        .acquire_session(&spec, "s-r11-stale")
+        .await
+        .expect_err("stale runtime A handle MUST fail closed on OpenTransport");
+    assert!(
+        matches!(err, VmError::LockConflict(_)),
+        "expected LockConflict preserving replacement VM B, got: {err:?}"
+    );
+
+    let handle_a = wrapper.handle_a.lock().unwrap().clone().unwrap();
+    let handle_b = wrapper.handle_b.lock().unwrap().clone().unwrap();
+    assert_ne!(handle_a.runtime_id, handle_b.runtime_id);
+    assert!(
+        fake.is_running("vm-r11-p12"),
+        "replacement VM B MUST stay running after stale cold-boot rollback rejection"
+    );
+
+    // Even a direct daemon `force_kill(&handle_a)` with stale runtime_id MUST be
+    // rejected with LockConflict and preserve replacement VM B!
+    let kill_stale = real_client
+        .force_kill(&handle_a)
+        .expect_err("daemon ShutdownVm(force) with stale expected_runtime_id MUST fail closed");
+    assert!(
+        matches!(kill_stale, VmError::LockConflict(_)),
+        "expected LockConflict on stale force_kill, got: {kill_stale:?}"
+    );
+    assert!(fake.is_running("vm-r11-p12"));
+    assert_eq!(
+        real_client
+            .inspect_warm_vm("vm-r11-p12")
+            .unwrap()
+            .unwrap()
+            .runtime_id,
+        handle_b.runtime_id
+    );
+
+    // Cleanup replacement VM B with its real runtime_id succeeds cleanly.
+    real_client.force_kill(&handle_b).unwrap();
+    stop.store(true, Ordering::Release);
+    tokio::task::spawn_blocking(move || d_thread.join().unwrap())
+        .await
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_ensure_reconciliation_preserves_replacement_vm_when_runtime_ownership_inconclusive()
+{
+    // Regression test for Round 12 P1-1: simulate successful creation of runtime A,
+    // loss of its EnsureVm response, and replacement by runtime B before failed-ensure
+    // reconciliation runs. `reconcile_failed_ensure_resources` MUST NOT send a
+    // synthetic empty-runtime `force_kill` that terminates replacement VM B, and MUST
+    // preserve VM B's generation pin and running state!
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let spec = sample_spec(
+        &state_dir,
+        "acct-r12-p11",
+        "vm-r12-p11",
+        Duration::from_secs(600),
+    );
+    let store = Arc::new(ImageStore::open(tmp.path().join("images")));
+    fs::create_dir_all(store.generations_dir().join(&spec.generation_id)).unwrap();
+    fs::write(
+        store
+            .generations_dir()
+            .join(&spec.generation_id)
+            .join("manifest.json"),
+        b"{}",
+    )
+    .unwrap();
+    fs::create_dir_all(store.refs_dir()).unwrap();
+
+    let sock_path = state_dir.join("vmhost-r12-p11.sock");
+    let lock_path = state_dir.join("vmhost-r12-p11.lock");
+    let reg_path = state_dir.join("warm-r12-p11.json");
+    let fake = Arc::new(FakeVmBackend::new());
+    let stop = Arc::new(AtomicBool::new(false));
+    let cfg = UnixVmHostDaemonConfig {
+        socket_path: sock_path.clone(),
+        lock_path,
+        warm_registry_path: reg_path,
+        no_prewarm: true,
+        max_prewarm: 0,
+    };
+    let d_backend = Arc::clone(&fake) as Arc<dyn VmBackend>;
+    let d_stop = Arc::clone(&stop);
+    let d_thread = std::thread::spawn(move || {
+        run_unix_vmhost_daemon(d_backend, cfg, d_stop, false).unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while probe_unix_vmhost_socket(&sock_path).is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    struct LostEnsureReplacedBackend {
+        client: Arc<UnixVmHostBackend>,
+        force_kills: AtomicUsize,
+        handle_b: StdMutex<Option<VmHandle>>,
+    }
+    impl VmBackend for LostEnsureReplacedBackend {
+        fn name(&self) -> &'static str {
+            self.client.name()
+        }
+        fn probe_host(&self) -> HostVmCapabilities {
+            self.client.probe_host()
+        }
+        fn supports_persistent_warm_vm(&self) -> bool {
+            self.client.supports_persistent_warm_vm()
+        }
+        fn supports_multi_session_vmhost(&self) -> bool {
+            self.client.supports_multi_session_vmhost()
+        }
+        fn confirmed_single_session_vmhost(&self) -> bool {
+            self.client.confirmed_single_session_vmhost()
+        }
+        fn owns_vm_lifetime_disk_lock(&self) -> bool {
+            self.client.owns_vm_lifetime_disk_lock()
+        }
+        fn manages_writable_root_clone(&self) -> bool {
+            self.client.manages_writable_root_clone()
+        }
+        fn inspect_warm_vm_for_owner(
+            &self,
+            vm_id: &str,
+            token: Option<&str>,
+        ) -> Result<Option<WarmVmInfo>, VmError> {
+            self.client.inspect_warm_vm_for_owner(vm_id, token)
+        }
+        fn ensure_vm(&self, spec: &AccountVmSpec) -> Result<VmHandle, VmError> {
+            self.ensure_vm_for_owner(spec, None)
+        }
+        fn ensure_vm_for_owner(
+            &self,
+            spec: &AccountVmSpec,
+            token: Option<&str>,
+        ) -> Result<VmHandle, VmError> {
+            // Create runtime A, replace it with runtime B, then return a simulated
+            // lost-response timeout error to `VmManager::acquire_session`!
+            let ha = self.client.ensure_vm_for_owner(spec, token)?;
+            self.client.force_kill(&ha)?;
+            let hb = self.client.ensure_vm(spec)?;
+            assert_ne!(ha.runtime_id, hb.runtime_id);
+            *self.handle_b.lock().unwrap() = Some(hb);
+            Err(VmError::Timeout("simulated lost EnsureVm response".into()))
+        }
+        fn open_transport(&self, handle: &VmHandle) -> Result<GuestTransport, VmError> {
+            self.client.open_transport(handle)
+        }
+        fn configure_memory(
+            &self,
+            handle: &VmHandle,
+            policy: &MemoryPolicy,
+        ) -> Result<(), VmError> {
+            self.client.configure_memory(handle, policy)
+        }
+        fn shutdown_graceful(
+            &self,
+            handle: &VmHandle,
+            fstrim: bool,
+            grace: Duration,
+        ) -> Result<(), VmError> {
+            self.client.shutdown_graceful(handle, fstrim, grace)
+        }
+        fn force_kill(&self, handle: &VmHandle) -> Result<(), VmError> {
+            self.force_kills.fetch_add(1, Ordering::SeqCst);
+            self.client.force_kill(handle)
+        }
+    }
+
+    fs::create_dir_all(spec.layers.home_disk_path.parent().unwrap()).unwrap();
+    fs::write(&spec.layers.home_disk_path, b"home-r12-p11").unwrap();
+
+    let real_client = Arc::new(UnixVmHostBackend::new("fake", sock_path.clone()));
+    let wrapper = Arc::new(LostEnsureReplacedBackend {
+        client: Arc::clone(&real_client),
+        force_kills: AtomicUsize::new(0),
+        handle_b: StdMutex::new(None),
+    });
+    let mgr = VmManager::new(
+        Arc::clone(&wrapper) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    )
+    .with_image_store(Arc::clone(&store));
+
+    let err = mgr
+        .acquire_session(&spec, "s-r12-lost")
+        .await
+        .expect_err("lost EnsureVm response must surface timeout error");
+    assert!(matches!(err, VmError::Timeout(_)), "got: {err:?}");
+    assert_eq!(
+        wrapper.force_kills.load(Ordering::SeqCst),
+        0,
+        "failed-ensure reconciliation MUST NOT issue unverified force_kill against replacement VM B"
+    );
+    let handle_b = wrapper.handle_b.lock().unwrap().clone().unwrap();
+    assert!(
+        fake.is_running("vm-r12-p11"),
+        "replacement VM B MUST stay running after lost-ensure reconciliation"
+    );
+    assert_eq!(
+        real_client
+            .inspect_warm_vm("vm-r12-p11")
+            .unwrap()
+            .unwrap()
+            .runtime_id,
+        handle_b.runtime_id
+    );
+    assert_eq!(
+        store
+            .list_refs()
+            .unwrap()
+            .get("vm-r12-p11")
+            .map(String::as_str),
+        Some(spec.generation_id.as_str()),
+        "replacement VM B's generation pin MUST remain preserved"
+    );
+
+    real_client.force_kill(&handle_b).unwrap();
+    stop.store(true, Ordering::Release);
+    tokio::task::spawn_blocking(move || d_thread.join().unwrap())
+        .await
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_vmhost_revalidates_capabilities_across_legacy_to_multi_session_daemon_restart() {
+    // Regression test for Round 12 P1-2: a `UnixVmHostBackend` that previously
+    // probed a legacy single-session daemon (`multi_session_v1: false`) MUST
+    // revalidate live capabilities after a multi-session daemon replaces it at
+    // the same socket path, prohibiting unconfirmed automatic termination!
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let sock_path = state_dir.join("vmhost-r12-p12.sock");
+    let lock_path = state_dir.join("vmhost-r12-p12.lock");
+    let reg_path = state_dir.join("warm-r12-p12.json");
+
+    // 1. Start a mock legacy single-session daemon (`multi_session_v1: false`).
+    let legacy_listener = UnixListener::bind(&sock_path).unwrap();
+    legacy_listener.set_nonblocking(true).unwrap();
+    let stop_legacy = Arc::new(AtomicBool::new(false));
+    let stop_legacy_bg = Arc::clone(&stop_legacy);
+    let legacy_thread = std::thread::spawn(move || {
+        while !stop_legacy_bg.load(Ordering::Acquire) {
+            match legacy_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    if let Ok(Some(crate::vm::UnixVmHostRequest::Ping { nonce })) =
+                        crate::vm::read_unix_vmhost_frame(&mut stream)
+                    {
+                        let pong = crate::vm::UnixVmHostResponse::Pong {
+                            nonce,
+                            pid: std::process::id(),
+                            backend_name: "fake".to_string(),
+                            features: vec!["warm_vm_v1".to_string()],
+                        };
+                        let _ = crate::vm::write_unix_vmhost_frame(&mut stream, &pong);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Prime ONE `UnixVmHostBackend` instance against the legacy daemon.
+    let reused_client = Arc::new(UnixVmHostBackend::new("fake", sock_path.clone()));
+    assert!(!reused_client.supports_multi_session_vmhost());
+    assert!(
+        reused_client.confirmed_single_session_vmhost(),
+        "legacy single-session daemon should confirm single-session mode"
+    );
+
+    // 2. Replace the legacy daemon at the SAME socket with a real multi-session daemon!
+    stop_legacy.store(true, Ordering::Release);
+    legacy_thread.join().unwrap();
+    let _ = fs::remove_file(&sock_path);
+
+    let fake = Arc::new(FakeVmBackend::new());
+    let stop_new = Arc::new(AtomicBool::new(false));
+    let cfg = UnixVmHostDaemonConfig {
+        socket_path: sock_path.clone(),
+        lock_path,
+        warm_registry_path: reg_path,
+        no_prewarm: true,
+        max_prewarm: 0,
+    };
+    let d_backend = Arc::clone(&fake) as Arc<dyn VmBackend>;
+    let d_stop = Arc::clone(&stop_new);
+    let new_thread = std::thread::spawn(move || {
+        run_unix_vmhost_daemon(d_backend, cfg, d_stop, false).unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while probe_unix_vmhost_socket(&sock_path).is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // 3. Round 13 P1-1: Reusing the EXACT SAME `UnixVmHostBackend` instance
+    //    IMMEDIATELY acquires sessions WITHOUT calling `confirmed_single_session_vmhost()`
+    //    first! It MUST automatically detect `multi_session_v1`, attach TWO
+    //    concurrent sessions via the shared hub, and refuse unconfirmed `force_shutdown_all()`!
+    let spec = sample_spec(
+        &state_dir,
+        "acct-r12-p12",
+        "vm-r12-p12",
+        Duration::from_secs(600),
+    );
+    fs::create_dir_all(spec.layers.home_disk_path.parent().unwrap()).unwrap();
+    fs::write(&spec.layers.home_disk_path, b"home-r12-p12").unwrap();
+
+    let mgr = VmManager::new(
+        Arc::clone(&reused_client) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    );
+    let lease = mgr.acquire_session(&spec, "s-r12-reval").await.unwrap();
+    let live_handle = lease.handle.clone();
+
+    // Concurrent second manager attaches to the SAME warm VM via the multi-session
+    // hub (which would fail with LockConflict if the reused client stayed in stale
+    // legacy exclusive-lock / direct-UDS mode!).
+    let mgr2 = VmManager::new(
+        Arc::new(UnixVmHostBackend::new("fake", sock_path.clone())),
+        VmManagerConfig::default(),
+    );
+    let lease2 = mgr2
+        .acquire_session(&spec, "s-r13-sibling")
+        .await
+        .expect("reused client MUST have upgraded to multi-session shared lock + hub transport");
+    assert_eq!(lease2.handle.runtime_id, live_handle.runtime_id);
+    drop(lease2);
+    mgr2.detach_all_warm().await.unwrap();
+
+    drop(lease);
+    let err = mgr.force_shutdown_all().await.unwrap_err();
+    assert!(
+        matches!(err, VmError::SessionSync(_)),
+        "upgraded multi-session daemon MUST refuse unconfirmed force_kill: {err:?}"
+    );
+    assert!(fake.is_running("vm-r12-p12"));
+
+    reused_client.force_kill(&live_handle).unwrap();
+    stop_new.store(true, Ordering::Release);
+    tokio::task::spawn_blocking(move || new_thread.join().unwrap())
+        .await
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_ensure_reconciliation_preserves_resources_during_paused_in_flight_creation() {
+    // Regression test for Round 13 P1-2: pause creation BEFORE registration (so
+    // `inspect_warm_vm_for_owner` returns `Ok(None)`) and trigger failed-ensure
+    // reconciliation on timeout. Reconciliation MUST preserve the generation pin
+    // and disposable resources until the paused daemon creation finishes!
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let spec = sample_spec(
+        &state_dir,
+        "acct-r13-p12",
+        "vm-r13-p12",
+        Duration::from_secs(600),
+    );
+    let store = Arc::new(ImageStore::open(tmp.path().join("images")));
+    fs::create_dir_all(store.generations_dir().join(&spec.generation_id)).unwrap();
+    fs::write(
+        store
+            .generations_dir()
+            .join(&spec.generation_id)
+            .join("manifest.json"),
+        b"{}",
+    )
+    .unwrap();
+    fs::create_dir_all(store.refs_dir()).unwrap();
+    fs::create_dir_all(spec.layers.home_disk_path.parent().unwrap()).unwrap();
+    fs::write(&spec.layers.home_disk_path, b"home-r13-p12").unwrap();
+
+    let sock_path = state_dir.join("vmhost-r13-p12.sock");
+    let lock_path = state_dir.join("vmhost-r13-p12.lock");
+    let reg_path = state_dir.join("warm-r13-p12.json");
+    let fake = Arc::new(FakeVmBackend::new());
+    let stop = Arc::new(AtomicBool::new(false));
+    let cfg = UnixVmHostDaemonConfig {
+        socket_path: sock_path.clone(),
+        lock_path,
+        warm_registry_path: reg_path,
+        no_prewarm: true,
+        max_prewarm: 0,
+    };
+    let d_backend = Arc::clone(&fake) as Arc<dyn VmBackend>;
+    let d_stop = Arc::clone(&stop);
+    let d_thread = std::thread::spawn(move || {
+        run_unix_vmhost_daemon(d_backend, cfg, d_stop, false).unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while probe_unix_vmhost_socket(&sock_path).is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    struct PausedColdBootBackend {
+        client: Arc<UnixVmHostBackend>,
+        force_kills: AtomicUsize,
+        release_boot: Arc<(StdMutex<bool>, std::sync::Condvar)>,
+        bg_thread: StdMutex<Option<std::thread::JoinHandle<Result<VmHandle, VmError>>>>,
+    }
+    impl VmBackend for PausedColdBootBackend {
+        fn name(&self) -> &'static str {
+            self.client.name()
+        }
+        fn probe_host(&self) -> HostVmCapabilities {
+            self.client.probe_host()
+        }
+        fn supports_persistent_warm_vm(&self) -> bool {
+            self.client.supports_persistent_warm_vm()
+        }
+        fn supports_multi_session_vmhost(&self) -> bool {
+            self.client.supports_multi_session_vmhost()
+        }
+        fn confirmed_single_session_vmhost(&self) -> bool {
+            self.client.confirmed_single_session_vmhost()
+        }
+        fn owns_vm_lifetime_disk_lock(&self) -> bool {
+            self.client.owns_vm_lifetime_disk_lock()
+        }
+        fn manages_writable_root_clone(&self) -> bool {
+            self.client.manages_writable_root_clone()
+        }
+        fn inspect_warm_vm_for_owner(
+            &self,
+            vm_id: &str,
+            token: Option<&str>,
+        ) -> Result<Option<WarmVmInfo>, VmError> {
+            self.client.inspect_warm_vm_for_owner(vm_id, token)
+        }
+        fn ensure_vm(&self, spec: &AccountVmSpec) -> Result<VmHandle, VmError> {
+            self.ensure_vm_for_owner(spec, None)
+        }
+        fn ensure_vm_for_owner(
+            &self,
+            spec: &AccountVmSpec,
+            _token: Option<&str>,
+        ) -> Result<VmHandle, VmError> {
+            // Spawn delayed daemon cold boot paused BEFORE registration, then
+            // immediately return `VmError::Timeout` to trigger reconciliation
+            // while `inspect_warm_vm_for_owner` STILL returns `Ok(None)`!
+            let c = Arc::clone(&self.client);
+            let s = spec.clone();
+            let gate = Arc::clone(&self.release_boot);
+            let jh = std::thread::spawn(move || {
+                let (lock, cv) = &*gate;
+                let mut ready = lock.lock().unwrap();
+                while !*ready {
+                    ready = cv.wait(ready).unwrap();
+                }
+                c.ensure_vm(&s)
+            });
+            *self.bg_thread.lock().unwrap() = Some(jh);
+            Err(VmError::Timeout(
+                "client timed out while daemon boot is paused".into(),
+            ))
+        }
+        fn open_transport(&self, handle: &VmHandle) -> Result<GuestTransport, VmError> {
+            self.client.open_transport(handle)
+        }
+        fn configure_memory(
+            &self,
+            handle: &VmHandle,
+            policy: &MemoryPolicy,
+        ) -> Result<(), VmError> {
+            self.client.configure_memory(handle, policy)
+        }
+        fn shutdown_graceful(
+            &self,
+            handle: &VmHandle,
+            fstrim: bool,
+            grace: Duration,
+        ) -> Result<(), VmError> {
+            self.client.shutdown_graceful(handle, fstrim, grace)
+        }
+        fn force_kill(&self, handle: &VmHandle) -> Result<(), VmError> {
+            self.force_kills.fetch_add(1, Ordering::SeqCst);
+            self.client.force_kill(handle)
+        }
+    }
+
+    let real_client = Arc::new(UnixVmHostBackend::new("fake", sock_path.clone()));
+    let release_boot = Arc::new((StdMutex::new(false), std::sync::Condvar::new()));
+    let wrapper = Arc::new(PausedColdBootBackend {
+        client: Arc::clone(&real_client),
+        force_kills: AtomicUsize::new(0),
+        release_boot: Arc::clone(&release_boot),
+        bg_thread: StdMutex::new(None),
+    });
+    let mgr = VmManager::new(
+        Arc::clone(&wrapper) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    )
+    .with_image_store(Arc::clone(&store));
+
+    // Confirm VM is NOT registered yet when timeout reconciliation runs!
+    assert!(real_client.inspect_warm_vm("vm-r13-p12").unwrap().is_none());
+    let err = mgr
+        .acquire_session(&spec, "s-r13-paused")
+        .await
+        .expect_err("timed-out cold boot must surface Timeout error");
+    assert!(matches!(err, VmError::Timeout(_)), "got: {err:?}");
+    assert_eq!(wrapper.force_kills.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        store
+            .list_refs()
+            .unwrap()
+            .get("vm-r13-p12")
+            .map(String::as_str),
+        Some(spec.generation_id.as_str()),
+        "generation pin MUST stay preserved while daemon creation is still in flight (even when inspect returns None)"
+    );
+
+    // Unblock the paused daemon creation -> completes cleanly with pin intact!
+    {
+        let (lock, cv) = &*release_boot;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let boot_handle = wrapper
+        .bg_thread
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap()
+        .join()
+        .unwrap()
+        .expect("paused daemon cold boot must finish cleanly");
+    assert!(fake.is_running("vm-r13-p12"));
+    assert_eq!(
+        store
+            .list_refs()
+            .unwrap()
+            .get("vm-r13-p12")
+            .map(String::as_str),
+        Some(spec.generation_id.as_str())
+    );
+
+    real_client.force_kill(&boot_handle).unwrap();
+    stop.store(true, Ordering::Release);
+    tokio::task::spawn_blocking(move || d_thread.join().unwrap())
+        .await
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_vmhost_open_transport_fails_closed_on_probe_failure_without_direct_uds_fallback() {
+    // Regression test for Round 14 P1-1: if capability discovery succeeds during
+    // acquisition/preflight and then fails immediately before `open_transport()`,
+    // `UnixVmHostBackend::open_transport()` MUST fail closed and NEVER attempt a
+    // direct hypervisor UDS connection!
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let sock_path = state_dir.join("vmhost-r14-p11.sock");
+    let lock_path = state_dir.join("vmhost-r14-p11.lock");
+    let reg_path = state_dir.join("warm-r14-p11.json");
+
+    // Listen on a dummy direct-hypervisor UDS socket and count accepts (MUST stay 0!).
+    let direct_uds_path = state_dir.join("guest-direct.sock");
+    let direct_listener = UnixListener::bind(&direct_uds_path).unwrap();
+    direct_listener.set_nonblocking(true).unwrap();
+    let direct_accepts = Arc::new(AtomicUsize::new(0));
+    let stop_direct = Arc::new(AtomicBool::new(false));
+    let direct_accepts_bg = Arc::clone(&direct_accepts);
+    let stop_direct_bg = Arc::clone(&stop_direct);
+    let direct_thread = std::thread::spawn(move || {
+        while !stop_direct_bg.load(Ordering::Acquire) {
+            match direct_listener.accept() {
+                Ok(_) => {
+                    direct_accepts_bg.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 1. Start multi-session daemon -> capability discovery succeeds!
+    let fake = Arc::new(FakeVmBackend::new());
+    let stop = Arc::new(AtomicBool::new(false));
+    let cfg = UnixVmHostDaemonConfig {
+        socket_path: sock_path.clone(),
+        lock_path,
+        warm_registry_path: reg_path,
+        no_prewarm: true,
+        max_prewarm: 0,
+    };
+    let d_backend = Arc::clone(&fake) as Arc<dyn VmBackend>;
+    let d_stop = Arc::clone(&stop);
+    let d_thread = std::thread::spawn(move || {
+        run_unix_vmhost_daemon(d_backend, cfg, d_stop, false).unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while probe_unix_vmhost_socket(&sock_path).is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let client = UnixVmHostBackend::new("apple-vz", sock_path.clone());
+    assert!(client.supports_multi_session_vmhost());
+
+    // 2. Stop daemon so capability probe fails immediately before `open_transport()`.
+    stop.store(true, Ordering::Release);
+    tokio::task::spawn_blocking(move || d_thread.join().unwrap())
+        .await
+        .unwrap();
+
+    let handle = VmHandle {
+        vm_id: "vm-r14-probe-fail".to_string(),
+        account_key: "acct-r14".to_string(),
+        backend_name: "apple-vz".to_string(),
+        generation_id: "gen-r14".to_string(),
+        runtime_id: "rt-r14".to_string(),
+        control_endpoint: direct_uds_path.to_string_lossy().into_owned(),
+        vsock_cid: None,
+        vsock_port: 5000,
+        pid: None,
+        created_at_unix: 0,
+    };
+
+    let err = client
+        .open_transport(&handle)
+        .expect_err("transient capability probe failure MUST fail closed in open_transport");
+    assert!(
+        err.to_string()
+            .contains("refusing unsafe direct UDS fallback"),
+        "expected explicit refusal of direct UDS fallback, got: {err:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        direct_accepts.load(Ordering::SeqCst),
+        0,
+        "ZERO direct UDS connection attempts may occur on capability probe failure"
+    );
+
+    stop_direct.store(true, Ordering::Release);
+    tokio::task::spawn_blocking(move || direct_thread.join().unwrap())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn acquire_session_aborts_cleanly_on_inconsistent_capability_probes_without_mutating_pins() {
+    // Regression test for Round 15 P1-1: if capability probing yields an
+    // inconsistent combination (e.g. `supports_multi_session_vmhost() == true`
+    // and `owns_vm_lifetime_disk_lock() == true` while `supports_persistent_warm_vm()`
+    // transiently flips to `false`), `acquire_session()` MUST abort cleanly
+    // before mutating ImageStore pins, writing disposable disks, or calling `ensure_vm`!
+    struct FlakySplitCapabilityBackend {
+        inner: Arc<FakeVmBackend>,
+    }
+    impl VmBackend for FlakySplitCapabilityBackend {
+        fn name(&self) -> &'static str {
+            "hcs"
+        }
+        fn probe_host(&self) -> HostVmCapabilities {
+            self.inner.probe_host()
+        }
+        fn supports_persistent_warm_vm(&self) -> bool {
+            false
+        }
+        fn supports_multi_session_vmhost(&self) -> bool {
+            true
+        }
+        fn owns_vm_lifetime_disk_lock(&self) -> bool {
+            true
+        }
+        fn manages_writable_root_clone(&self) -> bool {
+            false
+        }
+        fn ensure_vm(&self, spec: &AccountVmSpec) -> Result<VmHandle, VmError> {
+            self.inner.ensure_vm(spec)
+        }
+        fn open_transport(&self, handle: &VmHandle) -> Result<GuestTransport, VmError> {
+            self.inner.open_transport(handle)
+        }
+        fn configure_memory(
+            &self,
+            handle: &VmHandle,
+            policy: &MemoryPolicy,
+        ) -> Result<(), VmError> {
+            self.inner.configure_memory(handle, policy)
+        }
+        fn shutdown_graceful(
+            &self,
+            handle: &VmHandle,
+            fstrim: bool,
+            grace: Duration,
+        ) -> Result<(), VmError> {
+            self.inner.shutdown_graceful(handle, fstrim, grace)
+        }
+        fn force_kill(&self, handle: &VmHandle) -> Result<(), VmError> {
+            self.inner.force_kill(handle)
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let spec = sample_spec(
+        tmp.path(),
+        "acct-r15-p11",
+        "vm-r15-p11",
+        Duration::from_secs(600),
+    );
+    let store = Arc::new(ImageStore::open(tmp.path().join("images")));
+    fs::create_dir_all(store.generations_dir().join(&spec.generation_id)).unwrap();
+    fs::write(
+        store
+            .generations_dir()
+            .join(&spec.generation_id)
+            .join("manifest.json"),
+        b"{}",
+    )
+    .unwrap();
+    fs::create_dir_all(store.refs_dir()).unwrap();
+    fs::create_dir_all(spec.layers.home_disk_path.parent().unwrap()).unwrap();
+    fs::write(&spec.layers.home_disk_path, b"home").unwrap();
+
+    let fake = Arc::new(FakeVmBackend::new());
+    let mgr = VmManager::new(
+        Arc::new(FlakySplitCapabilityBackend {
+            inner: Arc::clone(&fake),
+        }) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    )
+    .with_image_store(Arc::clone(&store));
+
+    let err = mgr
+        .acquire_session(&spec, "s-r15-split")
+        .await
+        .expect_err("inconsistent capability snapshot MUST abort acquisition before mutations");
+    assert!(
+        matches!(err, VmError::Backend { .. }),
+        "expected Backend error on inconsistent strategy snapshot, got: {err:?}"
+    );
+    assert_eq!(
+        fake.ensure_count("vm-r15-p11"),
+        0,
+        "ensure_vm MUST NOT run on inconsistent capability snapshot"
+    );
+    assert!(
+        store.list_refs().unwrap().is_empty(),
+        "ImageStore pins MUST NOT be mutated on inconsistent capability snapshot"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_vmhost_list_vms_preserves_buffered_shutdown_ready_drain_when_vm_exits() {
+    // Regression test for Round 15 P2-1: when a guest sends `__shutdown_ready__`
+    // and exits (making `is_vm_alive() == false`), a concurrent `list_warm_vms()`
+    // call MUST NOT immediately abort the draining hub before the shutdown owner
+    // reads its buffered `__shutdown_ready__` confirmation!
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let sock_path = state_dir.join("vmhost-r15-p21.sock");
+    let lock_path = state_dir.join("vmhost-r15-p21.lock");
+    let reg_path = state_dir.join("warm-r15-p21.json");
+
+    let fake = Arc::new(FakeVmBackend::new());
+    let (vm_died_tx, vm_died_rx) = tokio::sync::oneshot::channel::<()>();
+    let vm_died_tx = Arc::new(StdMutex::new(Some(vm_died_tx)));
+    let (release_ready_tx, release_ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let release_ready_rx = Arc::new(tokio::sync::Mutex::new(Some(release_ready_rx)));
+    let vm_died_cb = Arc::clone(&vm_died_tx);
+    let release_ready_cb = Arc::clone(&release_ready_rx);
+    let fake_cb = Arc::clone(&fake);
+    fake.set_guest_hook(Arc::new(move |handle, guest_tr| {
+        let died_tx = Arc::clone(&vm_died_cb);
+        let rel_rx = Arc::clone(&release_ready_cb);
+        let fb = Arc::clone(&fake_cb);
+        tokio::spawn(async move {
+            while let Some(stream) = guest_tr.accept_channel().await {
+                if stream.channel() == ChannelKind::Control {
+                    let died_tx = Arc::clone(&died_tx);
+                    let rel_rx = Arc::clone(&rel_rx);
+                    let fb = Arc::clone(&fb);
+                    let handle = handle.clone();
+                    let guest_tr = guest_tr.clone();
+                    tokio::spawn(async move {
+                        while let Ok(Some(env)) = stream.recv_control().await {
+                            match env.payload {
+                                berth_protocol::ControlMessage::Shutdown { .. } => {
+                                    // Mark VM dead FIRST, then wait on deterministic barrier
+                                    // so `list_warm_vms()` + replacement VM Hello/HelloAck
+                                    // strictly overlap while original hub is STILL draining!
+                                    let _ = fb.force_kill(&handle);
+                                    if let Some(tx) = died_tx.lock().unwrap().take() {
+                                        let _ = tx.send(());
+                                    }
+                                    if let Some(rx) = rel_rx.lock().await.take() {
+                                        let _ = rx.await;
+                                    }
+                                    let _ = stream
+                                        .send_control(&berth_protocol::ControlEnvelope::new(
+                                            env.id,
+                                            berth_protocol::ControlMessage::SessionProjectionDrained {
+                                                session_id: "__shutdown_ready__".to_string(),
+                                                synced_chunks: 0,
+                                                synced_files: 0,
+                                            },
+                                        ))
+                                        .await;
+                                    let _ = stream.finish().await;
+                                    guest_tr.close().await;
+                                    return;
+                                }
+                                berth_protocol::ControlMessage::Hello { client_nonce, .. } => {
+                                    let _ = stream
+                                        .send_control(&berth_protocol::ControlEnvelope::new(
+                                            env.id,
+                                            berth_protocol::ControlMessage::HelloAck {
+                                                vm_epoch: 2,
+                                                guest_version: format!("repl:{client_nonce}"),
+                                                capabilities: vec![],
+                                            },
+                                        ))
+                                        .await;
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                }
+            }
+        });
+    }));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let cfg = UnixVmHostDaemonConfig {
+        socket_path: sock_path.clone(),
+        lock_path,
+        warm_registry_path: reg_path,
+        no_prewarm: true,
+        max_prewarm: 0,
+    };
+    let d_backend = Arc::clone(&fake) as Arc<dyn VmBackend>;
+    let d_stop = Arc::clone(&stop);
+    let d_thread = std::thread::spawn(move || {
+        run_unix_vmhost_daemon(d_backend, cfg, d_stop, false).unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while probe_unix_vmhost_socket(&sock_path).is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let client = UnixVmHostBackend::new("fake", sock_path.clone());
+    let spec = sample_spec(
+        &state_dir,
+        "acct-r15-p21",
+        "vm-r15-p21",
+        Duration::from_secs(600),
+    );
+    fs::create_dir_all(spec.layers.home_disk_path.parent().unwrap()).unwrap();
+    fs::write(&spec.layers.home_disk_path, b"home-r15-p21").unwrap();
+
+    let handle = client.ensure_vm(&spec).unwrap();
+    let tr = client.open_transport(&handle).unwrap();
+    tr.send_control(berth_protocol::ControlMessage::Shutdown {
+        grace_ms: 500,
+        fstrim: false,
+    })
+    .await
+    .unwrap();
+
+    // Wait until VM is marked dead WHILE original `__shutdown_ready__` is STILL HELD
+    // behind `release_ready_tx` (guaranteeing deterministic overlap!).
+    vm_died_rx.await.unwrap();
+    assert!(!fake.is_running("vm-r15-p21"));
+    assert!(!tr.shutdown_confirmed_ready());
+    let _ = client.list_warm_vms().unwrap();
+
+    // Boot replacement VM and prove FULL guest control round-trip (Hello/HelloAck)
+    // through the replacement hub BEFORE releasing original `__shutdown_ready__`!
+    let repl_handle = client.ensure_vm(&spec).unwrap();
+    assert_ne!(repl_handle.runtime_id, handle.runtime_id);
+    let repl_tr = client.open_transport(&repl_handle).unwrap();
+    repl_tr
+        .send_control(berth_protocol::ControlMessage::Hello {
+            protocol_version: 1,
+            vm_epoch: 2,
+            account_key: "acct-r15-p21".into(),
+            client_nonce: "overlapping-repl".into(),
+        })
+        .await
+        .unwrap();
+    let repl_ack = repl_tr.recv_control().await.unwrap().unwrap();
+    assert!(matches!(
+        repl_ack.payload,
+        berth_protocol::ControlMessage::HelloAck { ref guest_version, .. }
+            if guest_version == "repl:overlapping-repl"
+    ));
+
+    // NOW release original guest's `__shutdown_ready__` -> original shutdown owner
+    // MUST still receive it cleanly without having been aborted by replacement attach!
+    let _ = release_ready_tx.send(());
+    tr.wait_for_shutdown_confirmed_or_refused_outcome(Duration::from_secs(2))
+        .await
+        .expect(
+            "list_warm_vms() + overlapping replacement Hello/HelloAck MUST NOT interrupt original __shutdown_ready__ delivery",
+        );
+    assert!(tr.shutdown_confirmed_ready());
+
+    tr.close().await;
+    repl_tr.close().await;
+    client.force_kill(&repl_handle).unwrap();
+    stop.store(true, Ordering::Release);
+    tokio::task::spawn_blocking(move || d_thread.join().unwrap())
+        .await
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_vmhost_daemon_shutdown_completes_promptly_when_crash_cancellation_blocked_on_credit()
+{
+    // Regression test for Round 17 P1-1: exhaust upstream Control credit,
+    // disconnect a client owning a live session so background crash cancellation
+    // blocks on credit, then signal daemon shutdown WITHOUT restoring credit ->
+    // daemon MUST terminate cleanly in bounded time (zero hang)!
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let sock_path = state_dir.join("vmhost-r17-p11.sock");
+    let lock_path = state_dir.join("vmhost-r17-p11.lock");
+    let reg_path = state_dir.join("warm-r17-p11.json");
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let started_tx = Arc::new(StdMutex::new(Some(started_tx)));
+    let started_cb = Arc::clone(&started_tx);
+    let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+    let hold_rx = Arc::new(tokio::sync::Mutex::new(Some(hold_rx)));
+    let hold_cb = Arc::clone(&hold_rx);
+
+    let fake = Arc::new(FakeVmBackend::new());
+    fake.set_guest_hook(Arc::new(move |_handle, guest_tr| {
+        let s_tx = Arc::clone(&started_cb);
+        let h_rx = Arc::clone(&hold_cb);
+        tokio::spawn(async move {
+            while let Some(stream) = guest_tr.accept_channel().await {
+                if stream.channel() == ChannelKind::Control {
+                    if let Ok(Some(env)) = stream.recv_control().await {
+                        let _ = stream
+                            .send_control(&berth_protocol::ControlEnvelope::new(
+                                env.id,
+                                berth_protocol::ControlMessage::SessionStarted {
+                                    session_id: "sess-daemon-hang".to_string(),
+                                    pid: 7777,
+                                },
+                            ))
+                            .await;
+                        if let Some(tx) = s_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                    // Keep guest connected without reading again so upstream credit stays stalled!
+                    if let Some(rx) = h_rx.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    return;
+                }
+            }
+        });
+    }));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let cfg = UnixVmHostDaemonConfig {
+        socket_path: sock_path.clone(),
+        lock_path,
+        warm_registry_path: reg_path,
+        no_prewarm: true,
+        max_prewarm: 0,
+    };
+    let d_backend = Arc::clone(&fake) as Arc<dyn VmBackend>;
+    let d_stop = Arc::clone(&stop);
+    let d_thread = std::thread::spawn(move || {
+        run_unix_vmhost_daemon(d_backend, cfg, d_stop, false).unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while probe_unix_vmhost_socket(&sock_path).is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let client = UnixVmHostBackend::new("fake", sock_path.clone());
+    let spec = sample_spec(
+        &state_dir,
+        "acct-r17-p11",
+        "vm-r17-p11",
+        Duration::from_secs(600),
+    );
+    fs::create_dir_all(spec.layers.home_disk_path.parent().unwrap()).unwrap();
+    fs::write(&spec.layers.home_disk_path, b"home-r17-p11").unwrap();
+
+    let handle = client.ensure_vm(&spec).unwrap();
+    let tr = client.open_transport(&handle).unwrap();
+    tr.send_control(berth_protocol::ControlMessage::StartSession {
+        session_id: "sess-daemon-hang".to_string(),
+        agent: "claude".to_string(),
+        argv: vec!["claude".to_string()],
+        env: std::collections::BTreeMap::new(),
+        guest_cwd: "/workspace".to_string(),
+        term: "xterm-256color".to_string(),
+        cols: 80,
+        rows: 24,
+        workstation_enabled: false,
+        read_only_workspace: false,
+        prompt_file_path: None,
+        prompt_content: None,
+        gateway_loopback_port: 18080,
+        session_token: "tok".to_string(),
+        timezone: None,
+        locale: None,
+        strict_region: false,
+        workstation_host_os: None,
+        workstation_host_arch: None,
+        workstation_shell: None,
+        workstation_mode: None,
+        ephemeral_session_mount_relpath: None,
+    })
+    .await
+    .unwrap();
+    started_rx.await.unwrap();
+    let _ = tr.recv_control().await.unwrap().unwrap();
+
+    // Disconnect session owner and immediately signal daemon stop WITHOUT restoring guest reads!
+    tr.close().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    stop.store(true, Ordering::Release);
+
+    // Daemon MUST exit cleanly within bounded time (ZERO worker-thread / hub.close deadlock)!
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || d_thread.join().unwrap()),
+    )
+    .await
+    .expect("daemon shutdown MUST complete promptly even when crash cancellation blocks on upstream credit")
+    .unwrap();
+    drop(_hold_tx);
+}
+
+#[tokio::test]
+async fn multi_session_shutdown_requires_affirmative_shutdown_ready_without_local_marker() {
+    // Regression test for Round 8 P1-2: on a multi-session VM host, even when
+    // the local client has NO `projection_unresolved()` flag and NO durable
+    // projection marker exists on disk (e.g. a crashed sibling still has
+    // guest-side phantom recovery active inside `berth-guestd`'s reaper barrier),
+    // `shutdown_account` and `force_shutdown_all` MUST require explicit guest
+    // `__shutdown_ready__` confirmation before invoking backend shutdown/force_kill.
+    struct MultiSessionShutdownBackend {
+        inner: Arc<FakeVmBackend>,
+        graceful_calls: AtomicUsize,
+        force_kills: AtomicUsize,
+    }
+
+    impl VmBackend for MultiSessionShutdownBackend {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn probe_host(&self) -> HostVmCapabilities {
+            self.inner.probe_host()
+        }
+        fn supports_persistent_warm_vm(&self) -> bool {
+            true
+        }
+        fn supports_multi_session_vmhost(&self) -> bool {
+            true
+        }
+        fn owns_vm_lifetime_disk_lock(&self) -> bool {
+            true
+        }
+        fn manages_writable_root_clone(&self) -> bool {
+            true
+        }
+        fn inspect_warm_vm_for_owner(
+            &self,
+            _vm_id: &str,
+            _token: Option<&str>,
+        ) -> Result<Option<WarmVmInfo>, VmError> {
+            Ok(None)
+        }
+        fn ensure_vm(&self, spec: &AccountVmSpec) -> Result<VmHandle, VmError> {
+            self.inner.ensure_vm(spec)
+        }
+        fn open_transport(&self, handle: &VmHandle) -> Result<GuestTransport, VmError> {
+            self.inner.open_transport(handle)
+        }
+        fn configure_memory(
+            &self,
+            handle: &VmHandle,
+            policy: &MemoryPolicy,
+        ) -> Result<(), VmError> {
+            self.inner.configure_memory(handle, policy)
+        }
+        fn shutdown_graceful(
+            &self,
+            handle: &VmHandle,
+            fstrim: bool,
+            grace: Duration,
+        ) -> Result<(), VmError> {
+            self.graceful_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.shutdown_graceful(handle, fstrim, grace)
+        }
+        fn force_kill(&self, handle: &VmHandle) -> Result<(), VmError> {
+            self.force_kills.fetch_add(1, Ordering::SeqCst);
+            self.inner.force_kill(handle)
+        }
+    }
+
+    // Part A: Guest silently stalls Shutdown (no `__shutdown_ready__`) -> MUST fail closed!
+    let tmp = TempDir::new().unwrap();
+    let spec_a = sample_spec(
+        tmp.path(),
+        "acct-r8-2a",
+        "vm-r8-2a",
+        Duration::from_secs(600),
+    );
+    fs::create_dir_all(spec_a.layers.home_disk_path.parent().unwrap()).unwrap();
+    fs::write(&spec_a.layers.home_disk_path, b"home-a").unwrap();
+
+    let fake_a = Arc::new(FakeVmBackend::new());
+    let backend_a = Arc::new(MultiSessionShutdownBackend {
+        inner: Arc::clone(&fake_a),
+        graceful_calls: AtomicUsize::new(0),
+        force_kills: AtomicUsize::new(0),
+    });
+    let mgr_a = VmManager::new(
+        Arc::clone(&backend_a) as Arc<dyn VmBackend>,
+        VmManagerConfig {
+            shutdown_grace: Duration::from_millis(120),
+            ..VmManagerConfig::default()
+        },
+    );
+    let lease_a = mgr_a.acquire_session(&spec_a, "s-r8-2a").await.unwrap();
+    assert!(!lease_a.transport.projection_unresolved());
+    assert!(crate::vm::read_unpreserved_projection_marker(&spec_a.layers.home_disk_path).is_none());
+    drop(lease_a);
+
+    let err_a = mgr_a
+        .shutdown_account("acct-r8-2a", false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_a, VmError::SessionSync(_)),
+        "multi-session shutdown without __shutdown_ready__ MUST fail closed: {err_a:?}"
+    );
+    assert_eq!(backend_a.graceful_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(backend_a.force_kills.load(Ordering::SeqCst), 0);
+    assert!(fake_a.is_running("vm-r8-2a"));
+
+    let force_err_a = mgr_a.force_shutdown_all().await.unwrap_err();
+    assert!(
+        matches!(force_err_a, VmError::SessionSync(_)),
+        "force_shutdown_all MUST also refuse killing unconfirmed multi-session VM: {force_err_a:?}"
+    );
+    assert_eq!(backend_a.force_kills.load(Ordering::SeqCst), 0);
+    assert!(fake_a.is_running("vm-r8-2a"));
+
+    // Part B: Guest emits explicit `__shutdown_ready__` -> shutdown succeeds cleanly!
+    let spec_b = sample_spec(
+        tmp.path(),
+        "acct-r8-2b",
+        "vm-r8-2b",
+        Duration::from_secs(600),
+    );
+    fs::create_dir_all(spec_b.layers.home_disk_path.parent().unwrap()).unwrap();
+    fs::write(&spec_b.layers.home_disk_path, b"home-b").unwrap();
+
+    let fake_b = Arc::new(FakeVmBackend::new());
+    fake_b.set_guest_hook(Arc::new(|_handle, guest_tr| {
+        tokio::spawn(async move {
+            while let Some(stream) = guest_tr.accept_channel().await {
+                if stream.channel() == ChannelKind::Control {
+                    while let Ok(Some(env)) = stream.recv_control().await {
+                        if matches!(env.payload, berth_protocol::ControlMessage::Shutdown { .. }) {
+                            let _ = stream
+                                .send_control(&berth_protocol::ControlEnvelope::new(
+                                    env.id,
+                                    berth_protocol::ControlMessage::SessionProjectionDrained {
+                                        session_id: "__shutdown_ready__".to_string(),
+                                        synced_chunks: 0,
+                                        synced_files: 0,
+                                    },
+                                ))
+                                .await;
+                            guest_tr.close().await;
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+    }));
+    let backend_b = Arc::new(MultiSessionShutdownBackend {
+        inner: Arc::clone(&fake_b),
+        graceful_calls: AtomicUsize::new(0),
+        force_kills: AtomicUsize::new(0),
+    });
+    let mgr_b = VmManager::new(
+        Arc::clone(&backend_b) as Arc<dyn VmBackend>,
+        VmManagerConfig {
+            shutdown_grace: Duration::from_millis(200),
+            ..VmManagerConfig::default()
+        },
+    );
+    let lease_b = mgr_b.acquire_session(&spec_b, "s-r8-2b").await.unwrap();
+    drop(lease_b);
+    assert!(
+        mgr_b
+            .shutdown_account("acct-r8-2b", true)
+            .await
+            .expect("explicit __shutdown_ready__ MUST allow clean multi-session VM shutdown")
+    );
+    assert_eq!(backend_b.graceful_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend_b.force_kills.load(Ordering::SeqCst), 0);
+    assert!(!fake_b.is_running("vm-r8-2b"));
 }
