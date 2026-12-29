@@ -109,12 +109,11 @@ impl Grok {
 
     /// Root directory for Grok Build data. Respects the `GROK_HOME` env
     /// override (documented by the CLI), otherwise defaults to `~/.grok`.
-    fn home_dir() -> Option<PathBuf> {
-        if let Ok(home) = std::env::var("GROK_HOME") {
-            let trimmed = home.trim();
-            if !trimmed.is_empty() {
-                return Some(PathBuf::from(trimmed));
-            }
+    pub fn home_dir() -> Option<PathBuf> {
+        if let Some(home) = std::env::var_os("GROK_HOME")
+            && let Some(resolved) = crate::vm::host_session_store::resolve_provider_env_path(home)
+        {
+            return Some(resolved);
         }
         dirs::home_dir().map(|h| h.join(".grok"))
     }
@@ -156,19 +155,92 @@ impl Grok {
         if let Some(obj) = summary.as_object_mut() {
             obj.remove("parent_session_id");
         }
+        Self::write_session_anchored(
+            cage_home_dir,
+            &[".grok", "sessions"],
+            &group_name,
+            shortened,
+            workspace,
+            &target_id,
+            &summary,
+            &updates,
+            self.resume_command(&target_id),
+        )
+    }
+
+    /// Writes a canonical session directly into a native Grok home directory
+    /// (honoring `GROK_HOME` or `~/.grok`).
+    pub fn write_session_to_home(
+        &self,
+        grok_home_dir: &Path,
+        session: &CanonicalSession,
+        _opts: &WriteOptions,
+    ) -> anyhow::Result<WrittenSession> {
+        let workspace = session.workspace.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing target workspace path (pass `--workspace <DIR>` instead of defaulting to /tmp)"
+            )
+        })?;
+        let (group_name, shortened) = group_dir_name(workspace);
+        let target_id = uuid::Uuid::new_v4().to_string();
+        let updates = build_updates(session, &target_id)?;
+        let mut summary = build_summary(session, &target_id, workspace, updates.len());
+        if let Some(obj) = summary.as_object_mut() {
+            obj.remove("parent_session_id");
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(grok_home_dir) {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!(
+                    "refusing to write Grok session through symlinked home {}",
+                    grok_home_dir.display()
+                );
+            }
+        } else {
+            crate::pipeline::create_private_dir_all(grok_home_dir).with_context(|| {
+                format!("failed to create Grok home {}", grok_home_dir.display())
+            })?;
+        }
+        Self::write_session_anchored(
+            grok_home_dir,
+            &["sessions"],
+            &group_name,
+            shortened,
+            workspace,
+            &target_id,
+            &summary,
+            &updates,
+            self.resume_command(&target_id),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_session_anchored(
+        anchor_dir: &Path,
+        sessions_prefix: &[&str],
+        group_name: &str,
+        shortened: bool,
+        workspace: &Path,
+        target_id: &str,
+        summary: &serde_json::Value,
+        updates: &[String],
+        resume_command: String,
+    ) -> anyhow::Result<WrittenSession> {
         let summary_bytes =
-            serde_json::to_vec_pretty(&summary).context("failed to serialize Grok summary")?;
+            serde_json::to_vec_pretty(summary).context("failed to serialize Grok summary")?;
         let updates_bytes = format!("{}\n", updates.join("\n")).into_bytes();
+
+        let mut group_rel_dirs: Vec<&str> = sessions_prefix.to_vec();
+        group_rel_dirs.push(group_name);
 
         if shortened {
             let workspace_text = workspace.to_string_lossy();
-            let cwd_marker_path = cage_home_dir
-                .join(".grok")
-                .join("sessions")
-                .join(&group_name)
-                .join(".cwd");
+            let mut cwd_marker_path = anchor_dir.to_path_buf();
+            for seg in &group_rel_dirs {
+                cwd_marker_path.push(seg);
+            }
+            cwd_marker_path.push(".cwd");
             match crate::cage_fs::read_optional_regular_file_under_anchor(
-                cage_home_dir,
+                anchor_dir,
                 &cwd_marker_path,
                 64 * 1024,
             )? {
@@ -183,14 +255,14 @@ impl Grok {
                 }
                 None => {
                     if let Err(err) = crate::cage_fs::write_new_file_under_cage_dir(
-                        cage_home_dir,
-                        &[".grok", "sessions", &group_name],
+                        anchor_dir,
+                        &group_rel_dirs,
                         ".cwd",
                         workspace_text.as_bytes(),
                     ) {
                         // Tolerate benign concurrent creation of `.cwd` with identical workspace.
                         match crate::cage_fs::read_optional_regular_file_under_anchor(
-                            cage_home_dir,
+                            anchor_dir,
                             &cwd_marker_path,
                             64 * 1024,
                         ) {
@@ -203,15 +275,16 @@ impl Grok {
             }
         }
 
-        let rel_session_dirs = [".grok", "sessions", &group_name, &target_id];
+        let mut rel_session_dirs = group_rel_dirs.clone();
+        rel_session_dirs.push(target_id);
         let summary_path = crate::cage_fs::write_new_file_under_cage_dir(
-            cage_home_dir,
+            anchor_dir,
             &rel_session_dirs,
             "summary.json",
             &summary_bytes,
         )?;
         let updates_path = match crate::cage_fs::write_new_file_under_cage_dir(
-            cage_home_dir,
+            anchor_dir,
             &rel_session_dirs,
             "updates.jsonl",
             &updates_bytes,
@@ -219,14 +292,14 @@ impl Grok {
             Ok(path) => path,
             Err(err) => {
                 let _ = crate::cage_fs::remove_optional_file_under_cage_dir(
-                    cage_home_dir,
+                    anchor_dir,
                     &rel_session_dirs,
                     "summary.json",
                 );
                 let _ = crate::cage_fs::remove_empty_dir_under_cage_dir(
-                    cage_home_dir,
-                    &[".grok", "sessions", &group_name],
-                    &target_id,
+                    anchor_dir,
+                    &group_rel_dirs,
+                    target_id,
                 );
                 return Err(err);
             }
@@ -235,13 +308,13 @@ impl Grok {
         info!(
             target_session_id = %target_id,
             path = %updates_path.display(),
-            messages = session.messages.len(),
-            "Grok session written into isolated cage home"
+            messages = updates.len(),
+            "Grok session written into anchored home"
         );
         Ok(WrittenSession {
             paths: vec![updates_path, summary_path],
-            session_id: target_id.clone(),
-            resume_command: self.resume_command(&target_id),
+            session_id: target_id.to_string(),
+            resume_command,
             backups: Vec::new(),
             warnings: Vec::new(),
         })
@@ -2077,7 +2150,10 @@ mod tests {
         assert_eq!(reread.title.as_deref(), Some("Fix cage sync"));
         assert_eq!(reread.messages.len(), 2);
         assert_eq!(reread.messages[0].content, "Implement Grok cage writer");
-        assert_eq!(reread.messages[1].content, "Done with pinned dir_fd writes.");
+        assert_eq!(
+            reread.messages[1].content,
+            "Done with pinned dir_fd writes."
+        );
 
         // Long workspace path (>255 bytes encoded) creates `.cwd` safely under pinned dir_fd.
         let long_ws = PathBuf::from(format!(
@@ -2117,7 +2193,9 @@ mod tests {
         assert!(
             err.to_string().contains("symlink")
                 || err.to_string().contains("ELOOP")
-                || err.to_string().contains("Too many levels of symbolic links")
+                || err
+                    .to_string()
+                    .contains("Too many levels of symbolic links")
                 || err.to_string().contains("refusing"),
             "unexpected symlink error: {err}"
         );

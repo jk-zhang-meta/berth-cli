@@ -31,10 +31,12 @@
 //!    - Duplicate retries after dropped ACKs are deduplicated idempotently without
 //!      appending duplicate turns.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -137,6 +139,10 @@ enum ArtifactMode {
     },
     /// Brand-new file created inside the guest VM and persisted directly on the host.
     GuestCreated,
+    /// Brand-new guest transcript whose initial records were stripped (e.g. only
+    /// Claude `session-owner` lines); tracked without creating an empty host file
+    /// until substantive content arrives.
+    PendingHostCreate,
 }
 
 #[derive(Debug, Clone)]
@@ -155,10 +161,16 @@ struct TrackedArtifact {
     /// turns in a sibling conflict fork (cleaned up on Drop, zero RAM overhead).
     shadow_path: Option<PathBuf>,
     /// First JSONL record (bounded to 256 KiB) from the original host file as a
-    /// secondary fallback if shadow I/O is unavailable.
+    /// secondary fallback diagnostic.
     fallback_header_bytes: Vec<u8>,
     last_acked_gen_off: Option<(u64, u64)>,
     codex_indexed: bool,
+    /// When a Claude transcript or subagent was conflict-forked under a fresh
+    /// session UUID, subsequent contiguous deltas must also rewrite top-level
+    /// `"sessionId"` to this fork UUID.
+    rewritten_session_id: Option<String>,
+    /// Canonical host session ID represented by this artifact (updated on fork).
+    host_session_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -176,16 +188,21 @@ struct PendingChunkBuffer {
 /// exact created file (whether primary or conflict fork) without duplicating it.
 #[derive(Debug, Clone)]
 struct PendingCreateSync {
+    rel_dirs: Vec<String>,
     filename: String,
     host_path: PathBuf,
     committed_bytes: Vec<u8>,
     committed_sha256: String,
     retry_key: String,
+    forked_sid: Option<String>,
+    migrated_grok_companions: Vec<(String, Vec<u8>)>,
 }
 
 /// Host-authoritative session projection & live write-back state for one VM launch.
 pub struct HostSessionProjection {
-    real_home: PathBuf,
+    /// Resolved provider-native root (e.g. `$CLAUDE_HOME`/`$CLAUDE_CONFIG_DIR`/
+    /// `~/.claude`, `$CODEX_HOME`/`~/.codex`, `$GROK_HOME`/`~/.grok`).
+    provider_home_dir: PathBuf,
     state_dir: PathBuf,
     shadow_dir: PathBuf,
     host_workspace: PathBuf,
@@ -196,19 +213,51 @@ pub struct HostSessionProjection {
     seeds: Vec<ProjectedSeedFile>,
     /// Maps requested giant host SID -> derived compact fork SID for `--resume`.
     resume_sid_remaps: BTreeMap<String, String>,
+    /// Maps original guest session ID -> host conflict-fork session ID (for Claude
+    /// and Grok so sidecars, attachments, metadata, and future deltas stay together).
+    session_fork_map: BTreeMap<String, String>,
+    /// Session-scoped reservation for an in-progress Grok fork (e.g. when the first
+    /// artifact wrote to disk in fork A and failed parent-dir fsync before routing
+    /// committed) so sibling Grok artifacts resolve to the EXACT same fork A!
+    pending_grok_fork_map: BTreeMap<String, (Vec<String>, String)>,
+    /// Explicit error if `priority_resume_id` was requested but could not be seeded.
+    priority_resume_error: Option<String>,
     artifacts: BTreeMap<String, TrackedArtifact>,
     pending_chunks: BTreeMap<(String, u64), PendingChunkBuffer>,
     pending_create_sync: BTreeMap<String, PendingCreateSync>,
+    /// Verified `(len, sha256)` snapshots of Claude sidecar files written by THIS
+    /// projection during partial fork migrations so retries ONLY replace our own
+    /// stale copies and NEVER overwrite independently modified destinations (R9 P1-04).
+    migrated_claude_sidecars: HashMap<PathBuf, (u64, String)>,
     committed_host_paths: BTreeSet<PathBuf>,
+    /// Host session IDs created or durably updated during THIS launch (used for
+    /// launch-owned 409 rebind instead of scanning unrelated sibling sessions).
+    committed_session_ids: BTreeSet<String>,
 }
 
 impl HostSessionProjection {
     /// Plans and prepares the ephemeral guest projection directly from native
     /// host storage for `(agent_id, host_workspace)`.
     pub fn prepare(params: ProjectionPrepareParams<'_>) -> Self {
+        Self::prepare_with_provider_home(params, None)
+    }
+
+    /// Variant of [`Self::prepare`] accepting an explicit provider root directory
+    /// (for relocated `CLAUDE_HOME`/`CLAUDE_CONFIG_DIR`/`CODEX_HOME`/`GROK_HOME`).
+    pub fn prepare_with_provider_home(
+        params: ProjectionPrepareParams<'_>,
+        provider_home_override: Option<&Path>,
+    ) -> Self {
         let canonical_ws = canonical_workspace_path(params.host_workspace);
         let host_ws_norm = normalize_workspace_prefix(&canonical_ws.to_string_lossy());
-        let codex_native_provider = detect_host_codex_model_provider(params.real_home);
+        let provider_home_dir = provider_home_override
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| resolve_native_provider_home(params.agent_id, params.real_home));
+        let codex_native_provider = if params.agent_id == "codex" {
+            detect_host_codex_model_provider_in_codex_home(&provider_home_dir)
+        } else {
+            detect_host_codex_model_provider(params.real_home)
+        };
 
         let shadow_dir = params.state_dir.join("projection-shadows").join(format!(
             "{}-{}",
@@ -217,7 +266,7 @@ impl HostSessionProjection {
         ));
 
         let mut projection = Self {
-            real_home: params.real_home.to_path_buf(),
+            provider_home_dir,
             state_dir: params.state_dir.to_path_buf(),
             shadow_dir,
             host_workspace: canonical_ws.clone(),
@@ -227,10 +276,15 @@ impl HostSessionProjection {
             codex_native_provider,
             seeds: Vec::new(),
             resume_sid_remaps: BTreeMap::new(),
+            session_fork_map: BTreeMap::new(),
+            pending_grok_fork_map: BTreeMap::new(),
+            priority_resume_error: None,
             artifacts: BTreeMap::new(),
             pending_chunks: BTreeMap::new(),
             pending_create_sync: BTreeMap::new(),
+            migrated_claude_sidecars: HashMap::new(),
             committed_host_paths: BTreeSet::new(),
+            committed_session_ids: BTreeSet::new(),
         };
 
         let has_explicit_resume = params
@@ -267,6 +321,83 @@ impl HostSessionProjection {
         projection
     }
 
+    /// Returns an actionable error if an explicit `--resume <id>` was requested
+    /// but its primary host transcript could not be seeded into the VM phantom.
+    #[must_use]
+    pub fn priority_resume_error(&self) -> Option<&str> {
+        self.priority_resume_error.as_deref()
+    }
+
+    /// Returns host session IDs created or durably updated during this launch.
+    #[must_use]
+    pub fn committed_session_ids(&self) -> &BTreeSet<String> {
+        &self.committed_session_ids
+    }
+
+    /// Returns the active session fork mapping (`orig/prev SID -> forked SID`).
+    #[must_use]
+    pub fn session_fork_map(&self) -> &BTreeMap<String, String> {
+        &self.session_fork_map
+    }
+
+    /// Resolves a session ID forward through the active fork map (unbounded
+    /// cycle-detected resolution across arbitrarily long conflict chains).
+    #[must_use]
+    pub fn resolve_active_fork_sid<'a>(&'a self, sid: &'a str) -> &'a str {
+        let mut cur = sid.trim();
+        let mut visited: BTreeSet<&str> = BTreeSet::new();
+        while visited.insert(cur) {
+            let Some(next) = self.session_fork_map.get(cur).map(String::as_str) else {
+                break;
+            };
+            if next == cur {
+                break;
+            }
+            cur = next;
+        }
+        cur
+    }
+
+    /// Returns the final active host session IDs owned by this launch (mapping any
+    /// superseded pre-fork IDs forward to their final active fork ID).
+    #[must_use]
+    pub fn active_committed_session_ids(&self) -> BTreeSet<String> {
+        self.committed_session_ids
+            .iter()
+            .map(|sid| self.resolve_active_fork_sid(sid).to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    fn has_materialized_artifact_for_sid(&self, sid: &str) -> bool {
+        self.artifacts
+            .values()
+            .any(|a| a.host_session_id == sid && !matches!(a.mode, ArtifactMode::PendingHostCreate))
+    }
+
+    fn record_session_fork_chain(&mut self, orig_sid: &str, prev_sid: &str, fork_sid: &str) {
+        if fork_sid.is_empty() {
+            return;
+        }
+        // Flatten any existing chains pointing at `orig_sid` or `prev_sid` directly
+        // to `fork_sid` so arbitrarily long conflict chains resolve in O(1).
+        for target in self.session_fork_map.values_mut() {
+            if (!orig_sid.is_empty() && target == orig_sid)
+                || (!prev_sid.is_empty() && target == prev_sid)
+            {
+                *target = fork_sid.to_string();
+            }
+        }
+        if !orig_sid.is_empty() && orig_sid != fork_sid {
+            self.session_fork_map
+                .insert(orig_sid.to_string(), fork_sid.to_string());
+        }
+        if !prev_sid.is_empty() && prev_sid != fork_sid {
+            self.session_fork_map
+                .insert(prev_sid.to_string(), fork_sid.to_string());
+        }
+    }
+
     /// Returns the ordered list of projected seed files to stream to guestd.
     #[must_use]
     pub fn seed_items(&self) -> &[ProjectedSeedFile] {
@@ -275,12 +406,14 @@ impl HostSessionProjection {
 
     /// If `requested_sid` corresponded to a short prefix or a giant (`>16 MiB`)
     /// host transcript projected under a deterministic compact fork UUID, returns
-    /// the terminal effective guest UUID (chasing multi-level chains cleanly).
+    /// the terminal effective guest UUID (chasing arbitrarily long chains with
+    /// cycle detection).
     #[must_use]
     pub fn remap_resume_session_id(&self, requested_sid: &str) -> Option<&str> {
         let mut cur = requested_sid.trim();
+        let mut visited: BTreeSet<&str> = BTreeSet::new();
         let mut remapped: Option<&str> = None;
-        for _ in 0..8 {
+        while visited.insert(cur) {
             let Some(next) = self.resume_sid_remaps.get(cur).map(String::as_str) else {
                 break;
             };
@@ -334,6 +467,30 @@ impl HostSessionProjection {
                 "provider mismatch on write-back: expected '{}', got '{provider}'",
                 self.agent_id
             )));
+        }
+
+        // Ignore non-session Grok files (such as group-level `prompt_history.jsonl`)
+        // gracefully so existing guest images that scan all `*.jsonl` files under
+        // `.grok/sessions/` do not enter infinite 250ms retry loops or fail drain.
+        if self.agent_id == "grok" && is_ignored_grok_non_session_path(rel_path) {
+            let raw = BASE64
+                .decode(data_b64)
+                .map_err(|e| VmError::VerificationFailed(format!("invalid base64 chunk: {e}")))?;
+            let actual_sha = sha256_bytes_hex(&raw);
+            if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+                return Err(VmError::VerificationFailed(format!(
+                    "chunk SHA-256 mismatch for '{rel_path}': expected {expected_sha}, got {actual_sha}"
+                )));
+            }
+            if !*eof {
+                return Ok(ProjectionApplyOutcome::Buffered);
+            }
+            return Ok(ProjectionApplyOutcome::Ack {
+                generation: *generation,
+                offset: offset.saturating_add(raw.len() as u64),
+                durable: true,
+                host_path: None,
+            });
         }
 
         // Strict host-side destination resolution BEFORE accepting payload bytes!
@@ -454,9 +611,13 @@ impl HostSessionProjection {
         raw_bytes: &[u8],
         dest: AuthorizedHostDest,
     ) -> Result<ProjectionApplyOutcome, VmError> {
-        // Idempotent retry handling: if we already durably committed this exact
-        // `(generation, end_offset)`, re-ACK without appending duplicate turns.
-        if let Some(existing) = self.artifacts.get(rel_path)
+        // Idempotent retry handling for append-based transcripts/metadata: if we
+        // already durably committed this exact `(generation, end_offset)`, re-ACK
+        // without appending duplicate turns.
+        // Attachments (`SyncArtifactKind::Attachment`) deliberately bypass this
+        // shortcut and ALWAYS verify on-disk length + SHA-256 under the lock!
+        if kind != SyncArtifactKind::Attachment
+            && let Some(existing) = self.artifacts.get(rel_path)
             && existing.last_acked_gen_off == Some((generation, end_offset))
         {
             return Ok(ProjectionApplyOutcome::Ack {
@@ -469,30 +630,242 @@ impl HostSessionProjection {
 
         match kind {
             SyncArtifactKind::Metadata => {
-                // Grok `summary.json`: rewrite `/workspace` -> host workspace and atomically replace.
-                let host_bytes = rewrite_single_json_doc_to_host(
+                // Grok `summary.json`: serialize through the actual tracked or active
+                // session-level lock so metadata writes never race with transcript
+                // writes or forks, and follow any active Grok directory fork mapping.
+                // R8 P1-01: Lock BOTH the tracked source directory (`orig_sid`)
+                // AND the routed target directory (`dest`, e.g. `fork1`) in
+                // deterministic lexicographic order so a concurrent Berth launch
+                // operating directly on `fork1` cannot race validation vs write!
+                let mut dest = self.apply_active_fork_to_dest(dest);
+                let lock_target = self.lock_target_for_rel_and_dest(rel_path, &dest);
+                let dest_lock_target = self.lock_target_for_dest(&dest);
+                let mut _locks = acquire_ordered_host_session_locks(
+                    &self.state_dir,
+                    &self.agent_id,
+                    &[lock_target, dest_lock_target],
+                )?;
+
+                // R4 P1-01 / P1-02 / P1-04: Protect existing native Grok metadata from
+                // overwrite in ALL three cases:
+                // 1. Tracked `summary.json` whose on-disk identity diverged (external
+                //    native Grok edit): fork coherently migrating verified tracked siblings!
+                // 2. Untracked `summary.json` colliding with an existing file inside an
+                //    already-owned Grok session: fork migrating verified tracked siblings!
+                // 3. Brand-new guest Grok session colliding with an existing host dir:
+                //    reserve session-scoped fork dir (no unrelated host file copies)!
+                type PendingGrokFork = (Vec<String>, String, String, Vec<(String, Vec<u8>)>);
+                let mut pending_grok_fork: Option<PendingGrokFork> = None;
+                let mut create_exclusively = false;
+                if self.agent_id == "grok" {
+                    if let Some(tracked) = self.artifacts.get(rel_path) {
+                        let live_id = capture_file_identity(&tracked.host_path).ok();
+                        let host_intact = tracked.host_identity.is_some()
+                            && live_id.as_ref() == tracked.host_identity.as_ref();
+                        if !host_intact {
+                            let prev_sid = tracked.host_session_id.clone();
+                            let (fork_rel_dirs, fork_sid, migrated) = self.prepare_grok_fork_dir(
+                                &tracked.anchor_dir,
+                                &tracked.rel_dirs,
+                                &dest.orig_session_id,
+                                &dest.filename,
+                                true,
+                                &mut _locks,
+                            )?;
+                            self.pending_grok_fork_map.insert(
+                                dest.orig_session_id.clone(),
+                                (fork_rel_dirs.clone(), fork_sid.clone()),
+                            );
+                            let mut full = tracked.anchor_dir.clone();
+                            for seg in &fork_rel_dirs {
+                                full.push(seg);
+                            }
+                            full.push(&dest.filename);
+                            dest.anchor_dir = tracked.anchor_dir.clone();
+                            dest.rel_dirs = fork_rel_dirs.clone();
+                            dest.full_path = full;
+                            dest.session_id = fork_sid.clone();
+                            dest.forked_session = true;
+                            create_exclusively = true;
+                            pending_grok_fork = Some((fork_rel_dirs, fork_sid, prev_sid, migrated));
+                        }
+                    } else {
+                        // R5 P1-02 / R9 P1-03: Even when `dest.forked_session` is already
+                        // true (or an earlier transcript in this same original directory
+                        // already created a verified pending file that failed only dir-sync),
+                        // treat the directory as owned by THIS launch so `summary.json`
+                        // never misclassifies our own pending transcript as foreign and
+                        // splits one session across two directories!
+                        let prev_sid = dest.session_id.clone();
+                        let session_owned = dest.forked_session
+                            || self.has_materialized_artifact_for_sid(&dest.orig_session_id)
+                            || self.has_materialized_artifact_for_sid(&prev_sid)
+                            || self.has_verified_pending_create_in_dir(
+                                &dest.anchor_dir,
+                                &dest.rel_dirs,
+                            );
+                        let needs_fork = if session_owned {
+                            dest.full_path.exists()
+                        } else {
+                            grok_host_dir_has_existing_session(&dest.anchor_dir, &dest.rel_dirs)
+                        };
+                        create_exclusively = true;
+                        if needs_fork {
+                            let (fork_rel_dirs, fork_sid, migrated) = self.prepare_grok_fork_dir(
+                                &dest.anchor_dir,
+                                &dest.rel_dirs,
+                                &dest.orig_session_id,
+                                &dest.filename,
+                                session_owned,
+                                &mut _locks,
+                            )?;
+                            self.pending_grok_fork_map.insert(
+                                dest.orig_session_id.clone(),
+                                (fork_rel_dirs.clone(), fork_sid.clone()),
+                            );
+                            let mut full = dest.anchor_dir.clone();
+                            for seg in &fork_rel_dirs {
+                                full.push(seg);
+                            }
+                            full.push(&dest.filename);
+                            dest.rel_dirs = fork_rel_dirs.clone();
+                            dest.full_path = full;
+                            dest.session_id = fork_sid.clone();
+                            dest.forked_session = true;
+                            pending_grok_fork = Some((fork_rel_dirs, fork_sid, prev_sid, migrated));
+                        }
+                    }
+                }
+                // R6 P1-01 / P1-02 / R7 P1-01: If metadata is promoting a reserved
+                // pending Grok fork (e.g. `chat_history.jsonl` failed dir-sync and
+                // an intervening `updates.jsonl` append committed on `orig_sid`),
+                // verify BOTH `dest.full_path` (`fork1/summary.json` itself, even
+                // when `summary.json` was already tracked on `orig_sid`!) AND all
+                // other tracked companions BEFORE writing `summary.json`. NEVER
+                // overwrite an independent native edit inside `fork1`!
+                if self.agent_id == "grok"
+                    && pending_grok_fork.is_none()
+                    && dest.forked_session
+                    && self
+                        .pending_grok_fork_map
+                        .contains_key(&dest.orig_session_id)
+                {
+                    let prev_sid = self
+                        .resolve_active_fork_sid(&dest.orig_session_id)
+                        .to_string();
+                    let prev_migrated = self.previously_migrated_for_fork(&dest.rel_dirs);
+                    // R7 P1-01: Check whether `dest.full_path` (`fork1/summary.json`)
+                    // already exists on disk. Only allow replacing it if it
+                    // cryptographically matches our own previously migrated snapshot;
+                    // otherwise treat as a native conflict in `fork1` and preserve
+                    // `fork1` completely untouched!
+                    let self_native_conflict = match capture_file_identity(&dest.full_path) {
+                        Ok(dst_id) => !prev_migrated.iter().any(|(name, prev)| {
+                            name == &dest.filename
+                                && dst_id.len == prev.len() as u64
+                                && dst_id.full_sha256 == sha256_bytes_hex(prev)
+                        }),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            create_exclusively = true;
+                            false
+                        }
+                        Err(e) => {
+                            return Err(VmError::SessionSync(format!(
+                                "inspect pending fork metadata '{}': {e}",
+                                dest.full_path.display()
+                            )));
+                        }
+                    };
+                    let refresh_outcome = if self_native_conflict {
+                        GrokRefreshOutcome::NativeConflictInFork
+                    } else {
+                        self.refresh_grok_companions_into_fork_dir(
+                            &dest.anchor_dir,
+                            &dest.rel_dirs,
+                            &dest.orig_session_id,
+                            &prev_sid,
+                            &dest.filename,
+                            &dest.session_id,
+                            &prev_migrated,
+                        )?
+                    };
+                    match refresh_outcome {
+                        GrokRefreshOutcome::Refreshed(refreshed) => {
+                            pending_grok_fork = Some((
+                                dest.rel_dirs.clone(),
+                                dest.session_id.clone(),
+                                prev_sid,
+                                refreshed,
+                            ));
+                        }
+                        GrokRefreshOutcome::NativeConflictInFork => {
+                            let host_group = dest.rel_dirs.first().cloned().ok_or_else(|| {
+                                VmError::SessionSync(
+                                    "Grok metadata fork missing host group directory".into(),
+                                )
+                            })?;
+                            let (fork_rel_dirs, fork_sid, migrated) = self.prepare_grok_fork_dir(
+                                &dest.anchor_dir,
+                                &[host_group, prev_sid.clone()],
+                                &dest.orig_session_id,
+                                &dest.filename,
+                                true,
+                                &mut _locks,
+                            )?;
+                            self.pending_grok_fork_map.insert(
+                                dest.orig_session_id.clone(),
+                                (fork_rel_dirs.clone(), fork_sid.clone()),
+                            );
+                            let mut full = dest.anchor_dir.clone();
+                            for seg in &fork_rel_dirs {
+                                full.push(seg);
+                            }
+                            full.push(&dest.filename);
+                            dest.rel_dirs = fork_rel_dirs.clone();
+                            dest.full_path = full;
+                            dest.session_id = fork_sid.clone();
+                            dest.forked_session = true;
+                            create_exclusively = true;
+                            pending_grok_fork = Some((fork_rel_dirs, fork_sid, prev_sid, migrated));
+                        }
+                    }
+                }
+                let mut host_bytes = rewrite_single_json_doc_to_host(
                     raw_bytes,
                     &self.store_spec,
                     &self.host_workspace_norm,
                 )?;
+                if self.agent_id == "grok" && dest.forked_session {
+                    host_bytes = rewrite_grok_summary_session_id(&host_bytes, &dest.session_id);
+                }
                 let rel_refs: Vec<&str> = dest.rel_dirs.iter().map(String::as_str).collect();
                 let written = write_regular_file_under_anchor(
                     &dest.anchor_dir,
                     &rel_refs,
                     &dest.filename,
                     &host_bytes,
-                    false,
+                    create_exclusively,
                 )
                 .map_err(|e| VmError::SessionSync(format!("write metadata '{rel_path}': {e}")))?;
+                if let Some((fork_rel_dirs, fork_sid, prev_sid, migrated)) = pending_grok_fork {
+                    self.commit_grok_fork_routing(
+                        &dest.orig_session_id,
+                        &prev_sid,
+                        &dest.anchor_dir,
+                        &fork_rel_dirs,
+                        &fork_sid,
+                        &migrated,
+                    );
+                }
                 let id = capture_file_identity(&written).ok();
                 let entry = self
                     .artifacts
                     .entry(rel_path.to_string())
                     .or_insert_with(|| TrackedArtifact {
                         mode: ArtifactMode::GuestCreated,
-                        anchor_dir: dest.anchor_dir,
-                        rel_dirs: dest.rel_dirs,
-                        filename: dest.filename,
+                        anchor_dir: dest.anchor_dir.clone(),
+                        rel_dirs: dest.rel_dirs.clone(),
+                        filename: dest.filename.clone(),
                         host_path: written.clone(),
                         guest_committed: end_offset,
                         host_committed: host_bytes.len() as u64,
@@ -501,12 +874,20 @@ impl HostSessionProjection {
                         fallback_header_bytes: Vec::new(),
                         last_acked_gen_off: Some((generation, end_offset)),
                         codex_indexed: false,
+                        rewritten_session_id: None,
+                        host_session_id: dest.session_id.clone(),
                     });
+                entry.anchor_dir = dest.anchor_dir;
+                entry.rel_dirs = dest.rel_dirs;
+                entry.filename = dest.filename;
+                entry.host_path = written.clone();
                 entry.guest_committed = end_offset;
                 entry.host_committed = host_bytes.len() as u64;
                 entry.host_identity = id;
                 entry.last_acked_gen_off = Some((generation, end_offset));
+                entry.host_session_id = dest.session_id.clone();
                 self.committed_host_paths.insert(written.clone());
+                self.committed_session_ids.insert(dest.session_id);
                 return Ok(ProjectionApplyOutcome::Ack {
                     generation,
                     offset: end_offset,
@@ -515,23 +896,359 @@ impl HostSessionProjection {
                 });
             }
             SyncArtifactKind::Attachment => {
-                // Bounded immutable blob (Claude `tool-results/*`): create exclusively if absent.
+                // Bounded attachment blob (Claude `tool-results/*`):
+                // - MUST be a complete snapshot (`start_offset == 0`) so partial tail
+                //   batches can NEVER replace a full managed attachment.
+                // - Acquire the per-artifact lock for the actual target path, verify
+                //   complete length + SHA-256 on EVERY delivery (including retries),
+                //   atomically replace managed content when extended (`A` -> `AB`) or
+                //   missing, preserve external conflicts separately, and NEVER
+                //   acknowledge `durable: true` on write or dir-sync failure!
+                if start_offset != 0 {
+                    return Err(VmError::SessionSync(format!(
+                        "attachment '{rel_path}' requires complete snapshot (start_offset=0), got start_offset={start_offset}"
+                    )));
+                }
+                let dest = self.apply_active_fork_to_dest(dest);
+                let lock_path = self.lock_target_for_rel_and_dest(rel_path, &dest);
+                let _lock = acquire_host_session_lock(&self.state_dir, &self.agent_id, &lock_path)?;
+                let incoming_len = raw_bytes.len() as u64;
+                let incoming_sha = sha256_bytes_hex(raw_bytes);
+                let retry_key = make_create_retry_key(generation, start_offset, raw_bytes);
+
+                // 1. Resume a prior attachment write/replace whose file bytes landed
+                //    intact on disk but whose parent-dir fsync failed, ONLY if the
+                //    pending record still matches the effective (post-fork) target dir!
+                let expected_rel_dirs = self
+                    .artifacts
+                    .get(rel_path)
+                    .map(|a| a.rel_dirs.clone())
+                    .unwrap_or_else(|| dest.rel_dirs.clone());
+                if self
+                    .pending_create_sync
+                    .get(rel_path)
+                    .is_some_and(|p| p.rel_dirs != expected_rel_dirs)
+                {
+                    self.pending_create_sync.remove(rel_path);
+                }
+                let pending_rel_dirs = self
+                    .pending_create_sync
+                    .get(rel_path)
+                    .map(|p| p.rel_dirs.clone())
+                    .unwrap_or(expected_rel_dirs);
+                if let Some((actual_name, resumed_path, committed)) = self
+                    .try_resume_pending_create_sync(
+                        rel_path,
+                        &dest.anchor_dir,
+                        &pending_rel_dirs,
+                        &retry_key,
+                    )?
+                {
+                    let id = capture_file_identity(&resumed_path).ok();
+                    let entry = self
+                        .artifacts
+                        .entry(rel_path.to_string())
+                        .or_insert_with(|| TrackedArtifact {
+                            mode: ArtifactMode::GuestCreated,
+                            anchor_dir: dest.anchor_dir.clone(),
+                            rel_dirs: pending_rel_dirs.clone(),
+                            filename: actual_name.clone(),
+                            host_path: resumed_path.clone(),
+                            guest_committed: end_offset,
+                            host_committed: committed.len() as u64,
+                            host_identity: id.clone(),
+                            shadow_path: None,
+                            fallback_header_bytes: Vec::new(),
+                            last_acked_gen_off: Some((generation, end_offset)),
+                            codex_indexed: false,
+                            rewritten_session_id: None,
+                            host_session_id: dest.session_id.clone(),
+                        });
+                    entry.rel_dirs = pending_rel_dirs;
+                    entry.filename = actual_name;
+                    entry.host_path = resumed_path.clone();
+                    entry.guest_committed = end_offset;
+                    entry.host_committed = committed.len() as u64;
+                    entry.host_identity = id;
+                    entry.last_acked_gen_off = Some((generation, end_offset));
+                    self.committed_host_paths.insert(resumed_path.clone());
+                    return Ok(ProjectionApplyOutcome::Ack {
+                        generation,
+                        offset: end_offset,
+                        durable: true,
+                        host_path: Some(resumed_path),
+                    });
+                }
+
+                // 2. If this launch already manages this attachment, verify current
+                //    on-disk state under lock: ONLY treat `ErrorKind::NotFound` as
+                //    missing (propagate all other inspection errors fail-closed!),
+                //    use exclusive creation when recreating missing files, atomically
+                //    replace ONLY when our managed identity is intact, and fork on
+                //    external conflict.
+                if let Some(mut existing) = self.artifacts.remove(rel_path) {
+                    let rel_refs: Vec<&str> =
+                        existing.rel_dirs.iter().map(String::as_str).collect();
+                    let live_id = match capture_file_identity(&existing.host_path) {
+                        Ok(id) => Some(id),
+                        Err(ioe) if ioe.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(ioe) => {
+                            self.artifacts.insert(rel_path.to_string(), existing);
+                            return Err(VmError::SessionSync(format!(
+                                "inspect attachment '{rel_path}' before update: {ioe}"
+                            )));
+                        }
+                    };
+                    if live_id
+                        .as_ref()
+                        .is_some_and(|id| id.len == incoming_len && id.full_sha256 == incoming_sha)
+                    {
+                        if let Err(sync_err) = crate::cage_fs::sync_parent_dir_under_anchor(
+                            &existing.anchor_dir,
+                            &rel_refs,
+                        ) {
+                            self.artifacts.insert(rel_path.to_string(), existing);
+                            return Err(VmError::SessionSync(format!(
+                                "sync parent directory for attachment '{rel_path}': {sync_err}"
+                            )));
+                        }
+                        existing.guest_committed = end_offset;
+                        existing.host_committed = incoming_len;
+                        existing.host_identity = live_id;
+                        existing.last_acked_gen_off = Some((generation, end_offset));
+                        let path = existing.host_path.clone();
+                        self.artifacts.insert(rel_path.to_string(), existing);
+                        self.committed_host_paths.insert(path.clone());
+                        return Ok(ProjectionApplyOutcome::Ack {
+                            generation,
+                            offset: end_offset,
+                            durable: true,
+                            host_path: Some(path),
+                        });
+                    }
+
+                    // If confirmed NotFound: recreate EXCLUSIVELY (never blind overwrite!)
+                    // falling back to a fork if an external writer raced creation.
+                    if live_id.is_none() {
+                        match self.create_exclusive_or_fork_with_sync_retry(
+                            rel_path,
+                            &existing.anchor_dir,
+                            &existing.rel_dirs,
+                            &existing.filename,
+                            raw_bytes,
+                            &retry_key,
+                            true,
+                            false,
+                            None,
+                            "recreate missing attachment",
+                        ) {
+                            Ok((actual_name, p, _)) => {
+                                existing.filename = actual_name;
+                                existing.host_path = p.clone();
+                                existing.guest_committed = end_offset;
+                                existing.host_committed = incoming_len;
+                                existing.host_identity = capture_file_identity(&p).ok();
+                                existing.last_acked_gen_off = Some((generation, end_offset));
+                                self.artifacts.insert(rel_path.to_string(), existing);
+                                self.committed_host_paths.insert(p.clone());
+                                return Ok(ProjectionApplyOutcome::Ack {
+                                    generation,
+                                    offset: end_offset,
+                                    durable: true,
+                                    host_path: Some(p),
+                                });
+                            }
+                            Err(err) => {
+                                self.artifacts.insert(rel_path.to_string(), existing);
+                                return Err(err);
+                            }
+                        }
+                    }
+
+                    let managed_intact = existing.host_identity.is_some()
+                        && live_id.as_ref() == existing.host_identity.as_ref();
+                    if managed_intact {
+                        match write_regular_file_under_anchor(
+                            &existing.anchor_dir,
+                            &rel_refs,
+                            &existing.filename,
+                            raw_bytes,
+                            false,
+                        ) {
+                            Ok(p) => {
+                                existing.host_path = p.clone();
+                                existing.guest_committed = end_offset;
+                                existing.host_committed = incoming_len;
+                                existing.host_identity = capture_file_identity(&p).ok();
+                                existing.last_acked_gen_off = Some((generation, end_offset));
+                                self.artifacts.insert(rel_path.to_string(), existing);
+                                self.committed_host_paths.insert(p.clone());
+                                return Ok(ProjectionApplyOutcome::Ack {
+                                    generation,
+                                    offset: end_offset,
+                                    durable: true,
+                                    host_path: Some(p),
+                                });
+                            }
+                            Err(err) => {
+                                if capture_file_identity(&existing.host_path).is_ok_and(|id| {
+                                    id.len == incoming_len && id.full_sha256 == incoming_sha
+                                }) {
+                                    self.pending_create_sync.insert(
+                                        rel_path.to_string(),
+                                        PendingCreateSync {
+                                            rel_dirs: existing.rel_dirs.clone(),
+                                            filename: existing.filename.clone(),
+                                            host_path: existing.host_path.clone(),
+                                            committed_bytes: raw_bytes.to_vec(),
+                                            committed_sha256: incoming_sha,
+                                            retry_key,
+                                            forked_sid: None,
+                                            migrated_grok_companions: Vec::new(),
+                                        },
+                                    );
+                                }
+                                self.artifacts.insert(rel_path.to_string(), existing);
+                                return Err(VmError::SessionSync(format!(
+                                    "atomically replace attachment '{rel_path}': {err}"
+                                )));
+                            }
+                        }
+                    }
+
+                    // Independent external conflict on tracked attachment -> preserve
+                    // both files by writing the updated attachment to a sibling fork!
+                    let fork_name = make_conflict_fork_filename(&existing.filename);
+                    let fork_res = self.create_exclusive_or_fork_with_sync_retry(
+                        rel_path,
+                        &existing.anchor_dir,
+                        &existing.rel_dirs,
+                        &fork_name,
+                        raw_bytes,
+                        &retry_key,
+                        true,
+                        false,
+                        None,
+                        "write attachment conflict fork",
+                    );
+                    match fork_res {
+                        Ok((actual_name, fork_path, _)) => {
+                            existing.filename = actual_name;
+                            existing.host_path = fork_path.clone();
+                            existing.guest_committed = end_offset;
+                            existing.host_committed = incoming_len;
+                            existing.host_identity = capture_file_identity(&fork_path).ok();
+                            existing.last_acked_gen_off = Some((generation, end_offset));
+                            self.artifacts.insert(rel_path.to_string(), existing);
+                            self.committed_host_paths.insert(fork_path.clone());
+                            return Ok(ProjectionApplyOutcome::Ack {
+                                generation,
+                                offset: end_offset,
+                                durable: true,
+                                host_path: Some(fork_path),
+                            });
+                        }
+                        Err(err) => {
+                            self.artifacts.insert(rel_path.to_string(), existing);
+                            return Err(err);
+                        }
+                    }
+                }
+
+                // 3. First write of this attachment in this launch: create exclusively.
                 let rel_refs: Vec<&str> = dest.rel_dirs.iter().map(String::as_str).collect();
-                let written = match write_regular_file_under_anchor(
+                let (actual_name, written) = match write_regular_file_under_anchor(
                     &dest.anchor_dir,
                     &rel_refs,
                     &dest.filename,
                     raw_bytes,
                     true,
                 ) {
-                    Ok(p) => p,
-                    Err(_) if dest.full_path.is_file() => dest.full_path.clone(),
-                    Err(e) => {
+                    Ok(p) => (dest.filename.clone(), p),
+                    Err(err) if is_already_exists_error(&err) => {
+                        let existing_id =
+                            capture_file_identity(&dest.full_path).map_err(|ioe| {
+                                VmError::SessionSync(format!(
+                                    "verify existing attachment '{rel_path}': {ioe}"
+                                ))
+                            })?;
+                        if existing_id.len == incoming_len
+                            && existing_id.full_sha256 == incoming_sha
+                        {
+                            crate::cage_fs::sync_parent_dir_under_anchor(
+                                &dest.anchor_dir,
+                                &rel_refs,
+                            )
+                            .map_err(|sync_err| {
+                                VmError::SessionSync(format!(
+                                    "sync parent directory for existing attachment '{rel_path}': {sync_err}"
+                                ))
+                            })?;
+                            (dest.filename.clone(), dest.full_path.clone())
+                        } else {
+                            // Independent pre-existing file with DIFFERENT bytes:
+                            // preserve it untouched and persist incoming bytes to a
+                            // conflict fork rather than silently dropping data!
+                            let fork_name = make_conflict_fork_filename(&dest.filename);
+                            let (actual, fork_path, _) = self
+                                .create_exclusive_or_fork_with_sync_retry(
+                                    rel_path,
+                                    &dest.anchor_dir,
+                                    &dest.rel_dirs,
+                                    &fork_name,
+                                    raw_bytes,
+                                    &retry_key,
+                                    true,
+                                    false,
+                                    None,
+                                    "write conflicting attachment fork",
+                                )?;
+                            (actual, fork_path)
+                        }
+                    }
+                    Err(err) => {
+                        if capture_file_identity(&dest.full_path).is_ok_and(|id| {
+                            id.len == incoming_len && id.full_sha256 == incoming_sha
+                        }) {
+                            self.pending_create_sync.insert(
+                                rel_path.to_string(),
+                                PendingCreateSync {
+                                    rel_dirs: dest.rel_dirs.clone(),
+                                    filename: dest.filename.clone(),
+                                    host_path: dest.full_path.clone(),
+                                    committed_bytes: raw_bytes.to_vec(),
+                                    committed_sha256: incoming_sha,
+                                    retry_key,
+                                    forked_sid: None,
+                                    migrated_grok_companions: Vec::new(),
+                                },
+                            );
+                        }
                         return Err(VmError::SessionSync(format!(
-                            "write attachment '{rel_path}': {e}"
+                            "write attachment '{rel_path}': {err}"
                         )));
                     }
                 };
+                let id = capture_file_identity(&written).ok();
+                self.artifacts.insert(
+                    rel_path.to_string(),
+                    TrackedArtifact {
+                        mode: ArtifactMode::GuestCreated,
+                        anchor_dir: dest.anchor_dir,
+                        rel_dirs: dest.rel_dirs,
+                        filename: actual_name,
+                        host_path: written.clone(),
+                        guest_committed: end_offset,
+                        host_committed: incoming_len,
+                        host_identity: id,
+                        shadow_path: None,
+                        fallback_header_bytes: Vec::new(),
+                        last_acked_gen_off: Some((generation, end_offset)),
+                        codex_indexed: false,
+                        rewritten_session_id: None,
+                        host_session_id: dest.session_id,
+                    },
+                );
                 self.committed_host_paths.insert(written.clone());
                 return Ok(ProjectionApplyOutcome::Ack {
                     generation,
@@ -585,11 +1302,14 @@ impl HostSessionProjection {
             (start_offset, raw_bytes)
         };
 
-        let is_new_codex_rollout =
-            self.agent_id == "codex" && !self.artifacts.contains_key(rel_path);
+        let is_new_codex_rollout = self.agent_id == "codex"
+            && self
+                .artifacts
+                .get(rel_path)
+                .is_none_or(|a| matches!(a.mode, ArtifactMode::PendingHostCreate));
         let codex_provider_rewrite =
             is_new_codex_rollout.then_some(self.codex_native_provider.as_str());
-        let host_delta = transform_jsonl_bytes(
+        let mut host_delta = transform_jsonl_bytes(
             effective_raw,
             &self.store_spec,
             "/workspace",
@@ -597,11 +1317,27 @@ impl HostSessionProjection {
             codex_provider_rewrite,
         );
 
-        // Acquire per-artifact advisory lock under `<state_dir>/session-locks/`.
-        let _lock = acquire_host_session_lock(&self.state_dir, &self.agent_id, &dest.full_path)?;
+        // R8 P1-01: Acquire per-artifact (or per-Grok-session) advisory locks in
+        // deterministic lexicographic order for BOTH the tracked/pending target
+        // AND the routed destination (`dest`) so concurrent launches targeting a
+        // pending fork directory serialize cleanly!
+        let dest = self.apply_active_fork_to_dest(dest);
+        let lock_target = self.lock_target_for_rel_and_dest(rel_path, &dest);
+        let dest_lock_target = self.lock_target_for_dest(&dest);
+        let mut _locks = acquire_ordered_host_session_locks(
+            &self.state_dir,
+            &self.agent_id,
+            &[lock_target, dest_lock_target],
+        )?;
 
         // Branch 1: Already-tracked artifact (projected from host or created earlier this launch).
         if let Some(mut existing) = self.artifacts.remove(rel_path) {
+            if self.agent_id == "claude"
+                && let Some(ref target_sid) = existing.rewritten_session_id
+                && !host_delta.is_empty()
+            {
+                host_delta = rewrite_claude_session_id_only(&host_delta, target_sid);
+            }
             let res = self.commit_existing_transcript(
                 rel_path,
                 &mut existing,
@@ -610,19 +1346,21 @@ impl HostSessionProjection {
                 end_offset,
                 &host_delta,
                 &dest,
+                &mut _locks,
             );
             let final_path = existing.host_path.clone();
+            let final_sid = existing.host_session_id.clone();
             let sid_for_codex = if self.agent_id == "codex" {
                 extract_codex_sid_from_rollout_filename(&existing.filename)
             } else {
-                dest.session_id.clone()
+                final_sid.clone()
             };
             let should_index_codex = self.agent_id == "codex" && !existing.codex_indexed;
             let wrote_host = matches!(res, Ok(true));
             if wrote_host
                 && should_index_codex
                 && try_index_new_codex_host_rollout(
-                    &self.real_home,
+                    &self.provider_home_dir,
                     &sid_for_codex,
                     &final_path,
                     &self.host_workspace,
@@ -634,6 +1372,9 @@ impl HostSessionProjection {
             let wrote = res?;
             if wrote {
                 self.committed_host_paths.insert(final_path.clone());
+                if !final_sid.is_empty() {
+                    self.committed_session_ids.insert(final_sid);
+                }
             }
             return Ok(ProjectionApplyOutcome::Ack {
                 generation,
@@ -655,30 +1396,271 @@ impl HostSessionProjection {
             )));
         }
 
+        let mut dest = self.apply_active_fork_to_dest(dest);
+        if self.agent_id == "claude" && dest.forked_session && !host_delta.is_empty() {
+            host_delta = rewrite_claude_session_id_only(&host_delta, &dest.session_id);
+        }
+
+        // If stripping non-portable records (such as Claude `session-owner`) left
+        // no substantive content yet, track the acknowledged guest offset without
+        // creating a 0-byte file on the host!
+        if host_delta.is_empty() {
+            self.artifacts.insert(
+                rel_path.to_string(),
+                TrackedArtifact {
+                    mode: ArtifactMode::PendingHostCreate,
+                    anchor_dir: dest.anchor_dir,
+                    rel_dirs: dest.rel_dirs,
+                    filename: dest.filename,
+                    host_path: dest.full_path,
+                    guest_committed: end_offset,
+                    host_committed: 0,
+                    host_identity: None,
+                    shadow_path: None,
+                    fallback_header_bytes: Vec::new(),
+                    last_acked_gen_off: Some((generation, end_offset)),
+                    codex_indexed: false,
+                    rewritten_session_id: (self.agent_id == "claude" && dest.forked_session)
+                        .then(|| dest.session_id.clone()),
+                    host_session_id: dest.session_id,
+                },
+            );
+            return Ok(ProjectionApplyOutcome::Ack {
+                generation,
+                offset: end_offset,
+                durable: true,
+                host_path: None,
+            });
+        }
+
         let retry_key = make_create_retry_key(generation, effective_start, &host_delta);
-        let (actual_filename, written_path, committed_bytes) = self
-            .create_exclusive_or_fork_with_sync_retry(
-                rel_path,
+        let orig_sid = dest.orig_session_id.clone();
+
+        // R4 P1-01 & P1-02 / R8 P2-04: Resume any pending create for this exact
+        // batch BEFORE allocating a fresh collision fork. When a brand-new Grok
+        // sibling transcript arrives into an existing reserved pending fork,
+        // validate ALL companions (including pending primary snapshots!) BEFORE
+        // creating the new file so a native conflict in `fork1` NEVER mutates
+        // `fork1` with a stray new file!
+        let has_matching_pending = self
+            .pending_create_sync
+            .get(rel_path)
+            .is_some_and(|p| p.retry_key == retry_key);
+        let mut initial_forked_sid: Option<String> =
+            (self.agent_id == "grok" && dest.forked_session).then(|| dest.session_id.clone());
+        type GrokPreValidatedPromotion = (String, Vec<(String, Vec<u8>)>);
+        let mut pre_validated_grok_promotion: Option<GrokPreValidatedPromotion> = None;
+        if self.agent_id == "grok"
+            && !has_matching_pending
+            && dest.forked_session
+            && self.pending_grok_fork_map.contains_key(&orig_sid)
+        {
+            let prev_sid = self.resolve_active_fork_sid(&orig_sid).to_string();
+            let prev_migrated = self.previously_migrated_for_fork(&dest.rel_dirs);
+            match self.refresh_grok_companions_into_fork_dir(
                 &dest.anchor_dir,
                 &dest.rel_dirs,
+                &orig_sid,
+                &prev_sid,
                 &dest.filename,
-                &host_delta,
-                &retry_key,
-                true,
-                true,
-                "create native host transcript",
+                &dest.session_id,
+                &prev_migrated,
+            )? {
+                GrokRefreshOutcome::Refreshed(refreshed) => {
+                    pre_validated_grok_promotion = Some((prev_sid, refreshed));
+                }
+                GrokRefreshOutcome::NativeConflictInFork => {
+                    let host_group = dest.rel_dirs.first().cloned().ok_or_else(|| {
+                        VmError::SessionSync("Grok fork missing host group directory".into())
+                    })?;
+                    let (fork2_rel_dirs, fork2_sid, migrated2) = self.prepare_grok_fork_dir(
+                        &dest.anchor_dir,
+                        &[host_group, prev_sid.clone()],
+                        &orig_sid,
+                        &dest.filename,
+                        true,
+                        &mut _locks,
+                    )?;
+                    self.pending_grok_fork_map.insert(
+                        orig_sid.clone(),
+                        (fork2_rel_dirs.clone(), fork2_sid.clone()),
+                    );
+                    let mut full = dest.anchor_dir.clone();
+                    for seg in &fork2_rel_dirs {
+                        full.push(seg);
+                    }
+                    full.push(&dest.filename);
+                    dest.rel_dirs = fork2_rel_dirs;
+                    dest.full_path = full;
+                    dest.session_id = fork2_sid.clone();
+                    dest.forked_session = true;
+                    initial_forked_sid = Some(fork2_sid);
+                    pre_validated_grok_promotion = Some((prev_sid, migrated2));
+                }
+            }
+        } else if self.agent_id == "grok"
+            && !has_matching_pending
+            && !dest.forked_session
+            && !self.has_materialized_artifact_for_sid(&dest.orig_session_id)
+            && !self.has_verified_pending_create_in_dir(&dest.anchor_dir, &dest.rel_dirs)
+            && grok_host_dir_has_existing_session(&dest.anchor_dir, &dest.rel_dirs)
+        {
+            let (fork_rel_dirs, fork_sid, _migrated_companions) = self.prepare_grok_fork_dir(
+                &dest.anchor_dir,
+                &dest.rel_dirs,
+                &dest.orig_session_id,
+                &dest.filename,
+                false,
+                &mut _locks,
             )?;
+            self.pending_grok_fork_map
+                .insert(orig_sid.clone(), (fork_rel_dirs.clone(), fork_sid.clone()));
+            let mut full = dest.anchor_dir.clone();
+            for seg in &fork_rel_dirs {
+                full.push(seg);
+            }
+            full.push(&dest.filename);
+            dest.rel_dirs = fork_rel_dirs;
+            dest.full_path = full;
+            dest.session_id = fork_sid.clone();
+            dest.forked_session = true;
+            initial_forked_sid = Some(fork_sid);
+        }
+
+        let (
+            mut actual_rel_dirs,
+            actual_filename,
+            mut written_path,
+            committed_bytes,
+            mut forked_sid,
+        ) = self.create_transcript_exclusive_or_fork(
+            rel_path,
+            &dest.anchor_dir,
+            &dest.rel_dirs,
+            &dest.filename,
+            &orig_sid,
+            &host_delta,
+            &retry_key,
+            true,
+            initial_forked_sid,
+            "create native host transcript",
+            &mut _locks,
+        )?;
+        if self.agent_id == "grok"
+            && let Some(ref fsid) = forked_sid
+            && fsid != &orig_sid
+            && self.pending_grok_fork_map.contains_key(&orig_sid)
+        {
+            if let Some((prev_sid, refreshed)) = pre_validated_grok_promotion {
+                self.commit_grok_fork_routing(
+                    &orig_sid,
+                    &prev_sid,
+                    &dest.anchor_dir,
+                    &actual_rel_dirs,
+                    fsid,
+                    &refreshed,
+                );
+            } else {
+                let prev_sid = self.resolve_active_fork_sid(&orig_sid).to_string();
+                let prev_migrated = self.previously_migrated_for_fork(&actual_rel_dirs);
+                match self.refresh_grok_companions_into_fork_dir(
+                    &dest.anchor_dir,
+                    &actual_rel_dirs,
+                    &orig_sid,
+                    &prev_sid,
+                    &actual_filename,
+                    fsid,
+                    &prev_migrated,
+                )? {
+                    GrokRefreshOutcome::Refreshed(refreshed) => {
+                        self.commit_grok_fork_routing(
+                            &orig_sid,
+                            &prev_sid,
+                            &dest.anchor_dir,
+                            &actual_rel_dirs,
+                            fsid,
+                            &refreshed,
+                        );
+                    }
+                    GrokRefreshOutcome::NativeConflictInFork => {
+                        let host_group = actual_rel_dirs.first().cloned().ok_or_else(|| {
+                            VmError::SessionSync("Grok fork missing host group directory".into())
+                        })?;
+                        let (fork2_rel_dirs, fork2_sid, migrated2) = self.prepare_grok_fork_dir(
+                            &dest.anchor_dir,
+                            &[host_group, prev_sid.clone()],
+                            &orig_sid,
+                            &actual_filename,
+                            true,
+                            &mut _locks,
+                        )?;
+                        self.pending_grok_fork_map.insert(
+                            orig_sid.clone(),
+                            (fork2_rel_dirs.clone(), fork2_sid.clone()),
+                        );
+                        let fork2_refs: Vec<&str> =
+                            fork2_rel_dirs.iter().map(String::as_str).collect();
+                        let fork2_path = write_regular_file_under_anchor(
+                            &dest.anchor_dir,
+                            &fork2_refs,
+                            &actual_filename,
+                            &committed_bytes,
+                            true,
+                        )
+                        .map_err(|e| {
+                            self.record_pending_create_with_grok_companions(
+                                rel_path,
+                                &dest.anchor_dir,
+                                &fork2_rel_dirs,
+                                &actual_filename,
+                                &committed_bytes,
+                                &retry_key,
+                                Some(fork2_sid.clone()),
+                                migrated2.clone(),
+                            );
+                            VmError::SessionSync(format!(
+                                "write Grok conflict-preserved fork '{rel_path}': {e}"
+                            ))
+                        })?;
+                        self.commit_grok_fork_routing(
+                            &orig_sid,
+                            &prev_sid,
+                            &dest.anchor_dir,
+                            &fork2_rel_dirs,
+                            &fork2_sid,
+                            &migrated2,
+                        );
+                        actual_rel_dirs = fork2_rel_dirs;
+                        written_path = fork2_path;
+                        forked_sid = Some(fork2_sid);
+                    }
+                }
+            }
+        } else if self.agent_id == "codex"
+            && let Some(ref fsid) = forked_sid
+        {
+            self.record_session_fork_chain(&orig_sid, &orig_sid, fsid);
+        }
 
         let id = capture_file_identity(&written_path).ok();
-        let indexed_sid = if self.agent_id == "codex" {
+        let host_session_id = if self.agent_id == "codex" {
             extract_codex_sid_from_rollout_filename(&actual_filename)
         } else {
-            dest.session_id.clone()
+            forked_sid
+                .clone()
+                .unwrap_or_else(|| dest.session_id.clone())
+        };
+        let rewritten_session_id = if self.agent_id == "claude" {
+            forked_sid
+                .clone()
+                .or_else(|| dest.forked_session.then(|| dest.session_id.clone()))
+        } else {
+            None
         };
         let codex_indexed = if self.agent_id == "codex" {
             try_index_new_codex_host_rollout(
-                &self.real_home,
-                &indexed_sid,
+                &self.provider_home_dir,
+                &host_session_id,
                 &written_path,
                 &self.host_workspace,
             )
@@ -692,7 +1674,7 @@ impl HostSessionProjection {
             TrackedArtifact {
                 mode: ArtifactMode::GuestCreated,
                 anchor_dir: dest.anchor_dir,
-                rel_dirs: dest.rel_dirs,
+                rel_dirs: actual_rel_dirs,
                 filename: actual_filename,
                 host_path: written_path.clone(),
                 guest_committed: end_offset,
@@ -702,9 +1684,14 @@ impl HostSessionProjection {
                 fallback_header_bytes: extract_first_jsonl_line_bounded(&committed_bytes),
                 last_acked_gen_off: Some((generation, end_offset)),
                 codex_indexed,
+                rewritten_session_id,
+                host_session_id: host_session_id.clone(),
             },
         );
         self.committed_host_paths.insert(written_path.clone());
+        if !host_session_id.is_empty() {
+            self.committed_session_ids.insert(host_session_id);
+        }
 
         Ok(ProjectionApplyOutcome::Ack {
             generation,
@@ -768,6 +1755,1081 @@ impl HostSessionProjection {
         }
     }
 
+    /// R9 P1-03 / R10-P1-02: If a Grok session already committed to a DIFFERENT
+    /// active fork directory (e.g. a sibling artifact hit a native collision in
+    /// `orig_dir` while this transcript was pending dir-sync), discard the
+    /// superseded pending entry BEFORE any pending-create recovery (both in
+    /// `commit_existing_transcript` and `create_transcript_exclusive_or_fork`)
+    /// so retries write cleanly into the active fork directory!
+    fn discard_superseded_grok_pending_create(&mut self, rel_path: &str, orig_sid: &str) {
+        if self.agent_id == "grok"
+            && let Some(active_fork_sid) = self.session_fork_map.get(orig_sid)
+            && let Some(pending) = self.pending_create_sync.get(rel_path)
+            && pending.rel_dirs.get(1).map(String::as_str) != Some(active_fork_sid.as_str())
+        {
+            self.pending_create_sync.remove(rel_path);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn create_transcript_exclusive_or_fork(
+        &mut self,
+        rel_path: &str,
+        anchor_dir: &Path,
+        rel_dirs: &[String],
+        preferred_filename: &str,
+        orig_sid: &str,
+        input_bytes: &[u8],
+        retry_key: &str,
+        allow_collision_fork: bool,
+        initial_forked_sid: Option<String>,
+        label: &str,
+        extra_locks: &mut Vec<File>,
+    ) -> Result<(Vec<String>, String, PathBuf, Vec<u8>, Option<String>), VmError> {
+        self.discard_superseded_grok_pending_create(rel_path, orig_sid);
+
+        // 1. Check whether a previous attempt for this exact immutable batch wrote
+        //    its file (primary or fork) to disk and failed ONLY on parent-dir fsync!
+        if let Some(pending) = self.pending_create_sync.get(rel_path).cloned()
+            && pending.retry_key == retry_key
+            && let Some(resumed) = self.try_resume_pending_create_sync(
+                rel_path,
+                anchor_dir,
+                &pending.rel_dirs,
+                retry_key,
+            )?
+        {
+            if self.agent_id == "claude"
+                && let Some(ref fsid) = pending.forked_sid
+                && pending.rel_dirs.len() == 1
+                && fsid != orig_sid
+            {
+                if let Err(err) = self.migrate_tracked_claude_sidecars_to_fork(
+                    orig_sid,
+                    orig_sid,
+                    fsid,
+                    anchor_dir,
+                    &pending.rel_dirs[0],
+                ) {
+                    self.pending_create_sync
+                        .insert(rel_path.to_string(), pending);
+                    return Err(err);
+                }
+                self.record_session_fork_chain(orig_sid, orig_sid, fsid);
+            } else if self.agent_id == "grok"
+                && let Some(ref fsid) = pending.forked_sid
+                && fsid != orig_sid
+            {
+                // R5 P1-01 / R6 P1-02: Refresh tracked Grok siblings ONLY when the
+                // destination copy matches our previously migrated snapshot (stale
+                // copy). If an independent native process modified the pending fork's
+                // companion, NEVER overwrite it — preserve the native edit untouched
+                // and materialize a fresh sibling fork cleanly!
+                let prev_sid = self.resolve_active_fork_sid(orig_sid).to_string();
+                match self.refresh_grok_companions_into_fork_dir(
+                    anchor_dir,
+                    &pending.rel_dirs,
+                    orig_sid,
+                    &prev_sid,
+                    &pending.filename,
+                    fsid,
+                    &pending.migrated_grok_companions,
+                ) {
+                    Ok(GrokRefreshOutcome::Refreshed(refreshed)) => {
+                        self.commit_grok_fork_routing(
+                            orig_sid,
+                            &prev_sid,
+                            anchor_dir,
+                            &pending.rel_dirs,
+                            fsid,
+                            &refreshed,
+                        );
+                    }
+                    Ok(GrokRefreshOutcome::NativeConflictInFork) => {
+                        let host_group = pending.rel_dirs.first().cloned().ok_or_else(|| {
+                            VmError::SessionSync("Grok fork missing host group directory".into())
+                        })?;
+                        let (fork2_rel_dirs, fork2_sid, migrated2) = self.prepare_grok_fork_dir(
+                            anchor_dir,
+                            &[host_group, prev_sid.clone()],
+                            orig_sid,
+                            &pending.filename,
+                            true,
+                            extra_locks,
+                        )?;
+                        self.pending_grok_fork_map.insert(
+                            orig_sid.to_string(),
+                            (fork2_rel_dirs.clone(), fork2_sid.clone()),
+                        );
+                        let fork2_refs: Vec<&str> =
+                            fork2_rel_dirs.iter().map(String::as_str).collect();
+                        let fork2_path = match write_regular_file_under_anchor(
+                            anchor_dir,
+                            &fork2_refs,
+                            &pending.filename,
+                            &resumed.2,
+                            true,
+                        ) {
+                            Ok(p) => p,
+                            Err(fork2_err) => {
+                                self.record_pending_create_with_grok_companions(
+                                    rel_path,
+                                    anchor_dir,
+                                    &fork2_rel_dirs,
+                                    &pending.filename,
+                                    &resumed.2,
+                                    retry_key,
+                                    Some(fork2_sid),
+                                    migrated2,
+                                );
+                                return Err(VmError::SessionSync(format!(
+                                    "{label} grok conflict-preserved fork '{rel_path}': {fork2_err}"
+                                )));
+                            }
+                        };
+                        self.commit_grok_fork_routing(
+                            orig_sid,
+                            &prev_sid,
+                            anchor_dir,
+                            &fork2_rel_dirs,
+                            &fork2_sid,
+                            &migrated2,
+                        );
+                        return Ok((
+                            fork2_rel_dirs,
+                            resumed.0,
+                            fork2_path,
+                            resumed.2,
+                            Some(fork2_sid),
+                        ));
+                    }
+                    Err(err) => {
+                        self.pending_create_sync
+                            .insert(rel_path.to_string(), pending);
+                        return Err(err);
+                    }
+                }
+            }
+            return Ok((
+                pending.rel_dirs,
+                resumed.0,
+                resumed.1,
+                resumed.2,
+                pending.forked_sid,
+            ));
+        }
+
+        let rel_refs: Vec<&str> = rel_dirs.iter().map(String::as_str).collect();
+        match write_regular_file_under_anchor(
+            anchor_dir,
+            &rel_refs,
+            preferred_filename,
+            input_bytes,
+            true,
+        ) {
+            Ok(p) => Ok((
+                rel_dirs.to_vec(),
+                preferred_filename.to_string(),
+                p,
+                input_bytes.to_vec(),
+                initial_forked_sid,
+            )),
+            Err(err) if allow_collision_fork && is_already_exists_error(&err) => {
+                if self.agent_id == "grok" {
+                    // R4 P1-02: If this Grok session ALREADY owns materialized tracked
+                    // artifacts (e.g. `updates.jsonl`) and a new sibling (`chat_history.jsonl`)
+                    // collides with an external host file, set `force_fresh = true` so
+                    // verified tracked siblings are migrated into the new fork directory!
+                    let prev_sid = rel_dirs.get(1).map(String::as_str).unwrap_or(orig_sid);
+                    let session_already_owned = self.has_materialized_artifact_for_sid(orig_sid)
+                        || self.has_materialized_artifact_for_sid(prev_sid)
+                        || self.has_verified_pending_create_in_dir(anchor_dir, rel_dirs);
+                    let (fork_rel_dirs, fork_sid, migrated) = self.prepare_grok_fork_dir(
+                        anchor_dir,
+                        rel_dirs,
+                        orig_sid,
+                        preferred_filename,
+                        session_already_owned,
+                        extra_locks,
+                    )?;
+                    self.pending_grok_fork_map.insert(
+                        orig_sid.to_string(),
+                        (fork_rel_dirs.clone(), fork_sid.clone()),
+                    );
+                    let fork_refs: Vec<&str> = fork_rel_dirs.iter().map(String::as_str).collect();
+                    match write_regular_file_under_anchor(
+                        anchor_dir,
+                        &fork_refs,
+                        preferred_filename,
+                        input_bytes,
+                        true,
+                    ) {
+                        Ok(p) => {
+                            self.commit_grok_fork_routing(
+                                orig_sid,
+                                prev_sid,
+                                anchor_dir,
+                                &fork_rel_dirs,
+                                &fork_sid,
+                                &migrated,
+                            );
+                            Ok((
+                                fork_rel_dirs,
+                                preferred_filename.to_string(),
+                                p,
+                                input_bytes.to_vec(),
+                                Some(fork_sid),
+                            ))
+                        }
+                        Err(fork_err) => {
+                            self.record_pending_create_with_grok_companions(
+                                rel_path,
+                                anchor_dir,
+                                &fork_rel_dirs,
+                                preferred_filename,
+                                input_bytes,
+                                retry_key,
+                                Some(fork_sid),
+                                migrated,
+                            );
+                            Err(VmError::SessionSync(format!(
+                                "{label} grok fork '{rel_path}': {fork_err}"
+                            )))
+                        }
+                    }
+                } else {
+                    let fork_name = make_conflict_fork_filename(preferred_filename);
+                    let (fork_bytes, forked_sid) = if self.agent_id == "codex" {
+                        let fork_sid = extract_codex_sid_from_rollout_filename(&fork_name);
+                        (
+                            rewrite_codex_session_meta_id(input_bytes, &fork_sid),
+                            Some(fork_sid),
+                        )
+                    } else if self.agent_id == "claude" && rel_dirs.len() == 1 {
+                        // R4 P2-02: Only primary Claude session transcripts (`<slug>/<sid>.jsonl`)
+                        // establish a new session UUID on collision; subagent sidecar collisions
+                        // keep the parent session's SID intact!
+                        let fork_sid = fork_name.trim_end_matches(".jsonl").to_string();
+                        (
+                            rewrite_claude_session_id_only(input_bytes, &fork_sid),
+                            Some(fork_sid),
+                        )
+                    } else {
+                        (input_bytes.to_vec(), None)
+                    };
+                    match write_regular_file_under_anchor(
+                        anchor_dir,
+                        &rel_refs,
+                        &fork_name,
+                        &fork_bytes,
+                        true,
+                    ) {
+                        Ok(p) => {
+                            if self.agent_id == "claude"
+                                && let Some(ref fsid) = forked_sid
+                                && rel_dirs.len() == 1
+                            {
+                                if let Err(mig_err) = self.migrate_tracked_claude_sidecars_to_fork(
+                                    orig_sid,
+                                    orig_sid,
+                                    fsid,
+                                    anchor_dir,
+                                    &rel_dirs[0],
+                                ) {
+                                    self.record_pending_create_if_written(
+                                        rel_path,
+                                        anchor_dir,
+                                        rel_dirs,
+                                        &fork_name,
+                                        &fork_bytes,
+                                        retry_key,
+                                        forked_sid.clone(),
+                                    );
+                                    return Err(mig_err);
+                                }
+                                self.record_session_fork_chain(orig_sid, orig_sid, fsid);
+                            }
+                            Ok((rel_dirs.to_vec(), fork_name, p, fork_bytes, forked_sid))
+                        }
+                        Err(fork_err) => {
+                            self.record_pending_create_if_written(
+                                rel_path,
+                                anchor_dir,
+                                rel_dirs,
+                                &fork_name,
+                                &fork_bytes,
+                                retry_key,
+                                forked_sid,
+                            );
+                            Err(VmError::SessionSync(format!(
+                                "{label} fork '{rel_path}': {fork_err}"
+                            )))
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                self.record_pending_create_if_written(
+                    rel_path,
+                    anchor_dir,
+                    rel_dirs,
+                    preferred_filename,
+                    input_bytes,
+                    retry_key,
+                    initial_forked_sid,
+                );
+                Err(VmError::SessionSync(format!("{label} '{rel_path}': {err}")))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_pending_create_if_written(
+        &mut self,
+        rel_path: &str,
+        anchor_dir: &Path,
+        rel_dirs: &[String],
+        fname: &str,
+        bytes: &[u8],
+        retry_key: &str,
+        forked_sid: Option<String>,
+    ) {
+        self.record_pending_create_with_grok_companions(
+            rel_path,
+            anchor_dir,
+            rel_dirs,
+            fname,
+            bytes,
+            retry_key,
+            forked_sid,
+            Vec::new(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_pending_create_with_grok_companions(
+        &mut self,
+        rel_path: &str,
+        anchor_dir: &Path,
+        rel_dirs: &[String],
+        fname: &str,
+        bytes: &[u8],
+        retry_key: &str,
+        forked_sid: Option<String>,
+        migrated_grok_companions: Vec<(String, Vec<u8>)>,
+    ) {
+        let mut target_dir = anchor_dir.to_path_buf();
+        for seg in rel_dirs {
+            target_dir.push(seg);
+        }
+        let full_path = target_dir.join(fname);
+        let sha = sha256_bytes_hex(bytes);
+        if capture_file_identity(&full_path)
+            .is_ok_and(|id| id.len == bytes.len() as u64 && id.full_sha256 == sha)
+        {
+            self.pending_create_sync.insert(
+                rel_path.to_string(),
+                PendingCreateSync {
+                    rel_dirs: rel_dirs.to_vec(),
+                    filename: fname.to_string(),
+                    host_path: full_path,
+                    committed_bytes: bytes.to_vec(),
+                    committed_sha256: sha,
+                    retry_key: retry_key.to_string(),
+                    forked_sid,
+                    migrated_grok_companions,
+                },
+            );
+        }
+    }
+
+    /// Redirects any already-tracked Claude sidecar artifacts (`subagents/` and
+    /// `tool-results/`) belonging to `orig_sid`/`prev_sid` onto `fork_sid`.
+    ///
+    /// R4 P1-03: On EVERY call (including retries after partial failure):
+    /// - Tracked `.jsonl` subagents are reconstructed STRICTLY from their verified
+    ///   committed prefix (never copying externally mutated live bytes!).
+    /// - Missing committed sources (`host_committed > 0`) fail closed.
+    /// - Existing destination copies in `fork_sid` are ALWAYS verified by exact
+    ///   length + SHA-256 against intended bytes and atomically replaced if stale!
+    fn migrate_tracked_claude_sidecars_to_fork(
+        &mut self,
+        orig_sid: &str,
+        prev_sid: &str,
+        fork_sid: &str,
+        anchor_dir: &Path,
+        project_slug: &str,
+    ) -> Result<(), VmError> {
+        if self.agent_id != "claude" || (orig_sid == fork_sid && prev_sid == fork_sid) {
+            return Ok(());
+        }
+        struct MigratedSidecar {
+            key: String,
+            new_rel_dirs: Vec<String>,
+            new_path: PathBuf,
+            copied_bytes: Option<Vec<u8>>,
+        }
+        let mut plan: Vec<MigratedSidecar> = Vec::new();
+        let mut recorded_digests: Vec<(PathBuf, (u64, String))> = Vec::new();
+        let mig_res: Result<(), VmError> = (|| {
+            for (key, artifact) in &self.artifacts {
+                if artifact.rel_dirs.len() >= 2
+                    && artifact.rel_dirs[0] == project_slug
+                    && (artifact.rel_dirs[1] == orig_sid
+                        || artifact.rel_dirs[1] == prev_sid
+                        || artifact.host_session_id == orig_sid
+                        || artifact.host_session_id == prev_sid)
+                {
+                    let old_path = artifact.host_path.clone();
+                    let mut new_rel_dirs = artifact.rel_dirs.clone();
+                    new_rel_dirs[1] = fork_sid.to_string();
+                    let new_rel_refs: Vec<&str> = new_rel_dirs.iter().map(String::as_str).collect();
+                    let mut new_path = anchor_dir.to_path_buf();
+                    for seg in &new_rel_dirs {
+                        new_path.push(seg);
+                    }
+                    new_path.push(&artifact.filename);
+
+                    let is_committed_materialized =
+                        !matches!(artifact.mode, ArtifactMode::PendingHostCreate)
+                            && artifact.host_committed > 0;
+
+                    let mut copied_bytes: Option<Vec<u8>> = None;
+                    if old_path != new_path && is_committed_materialized {
+                        let intended_bytes = if artifact.filename.ends_with(".jsonl") {
+                            let live_id = capture_file_identity(&old_path).ok();
+                            let verified_prefix =
+                                self.reconstruct_host_prefix_for_fork(artifact, live_id.as_ref())?;
+                            rewrite_claude_session_id_only(&verified_prefix, fork_sid)
+                        } else {
+                            let meta = fs::symlink_metadata(&old_path).map_err(|e| {
+                                VmError::SessionSync(format!(
+                                    "stat committed Claude sidecar '{}' during fork migration: {e}",
+                                    old_path.display()
+                                ))
+                            })?;
+                            if meta.file_type().is_symlink() || !meta.is_file() {
+                                return Err(VmError::SessionSync(format!(
+                                    "refusing to migrate non-regular Claude sidecar '{}'",
+                                    old_path.display()
+                                )));
+                            }
+                            if meta.len() > MAX_HOST_TRANSCRIPT_BYTES {
+                                return Err(VmError::SessionSync(format!(
+                                    "Claude sidecar '{}' exceeds {MAX_HOST_TRANSCRIPT_BYTES} byte cap during fork migration",
+                                    old_path.display()
+                                )));
+                            }
+                            let raw = fs::read(&old_path).map_err(|e| {
+                                VmError::SessionSync(format!(
+                                    "read committed Claude sidecar '{}' during fork migration: {e}",
+                                    old_path.display()
+                                ))
+                            })?;
+                            if let Some(ref expected_id) = artifact.host_identity
+                                && (raw.len() as u64 != expected_id.len
+                                    || sha256_bytes_hex(&raw) != expected_id.full_sha256)
+                            {
+                                return Err(VmError::SessionSync(format!(
+                                    "committed Claude sidecar '{}' diverged on disk before fork migration; refusing stale copy",
+                                    old_path.display()
+                                )));
+                            }
+                            raw
+                        };
+
+                        let intended_len = intended_bytes.len() as u64;
+                        let intended_sha = sha256_bytes_hex(&intended_bytes);
+                        match capture_file_identity(&new_path) {
+                            Ok(dst_id)
+                                if dst_id.len == intended_len
+                                    && dst_id.full_sha256 == intended_sha =>
+                            {
+                                // R10-P2-01: Do NOT claim projection ownership over an
+                                // already-existing byte-identical destination file unless
+                                // THIS projection already wrote it earlier!
+                                crate::cage_fs::sync_parent_dir_under_anchor(
+                                    anchor_dir,
+                                    &new_rel_refs,
+                                )
+                                .map_err(|e| {
+                                    VmError::SessionSync(format!(
+                                        "sync Claude sidecar fork parent dir for '{}': {e}",
+                                        artifact.filename
+                                    ))
+                                })?;
+                            }
+                            Ok(dst_id) => {
+                                // R9 P1-04: ONLY replace a differing destination sidecar
+                                // when its on-disk bytes cryptographically match a prior
+                                // migration copy written by THIS projection; preserve any
+                                // independently created or modified destination untouched!
+                                let is_our_stale_copy = self
+                                    .migrated_claude_sidecars
+                                    .get(&new_path)
+                                    .is_some_and(|(prev_len, prev_sha)| {
+                                        *prev_len == dst_id.len && *prev_sha == dst_id.full_sha256
+                                    });
+                                if !is_our_stale_copy {
+                                    return Err(VmError::SessionSync(format!(
+                                        "destination Claude sidecar '{}' was independently created or modified outside this migration; refusing overwrite",
+                                        new_path.display()
+                                    )));
+                                }
+                                if let Err(err) = write_regular_file_under_anchor(
+                                    anchor_dir,
+                                    &new_rel_refs,
+                                    &artifact.filename,
+                                    &intended_bytes,
+                                    false,
+                                ) {
+                                    if capture_file_identity(&new_path).is_ok_and(|id| {
+                                        id.len == intended_len && id.full_sha256 == intended_sha
+                                    }) {
+                                        recorded_digests
+                                            .push((new_path.clone(), (intended_len, intended_sha)));
+                                    }
+                                    return Err(VmError::SessionSync(format!(
+                                        "replace stale Claude sidecar '{}' in fork '{}': {err}",
+                                        artifact.filename, fork_sid
+                                    )));
+                                }
+                                recorded_digests
+                                    .push((new_path.clone(), (intended_len, intended_sha)));
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                if let Err(err) = write_regular_file_under_anchor(
+                                    anchor_dir,
+                                    &new_rel_refs,
+                                    &artifact.filename,
+                                    &intended_bytes,
+                                    true,
+                                ) {
+                                    if capture_file_identity(&new_path).is_ok_and(|id| {
+                                        id.len == intended_len && id.full_sha256 == intended_sha
+                                    }) {
+                                        recorded_digests
+                                            .push((new_path.clone(), (intended_len, intended_sha)));
+                                    }
+                                    return Err(VmError::SessionSync(format!(
+                                        "copy Claude sidecar '{}' into fork '{}': {err}",
+                                        artifact.filename, fork_sid
+                                    )));
+                                }
+                                recorded_digests
+                                    .push((new_path.clone(), (intended_len, intended_sha)));
+                            }
+                            Err(e) => {
+                                return Err(VmError::SessionSync(format!(
+                                    "inspect destination Claude sidecar '{}' during fork migration: {e}",
+                                    new_path.display()
+                                )));
+                            }
+                        }
+                        copied_bytes = Some(intended_bytes);
+                    }
+                    plan.push(MigratedSidecar {
+                        key: key.clone(),
+                        new_rel_dirs,
+                        new_path,
+                        copied_bytes,
+                    });
+                }
+            }
+            Ok(())
+        })();
+        for (path, digest) in recorded_digests {
+            self.migrated_claude_sidecars.insert(path, digest);
+        }
+        mig_res?;
+
+        for item in plan {
+            let shadow = item
+                .copied_bytes
+                .as_ref()
+                .filter(|_| item.new_path.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+                .and_then(|bytes| self.write_shadow_copy(&item.key, bytes));
+            if let Some(artifact) = self.artifacts.get_mut(&item.key) {
+                artifact.rel_dirs = item.new_rel_dirs;
+                artifact.host_path = item.new_path.clone();
+                artifact.host_session_id = fork_sid.to_string();
+                artifact.host_identity = capture_file_identity(&item.new_path).ok();
+                if let Some(ref bytes) = item.copied_bytes {
+                    artifact.host_committed = bytes.len() as u64;
+                    if artifact.filename.ends_with(".jsonl") {
+                        artifact.shadow_path = shadow;
+                        artifact.fallback_header_bytes = extract_first_jsonl_line_bounded(bytes);
+                    }
+                }
+                if artifact.filename.ends_with(".jsonl") {
+                    artifact.rewritten_session_id = Some(fork_sid.to_string());
+                }
+            }
+        }
+        // Invalidate any pending sidecar sync records pointing at the superseded
+        // session directory so a subsequent attachment/subagent retry targets the
+        // new fork directory instead of reverting back to the old session!
+        self.pending_create_sync.retain(|_, pending| {
+            !(pending.rel_dirs.len() >= 2
+                && pending.rel_dirs[0] == project_slug
+                && (pending.rel_dirs[1] == orig_sid || pending.rel_dirs[1] == prev_sid))
+        });
+        Ok(())
+    }
+
+    fn has_verified_pending_create_in_dir(&self, anchor_dir: &Path, rel_dirs: &[String]) -> bool {
+        self.pending_create_sync.values().any(|p| {
+            p.rel_dirs == rel_dirs
+                && p.host_path.starts_with(anchor_dir)
+                && capture_file_identity(&p.host_path).is_ok_and(|id| {
+                    id.len == p.committed_bytes.len() as u64 && id.full_sha256 == p.committed_sha256
+                })
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn prepare_grok_fork_dir(
+        &self,
+        anchor_dir: &Path,
+        orig_rel_dirs: &[String],
+        orig_sid: &str,
+        skip_filename: &str,
+        force_fresh: bool,
+        extra_locks: &mut Vec<File>,
+    ) -> Result<(Vec<String>, String, Vec<(String, Vec<u8>)>), VmError> {
+        let host_group = orig_rel_dirs.first().cloned().ok_or_else(|| {
+            VmError::SessionSync("Grok artifact missing host group directory".into())
+        })?;
+        let source_sid = orig_rel_dirs.get(1).map(String::as_str).unwrap_or(orig_sid);
+
+        let reusable_fork = (!force_fresh)
+            .then(|| self.session_fork_map.get(orig_sid).cloned())
+            .flatten()
+            .filter(|existing_fork| {
+                !anchor_dir
+                    .join(&host_group)
+                    .join(existing_fork)
+                    .join(skip_filename)
+                    .exists()
+            });
+        let allocated_fresh = reusable_fork.is_none();
+        let fork_sid = reusable_fork.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let fork_rel_dirs = vec![host_group.clone(), fork_sid.clone()];
+        let fork_refs: Vec<&str> = fork_rel_dirs.iter().map(String::as_str).collect();
+
+        let src_dir = anchor_dir.join(&host_group).join(source_sid);
+        let fork_dir = anchor_dir.join(&host_group).join(&fork_sid);
+        // R9 P1-01: Acquire the destination session advisory lock for any freshly
+        // allocated UUID fork BEFORE creating the directory or writing companion
+        // files, and keep it held in `extra_locks` through primary write, fork
+        // routing commit, and `capture_file_identity` so a concurrent launch can
+        // NEVER discover and mutate the fresh fork mid-publication!
+        if allocated_fresh {
+            extra_locks.push(acquire_host_session_lock(
+                &self.state_dir,
+                &self.agent_id,
+                &fork_dir,
+            )?);
+        }
+        let mut migrated_companions: Vec<(String, Vec<u8>)> = Vec::new();
+        if force_fresh {
+            for companion in ["updates.jsonl", "chat_history.jsonl", "summary.json"] {
+                if companion == skip_filename || fork_dir.join(companion).exists() {
+                    continue;
+                }
+                let tracked_companion = self.artifacts.iter().find(|(_, a)| {
+                    a.filename == companion
+                        && a.rel_dirs.len() == 2
+                        && a.rel_dirs[0] == host_group
+                        && (a.host_session_id == orig_sid || a.host_session_id == source_sid)
+                });
+                // R9 P1-03: Never raw-copy an un-ACKed `pending_create_sync`
+                // sibling from `src_dir` into the fresh fork; the guest has not
+                // received an ACK for it and will retry it cleanly into the newly
+                // committed fork directory!
+                let is_unacked_pending_in_src = tracked_companion.is_none()
+                    && self
+                        .pending_create_sync
+                        .values()
+                        .any(|p| p.rel_dirs == orig_rel_dirs && p.filename == companion);
+                if is_unacked_pending_in_src {
+                    continue;
+                }
+                let out_bytes = if let Some((_k, tracked)) = tracked_companion
+                    && companion.ends_with(".jsonl")
+                {
+                    if matches!(tracked.mode, ArtifactMode::PendingHostCreate)
+                        || tracked.host_committed == 0
+                    {
+                        continue;
+                    }
+                    // Reconstruct tracked Grok sibling transcripts ONLY from their
+                    // verified committed prefix (or shadow copy) so another host
+                    // writer's concurrent appends are NEVER copied into our fork!
+                    let live_id = capture_file_identity(&tracked.host_path).ok();
+                    self.reconstruct_host_prefix_for_fork(tracked, live_id.as_ref())?
+                } else {
+                    let src = src_dir.join(companion);
+                    let meta = match fs::symlink_metadata(&src) {
+                        Ok(m) => m,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            return Err(VmError::SessionSync(format!(
+                                "stat Grok companion '{}' during fork: {e}",
+                                src.display()
+                            )));
+                        }
+                    };
+                    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+                        continue;
+                    }
+                    if meta.len() > MAX_HOST_TRANSCRIPT_BYTES {
+                        return Err(VmError::SessionSync(format!(
+                            "Grok companion '{}' exceeds {MAX_HOST_TRANSCRIPT_BYTES} byte cap during fork",
+                            src.display()
+                        )));
+                    }
+                    let bytes = fs::read(&src).map_err(|e| {
+                        VmError::SessionSync(format!(
+                            "read Grok companion '{}' during fork: {e}",
+                            src.display()
+                        ))
+                    })?;
+                    if companion == "summary.json" {
+                        rewrite_grok_summary_session_id(&bytes, &fork_sid)
+                    } else {
+                        bytes
+                    }
+                };
+                match write_regular_file_under_anchor(
+                    anchor_dir, &fork_refs, companion, &out_bytes, true,
+                ) {
+                    Ok(_) => {}
+                    Err(err) if is_already_exists_error(&err) => {}
+                    Err(err) => {
+                        return Err(VmError::SessionSync(format!(
+                            "copy Grok companion '{companion}' into fork '{fork_sid}': {err}"
+                        )));
+                    }
+                }
+                migrated_companions.push((companion.to_string(), out_bytes));
+            }
+        }
+
+        Ok((fork_rel_dirs, fork_sid, migrated_companions))
+    }
+
+    /// Collects all previously migrated Grok companion snapshots recorded by
+    /// pending create entries targeting `fork_rel_dirs`.
+    fn previously_migrated_for_fork(&self, fork_rel_dirs: &[String]) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        for pending in self.pending_create_sync.values() {
+            if pending.rel_dirs == fork_rel_dirs {
+                out.extend(pending.migrated_grok_companions.iter().cloned());
+            }
+        }
+        out
+    }
+
+    /// Refreshes all tracked Grok companion artifacts (`updates.jsonl`,
+    /// `chat_history.jsonl`, `summary.json`) belonging to `orig_sid` / `prev_sid`
+    /// into `fork_rel_dirs` from their LIVE verified committed bytes.
+    ///
+    /// R6 P1-02: Before replacing an existing destination copy in `fork_dir`,
+    /// cryptographically verifies that the on-disk destination STILL matches the
+    /// exact `previously_migrated` snapshot from Attempt 1. If an independent
+    /// native process modified `fork_dir/<companion>` in the meantime, returns
+    /// `GrokRefreshOutcome::NativeConflictInFork` WITHOUT overwriting it!
+    #[allow(clippy::too_many_arguments)]
+    fn refresh_grok_companions_into_fork_dir(
+        &self,
+        anchor_dir: &Path,
+        fork_rel_dirs: &[String],
+        orig_sid: &str,
+        prev_sid: &str,
+        skip_filename: &str,
+        fork_sid: &str,
+        previously_migrated: &[(String, Vec<u8>)],
+    ) -> Result<GrokRefreshOutcome, VmError> {
+        let host_group = fork_rel_dirs
+            .first()
+            .cloned()
+            .ok_or_else(|| VmError::SessionSync("Grok fork missing host group directory".into()))?;
+        let fork_refs: Vec<&str> = fork_rel_dirs.iter().map(String::as_str).collect();
+        let src_dir = anchor_dir.join(&host_group).join(prev_sid);
+        let fork_dir = anchor_dir.join(&host_group).join(fork_sid);
+        // R7 P2-02: Two-phase validate-then-apply! Inspect and cryptographically
+        // validate ALL companion destinations BEFORE writing a single byte to
+        // `fork_dir`, so discovering a native conflict on a later companion (e.g.
+        // `summary.json`) NEVER leaves an earlier companion (`updates.jsonl`)
+        // mutated inside `fork_dir`!
+        enum PlannedCompanionOp {
+            SyncOnly,
+            ReplaceStale,
+            CreateExclusive,
+        }
+        let mut planned: Vec<(&'static str, Vec<u8>, PlannedCompanionOp)> = Vec::new();
+
+        for companion in ["updates.jsonl", "chat_history.jsonl", "summary.json"] {
+            if companion == skip_filename {
+                continue;
+            }
+            let tracked_companion = self.artifacts.iter().find(|(_, a)| {
+                a.filename == companion
+                    && a.rel_dirs.len() == 2
+                    && a.rel_dirs[0] == host_group
+                    && a.host_session_id != fork_sid
+                    && (a.host_session_id == orig_sid || a.host_session_id == prev_sid)
+            });
+            let dst_path = fork_dir.join(companion);
+            let out_bytes = if let Some((_, tracked)) = tracked_companion {
+                if matches!(tracked.mode, ArtifactMode::PendingHostCreate)
+                    || tracked.host_committed == 0
+                {
+                    continue;
+                }
+                if companion.ends_with(".jsonl") {
+                    let live_id = capture_file_identity(&tracked.host_path).ok();
+                    self.reconstruct_host_prefix_for_fork(tracked, live_id.as_ref())?
+                } else {
+                    let meta = fs::symlink_metadata(&tracked.host_path).map_err(|e| {
+                        VmError::SessionSync(format!(
+                            "stat tracked Grok companion '{}' during fork retry: {e}",
+                            tracked.host_path.display()
+                        ))
+                    })?;
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return Err(VmError::SessionSync(format!(
+                            "refusing to migrate non-regular Grok companion '{}'",
+                            tracked.host_path.display()
+                        )));
+                    }
+                    if meta.len() > MAX_HOST_TRANSCRIPT_BYTES {
+                        return Err(VmError::SessionSync(format!(
+                            "tracked Grok companion '{}' exceeds {MAX_HOST_TRANSCRIPT_BYTES} byte cap",
+                            tracked.host_path.display()
+                        )));
+                    }
+                    let raw = fs::read(&tracked.host_path).map_err(|e| {
+                        VmError::SessionSync(format!(
+                            "read tracked Grok companion '{}' during fork retry: {e}",
+                            tracked.host_path.display()
+                        ))
+                    })?;
+                    if let Some(ref expected_id) = tracked.host_identity
+                        && (raw.len() as u64 != expected_id.len
+                            || sha256_bytes_hex(&raw) != expected_id.full_sha256)
+                    {
+                        return Err(VmError::SessionSync(format!(
+                            "tracked Grok companion '{}' diverged on disk before fork retry; refusing stale copy",
+                            tracked.host_path.display()
+                        )));
+                    }
+                    if companion == "summary.json" {
+                        rewrite_grok_summary_session_id(&raw, fork_sid)
+                    } else {
+                        raw
+                    }
+                }
+            } else {
+                // R8 P2-03: If an untracked companion (such as `chat_history.jsonl`)
+                // already has a pending primary snapshot in `pending_create_sync`
+                // targeting `fork_rel_dirs`, cryptographically verify that on-disk
+                // `dst_path` STILL matches that exact snapshot! If an independent
+                // native process edited `fork1/chat_history.jsonl`, return
+                // `NativeConflictInFork` BEFORE mutating ANY file in `fork1`!
+                if let Some(pending_primary) = self
+                    .pending_create_sync
+                    .values()
+                    .find(|p| p.rel_dirs == fork_rel_dirs && p.filename == companion)
+                {
+                    match capture_file_identity(&dst_path) {
+                        Ok(dst_id)
+                            if dst_id.len == pending_primary.committed_bytes.len() as u64
+                                && dst_id.full_sha256 == pending_primary.committed_sha256 => {}
+                        Ok(_) => return Ok(GrokRefreshOutcome::NativeConflictInFork),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(VmError::SessionSync(format!(
+                                "inspect pending primary Grok companion '{}' during fork retry: {e}",
+                                dst_path.display()
+                            )));
+                        }
+                    }
+                    continue;
+                }
+                // Untracked sibling without pending snapshot: preserve any copy
+                // already placed in `fork_dir` (never clobber an interleaved
+                // native/guest artifact in `fork_dir`), or copy from `src_dir`
+                // only if this session already owns artifacts.
+                if dst_path.exists()
+                    || (!self.has_materialized_artifact_for_sid(orig_sid)
+                        && !self.has_materialized_artifact_for_sid(prev_sid))
+                {
+                    continue;
+                }
+                let src = src_dir.join(companion);
+                let meta = match fs::symlink_metadata(&src) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        return Err(VmError::SessionSync(format!(
+                            "stat Grok companion '{}' during fork retry: {e}",
+                            src.display()
+                        )));
+                    }
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+                    continue;
+                }
+                if meta.len() > MAX_HOST_TRANSCRIPT_BYTES {
+                    return Err(VmError::SessionSync(format!(
+                        "Grok companion '{}' exceeds {MAX_HOST_TRANSCRIPT_BYTES} byte cap during fork retry",
+                        src.display()
+                    )));
+                }
+                let bytes = fs::read(&src).map_err(|e| {
+                    VmError::SessionSync(format!(
+                        "read Grok companion '{}' during fork retry: {e}",
+                        src.display()
+                    ))
+                })?;
+                if companion == "summary.json" {
+                    rewrite_grok_summary_session_id(&bytes, fork_sid)
+                } else {
+                    bytes
+                }
+            };
+
+            let intended_sha = sha256_bytes_hex(&out_bytes);
+            let op = match capture_file_identity(&dst_path) {
+                Ok(dst_id)
+                    if dst_id.len == out_bytes.len() as u64
+                        && dst_id.full_sha256 == intended_sha =>
+                {
+                    PlannedCompanionOp::SyncOnly
+                }
+                Ok(dst_id) => {
+                    // R6 P1-02: Only replace an existing destination copy when we can
+                    // cryptographically prove it STILL holds our own previously
+                    // migrated snapshot! If an independent native process modified or
+                    // created `dst_path`, abort BEFORE mutating ANY file in `fork_dir`!
+                    let matches_prior_snapshot = previously_migrated.iter().any(|(name, prev)| {
+                        name == companion
+                            && dst_id.len == prev.len() as u64
+                            && dst_id.full_sha256 == sha256_bytes_hex(prev)
+                    });
+                    if !matches_prior_snapshot {
+                        return Ok(GrokRefreshOutcome::NativeConflictInFork);
+                    }
+                    PlannedCompanionOp::ReplaceStale
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    PlannedCompanionOp::CreateExclusive
+                }
+                Err(e) => {
+                    return Err(VmError::SessionSync(format!(
+                        "inspect destination Grok companion '{}' during fork retry: {e}",
+                        dst_path.display()
+                    )));
+                }
+            };
+            planned.push((companion, out_bytes, op));
+        }
+
+        // Phase 2: All destinations validated with zero native conflicts — apply now!
+        let mut migrated: Vec<(String, Vec<u8>)> = Vec::with_capacity(planned.len());
+        for (companion, out_bytes, op) in planned {
+            match op {
+                PlannedCompanionOp::SyncOnly => {
+                    crate::cage_fs::sync_parent_dir_under_anchor(anchor_dir, &fork_refs).map_err(
+                        |e| {
+                            VmError::SessionSync(format!(
+                                "sync Grok fork parent dir for companion '{companion}': {e}"
+                            ))
+                        },
+                    )?;
+                }
+                PlannedCompanionOp::ReplaceStale => {
+                    write_regular_file_under_anchor(
+                        anchor_dir, &fork_refs, companion, &out_bytes, false,
+                    )
+                    .map_err(|err| {
+                        VmError::SessionSync(format!(
+                            "refresh stale Grok companion '{companion}' in fork '{fork_sid}': {err}"
+                        ))
+                    })?;
+                }
+                PlannedCompanionOp::CreateExclusive => {
+                    write_regular_file_under_anchor(
+                        anchor_dir, &fork_refs, companion, &out_bytes, true,
+                    )
+                    .map_err(|err| {
+                        VmError::SessionSync(format!(
+                            "copy Grok companion '{companion}' into fork '{fork_sid}': {err}"
+                        ))
+                    })?;
+                }
+            }
+            migrated.push((companion.to_string(), out_bytes));
+        }
+
+        Ok(GrokRefreshOutcome::Refreshed(migrated))
+    }
+
+    fn commit_grok_fork_routing(
+        &mut self,
+        orig_sid: &str,
+        prev_sid: &str,
+        anchor_dir: &Path,
+        fork_rel_dirs: &[String],
+        fork_sid: &str,
+        migrated_companions: &[(String, Vec<u8>)],
+    ) {
+        self.pending_grok_fork_map.remove(orig_sid);
+        self.pending_grok_fork_map.remove(prev_sid);
+        self.record_session_fork_chain(orig_sid, prev_sid, fork_sid);
+        let mut fork_dir = anchor_dir.to_path_buf();
+        for seg in fork_rel_dirs {
+            fork_dir.push(seg);
+        }
+        let matching_keys: Vec<String> = self
+            .artifacts
+            .iter()
+            .filter(|(_, a)| {
+                (a.host_session_id == orig_sid || a.host_session_id == prev_sid)
+                    && a.rel_dirs.len() == 2
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in matching_keys {
+            let fname = self.artifacts.get(&key).map(|a| a.filename.clone());
+            let new_shadow = fname.as_deref().and_then(|f| {
+                migrated_companions
+                    .iter()
+                    .find(|(name, _)| name == f)
+                    .filter(|(name, _)| name.ends_with(".jsonl"))
+                    .and_then(|(_, bytes)| self.write_shadow_copy(&key, bytes))
+            });
+            if let Some(artifact) = self.artifacts.get_mut(&key) {
+                artifact.rel_dirs = fork_rel_dirs.to_vec();
+                artifact.host_path = fork_dir.join(&artifact.filename);
+                artifact.host_session_id = fork_sid.to_string();
+                artifact.host_identity = capture_file_identity(&artifact.host_path).ok();
+                if let Some((_, bytes)) = migrated_companions
+                    .iter()
+                    .find(|(name, _)| name == &artifact.filename)
+                {
+                    artifact.host_committed = bytes.len() as u64;
+                    if artifact.filename.ends_with(".jsonl") {
+                        artifact.shadow_path = new_shadow;
+                        artifact.fallback_header_bytes = extract_first_jsonl_line_bounded(bytes);
+                    }
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn create_exclusive_or_fork_with_sync_retry(
         &mut self,
@@ -779,10 +2841,9 @@ impl HostSessionProjection {
         retry_key: &str,
         allow_collision_fork: bool,
         allow_codex_fork_rewrite: bool,
+        forked_sid: Option<String>,
         label: &str,
     ) -> Result<(String, PathBuf, Vec<u8>), VmError> {
-        // 1. Check whether a previous attempt for this exact immutable batch wrote
-        //    its file (primary or fork) to disk and failed ONLY on parent-dir fsync!
         if let Some(resumed) =
             self.try_resume_pending_create_sync(rel_path, anchor_dir, rel_dirs, retry_key)?
         {
@@ -790,31 +2851,6 @@ impl HostSessionProjection {
         }
 
         let rel_refs: Vec<&str> = rel_dirs.iter().map(String::as_str).collect();
-        let mut target_dir = anchor_dir.to_path_buf();
-        for seg in rel_dirs {
-            target_dir.push(seg);
-        }
-
-        let record_if_written =
-            |store: &mut BTreeMap<String, PendingCreateSync>, fname: &str, bytes: &[u8]| {
-                let full_path = target_dir.join(fname);
-                let sha = sha256_bytes_hex(bytes);
-                if capture_file_identity(&full_path)
-                    .is_ok_and(|id| id.len == bytes.len() as u64 && id.full_sha256 == sha)
-                {
-                    store.insert(
-                        rel_path.to_string(),
-                        PendingCreateSync {
-                            filename: fname.to_string(),
-                            host_path: full_path,
-                            committed_bytes: bytes.to_vec(),
-                            committed_sha256: sha,
-                            retry_key: retry_key.to_string(),
-                        },
-                    );
-                }
-            };
-
         match write_regular_file_under_anchor(
             anchor_dir,
             &rel_refs,
@@ -825,12 +2861,16 @@ impl HostSessionProjection {
             Ok(p) => Ok((preferred_filename.to_string(), p, input_bytes.to_vec())),
             Err(err) if allow_collision_fork && is_already_exists_error(&err) => {
                 let fork_name = make_conflict_fork_filename(preferred_filename);
-                let fork_bytes = if allow_codex_fork_rewrite && self.agent_id == "codex" {
-                    let fork_sid = extract_codex_sid_from_rollout_filename(&fork_name);
-                    rewrite_codex_session_meta_id(input_bytes, &fork_sid)
-                } else {
-                    input_bytes.to_vec()
-                };
+                let (fork_bytes, resolved_fork_sid) =
+                    if allow_codex_fork_rewrite && self.agent_id == "codex" {
+                        let fsid = extract_codex_sid_from_rollout_filename(&fork_name);
+                        (
+                            rewrite_codex_session_meta_id(input_bytes, &fsid),
+                            Some(fsid),
+                        )
+                    } else {
+                        (input_bytes.to_vec(), forked_sid)
+                    };
                 match write_regular_file_under_anchor(
                     anchor_dir,
                     &rel_refs,
@@ -840,7 +2880,15 @@ impl HostSessionProjection {
                 ) {
                     Ok(p) => Ok((fork_name, p, fork_bytes)),
                     Err(fork_err) => {
-                        record_if_written(&mut self.pending_create_sync, &fork_name, &fork_bytes);
+                        self.record_pending_create_if_written(
+                            rel_path,
+                            anchor_dir,
+                            rel_dirs,
+                            &fork_name,
+                            &fork_bytes,
+                            retry_key,
+                            resolved_fork_sid,
+                        );
                         Err(VmError::SessionSync(format!(
                             "{label} fork '{rel_path}': {fork_err}"
                         )))
@@ -848,10 +2896,14 @@ impl HostSessionProjection {
                 }
             }
             Err(err) => {
-                record_if_written(
-                    &mut self.pending_create_sync,
+                self.record_pending_create_if_written(
+                    rel_path,
+                    anchor_dir,
+                    rel_dirs,
                     preferred_filename,
                     input_bytes,
+                    retry_key,
+                    forked_sid,
                 );
                 Err(VmError::SessionSync(format!("{label} '{rel_path}': {err}")))
             }
@@ -868,6 +2920,7 @@ impl HostSessionProjection {
         end_offset: u64,
         host_delta: &[u8],
         _dest: &AuthorizedHostDest,
+        extra_locks: &mut Vec<File>,
     ) -> Result<bool, VmError> {
         // If stripping non-portable records (such as Claude `session-owner`) produced
         // an empty host delta on a contiguous append, advance the guest cursor cleanly
@@ -878,26 +2931,155 @@ impl HostSessionProjection {
             return Ok(false);
         }
 
+        // R10-P1-02: Discard any superseded Grok pending create BEFORE early
+        // pending-create recovery so a deferred `PendingHostCreate` retry cannot
+        // resume a stale `orig_dir` file after `summary.json` forked the session!
+        self.discard_superseded_grok_pending_create(rel_path, &_dest.orig_session_id);
+
         // Resolve any matching pending fork/materialization creation BEFORE
         // branching on original-file identity so restoring the original file
         // between a failed parent-dir sync and retry NEVER bypasses the already-
         // created fork to append a duplicate turn onto the original!
         let retry_key = make_create_retry_key(generation, start_offset, host_delta);
-        if let Some((actual_name, path, committed)) = self.try_resume_pending_create_sync(
-            rel_path,
-            &existing.anchor_dir,
-            &existing.rel_dirs,
-            &retry_key,
-        )? {
+        if let Some(pending) = self.pending_create_sync.get(rel_path).cloned()
+            && pending.retry_key == retry_key
+            && let Some((actual_name, path, committed)) = self.try_resume_pending_create_sync(
+                rel_path,
+                &existing.anchor_dir,
+                &pending.rel_dirs,
+                &retry_key,
+            )?
+        {
+            // Perform all fallible sidecar migrations & fork routing BEFORE
+            // publishing committed state or `last_acked_gen_off` on `existing`!
+            let mut final_rel_dirs = pending.rel_dirs.clone();
+            let mut final_path = path.clone();
+            let mut final_forked_sid = pending.forked_sid.clone();
+            let prev_sid = existing.host_session_id.clone();
+            if let Some(ref fsid) = pending.forked_sid {
+                if self.agent_id == "claude" && pending.rel_dirs.len() == 1 {
+                    if let Err(err) = self.migrate_tracked_claude_sidecars_to_fork(
+                        &_dest.orig_session_id,
+                        &prev_sid,
+                        fsid,
+                        &existing.anchor_dir,
+                        &pending.rel_dirs[0],
+                    ) {
+                        self.pending_create_sync
+                            .insert(rel_path.to_string(), pending);
+                        return Err(err);
+                    }
+                    self.record_session_fork_chain(&_dest.orig_session_id, &prev_sid, fsid);
+                } else if self.agent_id == "grok" {
+                    match self.refresh_grok_companions_into_fork_dir(
+                        &existing.anchor_dir,
+                        &pending.rel_dirs,
+                        &_dest.orig_session_id,
+                        &prev_sid,
+                        &actual_name,
+                        fsid,
+                        &pending.migrated_grok_companions,
+                    ) {
+                        Ok(GrokRefreshOutcome::Refreshed(refreshed)) => {
+                            self.commit_grok_fork_routing(
+                                &_dest.orig_session_id,
+                                &prev_sid,
+                                &existing.anchor_dir,
+                                &pending.rel_dirs,
+                                fsid,
+                                &refreshed,
+                            );
+                        }
+                        Ok(GrokRefreshOutcome::NativeConflictInFork) => {
+                            let host_group =
+                                pending.rel_dirs.first().cloned().ok_or_else(|| {
+                                    VmError::SessionSync(
+                                        "Grok fork missing host group directory".into(),
+                                    )
+                                })?;
+                            let (fork2_rel_dirs, fork2_sid, migrated2) = self
+                                .prepare_grok_fork_dir(
+                                    &existing.anchor_dir,
+                                    &[host_group, prev_sid.clone()],
+                                    &_dest.orig_session_id,
+                                    &actual_name,
+                                    true,
+                                    extra_locks,
+                                )?;
+                            self.pending_grok_fork_map.insert(
+                                _dest.orig_session_id.clone(),
+                                (fork2_rel_dirs.clone(), fork2_sid.clone()),
+                            );
+                            let fork2_refs: Vec<&str> =
+                                fork2_rel_dirs.iter().map(String::as_str).collect();
+                            let fork2_path = match write_regular_file_under_anchor(
+                                &existing.anchor_dir,
+                                &fork2_refs,
+                                &actual_name,
+                                &committed,
+                                true,
+                            ) {
+                                Ok(p) => p,
+                                Err(fork2_err) => {
+                                    self.record_pending_create_with_grok_companions(
+                                        rel_path,
+                                        &existing.anchor_dir,
+                                        &fork2_rel_dirs,
+                                        &actual_name,
+                                        &committed,
+                                        &retry_key,
+                                        Some(fork2_sid),
+                                        migrated2,
+                                    );
+                                    return Err(VmError::SessionSync(format!(
+                                        "write Grok conflict-preserved fork '{rel_path}': {fork2_err}"
+                                    )));
+                                }
+                            };
+                            self.commit_grok_fork_routing(
+                                &_dest.orig_session_id,
+                                &prev_sid,
+                                &existing.anchor_dir,
+                                &fork2_rel_dirs,
+                                &fork2_sid,
+                                &migrated2,
+                            );
+                            final_rel_dirs = fork2_rel_dirs;
+                            final_path = fork2_path;
+                            final_forked_sid = Some(fork2_sid);
+                        }
+                        Err(err) => {
+                            self.pending_create_sync
+                                .insert(rel_path.to_string(), pending);
+                            return Err(err);
+                        }
+                    }
+                } else if self.agent_id == "codex" {
+                    self.record_session_fork_chain(&_dest.orig_session_id, &prev_sid, fsid);
+                }
+            }
+            existing.rel_dirs = final_rel_dirs;
             existing.filename = actual_name;
-            existing.host_path = path.clone();
+            existing.host_path = final_path.clone();
             existing.guest_committed = end_offset;
             existing.host_committed = committed.len() as u64;
-            existing.host_identity = capture_file_identity(&path).ok();
-            existing.shadow_path = self.write_shadow_copy(&existing.filename, &committed);
+            existing.host_identity = capture_file_identity(&final_path).ok();
+            existing.shadow_path = self.write_shadow_copy(rel_path, &committed);
             existing.fallback_header_bytes = extract_first_jsonl_line_bounded(&committed);
             existing.last_acked_gen_off = Some((generation, end_offset));
             existing.codex_indexed = false;
+            if let Some(fsid) = final_forked_sid {
+                existing.host_session_id = fsid.clone();
+                if self.agent_id == "claude" {
+                    existing.rewritten_session_id = Some(fsid);
+                }
+            } else if self.agent_id == "codex" {
+                existing.host_session_id =
+                    extract_codex_sid_from_rollout_filename(&existing.filename);
+            }
+            if matches!(existing.mode, ArtifactMode::PendingHostCreate) {
+                existing.mode = ArtifactMode::GuestCreated;
+            }
             if let ArtifactMode::LazyCompactFork {
                 compact_guest_bytes,
                 materialized,
@@ -906,6 +3088,285 @@ impl HostSessionProjection {
                 *materialized = true;
                 compact_guest_bytes.clear();
                 compact_guest_bytes.shrink_to_fit();
+            }
+            return Ok(true);
+        }
+
+        // Case 0: Brand-new guest transcript whose earlier chunk(s) only contained
+        // stripped records (e.g. Claude `session-owner` or blank Grok newline) — now
+        // receiving its first substantive turn! Create the native host file cleanly now.
+        if matches!(existing.mode, ArtifactMode::PendingHostCreate) {
+            if start_offset != existing.guest_committed && start_offset != 0 {
+                return Err(VmError::SessionSync(format!(
+                    "discontinuous offset on pending guest transcript '{}': expected {} or 0, got {start_offset}",
+                    existing.filename, existing.guest_committed
+                )));
+            }
+            if host_delta.len() as u64 > MAX_HOST_TRANSCRIPT_BYTES {
+                return Err(VmError::SessionSync(format!(
+                    "new guest transcript '{}' exceeds {MAX_HOST_TRANSCRIPT_BYTES} byte cap",
+                    existing.filename
+                )));
+            }
+            let orig_sid = _dest.orig_session_id.clone();
+            let prev_sid = existing.host_session_id.clone();
+            let deferred_sid = existing.rewritten_session_id.clone();
+            let deferred_claude_sid = (self.agent_id == "claude")
+                .then(|| deferred_sid.clone())
+                .flatten();
+
+            let normalized_codex_bytes;
+            let effective_host_delta = if self.agent_id == "codex"
+                && let Some(ref target_codex_sid) = deferred_sid
+            {
+                // R4 P2-03: Deferred Codex replacement generation starting with
+                // whitespace must rewrite `session_meta.payload.id` identically
+                // to an immediate truncation fork!
+                normalized_codex_bytes =
+                    rewrite_codex_session_meta_id(host_delta, target_codex_sid);
+                normalized_codex_bytes.as_slice()
+            } else {
+                host_delta
+            };
+
+            let mut target_rel_dirs = existing.rel_dirs.clone();
+            let mut initial_forked_sid = deferred_sid.clone();
+            let has_matching_pending = self
+                .pending_create_sync
+                .get(rel_path)
+                .is_some_and(|p| p.retry_key == retry_key);
+            type DeferredGrokPromotion = (String, Vec<(String, Vec<u8>)>);
+            let mut pre_validated_grok_promotion: Option<DeferredGrokPromotion> = None;
+            if self.agent_id == "grok" && target_rel_dirs.len() == 2 {
+                if let Some(active_fork) = self.session_fork_map.get(&orig_sid).cloned() {
+                    target_rel_dirs[1] = active_fork.clone();
+                    initial_forked_sid = Some(active_fork);
+                } else if let Some((pending_rel_dirs, pending_fork_sid)) =
+                    self.pending_grok_fork_map.get(&orig_sid).cloned()
+                {
+                    target_rel_dirs = pending_rel_dirs;
+                    initial_forked_sid = Some(pending_fork_sid.clone());
+                    // R9 P1-02: Apply IDENTICAL pending-fork companion validation &
+                    // refresh to deferred (`PendingHostCreate`) Grok creation BEFORE
+                    // creating the file so an intervening acknowledged turn in
+                    // `orig_sid` is migrated and any native edit in `fork1` forks
+                    // cleanly to `fork2`!
+                    if !has_matching_pending {
+                        let active_prev_sid = self.resolve_active_fork_sid(&orig_sid).to_string();
+                        let prev_migrated = self.previously_migrated_for_fork(&target_rel_dirs);
+                        match self.refresh_grok_companions_into_fork_dir(
+                            &existing.anchor_dir,
+                            &target_rel_dirs,
+                            &orig_sid,
+                            &active_prev_sid,
+                            &existing.filename,
+                            &pending_fork_sid,
+                            &prev_migrated,
+                        )? {
+                            GrokRefreshOutcome::Refreshed(refreshed) => {
+                                pre_validated_grok_promotion = Some((active_prev_sid, refreshed));
+                            }
+                            GrokRefreshOutcome::NativeConflictInFork => {
+                                let host_group =
+                                    target_rel_dirs.first().cloned().ok_or_else(|| {
+                                        VmError::SessionSync(
+                                            "Grok fork missing host group directory".into(),
+                                        )
+                                    })?;
+                                let (fork2_rel_dirs, fork2_sid, migrated2) = self
+                                    .prepare_grok_fork_dir(
+                                        &existing.anchor_dir,
+                                        &[host_group, active_prev_sid.clone()],
+                                        &orig_sid,
+                                        &existing.filename,
+                                        true,
+                                        extra_locks,
+                                    )?;
+                                self.pending_grok_fork_map.insert(
+                                    orig_sid.clone(),
+                                    (fork2_rel_dirs.clone(), fork2_sid.clone()),
+                                );
+                                target_rel_dirs = fork2_rel_dirs;
+                                initial_forked_sid = Some(fork2_sid);
+                                pre_validated_grok_promotion = Some((active_prev_sid, migrated2));
+                            }
+                        }
+                    }
+                } else if !has_matching_pending
+                    && !self.has_materialized_artifact_for_sid(&orig_sid)
+                    && !self
+                        .has_verified_pending_create_in_dir(&existing.anchor_dir, &target_rel_dirs)
+                    && grok_host_dir_has_existing_session(&existing.anchor_dir, &target_rel_dirs)
+                {
+                    let (fork_rel_dirs, fork_sid, _migrated) = self.prepare_grok_fork_dir(
+                        &existing.anchor_dir,
+                        &target_rel_dirs,
+                        &orig_sid,
+                        &existing.filename,
+                        false,
+                        extra_locks,
+                    )?;
+                    self.pending_grok_fork_map
+                        .insert(orig_sid.clone(), (fork_rel_dirs.clone(), fork_sid.clone()));
+                    target_rel_dirs = fork_rel_dirs;
+                    initial_forked_sid = Some(fork_sid);
+                }
+            }
+
+            let (mut actual_rel_dirs, actual_name, mut written_path, committed, mut forked_sid) =
+                self.create_transcript_exclusive_or_fork(
+                    rel_path,
+                    &existing.anchor_dir,
+                    &target_rel_dirs,
+                    &existing.filename,
+                    &orig_sid,
+                    effective_host_delta,
+                    &retry_key,
+                    true,
+                    initial_forked_sid,
+                    "create native host transcript",
+                    extra_locks,
+                )?;
+            // Run sidecar migrations & fork routing BEFORE mutating `existing.*`
+            // so any migration failure retries cleanly instead of publishing ACK state!
+            let mut effective_fsid = forked_sid.take().or(deferred_claude_sid);
+            if let Some(ref fsid) = effective_fsid.clone() {
+                if self.agent_id == "claude" && actual_rel_dirs.len() == 1 && fsid != &orig_sid {
+                    if let Err(err) = self.migrate_tracked_claude_sidecars_to_fork(
+                        &orig_sid,
+                        &prev_sid,
+                        fsid,
+                        &existing.anchor_dir,
+                        &actual_rel_dirs[0],
+                    ) {
+                        self.record_pending_create_if_written(
+                            rel_path,
+                            &existing.anchor_dir,
+                            &actual_rel_dirs,
+                            &actual_name,
+                            &committed,
+                            &retry_key,
+                            Some(fsid.clone()),
+                        );
+                        return Err(err);
+                    }
+                    self.record_session_fork_chain(&orig_sid, &prev_sid, fsid);
+                } else if self.agent_id == "grok"
+                    && fsid != &orig_sid
+                    && self.pending_grok_fork_map.contains_key(&orig_sid)
+                {
+                    if let Some((active_prev_sid, refreshed)) = pre_validated_grok_promotion {
+                        self.commit_grok_fork_routing(
+                            &orig_sid,
+                            &active_prev_sid,
+                            &existing.anchor_dir,
+                            &actual_rel_dirs,
+                            fsid,
+                            &refreshed,
+                        );
+                    } else {
+                        let active_prev_sid = self.resolve_active_fork_sid(&orig_sid).to_string();
+                        let prev_migrated = self.previously_migrated_for_fork(&actual_rel_dirs);
+                        match self.refresh_grok_companions_into_fork_dir(
+                            &existing.anchor_dir,
+                            &actual_rel_dirs,
+                            &orig_sid,
+                            &active_prev_sid,
+                            &actual_name,
+                            fsid,
+                            &prev_migrated,
+                        )? {
+                            GrokRefreshOutcome::Refreshed(refreshed) => {
+                                self.commit_grok_fork_routing(
+                                    &orig_sid,
+                                    &active_prev_sid,
+                                    &existing.anchor_dir,
+                                    &actual_rel_dirs,
+                                    fsid,
+                                    &refreshed,
+                                );
+                            }
+                            GrokRefreshOutcome::NativeConflictInFork => {
+                                let host_group =
+                                    actual_rel_dirs.first().cloned().ok_or_else(|| {
+                                        VmError::SessionSync(
+                                            "Grok fork missing host group directory".into(),
+                                        )
+                                    })?;
+                                let (fork2_rel_dirs, fork2_sid, migrated2) = self
+                                    .prepare_grok_fork_dir(
+                                        &existing.anchor_dir,
+                                        &[host_group, active_prev_sid.clone()],
+                                        &orig_sid,
+                                        &actual_name,
+                                        true,
+                                        extra_locks,
+                                    )?;
+                                self.pending_grok_fork_map.insert(
+                                    orig_sid.clone(),
+                                    (fork2_rel_dirs.clone(), fork2_sid.clone()),
+                                );
+                                let fork2_refs: Vec<&str> =
+                                    fork2_rel_dirs.iter().map(String::as_str).collect();
+                                let fork2_path = write_regular_file_under_anchor(
+                                    &existing.anchor_dir,
+                                    &fork2_refs,
+                                    &actual_name,
+                                    &committed,
+                                    true,
+                                )
+                                .map_err(|e| {
+                                    self.record_pending_create_with_grok_companions(
+                                        rel_path,
+                                        &existing.anchor_dir,
+                                        &fork2_rel_dirs,
+                                        &actual_name,
+                                        &committed,
+                                        &retry_key,
+                                        Some(fork2_sid.clone()),
+                                        migrated2.clone(),
+                                    );
+                                    VmError::SessionSync(format!(
+                                        "write Grok conflict-preserved fork '{rel_path}': {e}"
+                                    ))
+                                })?;
+                                self.commit_grok_fork_routing(
+                                    &orig_sid,
+                                    &active_prev_sid,
+                                    &existing.anchor_dir,
+                                    &fork2_rel_dirs,
+                                    &fork2_sid,
+                                    &migrated2,
+                                );
+                                actual_rel_dirs = fork2_rel_dirs;
+                                written_path = fork2_path;
+                                effective_fsid = Some(fork2_sid);
+                            }
+                        }
+                    }
+                } else if self.agent_id == "codex" && fsid != &orig_sid {
+                    self.record_session_fork_chain(&orig_sid, &prev_sid, fsid);
+                }
+            }
+            existing.mode = ArtifactMode::GuestCreated;
+            existing.rel_dirs = actual_rel_dirs;
+            existing.filename = actual_name;
+            existing.host_path = written_path.clone();
+            existing.guest_committed = end_offset;
+            existing.host_committed = committed.len() as u64;
+            existing.host_identity = capture_file_identity(&written_path).ok();
+            existing.shadow_path = self.write_shadow_copy(rel_path, &committed);
+            existing.fallback_header_bytes = extract_first_jsonl_line_bounded(&committed);
+            existing.last_acked_gen_off = Some((generation, end_offset));
+            existing.codex_indexed = false;
+            if let Some(fsid) = effective_fsid {
+                existing.host_session_id = fsid.clone();
+                if self.agent_id == "claude" {
+                    existing.rewritten_session_id = Some(fsid);
+                }
+            } else if self.agent_id == "codex" {
+                existing.host_session_id =
+                    extract_codex_sid_from_rollout_filename(&existing.filename);
             }
             return Ok(true);
         }
@@ -938,25 +3399,39 @@ impl HostSessionProjection {
                 )));
             }
             let retry_key = make_create_retry_key(generation, start_offset, host_delta);
-            let (fname, path, committed) = self.create_exclusive_or_fork_with_sync_retry(
-                rel_path,
-                &existing.anchor_dir,
-                &existing.rel_dirs,
-                &existing.filename,
-                &combined,
-                &retry_key,
-                true,
-                false,
-                "materialize compact fork on host",
-            )?;
+            let compact_orig_sid = existing.host_session_id.clone();
+            let (actual_rel_dirs, fname, path, committed, forked_sid) = self
+                .create_transcript_exclusive_or_fork(
+                    rel_path,
+                    &existing.anchor_dir,
+                    &existing.rel_dirs,
+                    &existing.filename,
+                    &compact_orig_sid,
+                    &combined,
+                    &retry_key,
+                    true,
+                    None,
+                    "materialize compact fork on host",
+                    extra_locks,
+                )?;
+            if let Some(ref fsid) = forked_sid {
+                self.record_session_fork_chain(&_dest.orig_session_id, &compact_orig_sid, fsid);
+            }
+            existing.rel_dirs = actual_rel_dirs;
             existing.filename = fname;
             existing.host_path = path.clone();
             existing.guest_committed = end_offset;
             existing.host_committed = committed.len() as u64;
             existing.host_identity = capture_file_identity(&path).ok();
-            existing.shadow_path = self.write_shadow_copy(&existing.filename, &committed);
+            existing.shadow_path = self.write_shadow_copy(rel_path, &committed);
             existing.fallback_header_bytes = extract_first_jsonl_line_bounded(&committed);
             existing.last_acked_gen_off = Some((generation, end_offset));
+            if let Some(fsid) = forked_sid {
+                existing.host_session_id = fsid.clone();
+                if self.agent_id == "claude" {
+                    existing.rewritten_session_id = Some(fsid);
+                }
+            }
             *materialized = true;
             compact_guest_bytes.clear();
             compact_guest_bytes.shrink_to_fit();
@@ -966,42 +3441,166 @@ impl HostSessionProjection {
         // Case 2: Guest truncated or replaced a tracked file (`start_offset == 0` when
         // `guest_committed > 0`). NEVER clobber existing host history — fork cleanly!
         if start_offset == 0 && existing.guest_committed > 0 {
-            let fork_name = make_conflict_fork_filename(&existing.filename);
-            let fork_bytes = if self.agent_id == "codex" {
-                let fork_sid = extract_codex_sid_from_rollout_filename(&fork_name);
-                let normalized = transform_jsonl_bytes(
-                    host_delta,
-                    &self.store_spec,
-                    "/workspace",
-                    &self.host_workspace_norm,
-                    Some(&self.codex_native_provider),
-                );
-                rewrite_codex_session_meta_id(&normalized, &fork_sid)
-            } else {
-                host_delta.to_vec()
-            };
+            // P2 #11 & P1-07: If a replacement generation begins with ONLY stripped records
+            // (e.g. Claude `session-owner`), defer fork file creation until substantive
+            // content arrives AND immediately assign the fork SID so subsequent turns
+            // rewrite `sessionId` and migrate sidecars cleanly!
+            if host_delta.is_empty() {
+                existing.mode = ArtifactMode::PendingHostCreate;
+                existing.guest_committed = end_offset;
+                existing.last_acked_gen_off = Some((generation, end_offset));
+                if self.agent_id != "grok" {
+                    let fork_name = make_conflict_fork_filename(&existing.filename);
+                    if self.agent_id == "claude" && existing.rel_dirs.len() == 1 {
+                        let fsid = fork_name.trim_end_matches(".jsonl").to_string();
+                        existing.rewritten_session_id = Some(fsid);
+                    } else if self.agent_id == "codex" {
+                        let fsid = extract_codex_sid_from_rollout_filename(&fork_name);
+                        existing.rewritten_session_id = Some(fsid);
+                    }
+                    existing.filename = fork_name;
+                }
+                return Ok(false);
+            }
+            let orig_sid = _dest.orig_session_id.clone();
+            let prev_sid = existing.host_session_id.clone();
+            let (fork_rel_dirs, fork_name, fork_bytes, forked_sid, migrated_grok) =
+                if self.agent_id == "grok" {
+                    let (rel_dirs, fsid, migrated) = self.prepare_grok_fork_dir(
+                        &existing.anchor_dir,
+                        &existing.rel_dirs,
+                        &orig_sid,
+                        &existing.filename,
+                        true,
+                        extra_locks,
+                    )?;
+                    self.pending_grok_fork_map
+                        .insert(orig_sid.clone(), (rel_dirs.clone(), fsid.clone()));
+                    (
+                        rel_dirs,
+                        existing.filename.clone(),
+                        host_delta.to_vec(),
+                        Some(fsid),
+                        migrated,
+                    )
+                } else {
+                    let fork_name = make_conflict_fork_filename(&existing.filename);
+                    if self.agent_id == "codex" {
+                        let fork_sid = extract_codex_sid_from_rollout_filename(&fork_name);
+                        let normalized = transform_jsonl_bytes(
+                            host_delta,
+                            &self.store_spec,
+                            "/workspace",
+                            &self.host_workspace_norm,
+                            Some(&self.codex_native_provider),
+                        );
+                        let rewritten = rewrite_codex_session_meta_id(&normalized, &fork_sid);
+                        (
+                            existing.rel_dirs.clone(),
+                            fork_name,
+                            rewritten,
+                            Some(fork_sid),
+                            Vec::new(),
+                        )
+                    } else if self.agent_id == "claude" && existing.rel_dirs.len() == 1 {
+                        let fork_sid = fork_name.trim_end_matches(".jsonl").to_string();
+                        let rewritten = rewrite_claude_session_id_only(host_delta, &fork_sid);
+                        (
+                            existing.rel_dirs.clone(),
+                            fork_name,
+                            rewritten,
+                            Some(fork_sid),
+                            Vec::new(),
+                        )
+                    } else {
+                        (
+                            existing.rel_dirs.clone(),
+                            fork_name,
+                            host_delta.to_vec(),
+                            None,
+                            Vec::new(),
+                        )
+                    }
+                };
             let retry_key = make_create_retry_key(generation, start_offset, host_delta);
-            let (actual_name, fork_path, committed) = self
+            let (actual_name, fork_path, committed) = match self
                 .create_exclusive_or_fork_with_sync_retry(
                     rel_path,
                     &existing.anchor_dir,
-                    &existing.rel_dirs,
+                    &fork_rel_dirs,
                     &fork_name,
                     &fork_bytes,
                     &retry_key,
                     false,
                     false,
+                    forked_sid.clone(),
                     "write truncation fork",
-                )?;
+                ) {
+                Ok(res) => res,
+                Err(err) => {
+                    if !migrated_grok.is_empty()
+                        && let Some(pending) = self.pending_create_sync.get_mut(rel_path)
+                    {
+                        pending.migrated_grok_companions = migrated_grok;
+                    }
+                    return Err(err);
+                }
+            };
+            if self.agent_id == "claude"
+                && let Some(ref fsid) = forked_sid
+                && fork_rel_dirs.len() == 1
+            {
+                if let Err(err) = self.migrate_tracked_claude_sidecars_to_fork(
+                    &orig_sid,
+                    &prev_sid,
+                    fsid,
+                    &existing.anchor_dir,
+                    &fork_rel_dirs[0],
+                ) {
+                    self.record_pending_create_if_written(
+                        rel_path,
+                        &existing.anchor_dir,
+                        &fork_rel_dirs,
+                        &actual_name,
+                        &committed,
+                        &retry_key,
+                        forked_sid.clone(),
+                    );
+                    return Err(err);
+                }
+                self.record_session_fork_chain(&orig_sid, &prev_sid, fsid);
+            } else if self.agent_id == "grok"
+                && let Some(ref fsid) = forked_sid
+            {
+                self.commit_grok_fork_routing(
+                    &orig_sid,
+                    &prev_sid,
+                    &existing.anchor_dir,
+                    &fork_rel_dirs,
+                    fsid,
+                    &migrated_grok,
+                );
+            } else if self.agent_id == "codex"
+                && let Some(ref fsid) = forked_sid
+            {
+                self.record_session_fork_chain(&orig_sid, &prev_sid, fsid);
+            }
+            existing.rel_dirs = fork_rel_dirs;
             existing.filename = actual_name;
             existing.host_path = fork_path.clone();
             existing.guest_committed = end_offset;
             existing.host_committed = committed.len() as u64;
             existing.host_identity = capture_file_identity(&fork_path).ok();
-            existing.shadow_path = self.write_shadow_copy(&existing.filename, &committed);
+            existing.shadow_path = self.write_shadow_copy(rel_path, &committed);
             existing.fallback_header_bytes = extract_first_jsonl_line_bounded(&committed);
             existing.last_acked_gen_off = Some((generation, end_offset));
             existing.codex_indexed = false;
+            if let Some(fsid) = forked_sid {
+                existing.host_session_id = fsid.clone();
+                if self.agent_id == "claude" {
+                    existing.rewritten_session_id = Some(fsid);
+                }
+            }
             return Ok(true);
         }
 
@@ -1030,49 +3629,152 @@ impl HostSessionProjection {
             existing.host_identity.is_some() && live_id.as_ref() == existing.host_identity.as_ref();
 
         if !host_intact {
-            // Preserve BOTH the external host changes AND the full guest conversation
-            // history in a self-contained sibling conflict fork!
-            let fork_name = make_conflict_fork_filename(&existing.filename);
+            // Preserve BOTH the external host changes AND the verified complete
+            // pre-divergence conversation history in an independent sibling fork!
+            // Fail closed (NEVER synthesize a line-1-only lossy fork) if the full
+            // prefix cannot be reconstructed and hash-verified.
             let mut fork_bytes =
-                self.reconstruct_host_prefix_for_fork(existing, live_id.as_ref(), &fork_name);
-            fork_bytes.extend_from_slice(host_delta);
-            if self.agent_id == "codex" {
-                let fork_sid = extract_codex_sid_from_rollout_filename(&fork_name);
-                fork_bytes = rewrite_codex_session_meta_id(&fork_bytes, &fork_sid);
+                self.reconstruct_host_prefix_for_fork(existing, live_id.as_ref())?;
+            if !fork_bytes.is_empty() && !fork_bytes.ends_with(b"\n") && !host_delta.is_empty() {
+                fork_bytes.push(b'\n');
             }
+            fork_bytes.extend_from_slice(host_delta);
+
+            let orig_sid = _dest.orig_session_id.clone();
+            let prev_sid = existing.host_session_id.clone();
+            let (fork_rel_dirs, fork_name, forked_sid, migrated_grok) = if self.agent_id == "grok" {
+                let (rel_dirs, fsid, migrated) = self.prepare_grok_fork_dir(
+                    &existing.anchor_dir,
+                    &existing.rel_dirs,
+                    &orig_sid,
+                    &existing.filename,
+                    true,
+                    extra_locks,
+                )?;
+                self.pending_grok_fork_map
+                    .insert(orig_sid.clone(), (rel_dirs.clone(), fsid.clone()));
+                (rel_dirs, existing.filename.clone(), Some(fsid), migrated)
+            } else {
+                let fork_name = make_conflict_fork_filename(&existing.filename);
+                if self.agent_id == "codex" {
+                    let fork_sid = extract_codex_sid_from_rollout_filename(&fork_name);
+                    fork_bytes = rewrite_codex_session_meta_id(&fork_bytes, &fork_sid);
+                    (
+                        existing.rel_dirs.clone(),
+                        fork_name,
+                        Some(fork_sid),
+                        Vec::new(),
+                    )
+                } else if self.agent_id == "claude" && existing.rel_dirs.len() == 1 {
+                    let fork_sid = fork_name.trim_end_matches(".jsonl").to_string();
+                    fork_bytes = rewrite_claude_session_id_only(&fork_bytes, &fork_sid);
+                    (
+                        existing.rel_dirs.clone(),
+                        fork_name,
+                        Some(fork_sid),
+                        Vec::new(),
+                    )
+                } else {
+                    (existing.rel_dirs.clone(), fork_name, None, Vec::new())
+                }
+            };
             let retry_key = make_create_retry_key(generation, start_offset, host_delta);
-            let (actual_name, fork_path, committed) = self
+            let (actual_name, fork_path, committed) = match self
                 .create_exclusive_or_fork_with_sync_retry(
                     rel_path,
                     &existing.anchor_dir,
-                    &existing.rel_dirs,
+                    &fork_rel_dirs,
                     &fork_name,
                     &fork_bytes,
                     &retry_key,
                     false,
                     false,
+                    forked_sid.clone(),
                     "write conflict fork after external host edit",
-                )?;
+                ) {
+                Ok(res) => res,
+                Err(err) => {
+                    if !migrated_grok.is_empty()
+                        && let Some(pending) = self.pending_create_sync.get_mut(rel_path)
+                    {
+                        pending.migrated_grok_companions = migrated_grok;
+                    }
+                    return Err(err);
+                }
+            };
+            if self.agent_id == "claude"
+                && let Some(ref fsid) = forked_sid
+                && fork_rel_dirs.len() == 1
+            {
+                if let Err(err) = self.migrate_tracked_claude_sidecars_to_fork(
+                    &orig_sid,
+                    &prev_sid,
+                    fsid,
+                    &existing.anchor_dir,
+                    &fork_rel_dirs[0],
+                ) {
+                    self.record_pending_create_if_written(
+                        rel_path,
+                        &existing.anchor_dir,
+                        &fork_rel_dirs,
+                        &actual_name,
+                        &committed,
+                        &retry_key,
+                        forked_sid.clone(),
+                    );
+                    return Err(err);
+                }
+                self.record_session_fork_chain(&orig_sid, &prev_sid, fsid);
+            } else if self.agent_id == "grok"
+                && let Some(ref fsid) = forked_sid
+            {
+                self.commit_grok_fork_routing(
+                    &orig_sid,
+                    &prev_sid,
+                    &existing.anchor_dir,
+                    &fork_rel_dirs,
+                    fsid,
+                    &migrated_grok,
+                );
+            } else if self.agent_id == "codex"
+                && let Some(ref fsid) = forked_sid
+            {
+                self.record_session_fork_chain(&orig_sid, &prev_sid, fsid);
+            }
+            existing.rel_dirs = fork_rel_dirs;
             existing.filename = actual_name;
             existing.host_path = fork_path.clone();
             existing.guest_committed = end_offset;
             existing.host_committed = committed.len() as u64;
             existing.host_identity = capture_file_identity(&fork_path).ok();
-            existing.shadow_path = self.write_shadow_copy(&existing.filename, &committed);
+            existing.shadow_path = self.write_shadow_copy(rel_path, &committed);
             existing.fallback_header_bytes = extract_first_jsonl_line_bounded(&committed);
             existing.last_acked_gen_off = Some((generation, end_offset));
             existing.codex_indexed = false;
+            if let Some(fsid) = forked_sid {
+                existing.host_session_id = fsid.clone();
+                if self.agent_id == "claude" {
+                    existing.rewritten_session_id = Some(fsid);
+                }
+            }
             return Ok(true);
         }
 
         let mut wrote = false;
         if !host_delta.is_empty() {
+            // Ensure existing host file ends with LF before appending JSONL delta so
+            // unterminated native/restored files can NEVER suffer `}{` line corruption!
+            let append_bytes = prepare_jsonl_append_bytes(
+                &existing.host_path,
+                existing.host_committed,
+                host_delta,
+            )?;
             let rel_refs: Vec<&str> = existing.rel_dirs.iter().map(String::as_str).collect();
             let new_len = append_regular_file_under_anchor(
                 &existing.anchor_dir,
                 &rel_refs,
                 &existing.filename,
-                host_delta,
+                &append_bytes,
             )
             .map_err(|e| {
                 VmError::SessionSync(format!(
@@ -1082,8 +3784,12 @@ impl HostSessionProjection {
             })?;
             existing.host_committed = new_len;
             existing.host_identity = capture_file_identity(&existing.host_path).ok();
-            if let Some(ref shadow) = existing.shadow_path {
-                append_shadow_bytes(shadow, host_delta);
+            if let Some(ref shadow) = existing.shadow_path
+                && !append_shadow_bytes(shadow, &append_bytes)
+            {
+                // Do not retain a stale/short shadow; rebuild or drop it so conflict
+                // recovery always relies on verified hashes.
+                existing.shadow_path = None;
             }
             wrote = true;
         }
@@ -1102,20 +3808,40 @@ impl HostSessionProjection {
         only_priority: bool,
         total_bytes: &mut u64,
     ) {
-        let projects_root = self.real_home.join(".claude").join("projects");
+        let requested_prefix = priority_resume_id.map(str::trim).filter(|s| !s.is_empty());
+        let projects_root = self.provider_home_dir.join("projects");
         if !is_real_dir(&projects_root) {
+            if let Some(req) = requested_prefix {
+                self.priority_resume_error = Some(format!(
+                    "explicit Claude `--resume {req}` failed: host Claude projects directory `{}` does not exist",
+                    projects_root.display()
+                ));
+            }
             return;
         }
         let slug = project_dir_key(&self.host_workspace);
         let pdir = projects_root.join(&slug);
         if !is_real_dir(&pdir) {
+            if let Some(req) = requested_prefix {
+                self.priority_resume_error = Some(format!(
+                    "explicit Claude `--resume {req}` failed: no Claude sessions found for workspace `{}`",
+                    self.host_workspace.display()
+                ));
+            }
             return;
         }
 
-        let mut candidates: Vec<(bool, SystemTime, String, PathBuf, u64)> = Vec::new();
         let Ok(entries) = fs::read_dir(&pdir) else {
+            if let Some(req) = requested_prefix {
+                self.priority_resume_error = Some(format!(
+                    "explicit Claude `--resume {req}` failed: could not read `{}`",
+                    pdir.display()
+                ));
+            }
             return;
         };
+        let mut raw_entries: Vec<(String, PathBuf)> = Vec::new();
+        let mut existing_stems: BTreeSet<String> = BTreeSet::new();
         for entry in entries.flatten() {
             let path = entry.path();
             let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
@@ -1124,31 +3850,91 @@ impl HostSessionProjection {
             if fname.starts_with('.') || !fname.ends_with(".jsonl") || fname.starts_with("agent-") {
                 continue;
             }
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
-                continue;
-            }
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
             if !is_safe_session_segment(stem) {
                 continue;
             }
+            existing_stems.insert(stem.to_string());
+            raw_entries.push((stem.to_string(), path));
+        }
+
+        // R5 P2-01 / R6 P2-01 / R7 P2-03: Precompute deterministic compact-fork
+        // chains WITHOUT an 8-hop cap from BOTH `req` AND EVERY on-disk stem
+        // starting with `req` (even when an empty/invalid exact `<req>.jsonl`
+        // exists on disk!) so `only_priority` filtering NEVER drops an existing
+        // compact fork derived from a prefix-matched full SID!
+        let mut requested_chain: BTreeSet<String> = BTreeSet::new();
+        if let Some(req) = requested_prefix {
+            let mut chain_seeds: Vec<String> = vec![req.to_string()];
+            for stem in &existing_stems {
+                if stem.starts_with(req) && stem != req {
+                    chain_seeds.push(stem.clone());
+                }
+            }
+            for seed in chain_seeds {
+                requested_chain.insert(seed.clone());
+                let mut cur = seed;
+                let mut hops = 0usize;
+                loop {
+                    let next = deterministic_compact_fork_uuid("claude", &cur);
+                    if next == cur || !requested_chain.insert(next.clone()) {
+                        break;
+                    }
+                    hops += 1;
+                    if !existing_stems.contains(&next) && hops >= 16 {
+                        break;
+                    }
+                    cur = next;
+                }
+            }
+        }
+
+        let mut candidates: Vec<(bool, SystemTime, String, PathBuf, u64)> = Vec::new();
+        let mut requested_workspace_mismatch = false;
+        for (stem, path) in raw_entries {
+            if only_priority
+                && let Some(req) = requested_prefix
+                && !requested_chain.contains(&stem)
+                && !stem.starts_with(req)
+            {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+                continue;
+            }
             // Verify exact workspace match when `cwd` is present (since `project_dir_key`
             // maps `/` and `-` identically and can collide across sibling paths).
             if !claude_jsonl_matches_exact_workspace(&path, &self.host_workspace_norm) {
+                if requested_prefix.is_some_and(|r| stem == r || stem.starts_with(r)) {
+                    requested_workspace_mismatch = true;
+                }
                 continue;
             }
-            let is_priority = priority_resume_id.is_some_and(|p| p.trim() == stem);
+            let is_priority = requested_prefix.is_some_and(|p| p == stem);
+            // R8 P2-05: A nonempty whitespace-only (or stripped-only) exact
+            // `<prefix>.jsonl` MUST NOT steal exact-match priority and suppress
+            // valid full-ID prefix resolution (and its compact fork)!
+            if is_priority
+                && !claude_jsonl_has_projectable_record(
+                    &path,
+                    &self.store_spec,
+                    &self.host_workspace_norm,
+                )
+            {
+                continue;
+            }
             let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-            candidates.push((is_priority, mtime, stem.to_string(), path, meta.len()));
+            candidates.push((is_priority, mtime, stem, path, meta.len()));
         }
 
         // Support unambiguous prefix matching for `--resume <short-prefix>` when no exact ID matches.
-        let requested_prefix = priority_resume_id.map(str::trim).filter(|s| !s.is_empty());
         let mut prefix_matched_sid: Option<String> = None;
+        let mut ambiguous_prefix_count = 0usize;
         if let Some(req) = requested_prefix
             && !candidates.iter().any(|c| c.0)
         {
@@ -1162,26 +3948,36 @@ impl HostSessionProjection {
                 let idx = matching_indices[0];
                 candidates[idx].0 = true;
                 prefix_matched_sid = Some(candidates[idx].2.clone());
+            } else if matching_indices.len() > 1 {
+                ambiguous_prefix_count = matching_indices.len();
             }
         }
 
         // Promote the ENTIRE multi-generation deterministic compact-fork chain
-        // starting from the resolved full SID (e.g. giant A -> giant B -> materialized C)
-        // BEFORE applying the 40-session cap or `only_priority` filtering!
+        // starting from the resolved full SID (unbounded with cycle guard) BEFORE
+        // applying the 40-session cap or `only_priority` filtering!
         let resolved_requested_sid = prefix_matched_sid.as_deref().or(requested_prefix);
-        let mut chain_cur = resolved_requested_sid.map(str::to_string);
-        for _ in 0..8 {
-            let Some(cur) = chain_cur else { break };
-            let next_fork = deterministic_compact_fork_uuid("claude", &cur);
-            if next_fork == cur {
-                break;
-            }
-            for c in &mut candidates {
-                if c.2 == next_fork {
-                    c.0 = true;
+        if let Some(start_sid) = resolved_requested_sid {
+            let mut visited_chain: BTreeSet<String> = BTreeSet::new();
+            visited_chain.insert(start_sid.to_string());
+            let mut cur = start_sid.to_string();
+            let mut hops = 0usize;
+            loop {
+                let next_fork = deterministic_compact_fork_uuid("claude", &cur);
+                if next_fork == cur || !visited_chain.insert(next_fork.clone()) {
+                    break;
                 }
+                for c in &mut candidates {
+                    if c.2 == next_fork {
+                        c.0 = true;
+                    }
+                }
+                hops += 1;
+                if !existing_stems.contains(&next_fork) && hops >= 16 {
+                    break;
+                }
+                cur = next_fork;
             }
-            chain_cur = Some(next_fork);
         }
 
         candidates.sort_by(|a, b| {
@@ -1201,6 +3997,7 @@ impl HostSessionProjection {
 
         let mut projected_sessions = 0usize;
         let mut deferred_subagents: Vec<(String, u64)> = Vec::new();
+        let mut priority_failure_detail: Option<String> = None;
         for (is_priority, mtime, sid, host_path, host_len) in candidates {
             if only_priority && !is_priority {
                 continue;
@@ -1208,7 +4005,6 @@ impl HostSessionProjection {
             if !is_priority && projected_sessions >= MAX_PROJECTED_SESSIONS {
                 break;
             }
-            let mtime_secs = system_time_to_unix_secs(mtime);
             let is_most_recent = most_recent_sid.as_deref() == Some(sid.as_str());
             let is_protected_primary = is_priority || is_most_recent;
             let effective_same_sid_max = if is_protected_primary {
@@ -1220,12 +4016,18 @@ impl HostSessionProjection {
             };
 
             if host_len <= effective_same_sid_max {
-                let Ok(raw) = fs::read(&host_path) else {
+                let Some((raw, id, snap_mtime)) =
+                    self.read_locked_stable_host_snapshot(&host_path, effective_same_sid_max)
+                else {
+                    if is_priority {
+                        priority_failure_detail = Some(format!(
+                            "could not read a stable snapshot of `{}` (file changed concurrently or exceeded size limit)",
+                            host_path.display()
+                        ));
+                    }
                     continue;
                 };
-                if raw.len() as u64 != host_len {
-                    continue;
-                }
+                let mtime_secs = system_time_to_unix_secs(snap_mtime);
                 let guest_bytes = transform_jsonl_bytes(
                     &raw,
                     &self.store_spec,
@@ -1234,6 +4036,12 @@ impl HostSessionProjection {
                     None,
                 );
                 if guest_bytes.is_empty() {
+                    if is_priority {
+                        priority_failure_detail = Some(format!(
+                            "transcript `{}` contained no projectable records",
+                            host_path.display()
+                        ));
+                    }
                     continue;
                 }
                 if !is_protected_primary
@@ -1245,7 +4053,7 @@ impl HostSessionProjection {
                 let guest_rel = format!(".claude/projects/-workspace/{sid}.jsonl");
                 let guest_len = guest_bytes.len() as u64;
                 let sha = sha256_bytes_hex(&guest_bytes);
-                let id = capture_file_identity(&host_path).ok();
+                let stable_host_len = raw.len() as u64;
 
                 if let (Some(req), Some(matched)) =
                     (requested_prefix, prefix_matched_sid.as_deref())
@@ -1264,12 +4072,14 @@ impl HostSessionProjection {
                         filename: format!("{sid}.jsonl"),
                         host_path: host_path.clone(),
                         guest_committed: guest_len,
-                        host_committed: host_len,
-                        host_identity: id,
+                        host_committed: stable_host_len,
+                        host_identity: Some(id),
                         shadow_path: self.write_shadow_copy(&guest_rel, &raw),
                         fallback_header_bytes: extract_first_jsonl_line_bounded(&raw),
                         last_acked_gen_off: None,
                         codex_indexed: false,
+                        rewritten_session_id: None,
+                        host_session_id: sid.clone(),
                     },
                 );
                 self.seeds.push(ProjectedSeedFile {
@@ -1291,9 +4101,7 @@ impl HostSessionProjection {
             } else {
                 // Oversized host transcript (>16 MiB for priority/most-recent, or >4 MiB
                 // for non-priority background siblings): use lazily cached compact projection!
-                // Background-only compaction uses a distinct deterministic fork namespace
-                // (`"claude-bg"`) so an older materialized 4 MiB background fork can NEVER
-                // shadow a later explicit `--resume <sid>` after the original log grew >16 MiB.
+                let mtime_secs = system_time_to_unix_secs(mtime);
                 let fork_ns = claude_compact_fork_namespace(
                     effective_same_sid_max,
                     self.store_spec.same_sid_max_bytes,
@@ -1302,9 +4110,6 @@ impl HostSessionProjection {
                 let guest_rel = format!(".claude/projects/-workspace/{fork_sid}.jsonl");
                 let fork_host_path = pdir.join(format!("{fork_sid}.jsonl"));
 
-                // If a materialized compact fork already exists on the host (from a prior
-                // session that resumed this giant log), do NOT emit a duplicate seed or
-                // overwrite its DirectSameSid tracker — simply map `orig_sid -> fork_sid`!
                 if fork_host_path.is_file() || self.artifacts.contains_key(&guest_rel) {
                     self.resume_sid_remaps.insert(sid.clone(), fork_sid.clone());
                     if let (Some(req), Some(matched)) =
@@ -1324,6 +4129,12 @@ impl HostSessionProjection {
                     mtime,
                     effective_same_sid_max,
                 ) else {
+                    if is_priority {
+                        priority_failure_detail = Some(format!(
+                            "failed to compact oversized Claude transcript `{}` ({host_len} bytes) for VM projection",
+                            host_path.display()
+                        ));
+                    }
                     continue;
                 };
                 if compact_guest_bytes.is_empty()
@@ -1331,6 +4142,12 @@ impl HostSessionProjection {
                         && total_bytes.saturating_add(compact_guest_bytes.len() as u64)
                             > MAX_PROJECTED_TOTAL_BYTES)
                 {
+                    if is_priority && compact_guest_bytes.is_empty() {
+                        priority_failure_detail = Some(format!(
+                            "compacted Claude transcript `{}` produced empty output",
+                            host_path.display()
+                        ));
+                    }
                     continue;
                 }
                 let guest_len = compact_guest_bytes.len() as u64;
@@ -1362,6 +4179,8 @@ impl HostSessionProjection {
                         fallback_header_bytes: Vec::new(),
                         last_acked_gen_off: None,
                         codex_indexed: false,
+                        rewritten_session_id: None,
+                        host_session_id: fork_sid.clone(),
                     },
                 );
                 self.seeds.push(ProjectedSeedFile {
@@ -1379,10 +4198,37 @@ impl HostSessionProjection {
         }
 
         // Now project deferred Claude `<sid>/subagents/*.jsonl` sidecars strictly
-        // within the remaining `MAX_PROJECTED_TOTAL_BYTES` (160 MiB) budget so
-        // sidecars can never starve primary transcripts or exhaust the 256 MiB tmpfs.
+        // within the remaining `MAX_PROJECTED_TOTAL_BYTES` (160 MiB) budget.
         for (sid, max_file_bytes) in deferred_subagents {
             self.prepare_claude_subagents(&projects_root, &slug, &sid, max_file_bytes, total_bytes);
+        }
+
+        if let Some(req) = requested_prefix {
+            let effective_sid = self.remap_resume_session_id(req).unwrap_or(req);
+            let seeded_requested = self.seeds.iter().any(|s| {
+                s.is_priority && (s.guest_session_id == effective_sid || s.source_session_id == req)
+            });
+            if !seeded_requested {
+                let reason = if ambiguous_prefix_count > 1 {
+                    format!(
+                        "explicit Claude `--resume {req}` is ambiguous ({ambiguous_prefix_count} matching sessions in workspace `{}`); pass the full session ID",
+                        self.host_workspace.display()
+                    )
+                } else if let Some(detail) = priority_failure_detail {
+                    format!("explicit Claude `--resume {req}` could not be projected: {detail}")
+                } else if requested_workspace_mismatch {
+                    format!(
+                        "explicit Claude `--resume {req}` belongs to a different workspace than `{}`",
+                        self.host_workspace.display()
+                    )
+                } else {
+                    format!(
+                        "explicit Claude `--resume {req}` was not found in host Claude sessions for workspace `{}`",
+                        self.host_workspace.display()
+                    )
+                };
+                self.priority_resume_error = Some(reason);
+            }
         }
     }
 
@@ -1409,17 +4255,9 @@ impl HostSessionProjection {
             if fname.starts_with('.') || !fname.ends_with(".jsonl") {
                 continue;
             }
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink()
-                || !meta.is_file()
-                || meta.len() == 0
-                || meta.len() > max_file_bytes
-            {
-                continue;
-            }
-            let Ok(raw) = fs::read(&path) else {
+            let Some((raw, id, snap_mtime)) =
+                self.read_locked_stable_host_snapshot(&path, max_file_bytes)
+            else {
                 continue;
             };
             let guest_bytes = transform_jsonl_bytes(
@@ -1437,8 +4275,8 @@ impl HostSessionProjection {
             let guest_rel = format!(".claude/projects/-workspace/{sid}/subagents/{fname}");
             let guest_len = guest_bytes.len() as u64;
             let sha = sha256_bytes_hex(&guest_bytes);
-            let mtime_secs = meta.modified().ok().and_then(system_time_to_unix_secs);
-            let id = capture_file_identity(&path).ok();
+            let mtime_secs = system_time_to_unix_secs(snap_mtime);
+            let stable_len = raw.len() as u64;
 
             self.artifacts.insert(
                 guest_rel.clone(),
@@ -1449,12 +4287,14 @@ impl HostSessionProjection {
                     filename: fname.to_string(),
                     host_path: path,
                     guest_committed: guest_len,
-                    host_committed: meta.len(),
-                    host_identity: id,
+                    host_committed: stable_len,
+                    host_identity: Some(id),
                     shadow_path: self.write_shadow_copy(&guest_rel, &raw),
                     fallback_header_bytes: extract_first_jsonl_line_bounded(&raw),
                     last_acked_gen_off: None,
                     codex_indexed: false,
+                    rewritten_session_id: None,
+                    host_session_id: sid.to_string(),
                 },
             );
             self.seeds.push(ProjectedSeedFile {
@@ -1474,10 +4314,17 @@ impl HostSessionProjection {
         &self,
         source_sid: &str,
         host_path: &Path,
-        host_len: u64,
-        mtime: SystemTime,
+        _host_len: u64,
+        _mtime: SystemTime,
         target_max_bytes: u64,
     ) -> Option<(String, Vec<u8>)> {
+        let _lock = acquire_host_session_lock(&self.state_dir, &self.agent_id, host_path).ok()?;
+        let locked_meta = fs::symlink_metadata(host_path).ok()?;
+        if locked_meta.file_type().is_symlink() || !locked_meta.is_file() {
+            return None;
+        }
+        let host_len = locked_meta.len();
+        let mtime = locked_meta.modified().unwrap_or(UNIX_EPOCH);
         let fork_ns =
             claude_compact_fork_namespace(target_max_bytes, self.store_spec.same_sid_max_bytes);
         let fork_sid = deterministic_compact_fork_uuid(fork_ns, source_sid);
@@ -1585,8 +4432,15 @@ impl HostSessionProjection {
         only_priority: bool,
         total_bytes: &mut u64,
     ) {
-        let sessions_root = self.real_home.join(".codex").join("sessions");
+        let requested_prefix = priority_resume_id.map(str::trim).filter(|s| !s.is_empty());
+        let sessions_root = self.provider_home_dir.join("sessions");
         if !is_real_dir(&sessions_root) {
+            if let Some(req) = requested_prefix {
+                self.priority_resume_error = Some(format!(
+                    "explicit Codex resume `{req}` failed: host Codex sessions directory `{}` does not exist",
+                    sessions_root.display()
+                ));
+            }
             return;
         }
 
@@ -1597,9 +4451,12 @@ impl HostSessionProjection {
             rel_dirs: Vec<String>,
             filename: String,
             host_path: PathBuf,
-            host_len: u64,
         }
         let mut candidates: Vec<CodexCandidate> = Vec::new();
+        let mut matching_workspace_sids: BTreeSet<String> = BTreeSet::new();
+        let mut oversized_requested: Option<(String, u64)> = None;
+        let mut workspace_mismatch_requested: Option<String> = None;
+
         for entry in walkdir::WalkDir::new(&sessions_root)
             .follow_links(false)
             .max_depth(5)
@@ -1622,18 +4479,42 @@ impl HostSessionProjection {
             let Ok(meta) = fs::symlink_metadata(path) else {
                 continue;
             };
-            if meta.file_type().is_symlink()
-                || !meta.is_file()
-                || meta.len() == 0
-                || meta.len() > self.store_spec.same_sid_max_bytes
-            {
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+                continue;
+            }
+            let fname_sid = extract_codex_sid_from_rollout_filename(fname);
+            if meta.len() > self.store_spec.same_sid_max_bytes {
+                if let Some(req) = requested_prefix {
+                    if let Some((sid, rollout_cwd)) = inspect_codex_rollout_meta(path) {
+                        if normalize_workspace_prefix(&rollout_cwd) == self.host_workspace_norm
+                            && (sid == req || sid.starts_with(req))
+                        {
+                            // R5 P1-03: Count same-workspace oversized matches in
+                            // prefix ambiguity detection so an oversized sibling can
+                            // never be dropped to make another sibling look unique!
+                            matching_workspace_sids.insert(sid);
+                            oversized_requested = Some((path.display().to_string(), meta.len()));
+                        } else if sid == req || sid.starts_with(req) {
+                            workspace_mismatch_requested = Some(rollout_cwd);
+                        }
+                    } else if fname_sid == req || fname_sid.starts_with(req) {
+                        matching_workspace_sids.insert(fname_sid);
+                        oversized_requested = Some((path.display().to_string(), meta.len()));
+                    }
+                }
                 continue;
             }
             let Some((sid, rollout_cwd)) = inspect_codex_rollout_meta(path) else {
                 continue;
             };
             if normalize_workspace_prefix(&rollout_cwd) != self.host_workspace_norm {
+                if requested_prefix.is_some_and(|req| sid == req || sid.starts_with(req)) {
+                    workspace_mismatch_requested = Some(rollout_cwd);
+                }
                 continue;
+            }
+            if requested_prefix.is_some_and(|req| sid == req || sid.starts_with(req)) {
+                matching_workspace_sids.insert(sid.clone());
             }
             let Ok(rel) = path.strip_prefix(&sessions_root) else {
                 continue;
@@ -1649,7 +4530,7 @@ impl HostSessionProjection {
                 continue;
             }
             let filename = parts.pop().expect("len == 4");
-            let is_priority = priority_resume_id.is_some_and(|p| p.trim() == sid);
+            let is_priority = requested_prefix.is_some_and(|p| p == sid);
             let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
             candidates.push(CodexCandidate {
                 is_priority,
@@ -1658,25 +4539,31 @@ impl HostSessionProjection {
                 rel_dirs: parts,
                 filename,
                 host_path: path.to_path_buf(),
-                host_len: meta.len(),
             });
         }
 
-        let requested_prefix = priority_resume_id.map(str::trim).filter(|s| !s.is_empty());
+        let mut ambiguous_prefix_count = 0usize;
         if let Some(req) = requested_prefix
             && !candidates.iter().any(|c| c.is_priority)
+            && !matching_workspace_sids.contains(req)
         {
-            let matching_indices: Vec<usize> = candidates
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.sid.starts_with(req))
-                .map(|(i, _)| i)
-                .collect();
-            if matching_indices.len() == 1 {
-                let idx = matching_indices[0];
-                candidates[idx].is_priority = true;
-                self.resume_sid_remaps
-                    .insert(req.to_string(), candidates[idx].sid.clone());
+            if matching_workspace_sids.len() > 1 {
+                ambiguous_prefix_count = matching_workspace_sids.len();
+            } else {
+                let matching_indices: Vec<usize> = candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.sid.starts_with(req))
+                    .map(|(i, _)| i)
+                    .collect();
+                if matching_indices.len() == 1 {
+                    let idx = matching_indices[0];
+                    candidates[idx].is_priority = true;
+                    self.resume_sid_remaps
+                        .insert(req.to_string(), candidates[idx].sid.clone());
+                } else if matching_indices.len() > 1 {
+                    ambiguous_prefix_count = matching_indices.len();
+                }
             }
         }
 
@@ -1688,14 +4575,14 @@ impl HostSessionProjection {
         });
 
         let mut projected = 0usize;
+        let mut priority_failure_detail: Option<String> = None;
         for CodexCandidate {
             is_priority,
-            mtime,
+            mtime: _,
             sid,
             rel_dirs,
             filename,
             host_path,
-            host_len,
         } in candidates
         {
             if only_priority && !is_priority {
@@ -1704,12 +4591,18 @@ impl HostSessionProjection {
             if !is_priority && projected >= MAX_PROJECTED_SESSIONS {
                 break;
             }
-            let Ok(raw) = fs::read(&host_path) else {
+            let Some((raw, id, snap_mtime)) = self
+                .read_locked_stable_host_snapshot(&host_path, self.store_spec.same_sid_max_bytes)
+            else {
+                if is_priority {
+                    priority_failure_detail = Some(format!(
+                        "could not read a stable snapshot of `{}` (file changed concurrently or exceeded {} byte limit)",
+                        host_path.display(),
+                        self.store_spec.same_sid_max_bytes
+                    ));
+                }
                 continue;
             };
-            if raw.len() as u64 != host_len {
-                continue;
-            }
             // Rewrite host_workspace -> /workspace AND translate model_provider -> "local"
             // inside guest projection so Codex CLI routes resumed sessions through CageShim.
             let guest_bytes = transform_jsonl_bytes(
@@ -1724,12 +4617,18 @@ impl HostSessionProjection {
                     && total_bytes.saturating_add(guest_bytes.len() as u64)
                         > MAX_PROJECTED_TOTAL_BYTES)
             {
+                if is_priority && guest_bytes.is_empty() {
+                    priority_failure_detail = Some(format!(
+                        "Codex rollout `{}` produced empty projectable transcript",
+                        host_path.display()
+                    ));
+                }
                 continue;
             }
             let guest_rel = format!(".codex/sessions/{}/{}", rel_dirs.join("/"), filename);
             let guest_len = guest_bytes.len() as u64;
+            let stable_len = raw.len() as u64;
             let sha = sha256_bytes_hex(&guest_bytes);
-            let id = capture_file_identity(&host_path).ok();
 
             self.artifacts.insert(
                 guest_rel.clone(),
@@ -1740,25 +4639,57 @@ impl HostSessionProjection {
                     filename,
                     host_path,
                     guest_committed: guest_len,
-                    host_committed: host_len,
-                    host_identity: id,
+                    host_committed: stable_len,
+                    host_identity: Some(id),
                     shadow_path: self.write_shadow_copy(&guest_rel, &raw),
                     fallback_header_bytes: extract_first_jsonl_line_bounded(&raw),
                     last_acked_gen_off: None,
                     codex_indexed: true,
+                    rewritten_session_id: None,
+                    host_session_id: sid.clone(),
                 },
             );
             self.seeds.push(ProjectedSeedFile {
                 guest_rel_path: guest_rel,
                 payload: guest_bytes,
                 sha256_hex: sha,
-                mtime_secs: system_time_to_unix_secs(mtime),
+                mtime_secs: system_time_to_unix_secs(snap_mtime),
                 is_priority,
                 source_session_id: sid.clone(),
                 guest_session_id: sid,
             });
             *total_bytes = total_bytes.saturating_add(guest_len);
             projected += 1;
+        }
+
+        if let Some(req) = requested_prefix {
+            let seeded_requested = self.seeds.iter().any(|s| s.is_priority);
+            if !seeded_requested {
+                let reason = if ambiguous_prefix_count > 1 {
+                    format!(
+                        "explicit Codex resume `{req}` is ambiguous ({ambiguous_prefix_count} matching rollouts in workspace `{}`); pass the full session ID",
+                        self.host_workspace.display()
+                    )
+                } else if let Some((path, size)) = oversized_requested {
+                    format!(
+                        "explicit Codex resume `{req}` failed: rollout `{path}` ({size} bytes) exceeds the {} byte projection limit",
+                        self.store_spec.same_sid_max_bytes
+                    )
+                } else if let Some(detail) = priority_failure_detail {
+                    format!("explicit Codex resume `{req}` could not be projected: {detail}")
+                } else if let Some(other_ws) = workspace_mismatch_requested {
+                    format!(
+                        "explicit Codex resume `{req}` belongs to workspace `{other_ws}`, not `{}`",
+                        self.host_workspace.display()
+                    )
+                } else {
+                    format!(
+                        "explicit Codex resume `{req}` was not found in host Codex sessions for workspace `{}`",
+                        self.host_workspace.display()
+                    )
+                };
+                self.priority_resume_error = Some(reason);
+            }
         }
     }
 
@@ -1768,20 +4699,44 @@ impl HostSessionProjection {
         only_priority: bool,
         total_bytes: &mut u64,
     ) {
-        let sessions_root = self.real_home.join(".grok").join("sessions");
+        let requested_prefix = priority_resume_id.map(str::trim).filter(|s| !s.is_empty());
+        let sessions_root = self.provider_home_dir.join("sessions");
         if !is_real_dir(&sessions_root) {
+            if let Some(req) = requested_prefix {
+                self.priority_resume_error = Some(format!(
+                    "explicit Grok `--resume {req}` failed: host Grok sessions directory `{}` does not exist",
+                    sessions_root.display()
+                ));
+            }
             return;
         }
         let (host_group, _) = crate::providers::grok::group_dir_name(&self.host_workspace);
         let (guest_group, _) = crate::providers::grok::group_dir_name(Path::new("/workspace"));
         let group_dir = sessions_root.join(&host_group);
         if !is_real_dir(&group_dir) {
+            if let Some(req) = requested_prefix {
+                self.priority_resume_error = Some(format!(
+                    "explicit Grok `--resume {req}` failed: no Grok sessions found for workspace `{}`",
+                    self.host_workspace.display()
+                ));
+            }
             return;
         }
 
         let mut sdirs: Vec<(bool, SystemTime, String, PathBuf)> = Vec::new();
-        let Ok(entries) = fs::read_dir(&group_dir) else {
-            return;
+        let mut matching_workspace_sids: BTreeSet<String> = BTreeSet::new();
+        let mut oversized_requested: Option<(String, u64)> = None;
+        let entries = match fs::read_dir(&group_dir) {
+            Ok(e) => e,
+            Err(err) => {
+                if let Some(req) = requested_prefix {
+                    self.priority_resume_error = Some(format!(
+                        "explicit Grok `--resume {req}` failed: could not enumerate `{}`: {err}",
+                        group_dir.display()
+                    ));
+                }
+                return;
+            }
         };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -1798,33 +4753,45 @@ impl HostSessionProjection {
             let Ok(meta) = fs::symlink_metadata(&updates) else {
                 continue;
             };
-            if meta.file_type().is_symlink()
-                || !meta.is_file()
-                || meta.len() == 0
-                || meta.len() > self.store_spec.same_sid_max_bytes
-            {
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
                 continue;
             }
-            let is_priority = priority_resume_id.is_some_and(|p| p.trim() == sid);
+            if requested_prefix.is_some_and(|req| sid == req || sid.starts_with(req)) {
+                matching_workspace_sids.insert(sid.to_string());
+            }
+            if meta.len() > self.store_spec.same_sid_max_bytes {
+                if requested_prefix.is_some_and(|req| sid == req || sid.starts_with(req)) {
+                    oversized_requested = Some((updates.display().to_string(), meta.len()));
+                }
+                continue;
+            }
+            let is_priority = requested_prefix.is_some_and(|p| p == sid);
             let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
             sdirs.push((is_priority, mtime, sid.to_string(), path));
         }
 
-        let requested_prefix = priority_resume_id.map(str::trim).filter(|s| !s.is_empty());
+        let mut ambiguous_prefix_count = 0usize;
         if let Some(req) = requested_prefix
             && !sdirs.iter().any(|c| c.0)
+            && !matching_workspace_sids.contains(req)
         {
-            let matching_indices: Vec<usize> = sdirs
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.2.starts_with(req))
-                .map(|(i, _)| i)
-                .collect();
-            if matching_indices.len() == 1 {
-                let idx = matching_indices[0];
-                sdirs[idx].0 = true;
-                self.resume_sid_remaps
-                    .insert(req.to_string(), sdirs[idx].2.clone());
+            if matching_workspace_sids.len() > 1 {
+                ambiguous_prefix_count = matching_workspace_sids.len();
+            } else {
+                let matching_indices: Vec<usize> = sdirs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.2.starts_with(req))
+                    .map(|(i, _)| i)
+                    .collect();
+                if matching_indices.len() == 1 {
+                    let idx = matching_indices[0];
+                    sdirs[idx].0 = true;
+                    self.resume_sid_remaps
+                        .insert(req.to_string(), sdirs[idx].2.clone());
+                } else if matching_indices.len() > 1 {
+                    ambiguous_prefix_count = matching_indices.len();
+                }
             }
         }
 
@@ -1835,6 +4802,7 @@ impl HostSessionProjection {
         });
 
         let mut projected = 0usize;
+        let mut priority_failure_detail: Option<String> = None;
         for (is_priority, mtime, sid, sdir) in sdirs {
             if only_priority && !is_priority {
                 continue;
@@ -1842,19 +4810,25 @@ impl HostSessionProjection {
             if !is_priority && projected >= MAX_PROJECTED_SESSIONS {
                 break;
             }
+            // Hold the Grok session-level lock while capturing all files for this
+            // session directory so updates.jsonl + chat_history.jsonl + summary.json
+            // form one consistent baseline.
+            let Ok(_session_lock) =
+                acquire_host_session_lock(&self.state_dir, &self.agent_id, &sdir)
+            else {
+                continue;
+            };
             for fname in ["updates.jsonl", "chat_history.jsonl", "summary.json"] {
                 let path = sdir.join(fname);
-                let Ok(meta) = fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                if meta.file_type().is_symlink()
-                    || !meta.is_file()
-                    || meta.len() == 0
-                    || meta.len() > self.store_spec.same_sid_max_bytes
-                {
-                    continue;
-                }
-                let Ok(raw) = fs::read(&path) else {
+                let Some((raw, id, _snap_mtime)) =
+                    read_stable_host_snapshot_unlocked(&path, self.store_spec.same_sid_max_bytes)
+                else {
+                    if is_priority && fname == "updates.jsonl" {
+                        priority_failure_detail = Some(format!(
+                            "could not read stable snapshot of `{}`",
+                            path.display()
+                        ));
+                    }
                     continue;
                 };
                 let guest_bytes = if fname.ends_with(".jsonl") {
@@ -1880,12 +4854,18 @@ impl HostSessionProjection {
                         && total_bytes.saturating_add(guest_bytes.len() as u64)
                             > MAX_PROJECTED_TOTAL_BYTES)
                 {
+                    if is_priority && fname == "updates.jsonl" && guest_bytes.is_empty() {
+                        priority_failure_detail = Some(format!(
+                            "Grok transcript `{}` produced empty projectable bytes",
+                            path.display()
+                        ));
+                    }
                     continue;
                 }
                 let guest_rel = format!(".grok/sessions/{guest_group}/{sid}/{fname}");
                 let guest_len = guest_bytes.len() as u64;
+                let stable_len = raw.len() as u64;
                 let sha = sha256_bytes_hex(&guest_bytes);
-                let id = capture_file_identity(&path).ok();
 
                 self.artifacts.insert(
                     guest_rel.clone(),
@@ -1896,8 +4876,8 @@ impl HostSessionProjection {
                         filename: fname.to_string(),
                         host_path: path,
                         guest_committed: guest_len,
-                        host_committed: meta.len(),
-                        host_identity: id,
+                        host_committed: stable_len,
+                        host_identity: Some(id),
                         shadow_path: fname
                             .ends_with(".jsonl")
                             .then(|| self.write_shadow_copy(&guest_rel, &raw))
@@ -1909,6 +4889,8 @@ impl HostSessionProjection {
                         },
                         last_acked_gen_off: None,
                         codex_indexed: false,
+                        rewritten_session_id: None,
+                        host_session_id: sid.clone(),
                     },
                 );
                 self.seeds.push(ProjectedSeedFile {
@@ -1924,6 +4906,40 @@ impl HostSessionProjection {
             }
             projected += 1;
         }
+
+        if let Some(req) = requested_prefix {
+            let seeded_requested = self.seeds.iter().any(|s| s.is_priority);
+            if !seeded_requested {
+                let reason = if ambiguous_prefix_count > 1 {
+                    format!(
+                        "explicit Grok `--resume {req}` is ambiguous ({ambiguous_prefix_count} matching sessions in workspace `{}`); pass the full session ID",
+                        self.host_workspace.display()
+                    )
+                } else if let Some((path, size)) = oversized_requested {
+                    format!(
+                        "explicit Grok `--resume {req}` failed: transcript `{path}` ({size} bytes) exceeds the {} byte projection limit",
+                        self.store_spec.same_sid_max_bytes
+                    )
+                } else if let Some(detail) = priority_failure_detail {
+                    format!("explicit Grok `--resume {req}` could not be projected: {detail}")
+                } else {
+                    format!(
+                        "explicit Grok `--resume {req}` was not found in host Grok sessions for workspace `{}`",
+                        self.host_workspace.display()
+                    )
+                };
+                self.priority_resume_error = Some(reason);
+            }
+        }
+    }
+
+    fn read_locked_stable_host_snapshot(
+        &self,
+        host_path: &Path,
+        max_bytes: u64,
+    ) -> Option<(Vec<u8>, FileIdentity, SystemTime)> {
+        let _lock = acquire_host_session_lock(&self.state_dir, &self.agent_id, host_path).ok()?;
+        read_stable_host_snapshot_unlocked(host_path, max_bytes)
     }
 
     fn write_shadow_copy(&self, key: &str, bytes: &[u8]) -> Option<PathBuf> {
@@ -1942,63 +4958,128 @@ impl HostSessionProjection {
         &self,
         existing: &TrackedArtifact,
         live_id: Option<&FileIdentity>,
-        fork_name: &str,
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>, VmError> {
+        if existing.host_committed == 0 {
+            return Ok(Vec::new());
+        }
         // 1. Fast path for external append: read `[0..host_committed]` directly
         //    from `existing.host_path` and verify FULL SHA-256 == `prev.full_sha256`.
-        if existing.host_committed > 0
-            && existing.host_committed <= MAX_HOST_TRANSCRIPT_BYTES
+        if existing.host_committed <= MAX_HOST_TRANSCRIPT_BYTES
             && let (Some(prev), Some(live)) = (existing.host_identity.as_ref(), live_id)
             && live.len >= existing.host_committed
             && let Ok(mut f) = File::open(&existing.host_path)
         {
             let mut prefix = vec![0u8; existing.host_committed as usize];
             if f.read_exact(&mut prefix).is_ok() && sha256_bytes_hex(&prefix) == prev.full_sha256 {
-                return prefix;
+                return Ok(prefix);
             }
         }
         // 2. Full history recovery after external host truncation / deletion /
         //    rewrite: load the verified pre-divergence committed transcript from
         //    our private per-launch shadow copy!
         if let Some(ref shadow) = existing.shadow_path
+            && let Some(prev) = existing.host_identity.as_ref()
             && let Ok(bytes) = fs::read(shadow)
-            && !bytes.is_empty()
+            && bytes.len() as u64 == existing.host_committed
+            && sha256_bytes_hex(&bytes) == prev.full_sha256
         {
-            let sha_ok = existing
-                .host_identity
-                .as_ref()
-                .is_none_or(|prev| sha256_bytes_hex(&bytes) == prev.full_sha256);
-            if sha_ok {
-                return bytes;
-            }
+            return Ok(bytes);
         }
-        if !existing.fallback_header_bytes.is_empty() {
-            return existing.fallback_header_bytes.clone();
+        // 3. Refuse lossy line-1 fallback: fail closed so the host sends
+        //    `durable: false` and guestd preserves the complete guest file!
+        Err(VmError::SessionSync(format!(
+            "cannot reconstruct verified complete prefix ({} bytes) for '{}' during conflict recovery; refusing lossy fork",
+            existing.host_committed, existing.filename
+        )))
+    }
+
+    fn lock_target_for_dest(&self, dest: &AuthorizedHostDest) -> PathBuf {
+        if self.agent_id == "grok" && dest.rel_dirs.len() >= 2 {
+            // Serialize all Grok files (`updates.jsonl`, `chat_history.jsonl`,
+            // `summary.json`) under the active session directory lock so metadata
+            // writes never race with transcript writes or directory forks, and
+            // another launch opening a forked Grok dir directly acquires the SAME lock.
+            dest.anchor_dir
+                .join(&dest.rel_dirs[0])
+                .join(&dest.rel_dirs[1])
+        } else {
+            dest.full_path.clone()
         }
-        if self.agent_id == "codex" {
-            // Synthesize a valid Codex `session_meta` header if external truncation
-            // destroyed the original file and shadow/header were unavailable.
-            let fork_sid = extract_codex_sid_from_rollout_filename(fork_name);
-            let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-            let meta = serde_json::json!({
-                "type": "session_meta",
-                "timestamp": now_iso,
-                "payload": {
-                    "id": fork_sid,
-                    "session_id": fork_sid,
-                    "cwd": self.host_workspace_norm,
-                    "timestamp": now_iso,
-                    "originator": "codex_cli_rs",
-                    "source": "cli",
-                    "model_provider": self.codex_native_provider,
-                }
+    }
+
+    fn lock_target_for_rel_and_dest(&self, rel_path: &str, dest: &AuthorizedHostDest) -> PathBuf {
+        let expected_sidecar_dirs =
+            (self.agent_id == "claude" && dest.rel_dirs.len() >= 2).then(|| {
+                self.artifacts
+                    .get(rel_path)
+                    .map(|a| a.rel_dirs.as_slice())
+                    .unwrap_or(dest.rel_dirs.as_slice())
             });
-            if let Ok(mut line) = serde_json::to_vec(&meta) {
-                line.push(b'\n');
-                return line;
+        if let Some(pending) = self.pending_create_sync.get(rel_path) {
+            let pending_is_stale_claude_sidecar = expected_sidecar_dirs
+                .is_some_and(|expected| pending.rel_dirs.as_slice() != expected);
+            if !pending_is_stale_claude_sidecar {
+                if self.agent_id == "grok"
+                    && let Some(parent) = pending.host_path.parent()
+                {
+                    return parent.to_path_buf();
+                }
+                return pending.host_path.clone();
             }
         }
-        Vec::new()
+        if let Some(existing) = self.artifacts.get(rel_path) {
+            if self.agent_id == "grok"
+                && let Some(parent) = existing.host_path.parent()
+            {
+                return parent.to_path_buf();
+            }
+            return existing.host_path.clone();
+        }
+        self.lock_target_for_dest(dest)
+    }
+
+    fn apply_active_fork_to_dest(&self, mut dest: AuthorizedHostDest) -> AuthorizedHostDest {
+        let fork_sid = self
+            .session_fork_map
+            .get(&dest.orig_session_id)
+            .or_else(|| {
+                (self.agent_id == "grok")
+                    .then(|| {
+                        self.pending_grok_fork_map
+                            .get(&dest.orig_session_id)
+                            .map(|(_, sid)| sid)
+                    })
+                    .flatten()
+            });
+        let Some(fork_sid) = fork_sid else {
+            return dest;
+        };
+        match self.agent_id.as_str() {
+            "grok" if dest.rel_dirs.len() == 2 => {
+                dest.rel_dirs[1] = fork_sid.clone();
+                dest.full_path = dest
+                    .anchor_dir
+                    .join(&dest.rel_dirs[0])
+                    .join(fork_sid)
+                    .join(&dest.filename);
+                dest.session_id = fork_sid.clone();
+                dest.forked_session = true;
+            }
+            "claude" if dest.rel_dirs.len() == 3 => {
+                // `<slug>/<sid>/(subagents|tool-results)/<file>` -> route sidecars to forked SID.
+                dest.rel_dirs[1] = fork_sid.clone();
+                dest.full_path = dest
+                    .anchor_dir
+                    .join(&dest.rel_dirs[0])
+                    .join(fork_sid)
+                    .join(&dest.rel_dirs[2])
+                    .join(&dest.filename);
+                dest.session_id = fork_sid.clone();
+                dest.forked_session = true;
+            }
+            _ => {}
+        }
+        dest
     }
 
     // =========================================================================
@@ -2041,7 +5122,7 @@ impl HostSessionProjection {
 
         match self.agent_id.as_str() {
             "claude" => {
-                let anchor_dir = self.real_home.join(".claude").join("projects");
+                let anchor_dir = self.provider_home_dir.join("projects");
                 let host_slug = project_dir_key(&self.host_workspace);
                 match parts.as_slice() {
                     [".claude", "projects", "-workspace", file]
@@ -2063,7 +5144,9 @@ impl HostSessionProjection {
                             rel_dirs: vec![host_slug],
                             filename: (*file).to_string(),
                             full_path,
+                            orig_session_id: stem.to_string(),
                             session_id: stem.to_string(),
+                            forked_session: false,
                         })
                     }
                     [".claude", "projects", "-workspace", sid, "subagents", file]
@@ -2090,7 +5173,9 @@ impl HostSessionProjection {
                             rel_dirs: vec![host_slug, (*sid).to_string(), "subagents".to_string()],
                             filename: (*file).to_string(),
                             full_path,
+                            orig_session_id: (*sid).to_string(),
                             session_id: (*sid).to_string(),
+                            forked_session: false,
                         })
                     }
                     [
@@ -2120,7 +5205,9 @@ impl HostSessionProjection {
                             ],
                             filename: (*file).to_string(),
                             full_path,
+                            orig_session_id: (*sid).to_string(),
                             session_id: (*sid).to_string(),
+                            forked_session: false,
                         })
                     }
                     _ => Err(VmError::SessionSync(format!(
@@ -2134,7 +5221,7 @@ impl HostSessionProjection {
                         "disallowed Codex artifact kind {kind:?} for '{guest_rel_path}'"
                     )));
                 }
-                let anchor_dir = self.real_home.join(".codex").join("sessions");
+                let anchor_dir = self.provider_home_dir.join("sessions");
                 match parts.as_slice() {
                     [".codex", "sessions", year, month, day, file] => {
                         let valid_date = year.len() == 4
@@ -2162,7 +5249,9 @@ impl HostSessionProjection {
                             ],
                             filename: (*file).to_string(),
                             full_path,
+                            orig_session_id: sid.clone(),
                             session_id: sid,
+                            forked_session: false,
                         })
                     }
                     _ => Err(VmError::SessionSync(format!(
@@ -2171,7 +5260,7 @@ impl HostSessionProjection {
                 }
             }
             "grok" => {
-                let anchor_dir = self.real_home.join(".grok").join("sessions");
+                let anchor_dir = self.provider_home_dir.join("sessions");
                 let (host_group, _) = crate::providers::grok::group_dir_name(&self.host_workspace);
                 let (guest_group, _) =
                     crate::providers::grok::group_dir_name(Path::new("/workspace"));
@@ -2200,7 +5289,9 @@ impl HostSessionProjection {
                             rel_dirs: vec![host_group, (*sid).to_string()],
                             filename: (*file).to_string(),
                             full_path,
+                            orig_session_id: (*sid).to_string(),
                             session_id: (*sid).to_string(),
+                            forked_session: false,
                         })
                     }
                     _ => Err(VmError::SessionSync(format!(
@@ -2223,11 +5314,13 @@ impl Drop for HostSessionProjection {
     }
 }
 
-fn append_shadow_bytes(shadow_path: &Path, delta: &[u8]) {
+fn append_shadow_bytes(shadow_path: &Path, delta: &[u8]) -> bool {
     use std::io::Write as _;
-    if let Ok(mut f) = fs::OpenOptions::new().append(true).open(shadow_path) {
-        let _ = f.write_all(delta);
-    }
+    fs::OpenOptions::new()
+        .append(true)
+        .open(shadow_path)
+        .and_then(|mut f| f.write_all(delta))
+        .is_ok()
 }
 
 #[derive(Debug, Clone)]
@@ -2236,7 +5329,9 @@ struct AuthorizedHostDest {
     rel_dirs: Vec<String>,
     filename: String,
     full_path: PathBuf,
+    orig_session_id: String,
     session_id: String,
+    forked_session: bool,
 }
 
 // =========================================================================
@@ -2788,7 +5883,12 @@ fn inspect_codex_rollout_meta(path: &Path) -> Option<(String, String)> {
 }
 
 pub(crate) fn detect_host_codex_model_provider(real_home: &Path) -> String {
-    let cfg_path = real_home.join(".codex").join("config.toml");
+    let codex_home = resolve_native_provider_home("codex", real_home);
+    detect_host_codex_model_provider_in_codex_home(&codex_home)
+}
+
+pub(crate) fn detect_host_codex_model_provider_in_codex_home(codex_home: &Path) -> String {
+    let cfg_path = codex_home.join("config.toml");
     if let Ok(text) = fs::read_to_string(&cfg_path)
         && let Ok(val) = text.parse::<toml::Value>()
         && let Some(prov) = val.get("model_provider").and_then(toml::Value::as_str)
@@ -2801,19 +5901,397 @@ pub(crate) fn detect_host_codex_model_provider(real_home: &Path) -> String {
     "openai".to_string()
 }
 
-fn try_index_new_codex_host_rollout(
+static INVOCATION_CWD: OnceLock<PathBuf> = OnceLock::new();
+
+/// Captures the process's original working directory once (call at startup and
+/// before any `std::env::set_current_dir`, e.g. in `bh resume` / `bh restore`).
+pub fn capture_invocation_cwd() -> Option<&'static Path> {
+    if let Some(cwd) = INVOCATION_CWD.get() {
+        return Some(cwd.as_path());
+    }
+    let cwd = std::env::current_dir().ok()?;
+    let _ = INVOCATION_CWD.set(cwd);
+    INVOCATION_CWD.get().map(PathBuf::as_path)
+}
+
+/// Anchors a relative provider path against `cwd` while strictly preserving
+/// filesystem symlink semantics around `..` (R10-P1-03):
+/// - Never lexically collapses `..` (which would turn `/a/link/../profile` into
+///   `/a/profile` when `/a/link -> /b/sub` actually resolves to `/b/profile`!).
+/// - Strips only benign `.` (`CurDir`) components.
+/// - When `..` is present, resolves the prefix UP TO AND INCLUDING the last `..`
+///   via `fs::canonicalize` (preserving exact kernel symlink resolution while
+///   keeping any trailing leaf component's own symlink identity intact for
+///   downstream symlink checks!). If that prefix does not exist yet, retains the
+///   exact absolute `cwd`-anchored path verbatim so the OS resolves it identically.
+fn anchor_relative_path_preserving_symlinks(cwd: &Path, rel: &Path) -> PathBuf {
+    let mut joined = cwd.to_path_buf();
+    let mut last_parent_idx: Option<usize> = None;
+    let mut rel_parts: Vec<std::path::Component<'_>> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            other => {
+                if matches!(other, std::path::Component::ParentDir) {
+                    last_parent_idx = Some(rel_parts.len());
+                }
+                rel_parts.push(other);
+                joined.push(other.as_os_str());
+            }
+        }
+    }
+    if let Some(idx) = last_parent_idx {
+        let mut prefix = cwd.to_path_buf();
+        for comp in &rel_parts[..=idx] {
+            prefix.push(comp.as_os_str());
+        }
+        if let Ok(mut resolved) = fs::canonicalize(&prefix) {
+            for comp in &rel_parts[idx + 1..] {
+                resolved.push(comp.as_os_str());
+            }
+            return resolved;
+        }
+    }
+    joined
+}
+
+/// Resolves a provider home environment variable value (`CLAUDE_HOME`,
+/// `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`):
+/// - Returns `None` ONLY when empty or all-whitespace.
+/// - Preserves non-blank raw bytes verbatim without trimming trailing spaces
+///   (valid on Unix, R9 P2-06).
+/// - Anchors relative paths against `base_cwd` (original invocation cwd) while
+///   preserving kernel symlink semantics around `..` (R9 P1-08 / R10-P1-03).
+pub fn resolve_provider_env_path_with_cwd(
+    raw: std::ffi::OsString,
+    base_cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(s) = raw.to_str()
+        && s.trim().is_empty()
+    {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        return Some(path);
+    }
+    match base_cwd {
+        Some(cwd) => Some(anchor_relative_path_preserving_symlinks(cwd, &path)),
+        None => Some(path),
+    }
+}
+
+/// Resolves a provider home environment variable value against the captured
+/// process invocation directory.
+pub fn resolve_provider_env_path(raw: std::ffi::OsString) -> Option<PathBuf> {
+    resolve_provider_env_path_with_cwd(raw, capture_invocation_cwd())
+}
+
+/// Resolves a provider's native host home directory, honoring supported
+/// relocation environment variables (`CLAUDE_HOME`/`CLAUDE_CONFIG_DIR`,
+/// `CODEX_HOME`, `GROK_HOME`) when `real_home` matches the active user's home.
+pub fn resolve_native_provider_home(agent_id: &str, real_home: &Path) -> PathBuf {
+    let allow_env = dirs::home_dir().as_deref().is_some_and(|h| h == real_home);
+    resolve_native_provider_home_with_env_and_cwd(
+        agent_id,
+        real_home,
+        capture_invocation_cwd(),
+        |k| allow_env.then(|| std::env::var_os(k)).flatten(),
+    )
+}
+
+/// Pure helper resolving a provider's native host home using a custom env lookup.
+pub fn resolve_native_provider_home_with_env<F>(
+    agent_id: &str,
     real_home: &Path,
+    get_env: F,
+) -> PathBuf
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    resolve_native_provider_home_with_env_and_cwd(
+        agent_id,
+        real_home,
+        capture_invocation_cwd(),
+        get_env,
+    )
+}
+
+/// Pure helper resolving a provider's native host home using a custom env lookup
+/// and explicit invocation working directory for relative env values.
+pub fn resolve_native_provider_home_with_env_and_cwd<F>(
+    agent_id: &str,
+    real_home: &Path,
+    base_cwd: Option<&Path>,
+    mut get_env: F,
+) -> PathBuf
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    let resolve_var = |v: Option<std::ffi::OsString>| -> Option<PathBuf> {
+        resolve_provider_env_path_with_cwd(v?, base_cwd)
+    };
+    match agent_id {
+        "claude" | "claude-code" | "cc" => resolve_var(get_env("CLAUDE_HOME"))
+            .or_else(|| resolve_var(get_env("CLAUDE_CONFIG_DIR")))
+            .unwrap_or_else(|| real_home.join(".claude")),
+        "codex" | "cod" => {
+            resolve_var(get_env("CODEX_HOME")).unwrap_or_else(|| real_home.join(".codex"))
+        }
+        "grok" | "xai" | "grk" => {
+            resolve_var(get_env("GROK_HOME")).unwrap_or_else(|| real_home.join(".grok"))
+        }
+        "agy" | "antigravity" | "antigravity-cli" => {
+            real_home.join(".gemini").join("antigravity-cli")
+        }
+        _ => real_home.to_path_buf(),
+    }
+}
+
+fn try_index_new_codex_host_rollout(
+    codex_home: &Path,
     session_id: &str,
     rollout_path: &Path,
     host_workspace: &Path,
 ) -> bool {
-    crate::providers::codex::register_host_thread_if_missing(
-        real_home,
+    crate::providers::codex::register_host_thread_if_missing_in_codex_home(
+        codex_home,
         session_id,
         rollout_path,
         host_workspace,
     )
     .unwrap_or(false)
+}
+
+fn rewrite_claude_session_id_only(raw: &[u8], target_sid: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    for line in raw.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+        if trimmed.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        if let Ok(text) = std::str::from_utf8(trimmed)
+            && let Ok(mut val) = serde_json::from_str::<Value>(text)
+            && let Some(obj) = val.as_object_mut()
+            && obj.contains_key("sessionId")
+        {
+            obj.insert(
+                "sessionId".to_string(),
+                Value::String(target_sid.to_string()),
+            );
+            if let Ok(encoded) = serde_json::to_string(&val) {
+                out.extend_from_slice(encoded.as_bytes());
+                out.push(b'\n');
+                continue;
+            }
+        }
+        out.extend_from_slice(trimmed);
+        out.push(b'\n');
+    }
+    out
+}
+
+fn rewrite_grok_summary_session_id(raw: &[u8], target_sid: &str) -> Vec<u8> {
+    let Ok(mut val) = serde_json::from_slice::<Value>(raw) else {
+        return raw.to_vec();
+    };
+    if let Some(obj) = val.as_object_mut() {
+        if obj.contains_key("id") {
+            obj.insert("id".to_string(), Value::String(target_sid.to_string()));
+        }
+        if obj.contains_key("session_id") {
+            obj.insert(
+                "session_id".to_string(),
+                Value::String(target_sid.to_string()),
+            );
+        }
+    }
+    serde_json::to_vec_pretty(&val).unwrap_or_else(|_| raw.to_vec())
+}
+
+fn grok_host_dir_has_existing_session(anchor_dir: &Path, rel_dirs: &[String]) -> bool {
+    let dir = rel_dirs
+        .iter()
+        .fold(anchor_dir.to_path_buf(), |acc, s| acc.join(s));
+    ["summary.json", "updates.jsonl", "chat_history.jsonl"]
+        .iter()
+        .any(|name| fs::symlink_metadata(dir.join(name)).is_ok())
+}
+
+fn is_ignored_grok_non_session_path(rel_path: &str) -> bool {
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    let (guest_group, _) = crate::providers::grok::group_dir_name(Path::new("/workspace"));
+    matches!(
+        parts.as_slice(),
+        [".grok", "sessions", group, "prompt_history.jsonl"] if *group == guest_group
+    ) || matches!(
+        parts.as_slice(),
+        [".grok", "sessions", "session_search.sqlite"]
+    )
+}
+
+/// Ensures appending `host_delta` onto an existing JSONL file cannot create
+/// corrupted `}{` concatenated objects when the existing file lacks a trailing LF.
+/// Fails closed if the existing file ends with an incomplete/malformed JSON record.
+fn prepare_jsonl_append_bytes<'a>(
+    host_path: &Path,
+    existing_len: u64,
+    host_delta: &'a [u8],
+) -> Result<Cow<'a, [u8]>, VmError> {
+    if existing_len == 0 || host_delta.is_empty() {
+        return Ok(Cow::Borrowed(host_delta));
+    }
+    let mut f = File::open(host_path).map_err(|e| {
+        VmError::SessionSync(format!(
+            "inspect tail of '{}' before append: {e}",
+            host_path.display()
+        ))
+    })?;
+    f.seek(SeekFrom::Start(existing_len - 1)).map_err(|e| {
+        VmError::SessionSync(format!(
+            "seek tail of '{}' before append: {e}",
+            host_path.display()
+        ))
+    })?;
+    let mut last = [0u8; 1];
+    f.read_exact(&mut last).map_err(|e| {
+        VmError::SessionSync(format!(
+            "read last byte of '{}' before append: {e}",
+            host_path.display()
+        ))
+    })?;
+    if last[0] == b'\n' {
+        return Ok(Cow::Borrowed(host_delta));
+    }
+
+    // Existing file lacks trailing LF: inspect the final line (bounded to 4 MiB)
+    // and insert `\n` ONLY if it parses as a complete JSON record.
+    let inspect_len = existing_len.min(4 * 1024 * 1024);
+    f.seek(SeekFrom::Start(existing_len - inspect_len))
+        .map_err(|e| {
+            VmError::SessionSync(format!("seek tail line of '{}': {e}", host_path.display()))
+        })?;
+    let mut tail_buf = vec![0u8; inspect_len as usize];
+    f.read_exact(&mut tail_buf).map_err(|e| {
+        VmError::SessionSync(format!("read tail line of '{}': {e}", host_path.display()))
+    })?;
+    let last_line_start = tail_buf
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |pos| pos + 1);
+    let last_line = tail_buf[last_line_start..]
+        .strip_suffix(b"\r")
+        .unwrap_or(&tail_buf[last_line_start..]);
+    if serde_json::from_slice::<Value>(last_line).is_err() {
+        return Err(VmError::SessionSync(format!(
+            "refusing JSONL append onto incomplete/unterminated record at tail of '{}'",
+            host_path.display()
+        )));
+    }
+    let mut separated = Vec::with_capacity(1 + host_delta.len());
+    separated.push(b'\n');
+    separated.extend_from_slice(host_delta);
+    Ok(Cow::Owned(separated))
+}
+
+fn file_ctime_stamp(meta: &fs::Metadata) -> Option<(i64, i64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.ctime(), meta.ctime_nsec()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+fn read_stable_host_snapshot_unlocked(
+    host_path: &Path,
+    max_bytes: u64,
+) -> Option<(Vec<u8>, FileIdentity, SystemTime)> {
+    for _ in 0..3 {
+        let meta_before = fs::symlink_metadata(host_path).ok()?;
+        if meta_before.file_type().is_symlink() || !meta_before.is_file() {
+            return None;
+        }
+        let expected_len = meta_before.len();
+        if expected_len == 0 || expected_len > max_bytes {
+            return None;
+        }
+        let (dev_before, ino_before) = file_dev_ino(&meta_before);
+        let mtime_before = meta_before.modified().ok();
+        let ctime_before = file_ctime_stamp(&meta_before);
+
+        let f = File::open(host_path).ok()?;
+        let f_meta_before = f.metadata().ok()?;
+        let (f_dev, f_ino) = file_dev_ino(&f_meta_before);
+        if f_dev != dev_before
+            || f_ino != ino_before
+            || f_meta_before.len() != expected_len
+            || f_meta_before.modified().ok() != mtime_before
+            || file_ctime_stamp(&f_meta_before) != ctime_before
+        {
+            continue;
+        }
+
+        let mut raw = Vec::with_capacity(expected_len as usize);
+        if (&f)
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut raw)
+            .is_err()
+        {
+            return None;
+        }
+        if raw.len() as u64 > max_bytes {
+            return None;
+        }
+        let f_meta_after = f.metadata().ok()?;
+        let meta_after = fs::symlink_metadata(host_path).ok()?;
+        let (dev_after, ino_after) = file_dev_ino(&meta_after);
+        let (f_dev_after, f_ino_after) = file_dev_ino(&f_meta_after);
+        if dev_after == dev_before
+            && ino_after == ino_before
+            && f_dev_after == dev_before
+            && f_ino_after == ino_before
+            && meta_after.len() == raw.len() as u64
+            && f_meta_after.len() == raw.len() as u64
+            && raw.len() as u64 == expected_len
+            && meta_after.modified().ok() == mtime_before
+            && f_meta_after.modified().ok() == mtime_before
+            && file_ctime_stamp(&meta_after) == ctime_before
+            && file_ctime_stamp(&f_meta_after) == ctime_before
+        {
+            let mtime = meta_after.modified().unwrap_or(UNIX_EPOCH);
+            let id = file_identity_from_bytes(dev_after, ino_after, &raw);
+            return Some((raw, id, mtime));
+        }
+    }
+    None
+}
+
+fn file_identity_from_bytes(dev: u64, ino: u64, raw: &[u8]) -> FileIdentity {
+    let len = raw.len() as u64;
+    let head_len = raw.len().min(64 * 1024);
+    let head_sha256 = sha256_bytes_hex(&raw[..head_len]);
+    let full_sha256 = sha256_bytes_hex(raw);
+    let tail_len = raw.len().min(4 * 1024);
+    let tail_sha256 = sha256_bytes_hex(&raw[raw.len() - tail_len..]);
+    FileIdentity {
+        dev,
+        ino,
+        len,
+        head_sha256,
+        tail_sha256,
+        full_sha256,
+    }
 }
 
 fn capture_file_identity(path: &Path) -> std::io::Result<FileIdentity> {
@@ -2896,6 +6374,79 @@ fn acquire_host_session_lock(
     file.lock()
         .map_err(|e| VmError::SessionSync(format!("acquire host session lock: {e}")))?;
     Ok(file)
+}
+
+fn acquire_ordered_host_session_locks(
+    state_dir: &Path,
+    agent_id: &str,
+    targets: &[PathBuf],
+) -> Result<Vec<File>, VmError> {
+    let mut unique: Vec<PathBuf> = targets.to_vec();
+    unique.sort();
+    unique.dedup();
+    let mut guards = Vec::with_capacity(unique.len());
+    for target in &unique {
+        guards.push(acquire_host_session_lock(state_dir, agent_id, target)?);
+    }
+    Ok(guards)
+}
+
+fn claude_jsonl_has_projectable_record(
+    path: &Path,
+    store_spec: &SessionStoreSpec,
+    host_workspace_norm: &str,
+) -> bool {
+    let Ok(f) = File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::new(f);
+    let mut line = Vec::new();
+    let mut inspected_bytes = 0usize;
+    let mut inspected_lines = 0usize;
+    const PROBE_MAX_LINES: usize = 64;
+    const PROBE_MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+    // R9 P2-05 / R10-P2-07: Always read COMPLETE lines (never slice mid-record)
+    // and inspect up to 64 lines / 4 MiB so an oversized 300 KiB stripped
+    // `session-owner` line followed by a valid user record still discovers the
+    // valid transcript!
+    while inspected_lines < PROBE_MAX_LINES && inspected_bytes < PROBE_MAX_TOTAL_BYTES {
+        line.clear();
+        let Ok(n) = reader
+            .by_ref()
+            .take(MAX_HOST_TRANSCRIPT_BYTES)
+            .read_until(b'\n', &mut line)
+        else {
+            return false;
+        };
+        if n == 0 {
+            break;
+        }
+        inspected_lines += 1;
+        inspected_bytes = inspected_bytes.saturating_add(n);
+        if !transform_jsonl_bytes(&line, store_spec, host_workspace_norm, "/workspace", None)
+            .is_empty()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_already_exists_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::AlreadyExists)
+    })
+}
+
+enum GrokRefreshOutcome {
+    Refreshed(Vec<(String, Vec<u8>)>),
+    NativeConflictInFork,
+}
+
+fn make_create_retry_key(generation: u64, start_offset: u64, delta: &[u8]) -> String {
+    format!("{generation}:{start_offset}:{}", sha256_bytes_hex(delta))
 }
 
 #[cfg(test)]
@@ -4258,16 +7809,2552 @@ mod tests {
             "structured array-valued tool_result.content MUST be preserved during compaction"
         );
     }
-}
 
-fn is_already_exists_error(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::AlreadyExists)
-    })
-}
+    #[test]
+    fn p0_01_claude_attachment_extension_replaces_atomically_and_rejects_dir_sync_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state_dir = tmp.path().join("state");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
 
-fn make_create_retry_key(generation: u64, start_offset: u64, delta: &[u8]) -> String {
-    format!("{generation}:{start_offset}:{}", sha256_bytes_hex(delta))
+        let adapter = crate::agent_adapter::ClaudeAdapter;
+        let mut proj = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state_dir,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "claude",
+            store_spec: adapter.session_store(),
+            priority_resume_id: None,
+            skip_project_in: true,
+        });
+
+        let sid = "11111111-2222-3333-4444-555555555555";
+        let rel = format!(".claude/projects/-workspace/{sid}/tool-results/call_01.txt");
+
+        // 1. Initial write of `A` creates the managed attachment durably.
+        let ack1 = proj
+            .apply_chunk(&make_chunk(
+                "claude",
+                SyncArtifactKind::Attachment,
+                &rel,
+                1,
+                0,
+                b"A",
+                true,
+            ))
+            .expect("initial attachment write");
+        let ProjectionApplyOutcome::Ack {
+            durable: true,
+            host_path: Some(dest_path),
+            ..
+        } = ack1
+        else {
+            panic!("expected durable ACK for initial attachment: {ack1:?}");
+        };
+        assert_eq!(fs::read(&dest_path).unwrap(), b"A");
+
+        // 2. Same managed attachment updated from `A` -> `AB` MUST atomically replace
+        //    on disk (never silently return `durable: true` while leaving stale `A`!).
+        let ack2 = proj
+            .apply_chunk(&make_chunk(
+                "claude",
+                SyncArtifactKind::Attachment,
+                &rel,
+                2,
+                0,
+                b"AB",
+                true,
+            ))
+            .expect("extended attachment write");
+        assert!(matches!(
+            ack2,
+            ProjectionApplyOutcome::Ack { durable: true, .. }
+        ));
+        assert_eq!(
+            fs::read(&dest_path).unwrap(),
+            b"AB",
+            "extended attachment MUST overwrite stale `A` with `AB`"
+        );
+
+        // 3. Directory sync failure MUST NOT be swallowed as `durable: true`!
+        let parent_dir = dest_path.parent().unwrap().to_path_buf();
+        crate::cage_fs::inject_next_dir_sync_failure_for_dir(&parent_dir);
+        let err3 = proj.apply_chunk(&make_chunk(
+            "claude",
+            SyncArtifactKind::Attachment,
+            &rel,
+            3,
+            0,
+            b"ABC",
+            true,
+        ));
+        assert!(
+            err3.is_err(),
+            "dir-sync failure on attachment MUST return Err (durable=false), got {err3:?}"
+        );
+
+        // Retrying gen=3 succeeds cleanly and confirms `ABC` durably.
+        let ack3 = proj
+            .apply_chunk(&make_chunk(
+                "claude",
+                SyncArtifactKind::Attachment,
+                &rel,
+                3,
+                0,
+                b"ABC",
+                true,
+            ))
+            .expect("retry after dir-sync failure");
+        assert!(matches!(
+            ack3,
+            ProjectionApplyOutcome::Ack { durable: true, .. }
+        ));
+        assert_eq!(fs::read(&dest_path).unwrap(), b"ABC");
+
+        // 4. Unmanaged pre-existing host attachment with different content MUST fork
+        //    rather than silently overwriting or returning durable=true for wrong bytes.
+        let external_rel = format!(".claude/projects/-workspace/{sid}/tool-results/call_ext.txt");
+        let external_path = parent_dir.join("call_ext.txt");
+        fs::write(&external_path, b"HOST_ORIGINAL").unwrap();
+        let ack_ext = proj
+            .apply_chunk(&make_chunk(
+                "claude",
+                SyncArtifactKind::Attachment,
+                &external_rel,
+                1,
+                0,
+                b"GUEST_DIFFERENT",
+                true,
+            ))
+            .expect("conflicting pre-existing attachment forks cleanly");
+        let ProjectionApplyOutcome::Ack {
+            durable: true,
+            host_path: Some(forked_att_path),
+            ..
+        } = ack_ext
+        else {
+            panic!("expected forked attachment ACK: {ack_ext:?}");
+        };
+        assert_ne!(forked_att_path, external_path);
+        assert_eq!(fs::read(&external_path).unwrap(), b"HOST_ORIGINAL");
+        assert_eq!(fs::read(&forked_att_path).unwrap(), b"GUEST_DIFFERENT");
+
+        // 5. P0-01 duplicate `(generation, end_offset)` retry MUST still verify
+        //    on-disk content under lock: if another writer overwrote `ABC` -> `A`
+        //    or deleted the file after ACK loss, retry MUST NOT blindly ACK stale `A`!
+        fs::write(&dest_path, b"A").unwrap();
+        let dup_retry = proj
+            .apply_chunk(&make_chunk(
+                "claude",
+                SyncArtifactKind::Attachment,
+                &rel,
+                3,
+                0,
+                b"ABC",
+                true,
+            ))
+            .expect("duplicate retry after external overwrite must preserve ABC via fork");
+        let ProjectionApplyOutcome::Ack {
+            durable: true,
+            host_path: Some(dup_fork_path),
+            ..
+        } = dup_retry
+        else {
+            panic!("expected forked ACK on externally modified duplicate retry: {dup_retry:?}");
+        };
+        assert_ne!(dup_fork_path, dest_path);
+        assert_eq!(fs::read(&dest_path).unwrap(), b"A");
+        assert_eq!(fs::read(&dup_fork_path).unwrap(), b"ABC");
+
+        // 6. P0-01 nonzero `start_offset` on Attachment MUST be rejected fail-closed!
+        let partial_err = proj.apply_chunk(&make_chunk(
+            "claude",
+            SyncArtifactKind::Attachment,
+            &rel,
+            4,
+            1,
+            b"TAIL",
+            true,
+        ));
+        assert!(
+            partial_err.is_err(),
+            "attachment chunk with nonzero start_offset MUST be rejected, got {partial_err:?}"
+        );
+    }
+
+    #[test]
+    fn p1_01_grok_summary_before_updates_forks_without_overwriting_host_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state_dir = tmp.path().join("state");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let (host_group, _) = crate::providers::grok::group_dir_name(&ws_canon);
+        let (guest_group, _) = crate::providers::grok::group_dir_name(Path::new("/workspace"));
+
+        let orig_sid = "grok-sess-meta-first";
+        let existing_dir = home.join(".grok/sessions").join(&host_group).join(orig_sid);
+        fs::create_dir_all(&existing_dir).unwrap();
+        fs::write(
+            existing_dir.join("summary.json"),
+            r#"{"id":"grok-sess-meta-first","title":"HOST_ORIGINAL_TITLE"}"#,
+        )
+        .unwrap();
+        fs::write(existing_dir.join("updates.jsonl"), "{\"host\":true}\n").unwrap();
+
+        let adapter = crate::agent_adapter::GrokAdapter;
+        let mut proj = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state_dir,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "grok",
+            store_spec: adapter.session_store(),
+            priority_resume_id: None,
+            skip_project_in: true,
+        });
+
+        let rel_summary = format!(".grok/sessions/{guest_group}/{orig_sid}/summary.json");
+        let rel_updates = format!(".grok/sessions/{guest_group}/{orig_sid}/updates.jsonl");
+
+        // Send summary.json FIRST (lexical sort order from legacy guestd)!
+        let ack_s = proj
+            .apply_chunk(&make_chunk(
+                "grok",
+                SyncArtifactKind::Metadata,
+                &rel_summary,
+                1,
+                0,
+                format!(
+                    "{{\"id\":\"{orig_sid}\",\"title\":\"GUEST_COLLISION_TITLE\",\"cwd\":\"/workspace\"}}"
+                )
+                .as_bytes(),
+                true,
+            ))
+            .expect("summary-first collision must fork cleanly");
+        let ProjectionApplyOutcome::Ack {
+            durable: true,
+            host_path: Some(fork_summary_path),
+            ..
+        } = ack_s
+        else {
+            panic!("expected summary fork ACK");
+        };
+        assert_ne!(fork_summary_path, existing_dir.join("summary.json"));
+        // Host's original summary.json MUST stay 100% untouched!
+        assert!(
+            fs::read_to_string(existing_dir.join("summary.json"))
+                .unwrap()
+                .contains("HOST_ORIGINAL_TITLE")
+        );
+
+        // Subsequent updates.jsonl MUST land in the EXACT same fork directory!
+        let ack_u = proj
+            .apply_chunk(&make_chunk(
+                "grok",
+                SyncArtifactKind::Transcript,
+                &rel_updates,
+                1,
+                0,
+                b"{\"type\":\"message\",\"text\":\"guest\"}\n",
+                true,
+            ))
+            .expect("updates.jsonl follows summary fork");
+        let ProjectionApplyOutcome::Ack {
+            durable: true,
+            host_path: Some(fork_updates_path),
+            ..
+        } = ack_u
+        else {
+            panic!("expected updates fork ACK");
+        };
+        assert_eq!(
+            fork_updates_path.parent(),
+            fork_summary_path.parent(),
+            "summary.json and updates.jsonl from colliding guest session must share one fork dir"
+        );
+    }
+
+    #[test]
+    fn p1_24_jsonl_append_inserts_missing_newline_and_rejects_corrupt_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ok_file = tmp.path().join("ok.jsonl");
+        let existing = br#"{"type":"user","text":"hello"}"#;
+        fs::write(&ok_file, existing).unwrap();
+
+        let prepared = prepare_jsonl_append_bytes(
+            &ok_file,
+            existing.len() as u64,
+            b"{\"type\":\"assistant\"}\n",
+        )
+        .expect("complete unterminated JSON line should receive prepended newline");
+        assert_eq!(prepared.as_ref(), b"\n{\"type\":\"assistant\"}\n");
+
+        let corrupt_file = tmp.path().join("corrupt.jsonl");
+        let bad = br#"{"type":"user","text":"truncated"#;
+        fs::write(&corrupt_file, bad).unwrap();
+        let err = prepare_jsonl_append_bytes(
+            &corrupt_file,
+            bad.len() as u64,
+            b"{\"type\":\"assistant\"}\n",
+        );
+        assert!(
+            err.is_err(),
+            "incomplete/corrupt JSON tail MUST fail closed instead of concatenating `}}{{`"
+        );
+    }
+
+    #[test]
+    fn p1_25_claude_conflict_fork_rewrites_session_id_and_routes_sidecars() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state_dir = tmp.path().join("state");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let host_bucket = project_dir_key(&ws_canon);
+        let proj_dir = home.join(".claude/projects").join(&host_bucket);
+        fs::create_dir_all(&proj_dir).unwrap();
+
+        let orig_sid = "aaaa1111-bbbb-cccc-dddd-eeeeeeee0001";
+        let colliding = proj_dir.join(format!("{orig_sid}.jsonl"));
+        fs::write(
+            &colliding,
+            format!(
+                "{{\"type\":\"user\",\"sessionId\":\"{orig_sid}\",\"text\":\"host-existing\"}}\n"
+            ),
+        )
+        .unwrap();
+
+        let adapter = crate::agent_adapter::ClaudeAdapter;
+        let mut proj = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state_dir,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "claude",
+            store_spec: adapter.session_store(),
+            priority_resume_id: None,
+            skip_project_in: true,
+        });
+
+        let rel = format!(".claude/projects/-workspace/{orig_sid}.jsonl");
+        let turn1 = format!(
+            "{{\"type\":\"user\",\"sessionId\":\"{orig_sid}\",\"cwd\":\"/workspace\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n"
+        );
+        let ack1 = proj
+            .apply_chunk(&make_chunk(
+                "claude",
+                SyncArtifactKind::Transcript,
+                &rel,
+                1,
+                0,
+                turn1.as_bytes(),
+                true,
+            ))
+            .expect("conflict fork create");
+        let ProjectionApplyOutcome::Ack {
+            durable: true,
+            host_path: Some(fork_path),
+            ..
+        } = ack1
+        else {
+            panic!("expected fork ACK: {ack1:?}");
+        };
+        assert_ne!(fork_path, colliding);
+        let fork_sid = fork_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap()
+            .to_string();
+        assert_ne!(fork_sid, orig_sid);
+
+        // Subsequent turn also rewrites sessionId to `fork_sid`.
+        let turn2 = format!(
+            "{{\"type\":\"assistant\",\"sessionId\":\"{orig_sid}\",\"cwd\":\"/workspace\",\"message\":{{\"role\":\"assistant\",\"content\":\"yo\"}}}}\n"
+        );
+        proj.apply_chunk(&make_chunk(
+            "claude",
+            SyncArtifactKind::Transcript,
+            &rel,
+            1,
+            turn1.len() as u64,
+            turn2.as_bytes(),
+            true,
+        ))
+        .expect("fork append");
+
+        let content = fs::read_to_string(&fork_path).unwrap();
+        let lines: Vec<Value> = content
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        for line in &lines {
+            assert_eq!(
+                line["sessionId"].as_str(),
+                Some(fork_sid.as_str()),
+                "forked Claude transcript lines MUST rewrite sessionId to fork UUID"
+            );
+        }
+
+        // Attachment under original SID routes under `fork_sid` directory!
+        let att_rel = format!(".claude/projects/-workspace/{orig_sid}/tool-results/r1.txt");
+        let ack_att = proj
+            .apply_chunk(&make_chunk(
+                "claude",
+                SyncArtifactKind::Attachment,
+                &att_rel,
+                1,
+                0,
+                b"sidecar-body",
+                true,
+            ))
+            .expect("routed attachment");
+        let ProjectionApplyOutcome::Ack {
+            durable: true,
+            host_path: Some(att_path),
+            ..
+        } = ack_att
+        else {
+            panic!("expected routed attachment ACK");
+        };
+        assert!(
+            att_path.to_string_lossy().contains(&fork_sid),
+            "sidecar MUST route into forked session dir `{fork_sid}`, got {}",
+            att_path.display()
+        );
+    }
+
+    #[test]
+    fn p1_26_grok_conflict_fork_preserves_updates_jsonl_and_rewrites_summary_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state_dir = tmp.path().join("state");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let (host_group, _) = crate::providers::grok::group_dir_name(&ws_canon);
+        let (guest_group, _) = crate::providers::grok::group_dir_name(Path::new("/workspace"));
+
+        let orig_sid = "grok-sess-100";
+        let existing_dir = home.join(".grok/sessions").join(&host_group).join(orig_sid);
+        fs::create_dir_all(&existing_dir).unwrap();
+        fs::write(existing_dir.join("updates.jsonl"), "{\"host\":true}\n").unwrap();
+
+        let adapter = crate::agent_adapter::GrokAdapter;
+        let mut proj = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state_dir,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "grok",
+            store_spec: adapter.session_store(),
+            priority_resume_id: None,
+            skip_project_in: true,
+        });
+
+        let rel_updates = format!(".grok/sessions/{guest_group}/{orig_sid}/updates.jsonl");
+        let rel_summary = format!(".grok/sessions/{guest_group}/{orig_sid}/summary.json");
+        let ack_u = proj
+            .apply_chunk(&make_chunk(
+                "grok",
+                SyncArtifactKind::Transcript,
+                &rel_updates,
+                1,
+                0,
+                b"{\"type\":\"message\",\"text\":\"hello\"}\n",
+                true,
+            ))
+            .expect("grok conflict fork");
+        let ProjectionApplyOutcome::Ack {
+            durable: true,
+            host_path: Some(fork_updates_path),
+            ..
+        } = ack_u
+        else {
+            panic!("expected grok fork ACK: {ack_u:?}");
+        };
+        assert_eq!(
+            fork_updates_path.file_name().and_then(|n| n.to_str()),
+            Some("updates.jsonl"),
+            "grok fork MUST preserve canonical updates.jsonl filename"
+        );
+        let fork_dir = fork_updates_path.parent().unwrap();
+        let fork_sid = fork_dir.file_name().and_then(|n| n.to_str()).unwrap();
+        assert_ne!(fork_sid, orig_sid);
+
+        let ack_s = proj
+            .apply_chunk(&make_chunk(
+                "grok",
+                SyncArtifactKind::Metadata,
+                &rel_summary,
+                1,
+                0,
+                format!("{{\"id\":\"{orig_sid}\",\"cwd\":\"/workspace\"}}").as_bytes(),
+                true,
+            ))
+            .expect("grok summary in forked dir");
+        let ProjectionApplyOutcome::Ack {
+            durable: true,
+            host_path: Some(fork_summary_path),
+            ..
+        } = ack_s
+        else {
+            panic!("expected grok summary ACK");
+        };
+        assert_eq!(fork_summary_path, fork_dir.join("summary.json"));
+        let summary_val: Value =
+            serde_json::from_str(&fs::read_to_string(&fork_summary_path).unwrap()).unwrap();
+        assert_eq!(summary_val["id"].as_str(), Some(fork_sid));
+    }
+
+    #[test]
+    fn p1_27_grok_prompt_history_is_ignored_without_error_or_host_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state_dir = tmp.path().join("state");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let (guest_group, _) = crate::providers::grok::group_dir_name(Path::new("/workspace"));
+
+        let adapter = crate::agent_adapter::GrokAdapter;
+        let mut proj = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state_dir,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "grok",
+            store_spec: adapter.session_store(),
+            priority_resume_id: None,
+            skip_project_in: true,
+        });
+
+        let rel = format!(".grok/sessions/{guest_group}/prompt_history.jsonl");
+        let outcome = proj
+            .apply_chunk(&make_chunk(
+                "grok",
+                SyncArtifactKind::Transcript,
+                &rel,
+                1,
+                0,
+                b"{\"prompt\":\"ls\"}\n",
+                true,
+            ))
+            .expect("prompt_history.jsonl must be ignored cleanly");
+        assert!(matches!(
+            outcome,
+            ProjectionApplyOutcome::Ack {
+                durable: true,
+                host_path: None,
+                ..
+            }
+        ));
+        assert!(proj.committed_host_paths().is_empty());
+    }
+
+    #[test]
+    fn p1_28_explicit_resume_missing_transcript_sets_priority_resume_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state_dir = tmp.path().join("state");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+
+        let adapter = crate::agent_adapter::ClaudeAdapter;
+        let proj = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state_dir,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "claude",
+            store_spec: adapter.session_store(),
+            priority_resume_id: Some("missing-session-id-999"),
+            skip_project_in: true,
+        });
+        let err = proj
+            .priority_resume_error()
+            .expect("missing explicit --resume target must populate priority_resume_error");
+        assert!(
+            err.contains("missing-session-id-999"),
+            "error should mention missing session id: {err}"
+        );
+    }
+
+    #[test]
+    fn p2_27_claude_session_owner_only_chunk_does_not_create_empty_host_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state_dir = tmp.path().join("state");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+
+        let adapter = crate::agent_adapter::ClaudeAdapter;
+        let mut proj = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state_dir,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "claude",
+            store_spec: adapter.session_store(),
+            priority_resume_id: None,
+            skip_project_in: true,
+        });
+
+        let sid = "22222222-3333-4444-5555-666666666666";
+        let rel = format!(".claude/projects/-workspace/{sid}.jsonl");
+        let owner_only = b"{\"type\":\"session-owner\",\"owner\":\"guest\"}\n";
+        let ack1 = proj
+            .apply_chunk(&make_chunk(
+                "claude",
+                SyncArtifactKind::Transcript,
+                &rel,
+                1,
+                0,
+                owner_only,
+                true,
+            ))
+            .expect("session-owner-only chunk");
+        assert!(matches!(
+            ack1,
+            ProjectionApplyOutcome::Ack {
+                durable: true,
+                host_path: None,
+                ..
+            }
+        ));
+        let host_bucket = project_dir_key(&ws_canon);
+        let expected_host_file = home
+            .join(".claude/projects")
+            .join(host_bucket)
+            .join(format!("{sid}.jsonl"));
+        assert!(
+            !expected_host_file.exists(),
+            "session-owner-only chunk MUST NOT leave a 0-byte file on host"
+        );
+
+        // Once substantive content arrives, host file is created cleanly.
+        let turn1 = format!(
+            "{{\"type\":\"user\",\"sessionId\":\"{sid}\",\"cwd\":\"/workspace\",\"message\":{{\"role\":\"user\",\"content\":\"real\"}}}}\n"
+        );
+        let ack2 = proj
+            .apply_chunk(&make_chunk(
+                "claude",
+                SyncArtifactKind::Transcript,
+                &rel,
+                1,
+                owner_only.len() as u64,
+                turn1.as_bytes(),
+                true,
+            ))
+            .expect("substantive chunk after session-owner");
+        assert!(matches!(
+            ack2,
+            ProjectionApplyOutcome::Ack {
+                durable: true,
+                host_path: Some(_),
+                ..
+            }
+        ));
+        assert!(expected_host_file.is_file());
+        assert!(
+            fs::read_to_string(&expected_host_file)
+                .unwrap()
+                .contains("\"real\"")
+        );
+    }
+
+    #[test]
+    fn p1_32_resolve_native_provider_home_honors_env_precedence() {
+        let base = PathBuf::from("/fake/home");
+        // CLAUDE_HOME wins over CLAUDE_CONFIG_DIR.
+        let p1 = resolve_native_provider_home_with_env("claude", &base, |k| match k {
+            "CLAUDE_HOME" => Some("/custom/claude-home".into()),
+            "CLAUDE_CONFIG_DIR" => Some("/custom/claude-cfg".into()),
+            _ => None,
+        });
+        assert_eq!(p1, PathBuf::from("/custom/claude-home"));
+
+        // CLAUDE_CONFIG_DIR wins when CLAUDE_HOME is absent/blank.
+        let p2 = resolve_native_provider_home_with_env("claude", &base, |k| match k {
+            "CLAUDE_HOME" => Some("   ".into()),
+            "CLAUDE_CONFIG_DIR" => Some("/custom/claude-cfg".into()),
+            _ => None,
+        });
+        assert_eq!(p2, PathBuf::from("/custom/claude-cfg"));
+
+        // CODEX_HOME and GROK_HOME honored cleanly.
+        let p3 = resolve_native_provider_home_with_env("codex", &base, |k| {
+            (k == "CODEX_HOME").then(|| "/custom/codex".into())
+        });
+        assert_eq!(p3, PathBuf::from("/custom/codex"));
+
+        let p4 = resolve_native_provider_home_with_env("grok", &base, |k| {
+            (k == "GROK_HOME").then(|| "/custom/grok".into())
+        });
+        assert_eq!(p4, PathBuf::from("/custom/grok"));
+
+        // Default fallbacks when env unset.
+        assert_eq!(
+            resolve_native_provider_home_with_env("claude", &base, |_| None),
+            base.join(".claude")
+        );
+    }
+
+    #[test]
+    fn r4_p1_01_grok_pending_create_reserves_session_fork_for_interleaved_sibling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state = make_state_dir(tmp.path());
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let (host_group, _) = crate::providers::grok::group_dir_name(&ws_canon);
+        let (guest_group, _) = crate::providers::grok::group_dir_name(Path::new("/workspace"));
+        let orig_sid = "11111111-1111-4111-8111-111111111111";
+
+        // Pre-populate an unrelated existing host Grok session under `orig_sid`.
+        let host_dir = home.join(".grok/sessions").join(&host_group).join(orig_sid);
+        fs::create_dir_all(&host_dir).unwrap();
+        fs::write(
+            host_dir.join("summary.json"),
+            br#"{"session_id":"11111111-1111-4111-8111-111111111111","title":"host-orig"}"#,
+        )
+        .unwrap();
+        fs::write(
+            host_dir.join("chat_history.jsonl"),
+            b"{\"role\":\"user\",\"content\":\"host-chat\"}\n",
+        )
+        .unwrap();
+
+        let mut proj = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "grok",
+            store_spec: GrokAdapter.session_store(),
+            priority_resume_id: None,
+            skip_project_in: true,
+        });
+
+        let chat_rel = format!(".grok/sessions/{guest_group}/{orig_sid}/chat_history.jsonl");
+        let upd_rel = format!(".grok/sessions/{guest_group}/{orig_sid}/updates.jsonl");
+        let chat_line = b"{\"role\":\"user\",\"content\":\"guest chat\"}\n";
+        let upd_bytes = b"{\"type\":\"user_message\",\"content\":\"guest upd\"}\n";
+
+        // 1. Fail parent-dir sync on first Grok artifact (`chat_history.jsonl`) fork dir.
+        crate::cage_fs::inject_next_dir_sync_failure_under_prefix(
+            &home.join(".grok/sessions").join(&host_group),
+        );
+        let err1 = proj
+            .apply_chunk(&make_chunk(
+                "grok",
+                SyncArtifactKind::Transcript,
+                &chat_rel,
+                1,
+                0,
+                chat_line,
+                true,
+            ))
+            .expect_err("injected parent-dir sync failure must fail closed");
+        assert!(err1.to_string().contains("injected"));
+
+        // 2. Before retrying `chat_history.jsonl`, guestd commits sibling `updates.jsonl`!
+        let ack_upd = proj
+            .apply_chunk(&make_chunk(
+                "grok",
+                SyncArtifactKind::Transcript,
+                &upd_rel,
+                2,
+                0,
+                upd_bytes,
+                true,
+            ))
+            .expect("interleaved sibling updates.jsonl must succeed in reserved fork");
+        let upd_path = match ack_upd {
+            ProjectionApplyOutcome::Ack {
+                durable: true,
+                host_path: Some(p),
+                ..
+            } => p,
+            other => panic!("expected durable ack, got {other:?}"),
+        };
+
+        // 3. Retry `chat_history.jsonl` — MUST land in the EXACT SAME fork directory!
+        let ack_chat = proj
+            .apply_chunk(&make_chunk(
+                "grok",
+                SyncArtifactKind::Transcript,
+                &chat_rel,
+                1,
+                0,
+                chat_line,
+                true,
+            ))
+            .expect("retried chat_history.jsonl must resume cleanly");
+        let chat_path = match ack_chat {
+            ProjectionApplyOutcome::Ack {
+                durable: true,
+                host_path: Some(p),
+                ..
+            } => p,
+            other => panic!("expected durable ack, got {other:?}"),
+        };
+
+        assert_eq!(
+            chat_path.parent(),
+            upd_path.parent(),
+            "interleaved Grok siblings MUST resolve to ONE single fork directory"
+        );
+        assert_ne!(chat_path.parent().unwrap(), host_dir.as_path());
+        assert_eq!(
+            proj.active_committed_session_ids().len(),
+            1,
+            "active committed SIDs MUST contain exactly one fork SID"
+        );
+        assert!(
+            fs::read_to_string(host_dir.join("summary.json"))
+                .unwrap()
+                .contains("host-orig")
+        );
+    }
+
+    #[test]
+    fn r4_p1_02_grok_sibling_collision_migrates_verified_updates_transcript() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state = make_state_dir(tmp.path());
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let (host_group, _) = crate::providers::grok::group_dir_name(&ws_canon);
+        let (guest_group, _) = crate::providers::grok::group_dir_name(Path::new("/workspace"));
+        let sid = "22222222-2222-4222-8222-222222222222";
+
+        let host_dir = home.join(".grok/sessions").join(&host_group).join(sid);
+        fs::create_dir_all(&host_dir).unwrap();
+        let upd_init = b"{\"type\":\"user_message\",\"content\":\"turn1\"}\n";
+        fs::write(host_dir.join("updates.jsonl"), upd_init).unwrap();
+
+        // Seed `updates.jsonl` ONLY (no `chat_history.jsonl` yet).
+        let mut proj = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "grok",
+            store_spec: GrokAdapter.session_store(),
+            priority_resume_id: Some(sid),
+            skip_project_in: false,
+        });
+        assert!(proj.priority_resume_error().is_none());
+
+        // Native host process externally creates a conflicting `chat_history.jsonl`.
+        fs::write(
+            host_dir.join("chat_history.jsonl"),
+            b"{\"role\":\"user\",\"content\":\"native-conflict\"}\n",
+        )
+        .unwrap();
+
+        // Guest commits its first `chat_history.jsonl` -> collides on already-owned session!
+        let chat_rel = format!(".grok/sessions/{guest_group}/{sid}/chat_history.jsonl");
+        let guest_chat = b"{\"role\":\"user\",\"content\":\"guest-chat\"}\n";
+        let ack = proj
+            .apply_chunk(&make_chunk(
+                "grok",
+                SyncArtifactKind::Transcript,
+                &chat_rel,
+                1,
+                0,
+                guest_chat,
+                true,
+            ))
+            .expect("sibling collision fork must succeed");
+        let fork_chat = match ack {
+            ProjectionApplyOutcome::Ack {
+                durable: true,
+                host_path: Some(p),
+                ..
+            } => p,
+            other => panic!("expected durable ack, got {other:?}"),
+        };
+        let fork_dir = fork_chat.parent().unwrap();
+        assert_ne!(fork_dir, host_dir.as_path());
+        assert_eq!(
+            fs::read(fork_dir.join("updates.jsonl")).unwrap(),
+            upd_init,
+            "fork MUST contain the complete verified updates.jsonl transcript"
+        );
+        assert_eq!(
+            fs::read(fork_dir.join("chat_history.jsonl")).unwrap(),
+            guest_chat
+        );
+        assert!(
+            fs::read_to_string(host_dir.join("chat_history.jsonl"))
+                .unwrap()
+                .contains("native-conflict"),
+            "original native chat_history.jsonl must remain untouched"
+        );
+    }
+
+    #[test]
+    fn r4_p1_03_claude_sidecar_migration_retry_replaces_stale_copy_and_uses_verified_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state = make_state_dir(tmp.path());
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let slug = crate::providers::claude_code::project_dir_key(&ws_canon);
+        let orig_sid = "33333333-3333-4333-8333-333333333333";
+        let fork_sid = "44444444-4444-4444-8444-444444444444";
+
+        let anchor = home.join(".claude/projects");
+        let mut proj = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "claude",
+            store_spec: ClaudeAdapter.session_store(),
+            priority_resume_id: None,
+            skip_project_in: true,
+        });
+
+        // Commit sidecar A (subagent jsonl) and sidecar B (attachment) on `orig_sid`.
+        let sub_rel = format!(".claude/projects/-workspace/{orig_sid}/subagents/agent-1.jsonl");
+        let sub_line1 = format!(
+            "{{\"type\":\"user\",\"sessionId\":\"{orig_sid}\",\"content\":\"sub-initial\"}}\n"
+        );
+        proj.apply_chunk(&make_chunk(
+            "claude",
+            SyncArtifactKind::Transcript,
+            &sub_rel,
+            1,
+            0,
+            sub_line1.as_bytes(),
+            true,
+        ))
+        .unwrap();
+
+        let att_rel = format!(".claude/projects/-workspace/{orig_sid}/tool-results/call_1.txt");
+        let att_initial = b"attachment-initial";
+        proj.apply_chunk(&make_chunk(
+            "claude",
+            SyncArtifactKind::Attachment,
+            &att_rel,
+            2,
+            0,
+            att_initial,
+            true,
+        ))
+        .unwrap();
+
+        // Simulate a partial migration where THIS projection copied `subagents/agent-1.jsonl`
+        // AND wrote `tool-results/call_1.txt` (`att_initial`) into `fork_sid`, then
+        // failed on `tool-results` parent-dir sync!
+        let fork_att = anchor
+            .join(&slug)
+            .join(fork_sid)
+            .join("tool-results/call_1.txt");
+        let fork_att_dir = anchor.join(&slug).join(fork_sid).join("tool-results");
+        crate::cage_fs::inject_next_dir_sync_failure_under_prefix(&fork_att_dir);
+        let first_err = proj
+            .migrate_tracked_claude_sidecars_to_fork(orig_sid, orig_sid, fork_sid, &anchor, &slug)
+            .unwrap_err();
+        assert!(
+            first_err.to_string().contains("sync") || first_err.to_string().contains("copy"),
+            "first partial migration should fail on injected tool-results dir sync: {first_err}"
+        );
+        assert_eq!(fs::read(&fork_att).unwrap(), att_initial);
+
+        // Guest updates attachment A on `orig_sid` before retry, AND an external
+        // native writer appends an unrelated line to `agent-1.jsonl`.
+        let att_updated = b"attachment-updated";
+        proj.apply_chunk(&make_chunk(
+            "claude",
+            SyncArtifactKind::Attachment,
+            &att_rel,
+            3,
+            0,
+            att_updated,
+            true,
+        ))
+        .unwrap();
+        let orig_sub = anchor
+            .join(&slug)
+            .join(orig_sid)
+            .join("subagents/agent-1.jsonl");
+        let mut mutated_sub = fs::read(&orig_sub).unwrap();
+        mutated_sub
+            .extend_from_slice(b"{\"type\":\"user\",\"content\":\"external-native-append\"}\n");
+        fs::write(&orig_sub, &mutated_sub).unwrap();
+
+        // R9 P1-04: Before retry, verify an independent destination-side native
+        // edit in a separate fork target is NEVER overwritten!
+        let native_fork_sid = "55555555-5555-4555-8555-555555555555";
+        let native_fork_att = anchor
+            .join(&slug)
+            .join(native_fork_sid)
+            .join("tool-results/call_1.txt");
+        fs::create_dir_all(native_fork_att.parent().unwrap()).unwrap();
+        let native_dst_bytes = b"independent-native-destination-edit";
+        fs::write(&native_fork_att, native_dst_bytes).unwrap();
+        let native_conflict = proj
+            .migrate_tracked_claude_sidecars_to_fork(
+                orig_sid,
+                orig_sid,
+                native_fork_sid,
+                &anchor,
+                &slug,
+            )
+            .expect_err("must refuse overwriting independently modified destination sidecar");
+        assert!(
+            native_conflict.to_string().contains("independently"),
+            "unexpected native conflict error: {native_conflict}"
+        );
+        assert_eq!(
+            fs::read(&native_fork_att).unwrap(),
+            native_dst_bytes,
+            "independently modified destination sidecar MUST remain untouched"
+        );
+
+        // Now retry against `fork_sid` (whose stale copy WAS written by THIS
+        // projection): MUST replace stale `call_1.txt` with `att_updated` AND
+        // reconstruct `agent-1.jsonl` from its verified prefix!
+        proj.migrate_tracked_claude_sidecars_to_fork(orig_sid, orig_sid, fork_sid, &anchor, &slug)
+            .expect("retry migration must succeed for projection-owned stale copy");
+
+        assert_eq!(
+            fs::read(&fork_att).unwrap(),
+            att_updated,
+            "stale projection-owned fork copy MUST be replaced with fresh updated attachment bytes"
+        );
+        let fork_sub = anchor
+            .join(&slug)
+            .join(fork_sid)
+            .join("subagents/agent-1.jsonl");
+        let fork_sub_text = fs::read_to_string(&fork_sub).unwrap();
+        assert!(fork_sub_text.contains(fork_sid));
+        assert!(
+            !fork_sub_text.contains("external-native-append"),
+            "subagent migration MUST use verified prefix, never copying external native appends"
+        );
+        let tracked_att = proj.artifacts.get(&att_rel).unwrap();
+        assert_eq!(tracked_att.host_path, fork_att);
+        assert_eq!(tracked_att.host_committed, att_updated.len() as u64);
+    }
+
+    #[test]
+    fn r4_p1_04_grok_metadata_external_edit_forks_preserving_native_summary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state = make_state_dir(tmp.path());
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let (host_group, _) = crate::providers::grok::group_dir_name(&ws_canon);
+        let (guest_group, _) = crate::providers::grok::group_dir_name(Path::new("/workspace"));
+        let sid = "55555555-5555-4555-8555-555555555555";
+
+        let host_dir = home.join(".grok/sessions").join(&host_group).join(sid);
+        fs::create_dir_all(&host_dir).unwrap();
+        let orig_summary = format!("{{\"session_id\":\"{sid}\",\"title\":\"initial\"}}");
+        let orig_updates = b"{\"type\":\"user_message\",\"content\":\"hello\"}\n";
+        fs::write(host_dir.join("summary.json"), orig_summary.as_bytes()).unwrap();
+        fs::write(host_dir.join("updates.jsonl"), orig_updates).unwrap();
+
+        let mut proj = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "grok",
+            store_spec: GrokAdapter.session_store(),
+            priority_resume_id: Some(sid),
+            skip_project_in: false,
+        });
+
+        // Native Grok edits `summary.json` externally after projection!
+        let native_edited =
+            format!("{{\"session_id\":\"{sid}\",\"title\":\"native-edited-title\"}}");
+        fs::write(host_dir.join("summary.json"), native_edited.as_bytes()).unwrap();
+
+        // Guest delivers an updated `summary.json` snapshot -> MUST NOT overwrite native edit!
+        let sum_rel = format!(".grok/sessions/{guest_group}/{sid}/summary.json");
+        let guest_summary = format!("{{\"session_id\":\"{sid}\",\"title\":\"guest-updated\"}}");
+        let ack = proj
+            .apply_chunk(&make_chunk(
+                "grok",
+                SyncArtifactKind::Metadata,
+                &sum_rel,
+                1,
+                0,
+                guest_summary.as_bytes(),
+                true,
+            ))
+            .expect("metadata conflict fork must succeed");
+        let fork_sum = match ack {
+            ProjectionApplyOutcome::Ack {
+                durable: true,
+                host_path: Some(p),
+                ..
+            } => p,
+            other => panic!("expected durable ack, got {other:?}"),
+        };
+        assert_ne!(fork_sum.parent().unwrap(), host_dir.as_path());
+        assert_eq!(
+            fs::read_to_string(host_dir.join("summary.json")).unwrap(),
+            native_edited,
+            "externally edited native summary.json MUST remain 100% intact"
+        );
+        assert!(
+            fs::read_to_string(&fork_sum)
+                .unwrap()
+                .contains("guest-updated")
+        );
+        assert_eq!(
+            fs::read(fork_sum.parent().unwrap().join("updates.jsonl")).unwrap(),
+            orig_updates,
+            "coherent metadata conflict fork MUST preserve updates.jsonl"
+        );
+    }
+
+    #[test]
+    fn r5_p1_01_grok_retry_refreshes_intervening_acknowledged_updates_into_fork() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state = make_state_dir(tmp.path());
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let (host_group, _) = crate::providers::grok::group_dir_name(&ws_canon);
+        let (guest_group, _) = crate::providers::grok::group_dir_name(Path::new("/workspace"));
+
+        let sid2 = "a2222222-2222-4222-8222-222222222222";
+        let host_dir2 = home.join(".grok/sessions").join(&host_group).join(sid2);
+        fs::create_dir_all(&host_dir2).unwrap();
+        let upd_turn1 = b"{\"type\":\"user_message\",\"content\":\"turn1\"}\n";
+        let guest_chat = b"{\"role\":\"user\",\"content\":\"guest-chat\"}\n";
+        fs::write(host_dir2.join("updates.jsonl"), upd_turn1).unwrap();
+        let mut proj2 = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "grok",
+            store_spec: GrokAdapter.session_store(),
+            priority_resume_id: Some(sid2),
+            skip_project_in: false,
+        });
+        let chat_rel2 = format!(".grok/sessions/{guest_group}/{sid2}/chat_history.jsonl");
+        let upd_rel2 = format!(".grok/sessions/{guest_group}/{sid2}/updates.jsonl");
+        let fork_sid2 = "a3333333-3333-4333-8333-333333333333";
+        let fork_rel_dirs2 = vec![host_group.clone(), fork_sid2.to_string()];
+        let fork_dir2 = home
+            .join(".grok/sessions")
+            .join(&host_group)
+            .join(fork_sid2);
+        fs::create_dir_all(&fork_dir2).unwrap();
+        // Exact state after `prepare_grok_fork_dir` copied turn1 `updates.jsonl`
+        // and `chat_history.jsonl` failed on parent-directory fsync:
+        fs::write(fork_dir2.join("updates.jsonl"), upd_turn1).unwrap();
+        fs::write(fork_dir2.join("chat_history.jsonl"), guest_chat).unwrap();
+        proj2.pending_grok_fork_map.insert(
+            sid2.to_string(),
+            (fork_rel_dirs2.clone(), fork_sid2.to_string()),
+        );
+        let retry_key = make_create_retry_key(1, 0, guest_chat);
+        proj2.pending_create_sync.insert(
+            chat_rel2.clone(),
+            PendingCreateSync {
+                rel_dirs: fork_rel_dirs2,
+                filename: "chat_history.jsonl".to_string(),
+                host_path: fork_dir2.join("chat_history.jsonl"),
+                committed_bytes: guest_chat.to_vec(),
+                committed_sha256: sha256_bytes_hex(guest_chat),
+                retry_key,
+                forked_sid: Some(fork_sid2.to_string()),
+                migrated_grok_companions: vec![("updates.jsonl".to_string(), upd_turn1.to_vec())],
+            },
+        );
+
+        // Intervening acknowledged turn2 commits to tracked `updates.jsonl` at original path!
+        let upd_turn2 = b"{\"type\":\"assistant_message\",\"content\":\"turn2-acknowledged\"}\n";
+        let ack_u2 = proj2
+            .apply_chunk(&make_chunk(
+                "grok",
+                SyncArtifactKind::Transcript,
+                &upd_rel2,
+                1,
+                upd_turn1.len() as u64,
+                upd_turn2,
+                true,
+            ))
+            .expect("intervening updates.jsonl append must commit");
+        assert!(matches!(
+            ack_u2,
+            ProjectionApplyOutcome::Ack { durable: true, .. }
+        ));
+
+        // Now guest retries `chat_history.jsonl` -> MUST refresh `updates.jsonl` in fork dir
+        // so turn2 is preserved AND never lost!
+        let ack_chat2 = proj2
+            .apply_chunk(&make_chunk(
+                "grok",
+                SyncArtifactKind::Transcript,
+                &chat_rel2,
+                1,
+                0,
+                guest_chat,
+                true,
+            ))
+            .expect("retried chat_history.jsonl must succeed");
+        assert!(matches!(
+            ack_chat2,
+            ProjectionApplyOutcome::Ack {
+                durable: true,
+                host_path: Some(_),
+                ..
+            }
+        ));
+        let fork_updates = fs::read_to_string(fork_dir2.join("updates.jsonl")).unwrap();
+        assert!(
+            fork_updates.contains("turn1") && fork_updates.contains("turn2-acknowledged"),
+            "retried Grok fork MUST refresh tracked updates.jsonl to include intervening acknowledged turn2; got: {fork_updates}"
+        );
+        let tracked_u = proj2.artifacts.get(&upd_rel2).unwrap();
+        assert_eq!(tracked_u.host_path, fork_dir2.join("updates.jsonl"));
+        assert_eq!(
+            tracked_u.host_committed,
+            (upd_turn1.len() + upd_turn2.len()) as u64
+        );
+    }
+
+    #[test]
+    fn r5_p1_02_untracked_grok_metadata_in_active_fork_preserves_native_summary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state = make_state_dir(tmp.path());
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let (host_group, _) = crate::providers::grok::group_dir_name(&ws_canon);
+        let (guest_group, _) = crate::providers::grok::group_dir_name(Path::new("/workspace"));
+        let orig_sid = "b1111111-1111-4111-8111-111111111111";
+
+        // Existing unrelated host dir triggers transcript collision fork.
+        let orig_dir = home.join(".grok/sessions").join(&host_group).join(orig_sid);
+        fs::create_dir_all(&orig_dir).unwrap();
+        fs::write(orig_dir.join("updates.jsonl"), b"{\"host\":true}\n").unwrap();
+
+        let mut proj = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "grok",
+            store_spec: GrokAdapter.session_store(),
+            priority_resume_id: None,
+            skip_project_in: true,
+        });
+
+        let upd_rel = format!(".grok/sessions/{guest_group}/{orig_sid}/updates.jsonl");
+        let upd_bytes = b"{\"type\":\"user_message\",\"content\":\"forked-turn\"}\n";
+        let ack_u = proj
+            .apply_chunk(&make_chunk(
+                "grok",
+                SyncArtifactKind::Transcript,
+                &upd_rel,
+                1,
+                0,
+                upd_bytes,
+                true,
+            ))
+            .unwrap();
+        let ProjectionApplyOutcome::Ack {
+            host_path: Some(fork_upd_path),
+            ..
+        } = ack_u
+        else {
+            panic!("expected forked updates path");
+        };
+        let fork1_dir = fork_upd_path.parent().unwrap().to_path_buf();
+
+        // Native process externally creates `summary.json` INSIDE the active fork dir
+        // BEFORE the guest ever emits its first metadata snapshot!
+        let native_summary = "{\"title\":\"native-created-in-fork1\"}";
+        fs::write(fork1_dir.join("summary.json"), native_summary).unwrap();
+
+        // Guest sends its first untracked `summary.json` -> MUST NOT overwrite native_summary!
+        let sum_rel = format!(".grok/sessions/{guest_group}/{orig_sid}/summary.json");
+        let guest_summary = format!("{{\"id\":\"{orig_sid}\",\"title\":\"guest-summary\"}}");
+        let ack_s = proj
+            .apply_chunk(&make_chunk(
+                "grok",
+                SyncArtifactKind::Metadata,
+                &sum_rel,
+                1,
+                0,
+                guest_summary.as_bytes(),
+                true,
+            ))
+            .expect("untracked metadata collision inside active fork must fork safely");
+        let ProjectionApplyOutcome::Ack {
+            durable: true,
+            host_path: Some(fork2_sum_path),
+            ..
+        } = ack_s
+        else {
+            panic!("expected durable metadata ack");
+        };
+        let fork2_dir = fork2_sum_path.parent().unwrap();
+        assert_ne!(fork2_dir, fork1_dir.as_path());
+        assert_eq!(
+            fs::read_to_string(fork1_dir.join("summary.json")).unwrap(),
+            native_summary,
+            "native summary.json created in fork1 MUST remain completely intact"
+        );
+        assert_eq!(
+            fs::read(fork2_dir.join("updates.jsonl")).unwrap(),
+            upd_bytes,
+            "fork2 MUST preserve tracked updates.jsonl coherently"
+        );
+    }
+
+    #[test]
+    fn r5_p1_03_oversized_sibling_prevents_ambiguous_prefix_resume_for_codex_and_grok() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state = make_state_dir(tmp.path());
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+
+        // 1. Codex: two same-workspace rollouts share prefix `deadbeef`, one oversized!
+        let codex_dir = home.join(".codex/sessions/2026/12/30");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let c_small_sid = "deadbeef-0000-4000-8000-000000000001";
+        let c_big_sid = "deadbeef-0000-4000-8000-000000000002";
+        let ws_json = serde_json::to_string(&ws_canon.to_string_lossy()).unwrap();
+        fs::write(
+            codex_dir.join(format!("rollout-2026-12-30T10-00-00-{c_small_sid}.jsonl")),
+            format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{c_small_sid}\",\"cwd\":{ws_json}}}}}\n"),
+        )
+        .unwrap();
+        let mut big_codex = format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{c_big_sid}\",\"cwd\":{ws_json}}}}}\n"
+        )
+        .into_bytes();
+        let mut spec_codex = CodexAdapter.session_store();
+        spec_codex.same_sid_max_bytes = 256;
+        big_codex.extend_from_slice(&vec![b'x'; 512]);
+        fs::write(
+            codex_dir.join(format!("rollout-2026-12-30T10-01-00-{c_big_sid}.jsonl")),
+            &big_codex,
+        )
+        .unwrap();
+
+        let proj_codex = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "codex",
+            store_spec: spec_codex,
+            priority_resume_id: Some("deadbeef"),
+            skip_project_in: false,
+        });
+        let cerr = proj_codex
+            .priority_resume_error()
+            .expect("ambiguous Codex prefix with oversized sibling MUST fail closed");
+        assert!(
+            cerr.contains("ambiguous"),
+            "expected ambiguity error, got: {cerr}"
+        );
+        assert!(!proj_codex.resume_sid_remaps.contains_key("deadbeef"));
+
+        // 2. Grok: two same-workspace sessions share prefix `cafebabe`, one oversized!
+        let (host_group, _) = crate::providers::grok::group_dir_name(&ws_canon);
+        let g_small = home
+            .join(".grok/sessions")
+            .join(&host_group)
+            .join("cafebabe-1111");
+        let g_big = home
+            .join(".grok/sessions")
+            .join(&host_group)
+            .join("cafebabe-2222");
+        fs::create_dir_all(&g_small).unwrap();
+        fs::create_dir_all(&g_big).unwrap();
+        fs::write(
+            g_small.join("updates.jsonl"),
+            b"{\"type\":\"user_message\"}\n",
+        )
+        .unwrap();
+        fs::write(g_big.join("updates.jsonl"), vec![b'y'; 512]).unwrap();
+        let mut spec_grok = GrokAdapter.session_store();
+        spec_grok.same_sid_max_bytes = 256;
+
+        let proj_grok = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "grok",
+            store_spec: spec_grok,
+            priority_resume_id: Some("cafebabe"),
+            skip_project_in: false,
+        });
+        let gerr = proj_grok
+            .priority_resume_error()
+            .expect("ambiguous Grok prefix with oversized sibling MUST fail closed");
+        assert!(
+            gerr.contains("ambiguous"),
+            "expected ambiguity error, got: {gerr}"
+        );
+        assert!(!proj_grok.resume_sid_remaps.contains_key("cafebabe"));
+    }
+
+    #[test]
+    fn r6_p1_01_grok_metadata_promoting_pending_fork_refreshes_intervening_updates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state = make_state_dir(tmp.path());
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let (host_group, _) = crate::providers::grok::group_dir_name(&ws_canon);
+        let (guest_group, _) = crate::providers::grok::group_dir_name(Path::new("/workspace"));
+        let sid = "c1111111-1111-4111-8111-111111111111";
+
+        let host_dir = home.join(".grok/sessions").join(&host_group).join(sid);
+        fs::create_dir_all(&host_dir).unwrap();
+        let upd_turn1 = b"{\"type\":\"user_message\",\"content\":\"turn1\"}\n";
+        let guest_chat = b"{\"role\":\"user\",\"content\":\"guest-chat\"}\n";
+        fs::write(host_dir.join("updates.jsonl"), upd_turn1).unwrap();
+
+        let mut proj = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "grok",
+            store_spec: GrokAdapter.session_store(),
+            priority_resume_id: Some(sid),
+            skip_project_in: false,
+        });
+
+        // Simulate `chat_history.jsonl` having prepared `fork1` with turn1 and failed dir-sync.
+        let chat_rel = format!(".grok/sessions/{guest_group}/{sid}/chat_history.jsonl");
+        let upd_rel = format!(".grok/sessions/{guest_group}/{sid}/updates.jsonl");
+        let sum_rel = format!(".grok/sessions/{guest_group}/{sid}/summary.json");
+        let fork_sid = "c2222222-2222-4222-8222-222222222222";
+        let fork_rel_dirs = vec![host_group.clone(), fork_sid.to_string()];
+        let fork_dir = home.join(".grok/sessions").join(&host_group).join(fork_sid);
+        fs::create_dir_all(&fork_dir).unwrap();
+        fs::write(fork_dir.join("updates.jsonl"), upd_turn1).unwrap();
+        fs::write(fork_dir.join("chat_history.jsonl"), guest_chat).unwrap();
+        proj.pending_grok_fork_map.insert(
+            sid.to_string(),
+            (fork_rel_dirs.clone(), fork_sid.to_string()),
+        );
+        proj.pending_create_sync.insert(
+            chat_rel.clone(),
+            PendingCreateSync {
+                rel_dirs: fork_rel_dirs,
+                filename: "chat_history.jsonl".to_string(),
+                host_path: fork_dir.join("chat_history.jsonl"),
+                committed_bytes: guest_chat.to_vec(),
+                committed_sha256: sha256_bytes_hex(guest_chat),
+                retry_key: make_create_retry_key(1, 0, guest_chat),
+                forked_sid: Some(fork_sid.to_string()),
+                migrated_grok_companions: vec![("updates.jsonl".to_string(), upd_turn1.to_vec())],
+            },
+        );
+
+        // Intervening acknowledged turn2 commits on original `updates.jsonl`.
+        let upd_turn2 = b"{\"type\":\"assistant_message\",\"content\":\"turn2-before-summary\"}\n";
+        proj.apply_chunk(&make_chunk(
+            "grok",
+            SyncArtifactKind::Transcript,
+            &upd_rel,
+            1,
+            upd_turn1.len() as u64,
+            upd_turn2,
+            true,
+        ))
+        .unwrap();
+
+        // `summary.json` arrives BEFORE `chat_history.jsonl` retry -> promotes fork AND
+        // MUST refresh `updates.jsonl` so `turn2-before-summary` is NOT lost!
+        let summary_bytes = format!("{{\"id\":\"{sid}\",\"title\":\"after-turn2\"}}");
+        let ack_sum = proj
+            .apply_chunk(&make_chunk(
+                "grok",
+                SyncArtifactKind::Metadata,
+                &sum_rel,
+                1,
+                0,
+                summary_bytes.as_bytes(),
+                true,
+            ))
+            .expect("summary promoting pending fork must succeed");
+        let ProjectionApplyOutcome::Ack {
+            durable: true,
+            host_path: Some(sum_path),
+            ..
+        } = ack_sum
+        else {
+            panic!("expected durable summary ack");
+        };
+        let active_fork_dir = sum_path.parent().unwrap();
+        let active_updates = fs::read_to_string(active_fork_dir.join("updates.jsonl")).unwrap();
+        assert!(
+            active_updates.contains("turn1") && active_updates.contains("turn2-before-summary"),
+            "summary.json promoting pending fork MUST refresh intervening acknowledged turn2; got: {active_updates}"
+        );
+    }
+
+    #[test]
+    fn r6_p1_02_grok_retry_preserves_independent_native_edit_inside_pending_fork() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state = make_state_dir(tmp.path());
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let (host_group, _) = crate::providers::grok::group_dir_name(&ws_canon);
+        let (guest_group, _) = crate::providers::grok::group_dir_name(Path::new("/workspace"));
+        let sid = "d1111111-1111-4111-8111-111111111111";
+
+        let host_dir = home.join(".grok/sessions").join(&host_group).join(sid);
+        fs::create_dir_all(&host_dir).unwrap();
+        let upd_turn1 = b"{\"type\":\"user_message\",\"content\":\"turn1\"}\n";
+        let guest_chat = b"{\"role\":\"user\",\"content\":\"guest-chat\"}\n";
+        fs::write(host_dir.join("updates.jsonl"), upd_turn1).unwrap();
+
+        let mut proj = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "grok",
+            store_spec: GrokAdapter.session_store(),
+            priority_resume_id: Some(sid),
+            skip_project_in: false,
+        });
+
+        let chat_rel = format!(".grok/sessions/{guest_group}/{sid}/chat_history.jsonl");
+        let upd_rel = format!(".grok/sessions/{guest_group}/{sid}/updates.jsonl");
+        let fork1_sid = "d2222222-2222-4222-8222-222222222222";
+        let fork1_rel_dirs = vec![host_group.clone(), fork1_sid.to_string()];
+        let fork1_dir = home
+            .join(".grok/sessions")
+            .join(&host_group)
+            .join(fork1_sid);
+        fs::create_dir_all(&fork1_dir).unwrap();
+        fs::write(fork1_dir.join("updates.jsonl"), upd_turn1).unwrap();
+        fs::write(fork1_dir.join("chat_history.jsonl"), guest_chat).unwrap();
+        proj.pending_grok_fork_map.insert(
+            sid.to_string(),
+            (fork1_rel_dirs.clone(), fork1_sid.to_string()),
+        );
+        proj.pending_create_sync.insert(
+            chat_rel.clone(),
+            PendingCreateSync {
+                rel_dirs: fork1_rel_dirs,
+                filename: "chat_history.jsonl".to_string(),
+                host_path: fork1_dir.join("chat_history.jsonl"),
+                committed_bytes: guest_chat.to_vec(),
+                committed_sha256: sha256_bytes_hex(guest_chat),
+                retry_key: make_create_retry_key(1, 0, guest_chat),
+                forked_sid: Some(fork1_sid.to_string()),
+                migrated_grok_companions: vec![("updates.jsonl".to_string(), upd_turn1.to_vec())],
+            },
+        );
+
+        // Native process appends an independent turn to `fork1/updates.jsonl` AND
+        // guest appends `turn2` to `orig/updates.jsonl` before retry!
+        let native_append =
+            b"{\"type\":\"user_message\",\"content\":\"independent-native-edit\"}\n";
+        let mut fork1_native = upd_turn1.to_vec();
+        fork1_native.extend_from_slice(native_append);
+        fs::write(fork1_dir.join("updates.jsonl"), &fork1_native).unwrap();
+
+        let upd_turn2 = b"{\"type\":\"assistant_message\",\"content\":\"guest-turn2\"}\n";
+        proj.apply_chunk(&make_chunk(
+            "grok",
+            SyncArtifactKind::Transcript,
+            &upd_rel,
+            1,
+            upd_turn1.len() as u64,
+            upd_turn2,
+            true,
+        ))
+        .unwrap();
+
+        // Retry `chat_history.jsonl`: MUST NOT overwrite `fork1/updates.jsonl`!
+        // Instead preserves `fork1` untouched and commits guest state to fresh `fork2`!
+        let ack = proj
+            .apply_chunk(&make_chunk(
+                "grok",
+                SyncArtifactKind::Transcript,
+                &chat_rel,
+                1,
+                0,
+                guest_chat,
+                true,
+            ))
+            .expect("retry with native edit in pending fork must fork cleanly");
+        let ProjectionApplyOutcome::Ack {
+            durable: true,
+            host_path: Some(fork2_chat),
+            ..
+        } = ack
+        else {
+            panic!("expected durable ack");
+        };
+        let fork2_dir = fork2_chat.parent().unwrap();
+        assert_ne!(fork2_dir, fork1_dir.as_path());
+        assert_eq!(
+            fs::read(fork1_dir.join("updates.jsonl")).unwrap(),
+            fork1_native,
+            "independent native edit in fork1/updates.jsonl MUST remain 100% intact"
+        );
+        let fork2_updates = fs::read_to_string(fork2_dir.join("updates.jsonl")).unwrap();
+        assert!(
+            fork2_updates.contains("turn1")
+                && fork2_updates.contains("guest-turn2")
+                && !fork2_updates.contains("independent-native-edit"),
+            "fork2 must carry complete guest updates without overwriting or contaminating fork1"
+        );
+    }
+
+    #[test]
+    fn r7_p1_01_tracked_grok_metadata_preserves_native_edit_in_pending_fork() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state = make_state_dir(tmp.path());
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let (host_group, _) = crate::providers::grok::group_dir_name(&ws_canon);
+        let (guest_group, _) = crate::providers::grok::group_dir_name(Path::new("/workspace"));
+        let sid = "e1111111-1111-4111-8111-111111111111";
+
+        let host_dir = home.join(".grok/sessions").join(&host_group).join(sid);
+        fs::create_dir_all(&host_dir).unwrap();
+        let upd_turn1 = b"{\"type\":\"user_message\",\"content\":\"turn1\"}\n";
+        let orig_summary = format!("{{\"id\":\"{sid}\",\"title\":\"initial\"}}");
+        let guest_chat = b"{\"role\":\"user\",\"content\":\"guest-chat\"}\n";
+        fs::write(host_dir.join("updates.jsonl"), upd_turn1).unwrap();
+        fs::write(host_dir.join("summary.json"), orig_summary.as_bytes()).unwrap();
+
+        // Both `updates.jsonl` AND `summary.json` are seeded & tracked on `orig_sid`!
+        let mut proj = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "grok",
+            store_spec: GrokAdapter.session_store(),
+            priority_resume_id: Some(sid),
+            skip_project_in: false,
+        });
+
+        let chat_rel = format!(".grok/sessions/{guest_group}/{sid}/chat_history.jsonl");
+        let upd_rel = format!(".grok/sessions/{guest_group}/{sid}/updates.jsonl");
+        let sum_rel = format!(".grok/sessions/{guest_group}/{sid}/summary.json");
+        let fork1_sid = "e2222222-2222-4222-8222-222222222222";
+        let fork1_rel_dirs = vec![host_group.clone(), fork1_sid.to_string()];
+        let fork1_dir = home
+            .join(".grok/sessions")
+            .join(&host_group)
+            .join(fork1_sid);
+        fs::create_dir_all(&fork1_dir).unwrap();
+        let fork1_orig_summary =
+            rewrite_grok_summary_session_id(orig_summary.as_bytes(), fork1_sid);
+        fs::write(fork1_dir.join("updates.jsonl"), upd_turn1).unwrap();
+        fs::write(fork1_dir.join("summary.json"), &fork1_orig_summary).unwrap();
+        fs::write(fork1_dir.join("chat_history.jsonl"), guest_chat).unwrap();
+        proj.pending_grok_fork_map.insert(
+            sid.to_string(),
+            (fork1_rel_dirs.clone(), fork1_sid.to_string()),
+        );
+        proj.pending_create_sync.insert(
+            chat_rel,
+            PendingCreateSync {
+                rel_dirs: fork1_rel_dirs,
+                filename: "chat_history.jsonl".to_string(),
+                host_path: fork1_dir.join("chat_history.jsonl"),
+                committed_bytes: guest_chat.to_vec(),
+                committed_sha256: sha256_bytes_hex(guest_chat),
+                retry_key: make_create_retry_key(1, 0, guest_chat),
+                forked_sid: Some(fork1_sid.to_string()),
+                migrated_grok_companions: vec![
+                    ("updates.jsonl".to_string(), upd_turn1.to_vec()),
+                    ("summary.json".to_string(), fork1_orig_summary),
+                ],
+            },
+        );
+
+        // Intervening acknowledged turn2 commits on `orig/updates.jsonl`, AND an
+        // independent native process edits `fork1/summary.json`!
+        let upd_turn2 = b"{\"type\":\"assistant_message\",\"content\":\"turn2\"}\n";
+        proj.apply_chunk(&make_chunk(
+            "grok",
+            SyncArtifactKind::Transcript,
+            &upd_rel,
+            1,
+            upd_turn1.len() as u64,
+            upd_turn2,
+            true,
+        ))
+        .unwrap();
+        let native_fork1_summary =
+            format!("{{\"id\":\"{fork1_sid}\",\"title\":\"native-edit-in-fork1\"}}");
+        fs::write(
+            fork1_dir.join("summary.json"),
+            native_fork1_summary.as_bytes(),
+        )
+        .unwrap();
+
+        // Guest sends updated tracked `summary.json` -> MUST NOT overwrite `fork1/summary.json`
+        // AND MUST NOT mutate `fork1/updates.jsonl`! Must create clean `fork2`!
+        let guest_summary = format!("{{\"id\":\"{sid}\",\"title\":\"guest-updated\"}}");
+        let ack = proj
+            .apply_chunk(&make_chunk(
+                "grok",
+                SyncArtifactKind::Metadata,
+                &sum_rel,
+                1,
+                0,
+                guest_summary.as_bytes(),
+                true,
+            ))
+            .expect("tracked metadata promotion with native edit in fork1 must fork cleanly");
+        let ProjectionApplyOutcome::Ack {
+            durable: true,
+            host_path: Some(fork2_sum),
+            ..
+        } = ack
+        else {
+            panic!("expected durable ack");
+        };
+        let fork2_dir = fork2_sum.parent().unwrap();
+        assert_ne!(fork2_dir, fork1_dir.as_path());
+        assert_eq!(
+            fs::read_to_string(fork1_dir.join("summary.json")).unwrap(),
+            native_fork1_summary,
+            "independent native edit to fork1/summary.json MUST remain 100% intact"
+        );
+        assert_eq!(
+            fs::read(fork1_dir.join("updates.jsonl")).unwrap(),
+            upd_turn1,
+            "fork1/updates.jsonl MUST NOT be mutated when native conflict triggers fork2 (R7 P2-02)"
+        );
+        assert!(
+            fs::read_to_string(&fork2_sum)
+                .unwrap()
+                .contains("guest-updated")
+        );
+        let fork2_updates = fs::read_to_string(fork2_dir.join("updates.jsonl")).unwrap();
+        assert!(fork2_updates.contains("turn1") && fork2_updates.contains("turn2"));
+    }
+
+    #[test]
+    fn r8_p2_03_and_04_pending_primary_edit_blocks_metadata_and_new_transcript_mutations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state = make_state_dir(tmp.path());
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let (host_group, _) = crate::providers::grok::group_dir_name(&ws_canon);
+        let (guest_group, _) = crate::providers::grok::group_dir_name(Path::new("/workspace"));
+        let sid = "f1111111-1111-4111-8111-111111111111";
+
+        let host_dir = home.join(".grok/sessions").join(&host_group).join(sid);
+        fs::create_dir_all(&host_dir).unwrap();
+        let upd_turn1 = b"{\"type\":\"user_message\",\"content\":\"turn1\"}\n";
+        let orig_summary = format!("{{\"id\":\"{sid}\",\"title\":\"initial\"}}");
+        let guest_chat = b"{\"role\":\"user\",\"content\":\"guest-chat\"}\n";
+        fs::write(host_dir.join("updates.jsonl"), upd_turn1).unwrap();
+        fs::write(host_dir.join("summary.json"), orig_summary.as_bytes()).unwrap();
+
+        let mut proj = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "grok",
+            store_spec: GrokAdapter.session_store(),
+            priority_resume_id: Some(sid),
+            skip_project_in: false,
+        });
+
+        let chat_rel = format!(".grok/sessions/{guest_group}/{sid}/chat_history.jsonl");
+        let upd_rel = format!(".grok/sessions/{guest_group}/{sid}/updates.jsonl");
+        let sum_rel = format!(".grok/sessions/{guest_group}/{sid}/summary.json");
+        let fork1_sid = "f2222222-2222-4222-8222-222222222222";
+        let fork1_rel_dirs = vec![host_group.clone(), fork1_sid.to_string()];
+        let fork1_dir = home
+            .join(".grok/sessions")
+            .join(&host_group)
+            .join(fork1_sid);
+        fs::create_dir_all(&fork1_dir).unwrap();
+        let fork1_orig_summary =
+            rewrite_grok_summary_session_id(orig_summary.as_bytes(), fork1_sid);
+        fs::write(fork1_dir.join("updates.jsonl"), upd_turn1).unwrap();
+        fs::write(fork1_dir.join("summary.json"), &fork1_orig_summary).unwrap();
+        fs::write(fork1_dir.join("chat_history.jsonl"), guest_chat).unwrap();
+        proj.pending_grok_fork_map.insert(
+            sid.to_string(),
+            (fork1_rel_dirs.clone(), fork1_sid.to_string()),
+        );
+        proj.pending_create_sync.insert(
+            chat_rel,
+            PendingCreateSync {
+                rel_dirs: fork1_rel_dirs,
+                filename: "chat_history.jsonl".to_string(),
+                host_path: fork1_dir.join("chat_history.jsonl"),
+                committed_bytes: guest_chat.to_vec(),
+                committed_sha256: sha256_bytes_hex(guest_chat),
+                retry_key: make_create_retry_key(1, 0, guest_chat),
+                forked_sid: Some(fork1_sid.to_string()),
+                migrated_grok_companions: vec![
+                    ("updates.jsonl".to_string(), upd_turn1.to_vec()),
+                    ("summary.json".to_string(), fork1_orig_summary.clone()),
+                ],
+            },
+        );
+
+        // Intervening turn2 commits on `orig/updates.jsonl`, AND native edits
+        // the pending primary `fork1/chat_history.jsonl`!
+        let upd_turn2 = b"{\"type\":\"assistant_message\",\"content\":\"turn2\"}\n";
+        proj.apply_chunk(&make_chunk(
+            "grok",
+            SyncArtifactKind::Transcript,
+            &upd_rel,
+            1,
+            upd_turn1.len() as u64,
+            upd_turn2,
+            true,
+        ))
+        .unwrap();
+        let native_chat = b"{\"role\":\"user\",\"content\":\"native-edit-in-pending-chat\"}\n";
+        fs::write(fork1_dir.join("chat_history.jsonl"), native_chat).unwrap();
+
+        // Metadata promotion MUST detect the pending `chat_history.jsonl` edit,
+        // leave ALL files in `fork1` 100% untouched, and fork cleanly to `fork2`!
+        let guest_summary = format!("{{\"id\":\"{sid}\",\"title\":\"guest-updated\"}}");
+        let ack = proj
+            .apply_chunk(&make_chunk(
+                "grok",
+                SyncArtifactKind::Metadata,
+                &sum_rel,
+                1,
+                0,
+                guest_summary.as_bytes(),
+                true,
+            ))
+            .expect("metadata promotion with edited pending chat_history must fork cleanly");
+        let ProjectionApplyOutcome::Ack {
+            durable: true,
+            host_path: Some(fork2_sum),
+            ..
+        } = ack
+        else {
+            panic!("expected durable ack");
+        };
+        assert_ne!(fork2_sum.parent().unwrap(), fork1_dir.as_path());
+        assert_eq!(
+            fs::read(fork1_dir.join("chat_history.jsonl")).unwrap(),
+            native_chat
+        );
+        assert_eq!(
+            fs::read(fork1_dir.join("updates.jsonl")).unwrap(),
+            upd_turn1,
+            "fork1/updates.jsonl MUST remain untouched when pending chat_history diverged"
+        );
+        assert_eq!(
+            fs::read(fork1_dir.join("summary.json")).unwrap(),
+            fork1_orig_summary,
+            "fork1/summary.json MUST remain untouched when pending chat_history diverged"
+        );
+
+        // R8 P2-04: New sibling `chat_history.jsonl` arriving into a pending fork
+        // whose `updates.jsonl` was edited natively MUST NOT create `chat_history.jsonl`
+        // inside `fork1` before creating `fork2`!
+        let sid_b = "f3333333-3333-4333-8333-333333333333";
+        let host_dir_b = home.join(".grok/sessions").join(&host_group).join(sid_b);
+        fs::create_dir_all(&host_dir_b).unwrap();
+        fs::write(host_dir_b.join("updates.jsonl"), upd_turn1).unwrap();
+        let mut proj_b = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "grok",
+            store_spec: GrokAdapter.session_store(),
+            priority_resume_id: Some(sid_b),
+            skip_project_in: false,
+        });
+        let fork1_b_sid = "f4444444-4444-4444-8444-444444444444";
+        let fork1_b_rel = vec![host_group.clone(), fork1_b_sid.to_string()];
+        let fork1_b_dir = home
+            .join(".grok/sessions")
+            .join(&host_group)
+            .join(fork1_b_sid);
+        fs::create_dir_all(&fork1_b_dir).unwrap();
+        let native_upd = b"{\"type\":\"user_message\",\"content\":\"native-fork1-b\"}\n";
+        fs::write(fork1_b_dir.join("updates.jsonl"), native_upd).unwrap();
+        proj_b
+            .pending_grok_fork_map
+            .insert(sid_b.to_string(), (fork1_b_rel, fork1_b_sid.to_string()));
+        let chat_rel_b = format!(".grok/sessions/{guest_group}/{sid_b}/chat_history.jsonl");
+        let ack_b = proj_b
+            .apply_chunk(&make_chunk(
+                "grok",
+                SyncArtifactKind::Transcript,
+                &chat_rel_b,
+                1,
+                0,
+                guest_chat,
+                true,
+            ))
+            .expect("brand-new chat_history with native fork1 conflict must fork cleanly");
+        let ProjectionApplyOutcome::Ack {
+            durable: true,
+            host_path: Some(fork2_b_chat),
+            ..
+        } = ack_b
+        else {
+            panic!("expected durable ack");
+        };
+        assert_ne!(fork2_b_chat.parent().unwrap(), fork1_b_dir.as_path());
+        assert!(
+            !fork1_b_dir.join("chat_history.jsonl").exists(),
+            "fork1_b MUST NOT be mutated with a stray chat_history.jsonl when native conflict exists"
+        );
+        assert_eq!(
+            fs::read(fork1_b_dir.join("updates.jsonl")).unwrap(),
+            native_upd
+        );
+    }
+
+    #[test]
+    fn r8_p2_05_whitespace_exact_claude_prefix_file_does_not_suppress_full_id_resume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state = make_state_dir(tmp.path());
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let slug = crate::providers::claude_code::project_dir_key(&ws_canon);
+        let pdir = home.join(".claude/projects").join(&slug);
+        fs::create_dir_all(&pdir).unwrap();
+
+        let prefix = "abcdef12";
+        let full_sid = "abcdef12-3456-4789-8abc-def012345678";
+        // Nonempty whitespace-only file matching the exact prefix string!
+        fs::write(pdir.join(format!("{prefix}.jsonl")), "   \n\t\n").unwrap();
+        // Real matching full-ID transcript!
+        fs::write(
+            pdir.join(format!("{full_sid}.jsonl")),
+            format!(
+                "{{\"type\":\"user\",\"sessionId\":\"{full_sid}\",\"cwd\":\"{}\",\"message\":{{\"role\":\"user\",\"content\":\"real\"}}}}\n",
+                ws_canon.display()
+            ),
+        )
+        .unwrap();
+
+        let proj = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "claude",
+            store_spec: ClaudeAdapter.session_store(),
+            priority_resume_id: Some(prefix),
+            skip_project_in: false,
+        });
+        assert!(
+            proj.priority_resume_error().is_none(),
+            "whitespace-only exact prefix file must not fail resume: {:?}",
+            proj.priority_resume_error()
+        );
+        assert!(
+            proj.seed_items()
+                .iter()
+                .any(|s| s.guest_session_id == full_sid && s.is_priority),
+            "full-ID Claude transcript must be resolved and seeded"
+        );
+    }
+
+    #[test]
+    fn r9_p1_01_fresh_grok_fork_holds_destination_lock_through_publication() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state = make_state_dir(tmp.path());
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let (host_group, _) = crate::providers::grok::group_dir_name(&ws_canon);
+        let orig_sid = "11111111-1111-4111-8111-111111111111";
+
+        // Seed an existing Grok session with updates.jsonl + summary.json.
+        let orig_dir = home.join(".grok/sessions").join(&host_group).join(orig_sid);
+        fs::create_dir_all(&orig_dir).unwrap();
+        let upd_line = b"{\"type\":\"turn\",\"text\":\"seed\"}\n";
+        fs::write(orig_dir.join("updates.jsonl"), upd_line).unwrap();
+        let summary_bytes = format!(
+            "{{\"session_id\":\"{orig_sid}\",\"working_dir\":\"{}\",\"title\":\"seed\"}}",
+            ws_canon.display()
+        );
+        fs::write(orig_dir.join("summary.json"), &summary_bytes).unwrap();
+
+        let proj = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "grok",
+            store_spec: GrokAdapter.session_store(),
+            priority_resume_id: Some(orig_sid),
+            skip_project_in: false,
+        });
+
+        // External edit to `orig_dir/updates.jsonl` triggers a fresh conflict fork
+        // when `proj` appends turn 2. Verify `prepare_grok_fork_dir` locks the
+        // fresh fork directory BEFORE writing companions!
+        fs::write(
+            orig_dir.join("updates.jsonl"),
+            b"{\"type\":\"turn\",\"text\":\"seed\"}\n{\"type\":\"turn\",\"text\":\"native\"}\n",
+        )
+        .unwrap();
+        let mut held_locks = Vec::new();
+        let (fork_rel, fork_sid, _migrated) = proj
+            .prepare_grok_fork_dir(
+                &home.join(".grok/sessions"),
+                &[host_group.clone(), orig_sid.to_string()],
+                orig_sid,
+                "updates.jsonl",
+                true,
+                &mut held_locks,
+            )
+            .expect("fresh fork preparation must succeed");
+        assert_eq!(
+            held_locks.len(),
+            1,
+            "fresh Grok fork MUST hold its own destination lock guard"
+        );
+        let fork_dir = home
+            .join(".grok/sessions")
+            .join(&fork_rel[0])
+            .join(&fork_sid);
+        // A concurrent launcher attempting a nonblocking try_lock on `fork_dir`'s
+        // session lock MUST observe the lock as actively held!
+        let lock_hash = sha256_bytes_hex(format!("grok:{}", fork_dir.to_string_lossy()).as_bytes());
+        let lock_path = state
+            .join("session-locks")
+            .join(format!("{}.lock", &lock_hash[..24]));
+        let probe_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("fresh fork lock file must exist");
+        assert!(
+            probe_file.try_lock().is_err(),
+            "concurrent projection MUST be blocked by fresh fork's destination lock until publication completes"
+        );
+        drop(held_locks);
+        probe_file
+            .try_lock()
+            .expect("lock must be released once publication guard drops");
+    }
+
+    #[test]
+    fn r9_p1_02_deferred_grok_transcript_creation_refreshes_pending_fork_companions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state = make_state_dir(tmp.path());
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let (host_group, _) = crate::providers::grok::group_dir_name(&ws_canon);
+        let (guest_group, _) = crate::providers::grok::group_dir_name(Path::new("/workspace"));
+        let orig_sid = "22222222-2222-4222-8222-222222222222";
+
+        let mut proj = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "grok",
+            store_spec: GrokAdapter.session_store(),
+            priority_resume_id: None,
+            skip_project_in: true,
+        });
+
+        // 1. Commit `updates.jsonl` turn A in `orig_dir`.
+        let upd_rel = format!(".grok/sessions/{guest_group}/{orig_sid}/updates.jsonl");
+        let turn_a = b"{\"type\":\"turn\",\"text\":\"turn-A\"}\n";
+        proj.apply_chunk(&make_chunk(
+            "grok",
+            SyncArtifactKind::Transcript,
+            &upd_rel,
+            1,
+            0,
+            turn_a,
+            true,
+        ))
+        .unwrap();
+
+        // 2. Establish a `PendingHostCreate` artifact for `chat_history.jsonl` via
+        //    an initially blank newline chunk.
+        let chat_rel = format!(".grok/sessions/{guest_group}/{orig_sid}/chat_history.jsonl");
+        let blank = b"\n";
+        proj.apply_chunk(&make_chunk(
+            "grok",
+            SyncArtifactKind::Transcript,
+            &chat_rel,
+            1,
+            0,
+            blank,
+            true,
+        ))
+        .unwrap();
+
+        // 3. Establish the exact pending fork (`fork1`) state after `prepare_grok_fork_dir`
+        //    migrated turn A into `fork1/updates.jsonl` and a sibling's primary write
+        //    failed on parent-dir sync before fork routing committed.
+        let fork1_sid = "22222222-fork-4222-8222-222222222222".to_string();
+        let fork1_rel_dirs = vec![host_group.clone(), fork1_sid.clone()];
+        let fork1_dir = home
+            .join(".grok/sessions")
+            .join(&fork1_rel_dirs[0])
+            .join(&fork1_sid);
+        fs::create_dir_all(&fork1_dir).unwrap();
+        fs::write(fork1_dir.join("updates.jsonl"), turn_a).unwrap();
+        let sum_rel = format!(".grok/sessions/{guest_group}/{orig_sid}/summary.json");
+        let pending_sum = format!("{{\"session_id\":\"{fork1_sid}\",\"title\":\"guest\"}}");
+        fs::write(fork1_dir.join("summary.json"), pending_sum.as_bytes()).unwrap();
+        proj.pending_grok_fork_map.insert(
+            orig_sid.to_string(),
+            (fork1_rel_dirs.clone(), fork1_sid.clone()),
+        );
+        proj.pending_create_sync.insert(
+            sum_rel,
+            PendingCreateSync {
+                rel_dirs: fork1_rel_dirs,
+                filename: "summary.json".to_string(),
+                host_path: fork1_dir.join("summary.json"),
+                committed_bytes: pending_sum.as_bytes().to_vec(),
+                committed_sha256: sha256_bytes_hex(pending_sum.as_bytes()),
+                retry_key: make_create_retry_key(1, 0, pending_sum.as_bytes()),
+                forked_sid: Some(fork1_sid.clone()),
+                migrated_grok_companions: vec![("updates.jsonl".to_string(), turn_a.to_vec())],
+            },
+        );
+
+        // 4. Before `chat_history.jsonl` materializes, append acknowledged turn B
+        //    to `updates.jsonl` in `orig_dir`!
+        let turn_b = b"{\"type\":\"turn\",\"text\":\"turn-B\"}\n";
+        proj.apply_chunk(&make_chunk(
+            "grok",
+            SyncArtifactKind::Transcript,
+            &upd_rel,
+            1,
+            turn_a.len() as u64,
+            turn_b,
+            true,
+        ))
+        .unwrap();
+
+        // 5. Now `chat_history.jsonl` receives its first substantive batch via
+        //    Case 0 (`PendingHostCreate`)! It MUST refresh `fork1/updates.jsonl`
+        //    so turn B is present in the promoted active fork!
+        let chat_turn = b"{\"role\":\"user\",\"content\":\"hello-deferred\"}\n";
+        let ack = proj
+            .apply_chunk(&make_chunk(
+                "grok",
+                SyncArtifactKind::Transcript,
+                &chat_rel,
+                1,
+                blank.len() as u64,
+                chat_turn,
+                true,
+            ))
+            .expect("deferred chat_history creation promoting pending fork must succeed");
+        assert!(matches!(
+            ack,
+            ProjectionApplyOutcome::Ack { durable: true, .. }
+        ));
+        let fork1_updates = fs::read_to_string(fork1_dir.join("updates.jsonl")).unwrap();
+        assert!(
+            fork1_updates.contains("turn-A") && fork1_updates.contains("turn-B"),
+            "deferred PendingHostCreate promotion MUST refresh companions with turn-B: {fork1_updates}"
+        );
+        assert_eq!(
+            proj.session_fork_map.get(orig_sid).map(String::as_str),
+            Some(fork1_sid.as_str())
+        );
+    }
+
+    #[test]
+    fn r9_p1_03_failed_first_grok_dir_sync_with_intervening_summary_does_not_split_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state = make_state_dir(tmp.path());
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let (host_group, _) = crate::providers::grok::group_dir_name(&ws_canon);
+        let (guest_group, _) = crate::providers::grok::group_dir_name(Path::new("/workspace"));
+        let orig_sid = "33333333-3333-4333-8333-333333333333";
+
+        let mut proj = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "grok",
+            store_spec: GrokAdapter.session_store(),
+            priority_resume_id: None,
+            skip_project_in: true,
+        });
+
+        let orig_dir = home.join(".grok/sessions").join(&host_group).join(orig_sid);
+        let upd_rel = format!(".grok/sessions/{guest_group}/{orig_sid}/updates.jsonl");
+        let sum_rel = format!(".grok/sessions/{guest_group}/{orig_sid}/summary.json");
+        let upd_bytes = b"{\"type\":\"turn\",\"text\":\"first\"}\n";
+        let sum_bytes = format!("{{\"session_id\":\"{orig_sid}\",\"title\":\"new\"}}");
+
+        // 1 & 2. Create `updates.jsonl` in initially empty `orig_dir`, failing parent dir sync.
+        crate::cage_fs::inject_next_dir_sync_failure_under_prefix(&orig_dir);
+        let err = proj
+            .apply_chunk(&make_chunk(
+                "grok",
+                SyncArtifactKind::Transcript,
+                &upd_rel,
+                1,
+                0,
+                upd_bytes,
+                true,
+            ))
+            .unwrap_err();
+        assert!(err.to_string().contains("sync") || err.to_string().contains("create"));
+        assert!(orig_dir.join("updates.jsonl").is_file());
+
+        // 3. Deliver `summary.json` BEFORE retrying `updates.jsonl`.
+        let sum_ack = proj
+            .apply_chunk(&make_chunk(
+                "grok",
+                SyncArtifactKind::Metadata,
+                &sum_rel,
+                1,
+                0,
+                sum_bytes.as_bytes(),
+                true,
+            ))
+            .expect("summary.json must share our owned orig_dir instead of forking");
+        let ProjectionApplyOutcome::Ack {
+            durable: true,
+            host_path: Some(sum_path),
+            ..
+        } = sum_ack
+        else {
+            panic!("expected durable summary ack");
+        };
+        assert_eq!(
+            sum_path,
+            orig_dir.join("summary.json"),
+            "summary.json MUST land in orig_dir without falsely splitting into a fork"
+        );
+
+        // 4. Retry the original `updates.jsonl` batch.
+        let upd_ack = proj
+            .apply_chunk(&make_chunk(
+                "grok",
+                SyncArtifactKind::Transcript,
+                &upd_rel,
+                1,
+                0,
+                upd_bytes,
+                true,
+            ))
+            .expect("retry of updates.jsonl must succeed cleanly in orig_dir");
+        let ProjectionApplyOutcome::Ack {
+            durable: true,
+            host_path: Some(upd_path),
+            ..
+        } = upd_ack
+        else {
+            panic!("expected durable updates ack");
+        };
+        assert_eq!(upd_path, orig_dir.join("updates.jsonl"));
+        assert!(
+            proj.session_fork_map.is_empty(),
+            "session must remain unified in orig_dir with zero spurious forks"
+        );
+        assert_eq!(
+            proj.artifacts.get(&upd_rel).unwrap().host_session_id,
+            orig_sid
+        );
+        assert_eq!(
+            proj.artifacts.get(&sum_rel).unwrap().host_session_id,
+            orig_sid
+        );
+    }
+
+    #[test]
+    fn r9_p1_08_and_p2_06_relative_provider_home_and_trailing_space_are_stable() {
+        let base_cwd = PathBuf::from("/tmp/invoke-dir-a");
+        let real_home = PathBuf::from("/tmp/fake-home");
+
+        // Relative CODEX_HOME anchors to invocation cwd (never shifts after chdir).
+        let rel = resolve_native_provider_home_with_env_and_cwd(
+            "codex",
+            &real_home,
+            Some(&base_cwd),
+            |k| (k == "CODEX_HOME").then(|| std::ffi::OsString::from("profile")),
+        );
+        assert_eq!(rel, PathBuf::from("/tmp/invoke-dir-a/profile"));
+
+        // Nonblank path with trailing space is preserved verbatim (P2-06).
+        let trailing = resolve_native_provider_home_with_env_and_cwd(
+            "codex",
+            &real_home,
+            Some(&base_cwd),
+            |k| (k == "CODEX_HOME").then(|| std::ffi::OsString::from("/tmp/profile-space ")),
+        );
+        assert_eq!(trailing, PathBuf::from("/tmp/profile-space "));
+
+        // Whitespace-only env var still falls back to default home.
+        let blank = resolve_native_provider_home_with_env_and_cwd(
+            "codex",
+            &real_home,
+            Some(&base_cwd),
+            |k| (k == "CODEX_HOME").then(|| std::ffi::OsString::from("   \t ")),
+        );
+        assert_eq!(blank, real_home.join(".codex"));
+    }
+
+    #[test]
+    fn r9_p2_05_oversized_session_owner_exact_prefix_file_does_not_suppress_full_id_resume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state = make_state_dir(tmp.path());
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let slug = crate::providers::claude_code::project_dir_key(&ws_canon);
+        let pdir = home.join(".claude/projects").join(&slug);
+        fs::create_dir_all(&pdir).unwrap();
+
+        let prefix = "deadbeef";
+        let full_sid = "deadbeef-1234-4567-89ab-cdef01234567";
+        // Oversized `session-owner` line spanning across 256 KiB!
+        let padding = "x".repeat(300 * 1024);
+        fs::write(
+            pdir.join(format!("{prefix}.jsonl")),
+            format!("{{\"type\":\"session-owner\",\"pad\":\"{padding}\"}}\n"),
+        )
+        .unwrap();
+        fs::write(
+            pdir.join(format!("{full_sid}.jsonl")),
+            format!(
+                "{{\"type\":\"user\",\"sessionId\":\"{full_sid}\",\"cwd\":\"{}\",\"message\":{{\"role\":\"user\",\"content\":\"ok\"}}}}\n",
+                ws_canon.display()
+            ),
+        )
+        .unwrap();
+
+        let proj = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "claude",
+            store_spec: ClaudeAdapter.session_store(),
+            priority_resume_id: Some(prefix),
+            skip_project_in: false,
+        });
+        assert!(proj.priority_resume_error().is_none());
+        assert!(
+            proj.seed_items()
+                .iter()
+                .any(|s| s.guest_session_id == full_sid && s.is_priority),
+            "oversized stripped-only session-owner exact prefix file must not suppress full-ID resume"
+        );
+
+        // R10-P2-07: An oversized 300 KiB stripped `session-owner` line FOLLOWED BY
+        // a real user record in the exact `<prefix>.jsonl` MUST still be recognized
+        // as valid exact-match!
+        fs::write(
+            pdir.join(format!("{prefix}.jsonl")),
+            format!(
+                "{{\"type\":\"session-owner\",\"pad\":\"{padding}\"}}\n{{\"type\":\"user\",\"sessionId\":\"{prefix}\",\"cwd\":\"{}\",\"message\":{{\"role\":\"user\",\"content\":\"after-large-owner\"}}}}\n",
+                ws_canon.display()
+            ),
+        )
+        .unwrap();
+        let proj_valid = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "claude",
+            store_spec: ClaudeAdapter.session_store(),
+            priority_resume_id: Some(prefix),
+            skip_project_in: false,
+        });
+        assert!(
+            proj_valid
+                .seed_items()
+                .iter()
+                .any(|s| s.guest_session_id == prefix && s.is_priority),
+            "exact-ID transcript with valid record after 300 KiB session-owner MUST keep exact priority"
+        );
+    }
+
+    #[test]
+    fn r10_p1_02_deferred_grok_retry_after_summary_fork_writes_into_active_fork() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state = make_state_dir(tmp.path());
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let (host_group, _) = crate::providers::grok::group_dir_name(&ws_canon);
+        let (guest_group, _) = crate::providers::grok::group_dir_name(Path::new("/workspace"));
+        let orig_sid = "44444444-4444-4444-8444-444444444444";
+
+        let mut proj = HostSessionProjection::prepare(ProjectionPrepareParams {
+            state_dir: &state,
+            real_home: &home,
+            host_workspace: &ws_canon,
+            agent_id: "grok",
+            store_spec: GrokAdapter.session_store(),
+            priority_resume_id: None,
+            skip_project_in: true,
+        });
+
+        let orig_dir = home.join(".grok/sessions").join(&host_group).join(orig_sid);
+        let upd_rel = format!(".grok/sessions/{guest_group}/{orig_sid}/updates.jsonl");
+        let sum_rel = format!(".grok/sessions/{guest_group}/{orig_sid}/summary.json");
+
+        // 1. Blank initial `updates.jsonl` creates `PendingHostCreate`.
+        let blank = b"\n";
+        proj.apply_chunk(&make_chunk(
+            "grok",
+            SyncArtifactKind::Transcript,
+            &upd_rel,
+            1,
+            0,
+            blank,
+            true,
+        ))
+        .unwrap();
+
+        // 2. First materialized turn fails parent-directory sync after writing orig_dir/updates.jsonl.
+        let turn1 = b"{\"type\":\"turn\",\"text\":\"deferred-turn1\"}\n";
+        crate::cage_fs::inject_next_dir_sync_failure_under_prefix(&orig_dir);
+        let err = proj
+            .apply_chunk(&make_chunk(
+                "grok",
+                SyncArtifactKind::Transcript,
+                &upd_rel,
+                1,
+                blank.len() as u64,
+                turn1,
+                true,
+            ))
+            .unwrap_err();
+        assert!(err.to_string().contains("sync") || err.to_string().contains("create"));
+
+        // 3 & 4. Native `summary.json` collision in `orig_dir` causes guest metadata
+        //        to allocate and commit `fork1` (routing `orig_sid -> fork1`).
+        fs::write(orig_dir.join("summary.json"), b"{\"title\":\"native\"}").unwrap();
+        let sum_ack = proj
+            .apply_chunk(&make_chunk(
+                "grok",
+                SyncArtifactKind::Metadata,
+                &sum_rel,
+                1,
+                0,
+                format!("{{\"session_id\":\"{orig_sid}\",\"title\":\"guest\"}}").as_bytes(),
+                true,
+            ))
+            .expect("summary collision must fork cleanly");
+        let ProjectionApplyOutcome::Ack {
+            durable: true,
+            host_path: Some(fork1_sum_path),
+            ..
+        } = sum_ack
+        else {
+            panic!("expected durable summary fork ack");
+        };
+        let fork1_dir = fork1_sum_path.parent().unwrap().to_path_buf();
+        let fork1_sid = fork1_dir
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_ne!(fork1_dir, orig_dir);
+        assert_eq!(
+            proj.session_fork_map.get(orig_sid).map(String::as_str),
+            Some(fork1_sid.as_str())
+        );
+
+        // 5. Retry the identical deferred transcript batch: MUST discard superseded
+        //    `orig_dir` pending entry and write physically into `fork1/updates.jsonl`!
+        let retry_ack = proj
+            .apply_chunk(&make_chunk(
+                "grok",
+                SyncArtifactKind::Transcript,
+                &upd_rel,
+                1,
+                blank.len() as u64,
+                turn1,
+                true,
+            ))
+            .expect("deferred transcript retry must land in active fork1");
+        let ProjectionApplyOutcome::Ack {
+            durable: true,
+            host_path: Some(upd_host_path),
+            ..
+        } = retry_ack
+        else {
+            panic!("expected durable transcript ack");
+        };
+        assert_eq!(
+            upd_host_path,
+            fork1_dir.join("updates.jsonl"),
+            "R10-P1-02: retried deferred transcript MUST physically land in active fork1"
+        );
+        assert_eq!(fs::read(&upd_host_path).unwrap(), turn1);
+        let tracked = proj.artifacts.get(&upd_rel).unwrap();
+        assert_eq!(tracked.host_path, fork1_dir.join("updates.jsonl"));
+        assert_eq!(tracked.host_session_id, fork1_sid);
+        assert_eq!(tracked.rel_dirs, vec![host_group, fork1_sid]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r10_p1_03_relative_provider_home_with_symlink_and_parent_dir_matches_kernel_semantics() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("a");
+        let dir_b_sub = tmp.path().join("b").join("sub");
+        let profile_a = dir_a.join("profile");
+        let profile_b = tmp.path().join("b").join("profile");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b_sub).unwrap();
+        fs::create_dir_all(&profile_a).unwrap();
+        fs::create_dir_all(&profile_b).unwrap();
+        symlink(&dir_b_sub, dir_a.join("link")).unwrap();
+
+        let real_home = tmp.path().join("home");
+        let resolved =
+            resolve_native_provider_home_with_env_and_cwd("codex", &real_home, Some(&dir_a), |k| {
+                (k == "CODEX_HOME").then(|| std::ffi::OsString::from("link/../profile"))
+            });
+        let expected = fs::canonicalize(&profile_b).unwrap();
+        assert_eq!(
+            resolved, expected,
+            "R10-P1-03: `link/../profile` from `/a` where `/a/link -> /b/sub` MUST resolve to `/b/profile`, never `/a/profile`"
+        );
+    }
 }

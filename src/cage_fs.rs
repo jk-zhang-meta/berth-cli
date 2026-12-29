@@ -1283,11 +1283,23 @@ static FAIL_NEXT_DIR_SYNC_DIRS: std::sync::LazyLock<std::sync::Mutex<Vec<PathBuf
     std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
 
 #[cfg(test)]
+static FAIL_NEXT_DIR_SYNC_PREFIXES: std::sync::LazyLock<std::sync::Mutex<Vec<PathBuf>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+#[cfg(test)]
 pub fn inject_next_dir_sync_failure_for_dir(target_dir: &Path) {
     FAIL_NEXT_DIR_SYNC_DIRS
         .lock()
         .expect("dir sync injector lock")
         .push(target_dir.to_path_buf());
+}
+
+#[cfg(test)]
+pub fn inject_next_dir_sync_failure_under_prefix(prefix: &Path) {
+    FAIL_NEXT_DIR_SYNC_PREFIXES
+        .lock()
+        .expect("dir sync prefix injector lock")
+        .push(prefix.to_path_buf());
 }
 
 #[cfg(unix)]
@@ -1306,7 +1318,16 @@ fn sync_dir_file_checked(
                 guard.remove(pos);
                 true
             } else {
-                false
+                drop(guard);
+                let mut pguard = FAIL_NEXT_DIR_SYNC_PREFIXES
+                    .lock()
+                    .expect("dir sync prefix injector lock");
+                if let Some(pos) = pguard.iter().position(|p| target_dir.starts_with(p)) {
+                    pguard.remove(pos);
+                    true
+                } else {
+                    false
+                }
             }
         };
         if should_fail {
@@ -1446,17 +1467,27 @@ pub fn write_regular_file_under_anchor(
         }
 
         // If replacing an existing file, verify it is a regular single-link file first.
-        if let Ok(existing_fd) = openat(
+        // Fail closed on any pre-replace inspection error other than ENOENT!
+        match openat(
             &dir_fd,
             filename,
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
             Mode::empty(),
         ) {
-            let st = fstat(&existing_fd).map_err(|e| anyhow::anyhow!("fstat `{filename}`: {e}"))?;
-            const S_IFMT: u32 = 0o170000;
-            const S_IFREG: u32 = 0o100000;
-            if (st.st_mode as u32 & S_IFMT) != S_IFREG || st.st_nlink > 1 {
-                anyhow::bail!("refusing to replace non-regular or hard-linked file `{filename}`");
+            Ok(existing_fd) => {
+                let st =
+                    fstat(&existing_fd).map_err(|e| anyhow::anyhow!("fstat `{filename}`: {e}"))?;
+                const S_IFMT: u32 = 0o170000;
+                const S_IFREG: u32 = 0o100000;
+                if (st.st_mode as u32 & S_IFMT) != S_IFREG || st.st_nlink > 1 {
+                    anyhow::bail!(
+                        "refusing to replace non-regular or hard-linked file `{filename}`"
+                    );
+                }
+            }
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(err) => {
+                anyhow::bail!("refusing to replace `{filename}`: pre-replace check failed: {err}");
             }
         }
 

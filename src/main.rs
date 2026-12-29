@@ -1463,6 +1463,11 @@ fn validate_resume_passthrough_args(target_agent: &str, args: &[String]) -> anyh
 }
 
 fn main() -> ExitCode {
+    // R9 P1-08: Capture original invocation working directory once at startup
+    // BEFORE any subcommand changes directory (e.g. `bh resume` targeting another
+    // workspace) so relative provider homes (`CODEX_HOME=profile`, etc.) stay
+    // stably anchored across discovery, materialization, projection, and ledger.
+    let _ = berth::vm::host_session_store::capture_invocation_cwd();
     let raw: Vec<OsString> = std::env::args_os().collect();
     #[cfg(unix)]
     if raw
@@ -1664,20 +1669,28 @@ fn main() -> ExitCode {
     let passthrough_args = os_args_to_strings(&passthrough_os);
     init_tracing(&cli);
 
-    if matches!(
-        cli.command,
-        Command::Login { .. }
-            | Command::Status
-            | Command::Codex(_)
-            | Command::Claude(_)
-            | Command::Agy(_)
-            | Command::Grok(_)
-            | Command::Ls { .. }
-            | Command::Save { .. }
-            | Command::SessionResume { .. }
-            | Command::Restore { .. }
-            | Command::Ping { .. }
-    ) {
+    let is_dry_run = match &cli.command {
+        Command::Codex(a) | Command::Claude(a) | Command::Agy(a) | Command::Grok(a) => a.dry_run,
+        Command::SessionResume { dry_run, .. } => *dry_run,
+        Command::Exec { dry_run, .. } => *dry_run,
+        _ => false,
+    };
+    if !is_dry_run
+        && matches!(
+            cli.command,
+            Command::Login { .. }
+                | Command::Status
+                | Command::Codex(_)
+                | Command::Claude(_)
+                | Command::Agy(_)
+                | Command::Grok(_)
+                | Command::Ls { .. }
+                | Command::Save { .. }
+                | Command::SessionResume { .. }
+                | Command::Restore { .. }
+                | Command::Ping { .. }
+        )
+    {
         berth::self_update::maybe_auto_update_on_startup(cli.json);
     }
 
@@ -2451,17 +2464,17 @@ fn cmd_berth_login(
 ) -> anyhow::Result<ExitCode> {
     let paths = berth::berth::BerthPaths::from_env();
     let existing = berth::berth::load_config(&paths).ok().flatten();
-    let trimmed_url = url.trim_end_matches('/').to_string();
-    let same_origin = existing.as_ref().is_some_and(|c| {
-        c.central_url
-            .trim()
-            .trim_end_matches('/')
-            .eq_ignore_ascii_case(&trimmed_url)
-    });
+    let trimmed_url = url.trim().trim_end_matches('/').to_string();
+    let same_origin = existing
+        .as_ref()
+        .is_some_and(|c| berth::berth::central_urls_match(&c.central_url, &trimmed_url));
 
     // Fail closed if this host platform is unsupported for Berth Micro-VM.
     berth::berth::resolve_effective_isolation(&paths.state_dir, false)?;
 
+    let explicit_zone = zone.clone();
+    let explicit_mgmt_entry = mgmt_entry.clone();
+    let explicit_allow_insecure = allow_insecure_http_for_tests;
     let zone_preference = zone
         .or_else(|| existing.as_ref().map(|c| c.zone_preference.clone()))
         .unwrap_or_else(|| "auto".to_string());
@@ -2522,12 +2535,52 @@ fn cmd_berth_login(
             Some(t) => berth::berth::canonical_key_target(t)?,
             None => "default",
         };
-        if target == "default" {
-            config.api_key = trimmed_key;
-        } else {
-            config.platform_keys.insert(target.to_string(), trimmed_key);
-        }
-        berth::berth::save_config(&paths, &config)?;
+        let desired_url = config.central_url.clone();
+        let saved = berth::berth::mutate_config_locked(&paths, |existing| {
+            let mut next = existing.unwrap_or_else(|| berth::berth::BerthConfig {
+                schema: berth::berth::BERTH_CONFIG_SCHEMA.to_string(),
+                central_url: desired_url.clone(),
+                api_key: String::new(),
+                platform_keys: std::collections::BTreeMap::new(),
+                user_session: None,
+                mgmt_entries: Vec::new(),
+                zone_preference: "auto".to_string(),
+                allow_insecure_http_for_tests: false,
+            });
+            let origin_matches = berth::berth::central_urls_match(&next.central_url, &desired_url);
+            if !origin_matches {
+                next.central_url = desired_url;
+                next.user_session = None;
+                next.platform_keys.clear();
+                next.api_key.clear();
+                next.mgmt_entries.clear();
+                next.allow_insecure_http_for_tests = false;
+            } else {
+                // Keep canonical requested base URL casing if scheme/host matched.
+                next.central_url = desired_url;
+            }
+            // R4 P2-04: Only overwrite mgmt_entries / zone / insecure flag with
+            // explicitly specified CLI options; preserve newer same-origin settings!
+            if !explicit_mgmt_entry.is_empty() {
+                next.mgmt_entries = explicit_mgmt_entry;
+            }
+            if let Some(z) = explicit_zone {
+                next.zone_preference = z;
+            }
+            if explicit_allow_insecure {
+                next.allow_insecure_http_for_tests = true;
+            }
+            if target == "default" {
+                next.api_key = trimmed_key;
+            } else {
+                next.platform_keys.insert(target.to_string(), trimmed_key);
+            }
+            Ok((
+                berth::berth::ConfigMutation::Save(Box::new(next.clone())),
+                next,
+            ))
+        })?;
+        config = saved;
         if json_mode {
             println!(
                 "{}",
@@ -2593,8 +2646,45 @@ fn cmd_berth_login(
         }
     };
 
-    config.user_session = Some(session.clone());
-    berth::berth::save_config(&paths, &config)?;
+    let desired_url = config.central_url.clone();
+    let session_for_save = session.clone();
+    config = berth::berth::mutate_config_locked(&paths, |existing| {
+        let mut next = existing.unwrap_or_else(|| berth::berth::BerthConfig {
+            schema: berth::berth::BERTH_CONFIG_SCHEMA.to_string(),
+            central_url: desired_url.clone(),
+            api_key: String::new(),
+            platform_keys: std::collections::BTreeMap::new(),
+            user_session: None,
+            mgmt_entries: Vec::new(),
+            zone_preference: "auto".to_string(),
+            allow_insecure_http_for_tests: false,
+        });
+        let origin_matches = berth::berth::central_urls_match(&next.central_url, &desired_url);
+        if !origin_matches {
+            next.central_url = desired_url;
+            next.api_key.clear();
+            next.platform_keys.clear();
+            next.mgmt_entries.clear();
+            next.allow_insecure_http_for_tests = false;
+        } else {
+            next.central_url = desired_url;
+        }
+        // R4 P2-04: Preserve newer same-origin settings unless explicitly overridden!
+        if !explicit_mgmt_entry.is_empty() {
+            next.mgmt_entries = explicit_mgmt_entry;
+        }
+        if let Some(z) = explicit_zone {
+            next.zone_preference = z;
+        }
+        if explicit_allow_insecure {
+            next.allow_insecure_http_for_tests = true;
+        }
+        next.user_session = Some(session_for_save);
+        Ok((
+            berth::berth::ConfigMutation::Save(Box::new(next.clone())),
+            next,
+        ))
+    })?;
 
     let remote_keys =
         berth::berth::list_user_api_keys(&config, &session.access_token).unwrap_or_default();
@@ -2736,7 +2826,30 @@ fn read_login_password(password_stdin: bool) -> anyhow::Result<String> {
 
 fn cmd_berth_logout(json_mode: bool) -> anyhow::Result<ExitCode> {
     let paths = berth::berth::BerthPaths::from_env();
-    let Some(mut config) = berth::berth::load_config(&paths)? else {
+    // R4 P1-08: Atomically capture AND remove the exact outgoing session under
+    // the config lock BEFORE issuing the remote revocation HTTP call so a
+    // concurrent newer login B completing while remote revocation is in flight
+    // can NEVER be erased!
+    let outcome = berth::berth::mutate_config_locked(&paths, |existing| {
+        let Some(mut cur) = existing else {
+            return Ok((berth::berth::ConfigMutation::Keep, None));
+        };
+        let captured_cfg = cur.clone();
+        let captured_session = cur.user_session.take();
+        if cur.has_any_auth() {
+            Ok((
+                berth::berth::ConfigMutation::Save(Box::new(cur)),
+                Some((captured_cfg, captured_session, false)),
+            ))
+        } else {
+            Ok((
+                berth::berth::ConfigMutation::Clear,
+                Some((captured_cfg, captured_session, true)),
+            ))
+        }
+    })?;
+
+    let Some((captured_cfg, captured_session, config_removed)) = outcome else {
         if json_mode {
             println!("{{\"logged_out\":false,\"reason\":\"not_configured\"}}");
         } else {
@@ -2747,17 +2860,10 @@ fn cmd_berth_logout(json_mode: bool) -> anyhow::Result<ExitCode> {
 
     let mut revoked_remote = false;
     let mut logged_out_email: Option<String> = None;
-    if let Some(session) = config.user_session.take() {
+    if let Some(session) = captured_session {
         logged_out_email = Some(session.email.clone());
-        revoked_remote = berth::berth::logout_user_session(&config, &session).is_ok();
+        revoked_remote = berth::berth::logout_user_session(&captured_cfg, &session).is_ok();
     }
-
-    let config_removed = if config.has_any_auth() {
-        berth::berth::save_config(&paths, &config)?;
-        false
-    } else {
-        berth::berth::clear_config(&paths)?
-    };
 
     if json_mode {
         println!(
@@ -3079,8 +3185,8 @@ fn cmd_berth_key(command: KeyCommand, json_mode: bool) -> anyhow::Result<ExitCod
             if trimmed_key.is_empty() {
                 anyhow::bail!("API key must not be empty");
             }
-            let mut config =
-                berth::berth::load_config(&paths)?.unwrap_or_else(|| berth::berth::BerthConfig {
+            let fp = berth::berth::mutate_config_locked(&paths, |existing| {
+                let mut config = existing.unwrap_or_else(|| berth::berth::BerthConfig {
                     schema: berth::berth::BERTH_CONFIG_SCHEMA.to_string(),
                     central_url: berth::berth::DEFAULT_BERTH_URL.to_string(),
                     api_key: String::new(),
@@ -3090,23 +3196,24 @@ fn cmd_berth_key(command: KeyCommand, json_mode: bool) -> anyhow::Result<ExitCod
                     zone_preference: "auto".to_string(),
                     allow_insecure_http_for_tests: false,
                 });
-            if canonical == "default" {
-                config.api_key = trimmed_key;
-            } else {
-                config
-                    .platform_keys
-                    .insert(canonical.to_string(), trimmed_key);
-            }
-            berth::berth::save_config(&paths, &config)?;
-            let fp = if canonical == "default" {
-                config.redacted_api_key()
-            } else {
-                config
-                    .redacted_platform_keys()
-                    .get(canonical)
-                    .cloned()
-                    .unwrap_or_default()
-            };
+                if canonical == "default" {
+                    config.api_key = trimmed_key;
+                } else {
+                    config
+                        .platform_keys
+                        .insert(canonical.to_string(), trimmed_key);
+                }
+                let fp = if canonical == "default" {
+                    config.redacted_api_key()
+                } else {
+                    config
+                        .redacted_platform_keys()
+                        .get(canonical)
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                Ok((berth::berth::ConfigMutation::Save(Box::new(config)), fp))
+            })?;
             if json_mode {
                 println!(
                     "{}",
@@ -3123,20 +3230,24 @@ fn cmd_berth_key(command: KeyCommand, json_mode: bool) -> anyhow::Result<ExitCod
         }
         KeyCommand::Unset { target } => {
             let canonical = berth::berth::canonical_key_target(&target)?;
-            let mut config = berth::berth::load_config(&paths)?
-                .ok_or(berth::berth::BerthError::NotConfigured)?;
-            let removed = if canonical == "default" {
-                let had = !config.api_key.trim().is_empty();
-                config.api_key.clear();
-                had
-            } else {
-                config.platform_keys.remove(canonical).is_some()
-            };
-            if config.has_any_auth() {
-                berth::berth::save_config(&paths, &config)?;
-            } else {
-                let _ = berth::berth::clear_config(&paths)?;
-            }
+            let removed = berth::berth::mutate_config_locked(&paths, |existing| {
+                let mut config = existing.ok_or(berth::berth::BerthError::NotConfigured)?;
+                let removed = if canonical == "default" {
+                    let had = !config.api_key.trim().is_empty();
+                    config.api_key.clear();
+                    had
+                } else {
+                    config.platform_keys.remove(canonical).is_some()
+                };
+                if config.has_any_auth() {
+                    Ok((
+                        berth::berth::ConfigMutation::Save(Box::new(config)),
+                        removed,
+                    ))
+                } else {
+                    Ok((berth::berth::ConfigMutation::Clear, removed))
+                }
+            })?;
             if json_mode {
                 println!(
                     "{}",
@@ -3166,36 +3277,37 @@ fn cmd_berth(command: BerthCommand, json_mode: bool) -> anyhow::Result<ExitCode>
             allow_insecure_http_for_tests,
         } => {
             berth::berth::resolve_effective_isolation(&paths.state_dir, false)?;
-            let existing = berth::berth::load_config(&paths).ok().flatten();
             let trimmed_url = url.trim_end_matches('/').to_string();
-            let same_origin = existing.as_ref().is_some_and(|c| {
-                c.central_url
-                    .trim()
-                    .trim_end_matches('/')
-                    .eq_ignore_ascii_case(&trimmed_url)
-            });
-            let config = berth::berth::BerthConfig {
-                schema: berth::berth::BERTH_CONFIG_SCHEMA.to_string(),
-                central_url: trimmed_url,
-                api_key: key,
-                platform_keys: if same_origin {
-                    existing
-                        .as_ref()
-                        .map(|c| c.platform_keys.clone())
-                        .unwrap_or_default()
-                } else {
-                    Default::default()
-                },
-                user_session: if same_origin {
-                    existing.as_ref().and_then(|c| c.user_session.clone())
-                } else {
-                    None
-                },
-                mgmt_entries: mgmt_entry,
-                zone_preference: zone,
-                allow_insecure_http_for_tests,
-            };
-            berth::berth::save_config(&paths, &config)?;
+            let config = berth::berth::mutate_config_locked(&paths, |existing| {
+                let same_origin = existing.as_ref().is_some_and(|c| {
+                    berth::berth::central_urls_match(&c.central_url, &trimmed_url)
+                });
+                let config = berth::berth::BerthConfig {
+                    schema: berth::berth::BERTH_CONFIG_SCHEMA.to_string(),
+                    central_url: trimmed_url,
+                    api_key: key,
+                    platform_keys: if same_origin {
+                        existing
+                            .as_ref()
+                            .map(|c| c.platform_keys.clone())
+                            .unwrap_or_default()
+                    } else {
+                        Default::default()
+                    },
+                    user_session: if same_origin {
+                        existing.as_ref().and_then(|c| c.user_session.clone())
+                    } else {
+                        None
+                    },
+                    mgmt_entries: mgmt_entry,
+                    zone_preference: zone,
+                    allow_insecure_http_for_tests,
+                };
+                Ok((
+                    berth::berth::ConfigMutation::Save(Box::new(config.clone())),
+                    config,
+                ))
+            })?;
             if json_mode {
                 println!(
                     "{}",
@@ -3444,7 +3556,7 @@ fn cmd_berth(command: BerthCommand, json_mode: bool) -> anyhow::Result<ExitCode>
                     );
                 }
                 "shell" => {
-                    println!("# ags-berth-lease-v2");
+                    println!("# berth-lease");
                     println!(
                         "export AGS_BERTH_LEASE_ID={}",
                         berth::berth::posix_single_quote(&lease.lease_id)
@@ -4324,12 +4436,21 @@ fn cmd_tools(command: ToolsCommand, json_mode: bool) -> anyhow::Result<ExitCode>
 // Pure-Rust Cross-Platform Session Manager & 4-Backend Vault Commands
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolveOriginFilter {
+    Any,
+    LocalLiveOnly,
+    SnapshotOnly,
+}
+
 fn resolve_unified_session(
     paths: &berth::berth::BerthPaths,
     selector: &str,
     from_origin: Option<&str>,
-    require_local_source: bool,
+    origin_filter: ResolveOriginFilter,
 ) -> anyhow::Result<berth::session_hub::UnifiedSessionRow> {
+    let require_local_source = origin_filter == ResolveOriginFilter::LocalLiveOnly;
+    let require_snapshot = origin_filter == ResolveOriginFilter::SnapshotOnly;
     let (provider_hint, raw_id) = match selector.split_once('/') {
         Some((p, id))
             if !p.is_empty()
@@ -4356,16 +4477,31 @@ fn resolve_unified_session(
         .rows
         .into_iter()
         .filter(|r| {
+            let is_snapshot = matches!(
+                r.origin,
+                berth::session_hub::SessionOrigin::CloudVault(_)
+                    | berth::session_hub::SessionOrigin::LocalStore(_)
+            );
+            if require_snapshot && !is_snapshot {
+                return false;
+            }
             if let Some(orig) = from_origin {
                 let want = orig.trim().to_ascii_lowercase();
                 if r.origin.short_tag().to_ascii_lowercase() != want {
                     return false;
                 }
             }
-            r.session_id == raw_id
-                || r.vault_id.as_deref() == Some(raw_id)
-                || r.session_id.starts_with(raw_id)
-                || r.vault_id.as_deref().is_some_and(|v| v.starts_with(raw_id))
+            if require_snapshot {
+                r.vault_id.as_deref() == Some(raw_id)
+                    || r.session_id == raw_id
+                    || r.vault_id.as_deref().is_some_and(|v| v.starts_with(raw_id))
+                    || r.session_id.starts_with(raw_id)
+            } else {
+                r.session_id == raw_id
+                    || r.vault_id.as_deref() == Some(raw_id)
+                    || r.session_id.starts_with(raw_id)
+                    || r.vault_id.as_deref().is_some_and(|v| v.starts_with(raw_id))
+            }
         })
         .collect();
 
@@ -4412,9 +4548,16 @@ fn resolve_unified_session(
     }
 
     match matches.len() {
-        0 => anyhow::bail!(
-            "session `{selector}` not found across host, Berth cages, or Cloud Vault (run `bh ls -a`)"
-        ),
+        0 => {
+            if require_snapshot {
+                anyhow::bail!(
+                    "snapshot `{selector}` not found in Cloud Vault or local stores (run `bh ls --cloud`)"
+                );
+            }
+            anyhow::bail!(
+                "session `{selector}` not found across host, Berth cages, or Cloud Vault (run `bh ls -a`)"
+            )
+        }
         1 => Ok(matches.into_iter().next().unwrap()),
         _ => {
             // 1. Exact vault_id match on an immutable vault record always wins unambiguously.
@@ -4428,7 +4571,27 @@ fn resolve_unified_session(
             }) {
                 return Ok(exact_vault.clone());
             }
-            // 2. If only one local host/cage source has exact session_id (and others are vault copies), prefer the live local session.
+            // 2. For snapshot-only restore, multiple matching revisions require explicit vault_id selection.
+            if require_snapshot {
+                let list = matches
+                    .iter()
+                    .take(8)
+                    .map(|r| {
+                        format!(
+                            "  - {}  (native={})  [{}]  {}",
+                            r.vault_id.as_deref().unwrap_or(&r.session_id),
+                            r.session_id,
+                            r.origin.short_tag(),
+                            r.display_title()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                anyhow::bail!(
+                    "snapshot selector `{selector}` matches multiple saved revisions; specify the exact immutable vault/store ID:\n{list}"
+                );
+            }
+            // 3. If only one local host/cage source has exact session_id (and others are vault copies), prefer the live local session.
             let exact_locals: Vec<_> = matches
                 .iter()
                 .filter(|r| r.session_id == raw_id && r.source_path.is_some())
@@ -4436,7 +4599,7 @@ fn resolve_unified_session(
             if exact_locals.len() == 1 {
                 return Ok(exact_locals[0].clone());
             }
-            // 3. Otherwise if exact match is unique, pick it.
+            // 4. Otherwise if exact match is unique, pick it.
             let exacts: Vec<_> = matches
                 .iter()
                 .filter(|r| r.session_id == raw_id || r.vault_id.as_deref() == Some(raw_id))
@@ -4476,9 +4639,23 @@ fn cmd_ls_native(
     match berth::session_hub::run_ls_command(&paths, all, dir, agent, query, cloud, json_mode)? {
         berth::session_hub::TuiAction::Quit => Ok(ExitCode::SUCCESS),
         berth::session_hub::TuiAction::Resume { row, target_agent } => {
-            let sid = row.vault_id.as_deref().unwrap_or(&row.session_id);
+            // Live Host/Cage rows may carry a cloud backup badge (`vault_id`),
+            // which MUST NOT be passed alongside `--from host|cage`. Resume live
+            // rows using native `provider/session_id`, and snapshot rows using `vault_id`.
+            let is_snapshot = matches!(
+                row.origin,
+                berth::session_hub::SessionOrigin::CloudVault(_)
+                    | berth::session_hub::SessionOrigin::LocalStore(_)
+            );
+            let selector = if is_snapshot {
+                row.vault_id
+                    .clone()
+                    .unwrap_or_else(|| row.session_id.clone())
+            } else {
+                format!("{}/{}", row.provider, row.session_id)
+            };
             cmd_session_resume_native(
-                sid,
+                &selector,
                 Some(target_agent),
                 dir,
                 Some(&row.origin.short_tag()),
@@ -4510,7 +4687,8 @@ fn cmd_save_native(
     json_mode: bool,
 ) -> anyhow::Result<ExitCode> {
     let paths = berth::berth::BerthPaths::from_env();
-    let row = resolve_unified_session(&paths, session_id, from, true)?;
+    let row =
+        resolve_unified_session(&paths, session_id, from, ResolveOriginFilter::LocalLiveOnly)?;
     let src = row.source_path.as_ref().ok_or_else(|| {
         anyhow::anyhow!(
             "session `{session_id}` is already stored in Cloud Vault ({})",
@@ -4851,6 +5029,28 @@ impl LeaseRenewalHandle {
         updater: berth::cage_shim::LeaseTokenUpdater,
         reacquire: Option<LeaseReacquireSpec>,
     ) -> anyhow::Result<Self> {
+        Self::start_with_supervisor(
+            config,
+            bearer_token,
+            initial_lease_id,
+            initial_expires_at,
+            updater,
+            reacquire,
+            None,
+        )
+    }
+
+    fn start_with_supervisor(
+        config: berth::berth::BerthConfig,
+        bearer_token: String,
+        initial_lease_id: String,
+        initial_expires_at: String,
+        updater: berth::cage_shim::LeaseTokenUpdater,
+        reacquire: Option<LeaseReacquireSpec>,
+        daemon_session: Option<
+            std::sync::Arc<std::sync::Mutex<berth::daemon::DaemonSessionHandle>>,
+        >,
+    ) -> anyhow::Result<Self> {
         let wake = std::sync::Arc::new((
             std::sync::Mutex::new(RenewalWakeState {
                 stop: false,
@@ -4966,6 +5166,7 @@ impl LeaseRenewalHandle {
                     }
                 };
                 let mut current_lease_id = initial_lease_id;
+                let mut last_daemon_synced_lease_id = current_lease_id.clone();
                 struct OrphanReleaseGuard {
                     config: berth::berth::BerthConfig,
                     bearer_token: String,
@@ -5147,6 +5348,26 @@ impl LeaseRenewalHandle {
                                     {
                                         *slot = current_lease_id.clone();
                                     }
+                                    // R6 P2-06: Track last successfully synced supervisor
+                                    // lease ID so a transient `update_lease` failure is
+                                    // automatically retried on subsequent renewals even
+                                    // when `current_lease_id` itself stays unchanged!
+                                    if current_lease_id != last_daemon_synced_lease_id
+                                        && let Some(ref d) = daemon_session
+                                        && let Ok(mut guard) = d.lock()
+                                    {
+                                        match guard.update_lease(current_lease_id.clone()) {
+                                            Ok(()) => {
+                                                last_daemon_synced_lease_id =
+                                                    current_lease_id.clone();
+                                            }
+                                            Err(err) => {
+                                                eprintln!(
+                                                    "[berth] warning: failed updating supervisor lease registration for `{current_lease_id}`: {err}"
+                                                );
+                                            }
+                                        }
+                                    }
                                     renew_deadline = compute_deadline(&renewed.expires_at);
                                     let effective_switched = switched
                                         || exclude_ingress_id.filter(|&id| id > 0).is_some_and(
@@ -5225,6 +5446,23 @@ impl LeaseRenewalHandle {
                                                 current_lease_id = fresh.lease_id.clone();
                                                 if let Ok(mut slot) = spec.lease_id_slot.lock() {
                                                     *slot = current_lease_id.clone();
+                                                }
+                                                if let Some(ref d) = daemon_session
+                                                    && let Ok(mut guard) = d.lock()
+                                                {
+                                                    match guard
+                                                        .update_lease(current_lease_id.clone())
+                                                    {
+                                                        Ok(()) => {
+                                                            last_daemon_synced_lease_id =
+                                                                current_lease_id.clone();
+                                                        }
+                                                        Err(err) => {
+                                                            eprintln!(
+                                                                "[berth] warning: failed updating supervisor lease registration for `{current_lease_id}`: {err}"
+                                                            );
+                                                        }
+                                                    }
                                                 }
                                                 renew_deadline =
                                                     compute_deadline(&fresh.expires_at);
@@ -5464,36 +5702,59 @@ impl StatusRefreshHandle {
         let thread = std::thread::Builder::new()
             .name("ags-status-refresh".into())
             .spawn(move || {
-                const REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(120);
+                const SUCCESS_REFRESH_INTERVAL: std::time::Duration =
+                    std::time::Duration::from_secs(120);
+                const AUTH_FAILURE_BACKOFF: std::time::Duration =
+                    std::time::Duration::from_secs(60);
+                const FAILURE_BACKOFF_SECS: &[u64] = &[1, 2, 4, 8, 15];
                 const SWITCH_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(1);
+
+                let mut consecutive_failures: usize = 0;
 
                 loop {
                     if stop_bg.load(std::sync::atomic::Ordering::Acquire) {
                         return;
                     }
                     let (lease_id, gen_before) = handle_bg.snapshot_lease_and_gen();
-                    if !lease_id.is_empty()
-                        && let Ok(snapshot) = berth::berth::fetch_lease_status_with_token(
+                    let wait_duration = if lease_id.is_empty() {
+                        std::time::Duration::from_secs(2)
+                    } else {
+                        match berth::berth::fetch_lease_status_with_token(
                             &config,
                             &bearer_token,
                             &lease_id,
-                        )
-                    {
-                        handle_bg.update_central_status_for_gen(&lease_id, gen_before, snapshot);
-                    }
+                        ) {
+                            Ok(snapshot) => {
+                                handle_bg
+                                    .update_central_status_for_gen(&lease_id, gen_before, snapshot);
+                                consecutive_failures = 0;
+                                SUCCESS_REFRESH_INTERVAL
+                            }
+                            Err(berth::berth::BerthError::ApiStatus {
+                                status: 401 | 403, ..
+                            }) => {
+                                consecutive_failures = consecutive_failures.saturating_add(1);
+                                AUTH_FAILURE_BACKOFF
+                            }
+                            Err(_) => {
+                                let idx = consecutive_failures.min(FAILURE_BACKOFF_SECS.len() - 1);
+                                consecutive_failures = consecutive_failures.saturating_add(1);
+                                let base_ms = FAILURE_BACKOFF_SECS[idx] * 1000;
+                                let jitter_ms = u64::from(std::process::id() % 250);
+                                std::time::Duration::from_millis(base_ms + jitter_ms)
+                            }
+                        }
+                    };
                     if stop_bg.load(std::sync::atomic::Ordering::Acquire) {
                         return;
                     }
-                    let woke_by_change = handle_bg.wait_for_change_or_timeout(
-                        gen_before,
-                        REFRESH_INTERVAL,
-                        &stop_bg,
-                    );
+                    let woke_by_change =
+                        handle_bg.wait_for_change_or_timeout(gen_before, wait_duration, &stop_bg);
                     if stop_bg.load(std::sync::atomic::Ordering::Acquire) {
                         return;
                     }
                     if woke_by_change {
-                        // Brief debounce (~1s) so rapid retries coalesce, still exiting promptly on stop.
+                        consecutive_failures = 0;
                         let (_, cur_gen) = handle_bg.snapshot_lease_and_gen();
                         let _ = handle_bg.wait_for_change_or_timeout(
                             cur_gen,
@@ -5514,7 +5775,9 @@ impl StatusRefreshHandle {
     fn stop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
         self.status_handle.notify_waiters();
-        if let Some(t) = self.thread.take() {
+        if let Some(t) = self.thread.take()
+            && t.is_finished()
+        {
             let _ = t.join();
         }
     }
@@ -5543,7 +5806,9 @@ fn cmd_session_resume_native(
     json_mode: bool,
 ) -> anyhow::Result<ExitCode> {
     let paths = berth::berth::BerthPaths::from_env();
-    let row = resolve_unified_session(&paths, session_id, from, false)?;
+    // R9 P1-08: Capture original invocation cwd BEFORE any `set_current_dir`.
+    let _ = berth::vm::host_session_store::capture_invocation_cwd();
+    let row = resolve_unified_session(&paths, session_id, from, ResolveOriginFilter::Any)?;
     let target_agent = match to {
         Some(t) => berth::session_hub::canonical_agent_name(t)?,
         None => berth::session_hub::canonical_agent_name(&row.provider)?,
@@ -5687,12 +5952,17 @@ fn cmd_restore_native(
     passthrough_args: &[String],
     json_mode: bool,
 ) -> anyhow::Result<ExitCode> {
+    let paths = berth::berth::BerthPaths::from_env();
+    // Restrict `restore` strictly to saved snapshot origins (CloudVault / LocalStore)
+    // so passing a native session ID NEVER silently restores the current live session!
+    let row = resolve_unified_session(&paths, vault_id, None, ResolveOriginFilter::SnapshotOnly)?;
     if launch {
+        let immutable_id = row.vault_id.as_deref().unwrap_or(&row.session_id);
         return cmd_session_resume_native(
-            vault_id,
+            immutable_id,
             to,
             workspace,
-            None,
+            Some(&row.origin.short_tag()),
             passphrase,
             key,
             account,
@@ -5704,8 +5974,6 @@ fn cmd_restore_native(
             json_mode,
         );
     }
-    let paths = berth::berth::BerthPaths::from_env();
-    let row = resolve_unified_session(&paths, vault_id, None, false)?;
     let target_agent = match to {
         Some(t) => berth::session_hub::canonical_agent_name(t)?,
         None => berth::session_hub::canonical_agent_name(&row.provider)?,
@@ -6393,6 +6661,38 @@ fn cmd_berth_launch_inner(
     // STRICTLY BEFORE auth/leasing so an uninitialized host NEVER wastes or leaks a lease,
     // and `--dry-run` outputs the complete Micro-VM launch plan without acquiring a lease.
     let vm_ready = preflight_vm_readiness(&paths.state_dir, berth::vm::select_host_backend())?;
+
+    // Fast path for sole version query (`berth <agent> -- --version` or `-V`):
+    // answer directly from the Ed25519-verified signed VM manifest without
+    // acquiring a lease, mounting /workspace, or booting a guest session.
+    // Explicitly verifies the Ed25519 signature against the compiled-in signing
+    // public key (never trusts unsigned or locally modified manifests!).
+    if !dry_run
+        && pre_materialize.is_none()
+        && matches!(agent_args, [flag] if flag == "--version" || flag == "-V")
+        && let Ok(pubkey) = berth::vm::default_vm_image_signing_pubkey()
+        && vm_ready.manifest.verify_signature(&pubkey).is_ok()
+        && let Some(entry) = vm_ready
+            .manifest
+            .agents_layer
+            .agents
+            .iter()
+            .find(|a| a.id.eq_ignore_ascii_case(canonical_agent))
+    {
+        if json_mode {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "agent": entry.id,
+                    "version": entry.version,
+                    "generation_id": vm_ready.manifest.generation_id,
+                }))?
+            );
+        } else {
+            println!("{} ({})", entry.version, vm_ready.manifest.generation_id);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     let host_mcp_servers = discover_host_mcp_servers_for_agent(
         canonical_agent,
         &real_home,
@@ -6428,7 +6728,7 @@ fn cmd_berth_launch_inner(
     let resolved_auth =
         berth::berth::resolve_auth_for_agent(paths, &mut config, canonical_agent, key_override)?;
 
-    let initial_agent_args = agent_args.to_vec();
+    let mut rebind_base_args = agent_args.to_vec();
 
     let accounts: Vec<String> = account
         .map(|csv| {
@@ -6444,7 +6744,7 @@ fn cmd_berth_launch_inner(
     let mut next_cohort_hint: Option<String> = None;
     let mut next_accounts = accounts.clone();
     let mut current_session_id = session_id.map(String::from);
-    let mut current_args = initial_agent_args.clone();
+    let mut current_args = rebind_base_args.clone();
     let mut pending_handoff: Option<(
         berth::cage_fs::AccountCageHome,
         berth::rebind_continue::DetectedCageSession,
@@ -6575,6 +6875,9 @@ fn cmd_berth_launch_inner(
                 &prepared.native_resume_args,
                 &pending.passthrough_args,
             );
+            // Freeze materialized resume/passthrough arguments across any subsequent
+            // 409 rebind so flags and execution mode are never lost!
+            rebind_base_args = current_args.clone();
             if !json_mode {
                 for w in &prepared.warnings {
                     eprintln!("[berth] warning: {w}");
@@ -6753,6 +7056,30 @@ fn cmd_berth_launch_inner(
                 // Previous attempt negotiated `session-projection-v1`: session is
                 // already durably persisted in host native storage and projected
                 // across accounts with `session-owner` stripped.
+                // R4 P1-07: Revalidate any Codex `ActiveGoal` revision against the
+                // exact resolved native Codex home BEFORE constructing automatic
+                // continuation prompts so a paused/completed/replaced goal is never
+                // resumed with an obsolete objective!
+                if canonical_agent == "codex"
+                    && let Some(ref sid) = detected.session_id.clone()
+                {
+                    let native_codex_home =
+                        berth::vm::host_session_store::resolve_native_provider_home(
+                            "codex", &real_home,
+                        );
+                    if let Err(err) = berth::rebind_continue::revalidate_codex_goal_for_rebind(
+                        &native_codex_home,
+                        sid,
+                        &mut detected,
+                    ) {
+                        detected.state =
+                            berth::rebind_continue::SessionInterruptState::HumanBlockedOrPaused {
+                                reason: format!(
+                                    "failed revalidating Codex goal revision before host-projected rebind ({err}); withholding auto-continue"
+                                ),
+                            };
+                    }
+                }
                 detected.session_id.clone()
             } else {
                 match berth::rebind_continue::migrate_session_for_rebind_checked(
@@ -6777,7 +7104,7 @@ fn cmd_berth_launch_inner(
             eprintln!("[berth] rebind continuation: {}", decision.reason);
             current_args = berth::rebind_continue::build_rebind_argv(
                 canonical_agent,
-                &initial_agent_args,
+                &rebind_base_args,
                 migrated_sid.as_deref(),
                 &decision,
             );
@@ -6799,11 +7126,16 @@ fn cmd_berth_launch_inner(
             }
             None => None,
         };
-        // Snapshot pre-launch state for BOTH host native storage and legacy cage home
-        // so 409 rebind inspection always matches the ACTUAL negotiated transport mode
-        // (host-authoritative `session-projection-v1` vs legacy VM mirror fallback).
+        // Snapshot pre-launch state for BOTH host native storage (honoring relocated
+        // `CLAUDE_HOME`/`CLAUDE_CONFIG_DIR`/`CODEX_HOME`/`GROK_HOME`) and legacy cage
+        // home so 409 rebind inspection always matches the ACTUAL negotiated transport
+        // mode (host-authoritative `session-projection-v1` vs legacy VM mirror fallback).
+        let host_provider_home = berth::vm::host_session_store::resolve_native_provider_home(
+            canonical_agent,
+            &real_home,
+        );
         let pre_launch_host_codex_paused = if canonical_agent == "codex" {
-            berth::rebind_continue::snapshot_codex_paused_goals(&real_home.join(".codex"))
+            berth::rebind_continue::snapshot_codex_paused_goals(&host_provider_home)
         } else {
             berth::rebind_continue::PreLaunchCodexGoals::known_empty()
         };
@@ -6825,7 +7157,9 @@ fn cmd_berth_launch_inner(
         };
         let (pre_launch_host_grok_sessions, pre_launch_host_grok_indeterminate) =
             if canonical_agent == "grok" {
-                berth::rebind_continue::snapshot_grok_session_ids_checked(&real_home)
+                berth::rebind_continue::snapshot_grok_session_ids_in_provider_home_checked(
+                    &host_provider_home,
+                )
             } else {
                 (std::collections::BTreeSet::new(), false)
             };
@@ -6860,7 +7194,14 @@ fn cmd_berth_launch_inner(
         }
 
         // Connect or auto-spawn `berth __daemon` and register this supervised session.
-        let daemon_handle: Option<berth::daemon::DaemonSessionHandle> = {
+        // R9 P1-09: Use `register_session_guarded` so if initial `RegisterAck` times
+        // out against a slow legacy `87434fb` daemon, we queue `MarkLeaseReleased` +
+        // `SessionEnd` AND keep the socket halves open inside `disarmed_daemon_guard`
+        // for the entire session lifetime instead of triggering EPIPE lease teardown!
+        let (daemon_handle, mut disarmed_daemon_guard): (
+            Option<berth::daemon::DaemonSessionHandle>,
+            Option<berth::daemon::DisarmedDaemonRegistration>,
+        ) = {
             let reg = berth::daemon::SessionRegistration {
                 session_id: format!(
                     "{}-{}",
@@ -6874,51 +7215,78 @@ fn cmd_berth_launch_inner(
                 bearer_token: Some(resolved_auth.bearer_token.clone()),
                 cleanup_paths: vec![rebind_dir.path().to_path_buf()],
             };
-            let connect_res = std::env::current_exe()
+            let client_res = std::env::current_exe()
                 .map_err(|e| berth::berth::BerthError::Io(format!("resolve current exe: {e}")))
-                .and_then(|bh_exe| berth::daemon::connect_or_spawn(&paths.state_dir, &bh_exe))
-                .and_then(|client| client.register_session(reg));
-            match connect_res {
-                Ok(handle) => Some(handle),
+                .and_then(|bh_exe| berth::daemon::connect_or_spawn(&paths.state_dir, &bh_exe));
+            match client_res {
+                Ok(client) => match client.register_session_guarded(reg) {
+                    Ok(handle) => (Some(handle), None),
+                    Err((err, disarmed)) => {
+                        if !json_mode {
+                            eprintln!(
+                                "[berth] warning: background supervisor daemon unavailable ({err}); continuing without daemon supervision"
+                            );
+                        }
+                        (None, disarmed)
+                    }
+                },
                 Err(err) => {
                     if !json_mode {
                         eprintln!(
                             "[berth] warning: background supervisor daemon unavailable ({err}); continuing without daemon supervision"
                         );
                     }
-                    None
+                    (None, None)
                 }
             }
         };
         let daemon_session = daemon_handle.map(|h| std::sync::Arc::new(std::sync::Mutex::new(h)));
 
-        let mut lease_renewer = match LeaseRenewalHandle::start(
+        let reacquire_spec = LeaseReacquireSpec {
+            lease_id_slot: lease_guard.lease_id_handle(),
+            base_request: berth::berth::LeaseRequest {
+                work_session_id: Some(lease.work_session_id.clone()),
+                ..req.clone()
+            },
+            pinned_account_id: lease.account_id,
+            pinned_cage_id: Some(lease.cage.cage_id.clone()),
+            pinned_landing_node_id: lease.landing_node_id(),
+            expected_region: Some((
+                lease.cage.timezone.clone(),
+                lease.cage.locale.clone(),
+                lease.cage.country_code.clone(),
+            )),
+        };
+        if let Some(missing) = reacquire_spec.missing_immutable_pins() {
+            shim.shutdown();
+            let lease_released = lease_guard.release_now();
+            finish_daemon_session_cleanly(daemon_session, lease_released);
+            if let Some(g) = disarmed_daemon_guard.take() {
+                g.finish_cleanly();
+            }
+            anyhow::bail!(
+                "lease `{}` returned by Berth Central is missing required immutable renewal pin ({missing}); released incomplete lease before launch",
+                lease.lease_id
+            );
+        }
+
+        let mut lease_renewer = match LeaseRenewalHandle::start_with_supervisor(
             config.clone(),
             resolved_auth.bearer_token.clone(),
             lease.lease_id.clone(),
             lease.expires_at.clone(),
             shim.lease_token_updater(),
-            Some(LeaseReacquireSpec {
-                lease_id_slot: lease_guard.lease_id_handle(),
-                base_request: berth::berth::LeaseRequest {
-                    work_session_id: Some(lease.work_session_id.clone()),
-                    ..req.clone()
-                },
-                pinned_account_id: lease.account_id,
-                pinned_cage_id: Some(lease.cage.cage_id.clone()),
-                pinned_landing_node_id: lease.landing_node_id(),
-                expected_region: Some((
-                    lease.cage.timezone.clone(),
-                    lease.cage.locale.clone(),
-                    lease.cage.country_code.clone(),
-                )),
-            }),
+            Some(reacquire_spec),
+            daemon_session.clone(),
         ) {
             Ok(h) => h,
             Err(err) => {
                 shim.shutdown();
                 let lease_released = lease_guard.release_now();
                 finish_daemon_session_cleanly(daemon_session, lease_released);
+                if let Some(g) = disarmed_daemon_guard.take() {
+                    g.finish_cleanly();
+                }
                 return Err(err);
             }
         };
@@ -6931,6 +7299,9 @@ fn cmd_berth_launch_inner(
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let attempt_effective_resume_id =
             std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let attempt_committed_session_ids = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::BTreeSet::<String>::new(),
+        ));
         let child_exit_code: anyhow::Result<Option<i32>> =
             launch_interactive_vm_session(VmInteractiveLaunchParams {
                 ready: &vm_ready,
@@ -6943,15 +7314,15 @@ fn cmd_berth_launch_inner(
                 cage: &lease.cage,
                 agent_args: &current_args,
                 shim: &shim,
-                // Keep `skip_host_project_in` faithful to explicit user/env setting;
-                // `HostSessionProjection::prepare` & `hydrate_legacy_cage_fallback`
-                // still project ONLY the single explicitly requested `--resume` target!
                 skip_host_project_in: no_host_sessions
                     || !berth::session_hub::auto_import_host_sessions_enabled(),
                 used_host_projection_out: Some(std::sync::Arc::clone(
                     &attempt_used_host_projection,
                 )),
                 effective_resume_id_out: Some(std::sync::Arc::clone(&attempt_effective_resume_id)),
+                committed_session_ids_out: Some(std::sync::Arc::clone(
+                    &attempt_committed_session_ids,
+                )),
                 json_mode,
             })
             .map(Some);
@@ -6970,6 +7341,20 @@ fn cmd_berth_launch_inner(
         shim.shutdown();
         let lease_released = lease_guard.release_now();
         finish_daemon_session_cleanly(daemon_session, lease_released);
+        if let Some(g) = disarmed_daemon_guard.take() {
+            g.finish_cleanly();
+        }
+
+        // Resolve persistence errors and explicit user signal cancellation
+        // (SIGHUP=129 / SIGINT=130 / SIGTERM=143) BEFORE evaluating automatic
+        // 409 rebind so cancellation or failed persistence NEVER triggers an
+        // unintended relaunch!
+        let completed_exit_code = child_exit_code?;
+        if matches!(completed_exit_code, Some(129 | 130 | 143)) {
+            return Ok(completed_exit_code
+                .and_then(|c| u8::try_from(c).ok())
+                .map_or(ExitCode::FAILURE, ExitCode::from));
+        }
 
         if let Some(signal) = rebind_signal {
             let has_target = !signal.recommended_cohort_tz.trim().is_empty()
@@ -6977,17 +7362,23 @@ fn cmd_berth_launch_inner(
             if attempt < max_rebinds && has_target {
                 let actual_used_host_projection =
                     attempt_used_host_projection.load(std::sync::atomic::Ordering::SeqCst);
+                let launch_committed_sids: Vec<String> = attempt_committed_session_ids
+                    .lock()
+                    .ok()
+                    .map(|g| g.iter().cloned().collect())
+                    .unwrap_or_default();
+                let launch_effective_resume = attempt_effective_resume_id
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
                 let legacy_mirror_home = paths
                     .state_dir
                     .join("cages")
                     .join(&account_id)
                     .join("sessions-mirror")
                     .join(canonical_agent);
-                let effective_grok_resume = attempt_effective_resume_id
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .or(grok_explicit_resume_id);
+                let effective_grok_resume =
+                    launch_effective_resume.clone().or(grok_explicit_resume_id);
                 let inspect_home_for_attempt = if actual_used_host_projection {
                     real_home.clone()
                 } else if legacy_mirror_home.is_dir() {
@@ -7032,14 +7423,69 @@ fn cmd_berth_launch_inner(
                 };
                 // Keep `active_launch_guard` alive THROUGH inspection and re-check overlap AFTER
                 // candidate enumeration so a sibling starting during inspection CANNOT slip through!
-                let mut detected = berth::rebind_continue::inspect_cage_session_with_evidence(
+                let provider_home_override =
+                    actual_used_host_projection.then_some(host_provider_home.as_path());
+                let mut detected = berth::rebind_continue::inspect_cage_session_with_provider_home(
                     canonical_agent,
                     &inspect_home_for_attempt,
+                    provider_home_override,
                     rebind_visible_ws,
                     Some(launch_started_at),
                     &pre_launch_codex_paused,
                     &grok_evidence,
                 );
+                // When host-authoritative projection was active for this launch, bind
+                // rebind ownership strictly to the session IDs observed/acknowledged by
+                // THIS launch (or explicitly resumed by THIS launch) so concurrent sibling
+                // sessions can NEVER be hijacked and foreign continuation states/goals
+                // can NEVER be injected into our session!
+                if actual_used_host_projection {
+                    let owned_sid = if launch_committed_sids.len() == 1 {
+                        Some(launch_committed_sids[0].clone())
+                    } else if launch_committed_sids.is_empty() {
+                        launch_effective_resume.clone()
+                    } else {
+                        None
+                    };
+                    if let Some(owned) = owned_sid {
+                        if detected.session_id.as_deref() != Some(owned.as_str()) {
+                            // Workspace scan classified a different sibling session (or none):
+                            // NEVER reuse that sibling's goal/state on our owned session!
+                            detected.session_id = Some(owned);
+                            detected.session_path = None;
+                            detected.state =
+                                berth::rebind_continue::SessionInterruptState::HumanBlockedOrPaused {
+                                    reason: "host-projected session ownership differed from workspace scan; withholding foreign continuation state for manual resume"
+                                        .into(),
+                                };
+                        }
+                    } else if launch_committed_sids.len() > 1 {
+                        if detected
+                            .session_id
+                            .as_ref()
+                            .is_none_or(|det_sid| !launch_committed_sids.contains(det_sid))
+                        {
+                            detected.session_id = None;
+                            detected.session_path = None;
+                            detected.state =
+                                berth::rebind_continue::SessionInterruptState::HumanBlockedOrPaused {
+                                    reason: "multiple host sessions modified by this launch; manual resume required"
+                                        .into(),
+                                };
+                        }
+                    } else if detected.session_id.is_some() {
+                        // This launch committed 0 turns and had no explicit resume target,
+                        // yet workspace scan matched an existing sibling session: withhold
+                        // automatic prompt replay rather than risking duplicate execution!
+                        detected.session_id = None;
+                        detected.session_path = None;
+                        detected.state =
+                            berth::rebind_continue::SessionInterruptState::HumanBlockedOrPaused {
+                                reason: "workspace contains concurrent sibling session while this launch committed no turns; manual resume required"
+                                    .into(),
+                            };
+                    }
+                }
                 // If legacy mirror had no persisted session match (`Turn1Unpersisted`),
                 // fall back to `account_home.home_dir`. NEVER override `HumanBlockedOrPaused`
                 // (e.g., ambiguous sessions) with an empty cage!
@@ -7106,15 +7552,17 @@ fn cmd_berth_launch_inner(
                 signal.recommended_locale,
                 signal.rebind_ref
             );
+            let manual_resume_hint =
+                berth::session_hub::native_resume_args_for(canonical_agent, "<session-id>")
+                    .join(" ");
             eprintln!(
-                "[berth] To continue in the new Cage without timezone split, re-run:\n  bh {canonical_agent} --session-id {} -- --resume",
+                "[berth] To continue in the new Cage without timezone split, re-run:\n  bh {canonical_agent} --work-session {} -- {manual_resume_hint}",
                 lease.work_session_id
             );
             return Ok(ExitCode::from(75));
         }
 
-        let exit_code = child_exit_code?;
-        return Ok(exit_code
+        return Ok(completed_exit_code
             .and_then(|c| u8::try_from(c).ok())
             .map_or(ExitCode::FAILURE, ExitCode::from));
     }
@@ -7532,6 +7980,18 @@ fn send_guest_shutdown_for_stop(
                 });
             }
         };
+        // R9 P1-05: Bind shutdown authorization directly to the opened relay's
+        // `StreamReady` features BEFORE sending irreversible guest `Shutdown`!
+        if !handle.runtime_id.trim().is_empty() && !transport.supports_runtime_bound_shutdown() {
+            transport.close().await;
+            return Err(berth::vm::VmError::Backend {
+                backend: backend.name(),
+                message: format!(
+                    "refusing non-forced stop of '{}': connected vmhost relay did not advertise `runtime_bound_shutdown` in StreamReady; upgrade berth-vmhost first",
+                    handle.vm_id
+                ),
+            });
+        }
         let send_res = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             transport.send_control(berth_protocol::ControlMessage::Shutdown {
@@ -7773,11 +8233,41 @@ fn stop_warm_vms_with_backend(
 
         let (stopped, confirmed_absent, mut detail) = if let Some(ref warm) = warm_opt {
             if !force && warm.state.eq_ignore_ascii_case("Running") {
+                // R6 P2-07: Verify host-side shutdown support (e.g. HCS
+                // `runtime_bound_shutdown`) BEFORE issuing irreversible guest
+                // shutdown so a legacy daemon never leaves a half-stopped VM!
+                backend.preflight_shutdown_capability(&handle, force)?;
                 send_guest_shutdown_for_stop(backend, &handle, &home_disk_path, true)?;
             }
             // NEVER escalate a non-forced shutdown failure (especially busy/LockConflict
             // or data-preservation refusals) to force_kill; require explicit `--force`.
-            if force {
+            // R4 P1-11: Whenever an inventory snapshot showed a non-live entry
+            // (`Persisted` OR `Prewarming`) with an empty `runtime_id`, retain
+            // persisted-only cancellation even under `--force` so a concurrent launch
+            // that started a live replacement runtime after inventory collection can
+            // NEVER be terminated without an identity-bound `expected_runtime_id`!
+            let is_unbound_non_live = (warm.state.eq_ignore_ascii_case("Persisted")
+                || warm.state.eq_ignore_ascii_case("Prewarming"))
+                && handle.runtime_id.trim().is_empty();
+            if is_unbound_non_live {
+                backend.cancel_persisted_warm_vm(&handle)?;
+                if force {
+                    berth::vm::clear_unpreserved_projection_marker(&home_disk_path);
+                }
+                (true, true, "canceled persisted warm entry".to_string())
+            } else if force {
+                // R5 P1-06: On persistent warm-VM backends (HCS / UnixVmHost), NEVER
+                // send an identity-unbound forced kill for a live/untracked entry
+                // missing `runtime_id` — if the VM was replaced between inventory
+                // collection and shutdown, an unbound kill would terminate the
+                // unrelated replacement VM!
+                if backend.supports_persistent_warm_vm() && handle.runtime_id.trim().is_empty() {
+                    return Err(berth::vm::VmError::LockConflict(format!(
+                        "refusing identity-unbound forced stop for warm VM '{}' (state '{}') without a verified runtime_id",
+                        handle.vm_id, warm.state
+                    ))
+                    .into());
+                }
                 backend.force_kill(&handle)?;
                 berth::vm::clear_unpreserved_projection_marker(&home_disk_path);
                 (true, true, "force-stopped warm VM".to_string())
@@ -8050,8 +8540,12 @@ fn cmd_vm(command: VmCommand, json_mode: bool) -> anyhow::Result<ExitCode> {
                             manifest_path.display()
                         )
                     })?;
-                let active_state =
-                    store.publish(&parsed_manifest, Some(&art_dir), loaded_pk.as_ref())?;
+                let active_state = store.publish_with_policy(
+                    &parsed_manifest,
+                    Some(&art_dir),
+                    loaded_pk.as_ref(),
+                    allow_downgrade,
+                )?;
                 published = Some(active_state);
                 published_manifest = Some(parsed_manifest);
             } else if !offline {
@@ -8450,7 +8944,12 @@ fn cmd_vm(command: VmCommand, json_mode: bool) -> anyhow::Result<ExitCode> {
                     None => berth::vm::default_vm_image_signing_pubkey()?,
                 };
                 let parsed_manifest = berth::vm::GenerationManifest::load_file(&manifest_path)?;
-                let state = store.publish(&parsed_manifest, Some(&art_dir), Some(&loaded_pk))?;
+                let state = store.publish_with_policy(
+                    &parsed_manifest,
+                    Some(&art_dir),
+                    Some(&loaded_pk),
+                    allow_downgrade,
+                )?;
                 (state, parsed_manifest, false)
             } else {
                 if artifacts_dir.is_some() {
@@ -9799,6 +10298,7 @@ impl VmStatusPublisher {
     }
 
     fn build_snapshot(&self) -> berth::vm::StatusSnapshot {
+        const QUOTA_SNAPSHOT_TTL_SECS: i64 = 300;
         let live = self.status_handle.snapshot_status();
         let (_, change_gen) = self.status_handle.snapshot_lease_and_gen();
         let seq = self
@@ -9808,18 +10308,22 @@ impl VmStatusPublisher {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
+        let has_observation = live.fetched_at > 0;
+        let expires_at_unix =
+            has_observation.then(|| live.fetched_at.saturating_add(QUOTA_SNAPSHOT_TTL_SECS));
+        let stale = !has_observation || expires_at_unix.is_some_and(|exp| now_unix > exp);
         berth::vm::StatusSnapshot {
             schema_version: 1,
             session_id: self.session_id.clone(),
             lease_generation: change_gen.max(1),
             sequence: seq,
-            updated_at_unix: if live.fetched_at > 0 {
+            updated_at_unix: if has_observation {
                 live.fetched_at
             } else {
                 now_unix
             },
-            expires_at_unix: None,
-            stale: live.fetched_at <= 0,
+            expires_at_unix,
+            stale,
             account_label: live
                 .account_id
                 .map(|id| format!("acct-{id}"))
@@ -9843,6 +10347,9 @@ impl VmStatusPublisher {
 
     fn spawn_background(
         self: &std::sync::Arc<Self>,
+        initial_rev: u64,
+        initial_gen: u64,
+        initial_failed: bool,
     ) -> (
         tokio::sync::watch::Sender<bool>,
         tokio::task::JoinHandle<()>,
@@ -9850,13 +10357,16 @@ impl VmStatusPublisher {
         let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
         let publisher = std::sync::Arc::clone(self);
         let task = tokio::spawn(async move {
-            let mut last_gen = publisher.status_handle.account_change_generation();
+            let mut last_rev = initial_rev;
+            let mut last_gen = initial_gen;
+            let mut pending_retry = initial_failed;
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(15));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // Skip immediate tick because caller pushes initial snapshot synchronously.
             ticker.tick().await;
-            let mut check_gen = tokio::time::interval(std::time::Duration::from_secs(1));
-            check_gen.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut retry_tick = tokio::time::interval(std::time::Duration::from_secs(2));
+            retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            retry_tick.tick().await;
             loop {
                 tokio::select! {
                     _ = stop_rx.changed() => {
@@ -9864,21 +10374,49 @@ impl VmStatusPublisher {
                             break;
                         }
                     }
+                    // Wake immediately (sub-100ms) whenever CageShim accepts a Central
+                    // quota snapshot, passive rate-limit header, or account change!
+                    _ = publisher.status_handle.wait_for_status_update(last_rev) => {
+                        if publisher.transport.is_closed() {
+                            break;
+                        }
+                        last_rev = publisher.status_handle.status_revision();
+                        last_gen = publisher.status_handle.account_change_generation();
+                        pending_retry = tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            publisher.publish_once(),
+                        )
+                        .await
+                        .map_or(true, |r| r.is_err());
+                    }
                     _ = ticker.tick() => {
                         if publisher.transport.is_closed() {
                             break;
                         }
-                        let _ = publisher.publish_once().await;
+                        last_rev = publisher.status_handle.status_revision();
                         last_gen = publisher.status_handle.account_change_generation();
+                        pending_retry = tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            publisher.publish_once(),
+                        )
+                        .await
+                        .map_or(true, |r| r.is_err());
                     }
-                    _ = check_gen.tick() => {
+                    _ = retry_tick.tick() => {
                         if publisher.transport.is_closed() {
                             break;
                         }
                         let cur_gen = publisher.status_handle.account_change_generation();
-                        if cur_gen != last_gen {
-                            let _ = publisher.publish_once().await;
+                        let cur_rev = publisher.status_handle.status_revision();
+                        if pending_retry || cur_gen != last_gen || cur_rev != last_rev {
                             last_gen = cur_gen;
+                            last_rev = cur_rev;
+                            pending_retry = tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                publisher.publish_once(),
+                            )
+                            .await
+                            .map_or(true, |r| r.is_err());
                         }
                     }
                 }
@@ -10139,10 +10677,18 @@ fn pack_vm_workflow_sync(
                     session_id: session_id.to_string(),
                     generation,
                     files: repacked_host,
+                    truncated: Some(true),
                 },
             );
-            let (rebounded, resynced, extra_dropped) =
+            let (mut rebounded, resynced, extra_dropped) =
                 merge_workflow_sync_files(repacked_priority, host_msg, session_id, generation);
+            if let Some(berth_protocol::ControlMessage::WorkflowAssetSync {
+                ref mut truncated,
+                ..
+            }) = rebounded
+            {
+                *truncated = Some(true);
+            }
             bounded = rebounded;
             synced_count = resynced;
             if extra_dropped.is_empty() {
@@ -10292,6 +10838,58 @@ async fn send_workflow_assets_and_fence(
     }
 }
 
+/// Protects legacy guests (e.g. `gen-20261227-v870`, which lack capability
+/// `workflow-sync-truncated` and therefore prune previously managed host files
+/// absent from ANY `WorkflowAssetSync` they receive!) from destructive partial
+/// synchronization:
+/// - Complete generations (`truncated == false`) or guests advertising
+///   `workflow-sync-truncated` proceed normally.
+/// - Partial generations (`truncated == true`) on legacy guests:
+///   - Determine mandatory status STRICTLY from adapter provenance
+///     (`mandatory_relpaths`, e.g. Codex `.codex/config.toml`, Antigravity
+///     `.gemini/config/rules/workstation.md`, or adapter-owned exec prompts —
+///     NEVER guessing from filenames so an optional Claude skill containing
+///     `config.toml` cannot block launch!).
+///   - Fail closed when any adapter-owned mandatory file cannot be delivered
+///     without pruning previously projected guest assets.
+///   - Safely skip the partial sync (returning `None`) when only optional
+///     workflow assets are involved, preserving previously projected skills/hooks.
+fn negotiate_workflow_sync_for_guest_capabilities(
+    agent_id: &str,
+    transport: &berth::vm::GuestTransport,
+    sync_msg: Option<berth_protocol::ControlMessage>,
+    mandatory_relpaths: &std::collections::BTreeSet<String>,
+    json_mode: bool,
+) -> anyhow::Result<Option<berth_protocol::ControlMessage>> {
+    let Some(msg) = sync_msg else {
+        return Ok(None);
+    };
+    let is_truncated = matches!(
+        msg,
+        berth_protocol::ControlMessage::WorkflowAssetSync { truncated, .. }
+            if truncated != Some(false)
+    );
+    if !is_truncated || transport.supports_workflow_sync_truncated() {
+        return Ok(Some(msg));
+    }
+    if !mandatory_relpaths.is_empty() {
+        anyhow::bail!(
+            "cannot safely send partial WorkflowAssetSync containing mandatory {agent_id} session configuration ({}) without end-to-end `workflow-sync-truncated` support (legacy VM image or legacy VM-host relay would prune previously projected guest assets); reduce host workflow assets below 256 KiB or update with `berth vm update`",
+            mandatory_relpaths
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if !json_mode {
+        eprintln!(
+            "[berth-vm] warning: skipping partial workflow asset sync without end-to-end `workflow-sync-truncated` support (legacy VM image or VM-host relay) to avoid pruning previously projected guest assets; update with `berth vm update`"
+        );
+    }
+    Ok(None)
+}
+
 /// Checks whether a bounded `WorkflowAssetSync` message actually contains a
 /// specific projected relative path before injecting CLI flags referencing it.
 fn workflow_sync_contains_relpath(
@@ -10355,10 +10953,12 @@ fn fit_workflow_sync_to_control_cap_with_priority(
         session_id,
         generation,
         mut files,
+        truncated: initial_truncated,
     } = msg
     else {
         return (Some(msg), Vec::new());
     };
+    let initial_was_truncated = initial_truncated != Some(false);
     if files.is_empty() {
         return (None, Vec::new());
     }
@@ -10400,6 +11000,7 @@ fn fit_workflow_sync_to_control_cap_with_priority(
             session_id: session_id.clone(),
             generation,
             files: kept.clone(),
+            truncated: Some(initial_was_truncated || !dropped_paths.is_empty()),
         };
         let env = berth_protocol::ControlEnvelope::new(1, candidate.clone());
         if env.encode_json_bytes().is_ok() {
@@ -10431,7 +11032,12 @@ fn merge_workflow_sync_files(
             combined.push(file);
         }
     }
-    if let Some(berth_protocol::ControlMessage::WorkflowAssetSync { files, .. }) = host_sync_msg {
+    let mut host_truncated = false;
+    if let Some(berth_protocol::ControlMessage::WorkflowAssetSync {
+        files, truncated, ..
+    }) = host_sync_msg
+    {
+        host_truncated = truncated != Some(false);
         for file in files {
             if !priority_paths.contains(&file.rel_path) {
                 combined.push(file);
@@ -10445,6 +11051,7 @@ fn merge_workflow_sync_files(
         session_id: session_id.to_string(),
         generation,
         files: combined,
+        truncated: Some(host_truncated),
     };
     let (bounded, dropped_cap_paths) =
         fit_workflow_sync_to_control_cap_with_priority(msg, &priority_paths);
@@ -10821,6 +11428,10 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                 .await?;
             let mut shutdown_rx = self.shutdown_rx.clone();
 
+            let started_session = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let exited_session = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let started_session_inner = std::sync::Arc::clone(&started_session);
+            let exited_session_inner = std::sync::Arc::clone(&exited_session);
             let fut = async {
                 // Verify the workspace grant is still active and anchored at the exact host `--cwd`.
                 let verified_grant = self
@@ -10839,10 +11450,15 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                     ));
                 }
 
-                let _ = self
-                    .workspace_binding
-                    .sftp_hub
-                    .watch_export(&self.mount_grant.export_name);
+                // Register recursive workspace watcher on a background blocking worker
+                // so large workspace trees never stall warm launch startup!
+                {
+                    let hub = std::sync::Arc::clone(&self.workspace_binding.sftp_hub);
+                    let export_name = self.mount_grant.export_name.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = hub.watch_export(&export_name);
+                    });
+                }
 
                 // Probe guest capabilities BEFORE StartSession so we know whether the
                 // VM supports `session-projection-v1` (ephemeral per-session phantom +
@@ -10864,6 +11480,7 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                     && lease.transport.has_capability("session-projection-v1");
                 let mut fallback_cage_home = self.cage_home_dir.clone();
                 let mut fallback_priority_resume = self.priority_resume_id.clone();
+                let mut fallback_guest_resident_confirmed = false;
 
                 let mut start_msg = invocation.build_start_session_message();
                 if wants_host_projection && !use_host_projection {
@@ -10903,7 +11520,8 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                             berth::vm::VmError::Exec(format!("legacy cage hydrate join: {e}"))
                         })?
                         .map_err(|e| berth::vm::VmError::Exec(e.to_string()))?;
-                        let (hydrated_home, mapped_resume) = hydrated;
+                        let (hydrated_home, mapped_resume, mirrored_resident) = hydrated;
+                        fallback_guest_resident_confirmed = mirrored_resident;
                         if let Some(h) = hydrated_home {
                             fallback_cage_home = Some(h);
                         }
@@ -10935,7 +11553,8 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                     let agent_id = invocation.agent_id.clone();
                     let store_spec = self.store_spec;
                     let priority_resume = self.priority_resume_id.clone();
-                    let skip_project_in = !berth::session_hub::auto_import_host_sessions_enabled();
+                    let skip_project_in = !berth::session_hub::auto_import_host_sessions_enabled()
+                        || priority_resume.is_some();
                     let proj = tokio::task::spawn_blocking(move || {
                         berth::vm::HostSessionProjection::prepare(
                             berth::vm::ProjectionPrepareParams {
@@ -10953,6 +11572,9 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                     .map_err(|e| {
                         berth::vm::VmError::Exec(format!("host session prepare join: {e}"))
                     })?;
+                    if let Some(err) = proj.priority_resume_error() {
+                        return Err(berth::vm::VmError::Exec(err.to_string()));
+                    }
                     Some(proj)
                 } else {
                     None
@@ -10973,6 +11595,10 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                     &mcp_server_timeouts,
                 )
                 .map_err(|e| berth::vm::VmError::Exec(e.to_string()))?;
+                let mandatory_relpaths: std::collections::BTreeSet<String> = adapter_priority_files
+                    .iter()
+                    .map(|f| f.rel_path.clone())
+                    .collect();
                 let (bounded_sync, has_confirmed_mcp, has_confirmed_settings) =
                     match default_vm_workflow_projector().project(
                         &self.host_home,
@@ -10981,8 +11607,16 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                         1,
                     ) {
                         Ok(report) => {
-                            let host_sync_msg =
-                                (!report.projected_files.is_empty()).then_some(report.sync_message);
+                            let report_truncated = matches!(
+                                report.sync_message,
+                                berth_protocol::ControlMessage::WorkflowAssetSync {
+                                    truncated,
+                                    ..
+                                } if truncated != Some(false)
+                            );
+                            let host_sync_msg = (!report.projected_files.is_empty()
+                                || report_truncated)
+                                .then_some(report.sync_message);
                             let (bounded, _, _) = pack_vm_workflow_sync(
                                 &invocation.agent_id,
                                 &self.host_home,
@@ -11010,11 +11644,11 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                             // Always sync mandatory adapter gateway config patches (e.g.
                             // `.codex/config.toml` carrying the ephemeral loopback port,
                             // VM statusline, `/workspace` trust, and bridged MCPs);
-                            // when no adapter patches exist (e.g. Claude), skip partial
-                            // host sync so guestd never prunes unchanged managed assets.
+                            // mark `truncated = true` so guestd NEVER prunes previously
+                            // projected managed host assets!
                             if invocation.agent_id == "codex" || !adapter_priority_files.is_empty()
                             {
-                                let (bounded, _, _) = pack_vm_workflow_sync(
+                                let (mut bounded, _, _) = pack_vm_workflow_sync(
                                     &invocation.agent_id,
                                     &self.host_home,
                                     include_hooks,
@@ -11027,12 +11661,38 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                                     1,
                                 )
                                 .map_err(|e| berth::vm::VmError::Exec(e.to_string()))?;
+                                if let Some(berth_protocol::ControlMessage::WorkflowAssetSync {
+                                    ref mut truncated,
+                                    ..
+                                }) = bounded
+                                {
+                                    *truncated = Some(true);
+                                }
                                 (bounded, false, false)
                             } else {
                                 (None, false, false)
                             }
                         }
                     };
+
+                let bounded_sync = negotiate_workflow_sync_for_guest_capabilities(
+                    &invocation.agent_id,
+                    &lease.transport,
+                    bounded_sync,
+                    &mandatory_relpaths,
+                    self.json_mode,
+                )
+                .map_err(|e| berth::vm::VmError::Exec(e.to_string()))?;
+                let has_confirmed_mcp = has_confirmed_mcp
+                    && workflow_sync_contains_relpath(
+                        bounded_sync.as_ref(),
+                        berth::workstation::GUEST_WORKSTATION_MCP_RELPATH,
+                    );
+                let has_confirmed_settings = has_confirmed_settings
+                    && workflow_sync_contains_relpath(
+                        bounded_sync.as_ref(),
+                        berth::vm::GUEST_WORKSTATION_SETTINGS_RELPATH,
+                    );
 
                 if let berth_protocol::ControlMessage::StartSession {
                     ref mut argv,
@@ -11067,12 +11727,18 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                         Some(env) => match env.payload {
                             berth_protocol::ControlMessage::SessionStarted {
                                 session_id, ..
-                            } if session_id == invocation.session_id => break,
+                            } if session_id == invocation.session_id => {
+                                started_session_inner
+                                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                                break;
+                            }
                             berth_protocol::ControlMessage::SessionExited {
                                 session_id,
                                 exit_code,
                                 ..
                             } if session_id == invocation.session_id => {
+                                exited_session_inner
+                                    .store(true, std::sync::atomic::Ordering::SeqCst);
                                 early_exit_code = Some(exit_code);
                                 break;
                             }
@@ -11263,8 +11929,8 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                         }
                     } else if let Some(ref cage_home) = fallback_cage_home {
                         let mut no_shutdown = None;
-                        let only_priority =
-                            !berth::session_hub::auto_import_host_sessions_enabled();
+                        let only_priority = fallback_priority_resume.is_some()
+                            || !berth::session_hub::auto_import_host_sessions_enabled();
                         match seed_workspace_sessions_into_guest(
                             &mut control_sub,
                             &lease.transport,
@@ -11274,6 +11940,7 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                             &invocation.agent_id,
                             fallback_priority_resume.as_deref(),
                             only_priority,
+                            fallback_guest_resident_confirmed,
                             self.json_mode,
                             &mut no_shutdown,
                         )
@@ -11294,6 +11961,13 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                             }
                             Err(_) => {}
                         }
+                    } else if let Some(ref req_sid) = fallback_priority_resume
+                        && invocation.agent_id != "agy"
+                        && !fallback_guest_resident_confirmed
+                    {
+                        return Err(berth::vm::VmError::Exec(format!(
+                            "explicit `--resume {req_sid}` failed: neither host-authoritative projection nor legacy cage home is available to seed the requested session"
+                        )));
                     }
 
                     let exec_stream = lease
@@ -11307,17 +11981,27 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                     exec_stream
                         .send_message(bytes::Bytes::from(exec_bind_bytes))
                         .await?;
-                    if let Some(ref stdin_payload) = invocation.plan.stdin_payload {
-                        exec_stream
-                            .send(bytes::Bytes::copy_from_slice(stdin_payload.as_bytes()))
-                            .await?;
-                    }
-                    exec_stream.finish().await?;
-
-                    let mut stdout_buf = Vec::new();
-                    while let Some(chunk) = exec_stream.recv().await? {
-                        stdout_buf.extend_from_slice(&chunk);
-                    }
+                    // Pump exec stdin and stdout concurrently so large input payloads and
+                    // early child stdout can never deadlock mux flow-control windows.
+                    let (exec_rd, exec_wr) = exec_stream.split();
+                    let stdin_payload = invocation.plan.stdin_payload.clone();
+                    let write_fut = async move {
+                        if let Some(payload) = stdin_payload {
+                            exec_wr
+                                .send(bytes::Bytes::copy_from_slice(payload.as_bytes()))
+                                .await?;
+                        }
+                        exec_wr.finish().await?;
+                        Ok::<(), berth::vm::VmError>(())
+                    };
+                    let read_fut = async move {
+                        let mut stdout_buf = Vec::new();
+                        while let Some(chunk) = exec_rd.recv().await? {
+                            stdout_buf.extend_from_slice(&chunk);
+                        }
+                        Ok::<Vec<u8>, berth::vm::VmError>(stdout_buf)
+                    };
+                    let ((), stdout_buf) = tokio::try_join!(write_fut, read_fut)?;
 
                     let mut exit_code: Option<i32> = None;
                     while let Some(env) = control_sub.recv().await? {
@@ -11326,8 +12010,17 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                             berth_protocol::ControlMessage::SessionExited {
                                 session_id,
                                 exit_code: code,
+                                stderr,
                                 ..
                             } if session_id == invocation.session_id => {
+                                if let Some(err_text) = stderr
+                                    && !err_text.trim().is_empty()
+                                    && stderr_msg.is_empty()
+                                {
+                                    stderr_msg = err_text;
+                                }
+                                exited_session_inner
+                                    .store(true, std::sync::atomic::Ordering::SeqCst);
                                 exit_code = Some(code);
                                 break;
                             }
@@ -11389,7 +12082,13 @@ impl berth::vm::ExecSessionDriver for WorkspaceBoundExecDriver {
                     }
                 }
             };
-            if cancelled_or_timed_out {
+            // R4 P1-14: Cancel the started guest session not only on timeout/signal
+            // (`cancelled_or_timed_out`), but ALSO on ANY post-`SessionStarted` setup
+            // failure (e.g. mount rejection, workflow error, explicit seed failure,
+            // projection pump failure) where `SessionExited` was never observed!
+            let post_start_needs_cancel = started_session.load(std::sync::atomic::Ordering::SeqCst)
+                && !exited_session.load(std::sync::atomic::Ordering::SeqCst);
+            if (cancelled_or_timed_out || post_start_needs_cancel) && !lease.transport.is_closed() {
                 let cancel_timeout = timeout.clamp(
                     std::time::Duration::from_millis(25),
                     std::time::Duration::from_secs(1),
@@ -11574,6 +12273,8 @@ struct VmInteractiveLaunchParams<'a> {
     skip_host_project_in: bool,
     used_host_projection_out: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     effective_resume_id_out: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
+    committed_session_ids_out:
+        Option<std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>>,
     json_mode: bool,
 }
 
@@ -11645,6 +12346,7 @@ fn launch_interactive_vm_session(params: VmInteractiveLaunchParams<'_>) -> anyho
             params.skip_host_project_in,
             params.used_host_projection_out,
             params.effective_resume_id_out,
+            params.committed_session_ids_out,
             params.json_mode,
             InteractivePtyIo::LiveStdio,
             Some(shutdown_rx),
@@ -11717,6 +12419,23 @@ struct SeedableSessionFile {
     size_bytes: u64,
     mtime_secs: Option<i64>,
     is_priority: bool,
+    is_primary_resume: bool,
+}
+
+fn is_authoritative_resume_transcript(agent_id: &str, rel_path: &str) -> bool {
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    match agent_id {
+        "grok" => {
+            parts.len() == 5
+                && parts[0] == ".grok"
+                && parts[1] == "sessions"
+                && !parts[2].is_empty()
+                && !parts[3].is_empty()
+                && parts[4] == "updates.jsonl"
+        }
+        "claude" | "codex" => rel_path.ends_with(".jsonl"),
+        _ => false,
+    }
 }
 
 fn seed_rel_path_matches_resume_id(agent_id: &str, rel_path: &str, resume_id: &str) -> bool {
@@ -11736,21 +12455,15 @@ fn seed_rel_path_matches_resume_id(agent_id: &str, rel_path: &str, resume_id: &s
         "claude" => stem == target,
         "codex" => stem == target || stem.ends_with(&format!("-{target}")),
         "grok" => {
-            // Grok stores transcripts and nested session state (such as
-            // `goal/state.json`) under `.grok/sessions/<group>/<session_id>/...`.
-            let session_dir_matches = parts.len() >= 5
+            // R4 P1-05: Grok stores all session artifacts strictly under
+            // `.grok/sessions/<group>/<session_id>/...`; match ONLY the
+            // authoritative `<session_id>` directory component (NEVER the
+            // filename stem `updates` which would match unrelated sessions!).
+            parts.len() >= 5
                 && parts[0] == ".grok"
                 && parts[1] == "sessions"
-                && parts[3] == target;
-            let parent_dir_matches = parts
-                .len()
-                .checked_sub(2)
-                .and_then(|idx| parts.get(idx))
-                .is_some_and(|dir| *dir == target);
-            session_dir_matches
-                || parent_dir_matches
-                || stem == target
-                || stem.ends_with(&format!("-{target}"))
+                && !parts[2].is_empty()
+                && parts[3] == target
         }
         _ => false,
     }
@@ -11758,8 +12471,9 @@ fn seed_rel_path_matches_resume_id(agent_id: &str, rel_path: &str, resume_id: &s
 
 fn trim_seed_candidates_in_place(found: &mut Vec<SeedableSessionFile>) {
     found.sort_by(|a, b| {
-        b.is_priority
-            .cmp(&a.is_priority)
+        b.is_primary_resume
+            .cmp(&a.is_primary_resume)
+            .then_with(|| b.is_priority.cmp(&a.is_priority))
             .then_with(|| b.mtime_secs.cmp(&a.mtime_secs))
             .then_with(|| a.rel_path.cmp(&b.rel_path))
     });
@@ -11791,11 +12505,17 @@ fn collect_seedable_agent_session_files(
             }
             let is_priority = priority_session_id
                 .is_some_and(|id| seed_rel_path_matches_resume_id(agent_id, &rel_path, id));
+            let is_primary_resume =
+                is_priority && is_authoritative_resume_transcript(agent_id, &rel_path);
             if only_priority && !is_priority {
                 return;
             }
             let size_bytes = meta.len();
-            if !is_priority && (size_bytes == 0 || size_bytes > MAX_GUEST_SEED_FILE_BYTES) {
+            // R5 P2-04: Only preserve zero-byte / oversized files for the
+            // authoritative primary resume transcript (so the validator can report
+            // an exact actionable error); skip empty/oversized stray nested sidecars
+            // instead of letting them abort a valid resume!
+            if !is_primary_resume && (size_bytes == 0 || size_bytes > MAX_GUEST_SEED_FILE_BYTES) {
                 return;
             }
             let mtime_secs = meta
@@ -11809,6 +12529,7 @@ fn collect_seedable_agent_session_files(
                 size_bytes,
                 mtime_secs,
                 is_priority,
+                is_primary_resume,
             });
             if found.len() >= MAX_GUEST_SEED_SESSION_FILES * 4 {
                 trim_seed_candidates_in_place(found);
@@ -12029,6 +12750,7 @@ async fn seed_workspace_sessions_into_guest(
     agent_id: &str,
     priority_session_id: Option<&str>,
     only_priority: bool,
+    guest_resident_confirmed: bool,
     json_mode: bool,
     shutdown_rx: &mut Option<tokio::sync::oneshot::Receiver<i32>>,
 ) -> anyhow::Result<Option<i32>> {
@@ -12049,6 +12771,22 @@ async fn seed_workspace_sessions_into_guest(
     })
     .await
     .map_err(|e| anyhow::anyhow!("session seed enumeration join error: {e}"))?;
+    // Antigravity (`agy`) conversations live natively inside the guest's
+    // persistent `home.vhdx`, not in host/legacy cage homes. Likewise, legacy
+    // guest-resident Claude/Codex/Grok sessions verified in this account's
+    // `sessions-mirror/` already live inside persistent `home.vhdx` and do not
+    // require legacy cage-home seeding (R9 P1-07). For all other explicit
+    // `--resume` requests, fail closed if no authoritative primary transcript
+    // exists to seed.
+    let require_priority_seed =
+        priority_session_id.is_some() && agent_id != "agy" && !guest_resident_confirmed;
+    if require_priority_seed && !candidates.iter().any(|c| c.is_primary_resume) {
+        let req_sid = priority_session_id.unwrap_or_default();
+        anyhow::bail!(
+            "explicit `--resume {req_sid}` failed: no matching authoritative {agent_id} transcript found in legacy cage home `{}`",
+            cage_home_dir.display()
+        );
+    }
     if candidates.is_empty() {
         return Ok(None);
     }
@@ -12067,6 +12805,12 @@ async fn seed_workspace_sessions_into_guest(
     }
 
     if !transport.has_capability("home-session-seed") {
+        if require_priority_seed {
+            let req_sid = priority_session_id.unwrap_or_default();
+            anyhow::bail!(
+                "explicit `--resume {req_sid}` requires guest capability `home-session-seed`; update the VM image with `berth vm update`"
+            );
+        }
         if !json_mode {
             eprintln!(
                 "[berth-vm] warning: guest image does not advertise `home-session-seed`; skipping host session seeding (update VM image with `berth vm update`)"
@@ -12092,7 +12836,7 @@ async fn seed_workspace_sessions_into_guest(
             })
             .await;
         let Ok(Ok((mut file, total_bytes))) = open_res else {
-            if item.is_priority {
+            if item.is_primary_resume {
                 anyhow::bail!(
                     "failed opening prioritized `--resume` session file `{}` for VM seeding",
                     item.rel_path
@@ -12101,7 +12845,7 @@ async fn seed_workspace_sessions_into_guest(
             continue;
         };
         if total_bytes == 0 || total_bytes > MAX_GUEST_SEED_FILE_BYTES {
-            if item.is_priority {
+            if item.is_primary_resume {
                 anyhow::bail!(
                     "prioritized `--resume` session file `{}` has invalid size ({total_bytes} bytes; must be 1..={MAX_GUEST_SEED_FILE_BYTES})",
                     item.rel_path
@@ -12135,7 +12879,7 @@ async fn seed_workspace_sessions_into_guest(
             let (next_file, next_hasher, chunk) = match read_res {
                 Ok(Ok(triple)) => triple,
                 _ => {
-                    if item.is_priority {
+                    if item.is_primary_resume {
                         anyhow::bail!(
                             "failed reading prioritized `--resume` session file `{}` for VM seeding",
                             item.rel_path
@@ -12148,7 +12892,7 @@ async fn seed_workspace_sessions_into_guest(
             hasher = next_hasher;
 
             if chunk.len() != want {
-                if item.is_priority {
+                if item.is_primary_resume {
                     anyhow::bail!(
                         "prioritized `--resume` session file `{}` changed size during VM seeding",
                         item.rel_path
@@ -12199,7 +12943,7 @@ async fn seed_workspace_sessions_into_guest(
             let req_id = match send_res {
                 Ok(id) => id,
                 Err(err) => {
-                    if item.is_priority {
+                    if item.is_primary_resume {
                         anyhow::bail!(
                             "failed sending prioritized `--resume` session seed `{}`: {err}",
                             item.rel_path
@@ -12231,7 +12975,7 @@ async fn seed_workspace_sessions_into_guest(
                     ) => ev,
                 };
                 let Ok(Ok(Some(env))) = next_ev else {
-                    if item.is_priority {
+                    if item.is_primary_resume {
                         anyhow::bail!(
                             "guest did not acknowledge prioritized `--resume` session seed `{}`",
                             item.rel_path
@@ -12264,7 +13008,7 @@ async fn seed_workspace_sessions_into_guest(
                             "chunk_ok" => break,
                             _ => {
                                 let detail = error.unwrap_or(status);
-                                if item.is_priority {
+                                if item.is_primary_resume {
                                     anyhow::bail!(
                                         "prioritized `--resume` session seed `{}` failed inside VM: {detail}",
                                         item.rel_path
@@ -12285,7 +13029,7 @@ async fn seed_workspace_sessions_into_guest(
                             || message.contains("unknown variant")
                             || message.contains("seed_home_file_chunk")
                         {
-                            if item.is_priority {
+                            if item.is_primary_resume {
                                 anyhow::bail!(
                                     "guest image does not support host session seeding for prioritized `--resume` `{}` ({code}); update VM image with `berth vm update`",
                                     item.rel_path
@@ -12298,7 +13042,7 @@ async fn seed_workspace_sessions_into_guest(
                             }
                             return Ok(None);
                         }
-                        if item.is_priority {
+                        if item.is_primary_resume {
                             anyhow::bail!(
                                 "guest rejected prioritized `--resume` session seed `{}` ({code}: {message})",
                                 item.rel_path
@@ -12370,7 +13114,36 @@ fn hydrate_legacy_cage_fallback(
     real_home: &Path,
     requested_resume: Option<&str>,
     sync_workspace_sessions: bool,
-) -> anyhow::Result<(Option<PathBuf>, Option<String>)> {
+) -> anyhow::Result<(Option<PathBuf>, Option<String>, bool)> {
+    // R9 P1-07: Check verified guest-resident sessions in this account's
+    // `sessions-mirror/` FIRST so sessions created inside persistent legacy
+    // guest `home.vhdx` resolve cleanly by raw ID or unique >=8-char prefix
+    // without requiring a duplicate copy in legacy `cages/<acct>/home/`.
+    let mut mapped_resume = None;
+    let mut guest_resident_confirmed = false;
+    if let Some(req) = requested_resume {
+        match berth::session_hub::resolve_mirrored_cage_session_id(
+            state_dir,
+            account_key,
+            agent_id,
+            req,
+        ) {
+            berth::session_hub::CageSessionLookup::Exact => {
+                guest_resident_confirmed = true;
+            }
+            berth::session_hub::CageSessionLookup::UniquePrefix(full_id) => {
+                mapped_resume = Some(full_id);
+                guest_resident_confirmed = true;
+            }
+            berth::session_hub::CageSessionLookup::Ambiguous(match_count) => {
+                anyhow::bail!(
+                    "ambiguous {agent_id} session prefix `{req}` ({match_count} matches in guest session mirror); pass the full session ID"
+                );
+            }
+            berth::session_hub::CageSessionLookup::NotFound => {}
+        }
+    }
+
     let home_dir = cage_home_hint
         .map(Path::to_path_buf)
         .unwrap_or_else(|| state_dir.join("cages").join(account_key).join("home"));
@@ -12378,8 +13151,14 @@ fn hydrate_legacy_cage_fallback(
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| state_dir.join("cages").join(account_key));
-    if std::fs::create_dir_all(&home_dir).is_err() {
-        return Ok((None, None));
+    if let Err(err) = std::fs::create_dir_all(&home_dir) {
+        if requested_resume.is_some() && agent_id != "agy" && !guest_resident_confirmed {
+            anyhow::bail!(
+                "failed creating legacy cage home '{}' for explicit resume: {err}",
+                home_dir.display()
+            );
+        }
+        return Ok((None, mapped_resume, guest_resident_confirmed));
     }
     let account_home = berth::cage_fs::AccountCageHome {
         account_key: account_key.to_string(),
@@ -12404,8 +13183,7 @@ fn hydrate_legacy_cage_fallback(
             requested_resume,
         );
     }
-    let mut mapped_resume = None;
-    if let Some(req) = requested_resume {
+    if !guest_resident_confirmed && let Some(req) = requested_resume {
         let synthetic_args: Vec<String> = match agent_id {
             "codex" => vec!["resume".to_string(), req.to_string()],
             "agy" => vec!["--conversation".to_string(), req.to_string()],
@@ -12444,7 +13222,7 @@ fn hydrate_legacy_cage_fallback(
             | berth::session_hub::AutoHostResumeOutcome::Unchanged => {}
         }
     }
-    Ok((Some(home_dir), mapped_resume))
+    Ok((Some(home_dir), mapped_resume, guest_resident_confirmed))
 }
 
 /// Streams all prepared host-authoritative [`ProjectedSeedFile`] entries into
@@ -12696,6 +13474,8 @@ struct HostProjectionSyncReport {
     drained: bool,
     warnings: Vec<String>,
     error: Option<String>,
+    committed_session_ids: std::collections::BTreeSet<String>,
+    active_fork_remaps: std::collections::BTreeMap<String, String>,
 }
 
 struct HostProjectionPumpHandle {
@@ -12731,6 +13511,8 @@ impl HostProjectionPumpHandle {
                     drained: false,
                     warnings: Vec::new(),
                     error: Some(msg),
+                    committed_session_ids: std::collections::BTreeSet::new(),
+                    active_fork_remaps: std::collections::BTreeMap::new(),
                 }
             }
             Err(_) => {
@@ -12743,6 +13525,8 @@ impl HostProjectionPumpHandle {
                     drained: false,
                     warnings: Vec::new(),
                     error: Some(msg),
+                    committed_session_ids: std::collections::BTreeSet::new(),
+                    active_fork_remaps: std::collections::BTreeMap::new(),
                 }
             }
         }
@@ -12905,6 +13689,8 @@ async fn start_host_projection_live_sync(
                 }
             }
         }
+        report.committed_session_ids = projection.active_committed_session_ids();
+        report.active_fork_remaps = projection.session_fork_map().clone();
         report
     });
 
@@ -13145,6 +13931,9 @@ async fn run_interactive_vm_session_async(
     skip_host_project_in: bool,
     used_host_projection_out: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     effective_resume_id_out: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
+    committed_session_ids_out: Option<
+        std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    >,
     json_mode: bool,
     pty_io: InteractivePtyIo,
     mut shutdown_rx: Option<tokio::sync::oneshot::Receiver<i32>>,
@@ -13170,6 +13959,15 @@ async fn run_interactive_vm_session_async(
     )?;
 
     let mut argv = vec![spec.binary_name.to_string()];
+    // Pin Codex's per-session loopback gateway port on argv (`-c`) so concurrent
+    // Codex sessions sharing `/home/dev/.codex/config.toml` inside one account VM
+    // never redirect each other's API traffic!
+    if spec.id == "codex" && !berth::vm::has_codex_base_url_config_override(agent_args) {
+        argv.push("-c".to_string());
+        argv.push(format!(
+            "model_providers.local.base_url=\"http://127.0.0.1:{gateway_loopback_port}/v1\""
+        ));
+    }
     argv.extend(prompt_injection.cli_args.iter().cloned());
     argv.extend(agent_args.iter().cloned());
 
@@ -13212,9 +14010,15 @@ async fn run_interactive_vm_session_async(
     };
 
     let run_res: anyhow::Result<i32> = async {
-        let _ = workspace
-            .sftp_hub
-            .watch_export(&workspace.mount_grant.export_name);
+        // Register recursive workspace watcher on a background blocking worker so
+        // large workspace trees never delay warm Micro-VM PTY attach!
+        {
+            let hub = std::sync::Arc::clone(&workspace.sftp_hub);
+            let export_name = workspace.mount_grant.export_name.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = hub.watch_export(&export_name);
+            });
+        }
 
         let mut control_sub = vm_lease
             .transport
@@ -13248,6 +14052,7 @@ async fn run_interactive_vm_session_async(
         let mut priority_resume_id =
             berth::session_hub::extract_explicit_resume_arg(spec.id, agent_args)
                 .map(|r| r.session_id);
+        let mut fallback_guest_resident_confirmed = false;
 
         if wants_host_projection && !use_host_projection {
             if !json_mode {
@@ -13280,7 +14085,8 @@ async fn run_interactive_vm_session_async(
                 })
                 .await
                 {
-                    Ok(Ok((hydrated_home, mapped_resume))) => {
+                    Ok(Ok((hydrated_home, mapped_resume, mirrored_resident))) => {
+                        fallback_guest_resident_confirmed = mirrored_resident;
                         if let Some(h) = hydrated_home {
                             fallback_cage_home = Some(h);
                         }
@@ -13293,13 +14099,20 @@ async fn run_interactive_vm_session_async(
                         }
                     }
                     Ok(Err(err)) => {
+                        if priority_resume_id.is_some() {
+                            anyhow::bail!("explicit resume hydration failed: {err}");
+                        }
                         if !json_mode {
                             progress.eprintln(&format!(
                                 "[berth] warning: {err}; leaving arguments unchanged"
                             ));
                         }
                     }
-                    Err(_) => {}
+                    Err(join_err) => {
+                        if priority_resume_id.is_some() {
+                            anyhow::bail!("explicit resume hydration task failed: {join_err}");
+                        }
+                    }
                 }
             }
         }
@@ -13313,6 +14126,7 @@ async fn run_interactive_vm_session_async(
             let host_ws_owned = workspace.workspace_host_path.clone();
             let agent_owned = spec.id.to_string();
             let priority_owned = priority_resume_id.clone();
+            let effective_skip_project_in = skip_host_project_in || priority_owned.is_some();
             let proj = tokio::task::spawn_blocking(move || {
                 berth::vm::HostSessionProjection::prepare(berth::vm::ProjectionPrepareParams {
                     state_dir: &state_dir_owned,
@@ -13321,11 +14135,14 @@ async fn run_interactive_vm_session_async(
                     agent_id: &agent_owned,
                     store_spec,
                     priority_resume_id: priority_owned.as_deref(),
-                    skip_project_in: skip_host_project_in,
+                    skip_project_in: effective_skip_project_in,
                 })
             })
             .await
             .map_err(|e| anyhow::anyhow!("host session projection prepare join error: {e}"))?;
+            if let Some(err) = proj.priority_resume_error() {
+                anyhow::bail!("{err}");
+            }
             if let Some(orig_sid) = priority_resume_id.as_deref()
                 && let Some(mapped_sid) = proj.remap_resume_session_id(orig_sid)
             {
@@ -13351,9 +14168,12 @@ async fn run_interactive_vm_session_async(
             #[cfg(test)]
             InteractivePtyIo::Memory { .. } => (120, 40),
         };
+        // Sanitize `TERM=dumb` to `xterm-256color` for interactive PTY launches so
+        // `berth-guestd` never selects pipe mode while the host opens `ChannelKind::Pty`!
         let term = std::env::var("TERM")
             .ok()
-            .filter(|t| !t.trim().is_empty())
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("dumb"))
             .unwrap_or_else(|| "xterm-256color".to_string());
         let primary_prompt = prompt_injection.guest_files.first();
         let (ws_host_os, ws_host_arch, ws_shell) =
@@ -13408,6 +14228,11 @@ async fn run_interactive_vm_session_async(
             });
         }
 
+        let mandatory_relpaths: std::collections::BTreeSet<String> = adapter_priority_files
+            .iter()
+            .map(|f| f.rel_path.clone())
+            .collect();
+
         let (bounded_sync, synced_count, dropped_cap_paths, diagnostics) =
             match default_vm_workflow_projector().project(
                 real_home,
@@ -13416,7 +14241,13 @@ async fn run_interactive_vm_session_async(
                 1,
             ) {
                 Ok(report) => {
-                    let msg = (!report.projected_files.is_empty()).then_some(report.sync_message);
+                    let report_truncated = matches!(
+                        report.sync_message,
+                        berth_protocol::ControlMessage::WorkflowAssetSync { truncated, .. }
+                            if truncated != Some(false)
+                    );
+                    let msg = (!report.projected_files.is_empty() || report_truncated)
+                        .then_some(report.sync_message);
                     let (bounded, synced, dropped) = pack_vm_workflow_sync(
                         spec.id,
                         real_home,
@@ -13443,7 +14274,7 @@ async fn run_interactive_vm_session_async(
                     // when no adapter patches exist (e.g. Claude), skip partial sync so
                     // guestd never prunes previously projected managed host assets.
                     if spec.id == "codex" || !adapter_priority_files.is_empty() {
-                        let (bounded, synced, dropped) = pack_vm_workflow_sync(
+                        let (mut bounded, synced, dropped) = pack_vm_workflow_sync(
                             spec.id,
                             real_home,
                             include_hooks,
@@ -13455,12 +14286,29 @@ async fn run_interactive_vm_session_async(
                             &session_id,
                             1,
                         )?;
+                        // Config-only fallback after projection error is incomplete:
+                        // mark `truncated = true` so guestd NEVER prunes existing
+                        // managed host skills/assets!
+                        if let Some(berth_protocol::ControlMessage::WorkflowAssetSync {
+                            ref mut truncated,
+                            ..
+                        }) = bounded
+                        {
+                            *truncated = Some(true);
+                        }
                         (bounded, synced, dropped, Vec::new())
                     } else {
                         (None, 0, Vec::new(), Vec::new())
                     }
                 }
             };
+        let bounded_sync = negotiate_workflow_sync_for_guest_capabilities(
+            spec.id,
+            &vm_lease.transport,
+            bounded_sync,
+            &mandatory_relpaths,
+            json_mode,
+        )?;
         inject_claude_workstation_cli_args(
             spec.id,
             &mut argv,
@@ -13475,48 +14323,59 @@ async fn run_interactive_vm_session_async(
         );
 
         progress.update("starting session & mounting /workspace...");
-        control_sub
-            .send_control(berth_protocol::ControlMessage::StartSession {
-                session_id: session_id.clone(),
-                agent: spec.id.to_string(),
-                argv,
-                env: sanitized_env,
-                guest_cwd: "/workspace".to_string(),
-                term,
-                cols,
-                rows,
-                workstation_enabled: true,
-                read_only_workspace: workspace.mount_grant.access.is_read_only(),
-                prompt_file_path: primary_prompt.map(|f| f.guest_path.clone()),
-                prompt_content: primary_prompt.map(|f| f.content.clone()),
-                gateway_loopback_port,
-                session_token: gateway_ctx.session_token.clone(),
-                timezone,
-                locale,
-                strict_region: true,
-                workstation_host_os: Some(ws_host_os),
-                workstation_host_arch: Some(ws_host_arch),
-                workstation_shell: Some(ws_shell),
-                workstation_mode: Some(workspace.workstation_mode.as_str().to_string()),
-                ephemeral_session_mount_relpath,
-            })
-            .await?;
+        let start_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let start_msg = berth_protocol::ControlMessage::StartSession {
+            session_id: session_id.clone(),
+            agent: spec.id.to_string(),
+            argv,
+            env: sanitized_env,
+            guest_cwd: "/workspace".to_string(),
+            term,
+            cols,
+            rows,
+            workstation_enabled: true,
+            read_only_workspace: workspace.mount_grant.access.is_read_only(),
+            prompt_file_path: primary_prompt.map(|f| f.guest_path.clone()),
+            prompt_content: primary_prompt.map(|f| f.content.clone()),
+            gateway_loopback_port,
+            session_token: gateway_ctx.session_token.clone(),
+            timezone,
+            locale,
+            strict_region: true,
+            workstation_host_os: Some(ws_host_os),
+            workstation_host_arch: Some(ws_host_arch),
+            workstation_shell: Some(ws_shell),
+            workstation_mode: Some(workspace.workstation_mode.as_str().to_string()),
+            ephemeral_session_mount_relpath,
+        };
+        tokio::select! {
+            biased;
+            sig_code = wait_opt_shutdown(&mut shutdown_rx) => {
+                return Ok(sig_code);
+            }
+            _ = tokio::time::sleep_until(start_deadline) => {
+                anyhow::bail!(
+                    "timed out after 30s sending Micro-VM StartSession for '{session_id}'"
+                );
+            }
+            res = control_sub.send_control(start_msg) => {
+                let _ = res?;
+            }
+        }
 
         let mut early_exit_code: Option<i32> = None;
         loop {
             let next_ev = tokio::select! {
                 biased;
                 sig_code = wait_opt_shutdown(&mut shutdown_rx) => {
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_millis(500),
-                        vm_lease.transport.send_control(
-                            berth_protocol::ControlMessage::CancelSession {
-                                session_id: session_id.clone(),
-                            },
-                        ),
-                    )
-                    .await;
+                    cancel_started_guest_session_best_effort(&vm_lease.transport, &session_id).await;
                     return Ok(sig_code);
+                }
+                _ = tokio::time::sleep_until(start_deadline) => {
+                    cancel_started_guest_session_best_effort(&vm_lease.transport, &session_id).await;
+                    anyhow::bail!(
+                        "timed out after 30s waiting for Micro-VM SessionStarted for '{session_id}'"
+                    );
                 }
                 ev = control_sub.recv() => ev?,
             };
@@ -13549,38 +14408,73 @@ async fn run_interactive_vm_session_async(
             return Ok(code);
         }
 
-        // Wire `ChannelKind::NetFrame` -> `UserspaceNetRouter` -> `WorkstationSshServer` -> `SftpCoherenceHub`.
-        let net_stream = vm_lease
-            .transport
-            .open_channel(berth_protocol::ChannelKind::NetFrame)
-            .await?;
+        // Wire `ChannelKind::NetFrame` -> `UserspaceNetRouter` -> `WorkstationSshServer` -> `SftpCoherenceHub`
+        // AND mount `/workspace` under ONE shared 30s deadline so stalled mux credit cannot hang launch!
+        let mount_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         let bind_bytes = serde_json::to_vec(&serde_json::json!({ "session_id": session_id }))?;
-        net_stream
-            .send_message(bytes::Bytes::from(bind_bytes.clone()))
-            .await?;
+        let net_stream = tokio::select! {
+            biased;
+            sig_code = wait_opt_shutdown(&mut shutdown_rx) => {
+                cancel_started_guest_session_best_effort(&vm_lease.transport, &session_id).await;
+                return Ok(sig_code);
+            }
+            _ = tokio::time::sleep_until(mount_deadline) => {
+                cancel_started_guest_session_best_effort(&vm_lease.transport, &session_id).await;
+                anyhow::bail!(
+                    "timed out after 30s opening Micro-VM NetFrame channel for '{session_id}'"
+                );
+            }
+            res = vm_lease.transport.open_channel(berth_protocol::ChannelKind::NetFrame) => res?,
+        };
+        tokio::select! {
+            biased;
+            sig_code = wait_opt_shutdown(&mut shutdown_rx) => {
+                cancel_started_guest_session_best_effort(&vm_lease.transport, &session_id).await;
+                return Ok(sig_code);
+            }
+            _ = tokio::time::sleep_until(mount_deadline) => {
+                cancel_started_guest_session_best_effort(&vm_lease.transport, &session_id).await;
+                anyhow::bail!(
+                    "timed out after 30s binding Micro-VM NetFrame channel for '{session_id}'"
+                );
+            }
+            res = net_stream.send_message(bytes::Bytes::from(bind_bytes.clone())) => res?,
+        }
         let router = workspace.build_net_router(&session_id, upstream, true);
         cleanup.net_task =
             Some(tokio::spawn(async move { router.run_on_mux_stream(net_stream).await }));
 
         // Mount verified host workspace at `/workspace` over the embedded workstation SFTP bridge.
         let expected_mount_id = workspace.mount_id();
-        control_sub
-            .send_control(workspace.build_mount_grant_control_message(&session_id))
-            .await?;
+        let mount_grant_msg = workspace.build_mount_grant_control_message(&session_id);
+        tokio::select! {
+            biased;
+            sig_code = wait_opt_shutdown(&mut shutdown_rx) => {
+                cancel_started_guest_session_best_effort(&vm_lease.transport, &session_id).await;
+                return Ok(sig_code);
+            }
+            _ = tokio::time::sleep_until(mount_deadline) => {
+                cancel_started_guest_session_best_effort(&vm_lease.transport, &session_id).await;
+                anyhow::bail!(
+                    "timed out after 30s sending Micro-VM MountGrant `{expected_mount_id}` for '{session_id}'"
+                );
+            }
+            res = control_sub.send_control(mount_grant_msg) => {
+                let _ = res?;
+            }
+        }
         loop {
             let next_ev = tokio::select! {
                 biased;
                 sig_code = wait_opt_shutdown(&mut shutdown_rx) => {
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_millis(500),
-                        vm_lease.transport.send_control(
-                            berth_protocol::ControlMessage::CancelSession {
-                                session_id: session_id.clone(),
-                            },
-                        ),
-                    )
-                    .await;
+                    cancel_started_guest_session_best_effort(&vm_lease.transport, &session_id).await;
                     return Ok(sig_code);
+                }
+                _ = tokio::time::sleep_until(mount_deadline) => {
+                    cancel_started_guest_session_best_effort(&vm_lease.transport, &session_id).await;
+                    anyhow::bail!(
+                        "timed out after 30s waiting for Micro-VM MountGrantAck `{expected_mount_id}` for '{session_id}'"
+                    );
                 }
                 ev = control_sub.recv() => ev?,
             };
@@ -13696,7 +14590,8 @@ async fn run_interactive_vm_session_async(
                 cage_home,
                 spec.id,
                 priority_resume_id.as_deref(),
-                skip_host_project_in,
+                skip_host_project_in || priority_resume_id.is_some(),
+                fallback_guest_resident_confirmed,
                 json_mode,
                 &mut shutdown_rx,
             )
@@ -13704,6 +14599,13 @@ async fn run_interactive_vm_session_async(
             {
                 return Ok(early_code);
             }
+        } else if let Some(ref req_sid) = priority_resume_id
+            && spec.id != "agy"
+            && !fallback_guest_resident_confirmed
+        {
+            anyhow::bail!(
+                "explicit `--resume {req_sid}` failed: neither host-authoritative projection nor legacy cage home is available to seed the requested session"
+            );
         }
 
         // Publish live status snapshots over `ChannelKind::StatusPush` -> guest `StatusPublisher`.
@@ -13713,6 +14615,8 @@ async fn run_interactive_vm_session_async(
             .and_then(|n| n.to_str())
             .unwrap_or("workspace")
             .to_string();
+        let initial_rev = status_handle.status_revision();
+        let initial_gen = status_handle.account_change_generation();
         let status_publisher = VmStatusPublisher::new(
             vm_lease.transport.clone(),
             status_handle,
@@ -13721,21 +14625,51 @@ async fn run_interactive_vm_session_async(
             workspace_label,
             spec.platform.to_string(),
         );
-        let _ = status_publisher.publish_once().await;
-        let (status_stop_tx, status_task) = status_publisher.spawn_background();
+        let initial_failed = tokio::select! {
+            biased;
+            sig_code = wait_opt_shutdown(&mut shutdown_rx) => {
+                cancel_started_guest_session_best_effort(&vm_lease.transport, &session_id).await;
+                return Ok(sig_code);
+            }
+            res = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                status_publisher.publish_once(),
+            ) => res.map_or(true, |r| r.is_err()),
+        };
+        let (status_stop_tx, status_task) =
+            status_publisher.spawn_background(initial_rev, initial_gen, initial_failed);
 
-        // Attach interactive PTY channel (`ChannelKind::Pty`) with StreamBind header.
+        // Attach interactive PTY channel (`ChannelKind::Pty`) with StreamBind header
+        // under a bounded deadline so a stalled guest cannot hang PTY attachment!
         progress.clear();
-        let pty_stream = vm_lease
-            .transport
-            .open_channel(berth_protocol::ChannelKind::Pty)
-            .await?;
-        pty_stream
-            .send_message(bytes::Bytes::from(bind_bytes))
-            .await?;
+        let pty_bind_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        let pty_stream = tokio::select! {
+            biased;
+            sig_code = wait_opt_shutdown(&mut shutdown_rx) => {
+                cancel_started_guest_session_best_effort(&vm_lease.transport, &session_id).await;
+                return Ok(sig_code);
+            }
+            _ = tokio::time::sleep_until(pty_bind_deadline) => {
+                cancel_started_guest_session_best_effort(&vm_lease.transport, &session_id).await;
+                anyhow::bail!("timed out opening Micro-VM PTY channel for '{session_id}'");
+            }
+            res = vm_lease.transport.open_channel(berth_protocol::ChannelKind::Pty) => res?,
+        };
+        tokio::select! {
+            biased;
+            sig_code = wait_opt_shutdown(&mut shutdown_rx) => {
+                cancel_started_guest_session_best_effort(&vm_lease.transport, &session_id).await;
+                return Ok(sig_code);
+            }
+            _ = tokio::time::sleep_until(pty_bind_deadline) => {
+                cancel_started_guest_session_best_effort(&vm_lease.transport, &session_id).await;
+                anyhow::bail!("timed out binding Micro-VM PTY channel for '{session_id}'");
+            }
+            res = pty_stream.send_message(bytes::Bytes::from(bind_bytes)) => res?,
+        }
         let (pty_rd, pty_wr) = pty_stream.split();
 
-        let _raw_guard = match pty_io {
+        let mut raw_guard = match pty_io {
             InteractivePtyIo::LiveStdio => Some(TerminalRawModeGuard::enter_if_tty()),
             #[cfg(test)]
             InteractivePtyIo::Memory { .. } => None,
@@ -13902,26 +14836,82 @@ async fn run_interactive_vm_session_async(
         status_task.abort();
         resize_task.abort();
         pty_in_task.abort();
+        // Restore terminal raw mode IMMEDIATELY after PTY finishes (BEFORE waiting
+        // on session persistence drain so user stderr diagnostics render cleanly
+        // and the terminal is never stuck in raw mode during drain!).
+        drop(raw_guard.take());
 
         if let Some(pump) = projection_pump.take() {
             let cap = if cancelled_by_signal {
-                std::time::Duration::from_secs(6)
+                std::time::Duration::from_secs(12)
             } else {
                 std::time::Duration::from_secs(15)
             };
-            let report = pump.finish_and_report(cap, json_mode).await;
+            // Keep monitoring `shutdown_rx` during persistence drain so a signal
+            // arriving after `SessionExited` still marks cancellation and blocks
+            // automatic 409 rebind without cutting short the durability drain!
+            let drain_fut = pump.finish_and_report(cap, json_mode);
+            tokio::pin!(drain_fut);
+            let report = loop {
+                tokio::select! {
+                    biased;
+                    sig_code = wait_opt_shutdown(&mut shutdown_rx), if !cancelled_by_signal => {
+                        cancelled_by_signal = true;
+                        exit_code = Some(sig_code);
+                    }
+                    rep = &mut drain_fut => break rep,
+                }
+            };
+            if let Some(ref slot) = committed_session_ids_out
+                && let Ok(mut guard) = slot.lock()
+            {
+                guard.extend(report.committed_session_ids.iter().cloned());
+            }
+            // If an explicitly resumed session forked during this launch (e.g. A -> B
+            // after an external native edit), chase `active_fork_remaps` so 409 rebind
+            // targets the final active fork B rather than reverting to superseded A!
+            if let Some(ref slot) = effective_resume_id_out
+                && let Ok(mut guard) = slot.lock()
+                && let Some(orig) = guard.as_deref()
+            {
+                let mut cur = orig.trim();
+                let mut visited = std::collections::BTreeSet::new();
+                while visited.insert(cur) {
+                    let Some(next) = report.active_fork_remaps.get(cur).map(String::as_str) else {
+                        break;
+                    };
+                    if next == cur {
+                        break;
+                    }
+                    cur = next;
+                }
+                if cur != orig {
+                    *guard = Some(cur.to_string());
+                }
+            }
+            let mut emergency_saved_dir: Option<PathBuf> = None;
             if !report.drained
                 && vm_lease.transport.unpreserved_data_refusal().is_some()
                 && let Some(state_dir) = mirror_state_dir
             {
-                match attempt_host_emergency_phantom_recovery(
+                let rec_fut = attempt_host_emergency_phantom_recovery(
                     &vm_lease.transport,
                     state_dir,
                     &session_id,
                     account_key,
-                )
-                .await
-                {
+                );
+                tokio::pin!(rec_fut);
+                let rec_res = loop {
+                    tokio::select! {
+                        biased;
+                        sig_code = wait_opt_shutdown(&mut shutdown_rx), if !cancelled_by_signal => {
+                            cancelled_by_signal = true;
+                            exit_code = Some(sig_code);
+                        }
+                        res = &mut rec_fut => break res,
+                    }
+                };
+                match rec_res {
                     Ok((saved_dir, recovered_sids)) => {
                         vm_lease.transport.clear_unpreserved_data_refusal();
                         for sid in &recovered_sids {
@@ -13933,6 +14923,7 @@ async fn run_interactive_vm_session_async(
                                 saved_dir.display()
                             );
                         }
+                        emergency_saved_dir = Some(saved_dir);
                     }
                     Err(rec_err) => {
                         eprintln!(
@@ -13941,11 +14932,29 @@ async fn run_interactive_vm_session_async(
                     }
                 }
             }
-            if !cancelled_by_signal && exit_code == Some(0) && !report.drained {
+            if !report.drained {
                 let detail = report.error.unwrap_or_else(|| {
                     "host session write-back did not complete SessionProjectionDrained".into()
                 });
-                anyhow::bail!("host session persistence failed on exit: {detail}");
+                if cancelled_by_signal {
+                    eprintln!(
+                        "[berth-vm] warning: session persistence did not finish draining after cancellation: {detail}"
+                    );
+                } else if let Some(saved_dir) = emergency_saved_dir {
+                    // Emergency recovery lives under `projection-recovery` (outside
+                    // native host history): still fail closed so a nonzero 409 exit
+                    // NEVER triggers automatic rebind against incomplete native history!
+                    anyhow::bail!(
+                        "host session persistence did not complete cleanly into native history (code={exit_code:?}; emergency backup saved to {}): {detail}",
+                        saved_dir.display()
+                    );
+                } else {
+                    // Fail closed regardless of child exit code so a nonzero 409
+                    // exit with undrained session history NEVER triggers rebind!
+                    anyhow::bail!(
+                        "host session persistence failed on exit (code={exit_code:?}): {detail}"
+                    );
+                }
             }
         } else if exit_code.is_some()
             && let Some(state_dir) = mirror_state_dir
@@ -13955,14 +14964,24 @@ async fn run_interactive_vm_session_async(
             } else {
                 std::time::Duration::from_secs(5)
             };
-            mirror_guest_sessions_to_host_bounded(
+            let mirror_fut = mirror_guest_sessions_to_host_bounded(
                 &vm_lease.transport,
                 state_dir,
                 account_key,
                 spec.id,
                 cap,
-            )
-            .await;
+            );
+            tokio::pin!(mirror_fut);
+            loop {
+                tokio::select! {
+                    biased;
+                    sig_code = wait_opt_shutdown(&mut shutdown_rx), if !cancelled_by_signal => {
+                        cancelled_by_signal = true;
+                        exit_code = Some(sig_code);
+                    }
+                    _ = &mut mirror_fut => break,
+                }
+            }
         }
 
         exit_code.ok_or_else(|| {
@@ -14666,61 +15685,76 @@ fn ensure_hcs_home_vhdx_exists(
 
     // Migrate legacy `<state_dir>/cages/<account>/vm/home.vhdx` if present so
     // upgrading never silently leaves an existing user on an empty home disk.
+    // Stage into a private temporary file, apply & verify Windows ACLs BEFORE
+    // atomically publishing into `home_disk_path` so an interrupted migration
+    // can NEVER publish an unready disk!
     let legacy_home_vhdx = state_dir
         .join("cages")
         .join(account_key)
         .join("vm")
         .join("home.vhdx");
     if legacy_home_vhdx != home_disk_path && legacy_home_vhdx.is_file() {
-        let migrated = match std::fs::rename(&legacy_home_vhdx, home_disk_path) {
-            Ok(()) => true,
-            Err(_) => {
-                let tmp_path = home_disk_path.with_file_name(format!(
-                    ".home.vhdx.migrate.{}.{}.tmp",
-                    std::process::id(),
-                    uuid::Uuid::new_v4().simple()
-                ));
-                let copy_res = (|| -> std::io::Result<()> {
-                    std::fs::copy(&legacy_home_vhdx, &tmp_path)?;
-                    if let Ok(f) = std::fs::File::open(&tmp_path) {
-                        let _ = f.sync_all();
-                    }
-                    std::fs::rename(&tmp_path, home_disk_path)?;
-                    Ok(())
-                })();
-                if let Err(err) = copy_res {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    anyhow::bail!(
-                        "failed to migrate legacy HCS home disk '{}' -> '{}': {err}",
-                        legacy_home_vhdx.display(),
-                        home_disk_path.display()
-                    );
-                }
-                true
-            }
-        };
-        if migrated {
+        // Staged filename MUST end in `.vhdx` so `berth-vmhost --apply-disk-acl`
+        // accepts it cleanly via `validate_vhdx_path` before atomic rename!
+        let staged_path = home_disk_path.with_file_name(format!(
+            ".home.migrate.{}.{}.vhdx",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let staged_win_path = berth::vm::to_windows_path(&staged_path).map_err(|e| {
+            anyhow::anyhow!("convert staged HCS home disk path to Windows path: {e}")
+        })?;
+        let migrate_res: anyhow::Result<()> = (|| {
+            std::fs::copy(&legacy_home_vhdx, &staged_path).map_err(|err| {
+                anyhow::anyhow!(
+                    "failed staging legacy HCS home disk '{}' -> '{}': {err}",
+                    legacy_home_vhdx.display(),
+                    staged_path.display()
+                )
+            })?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&staged_path)
+                .and_then(|f| f.sync_all())
+                .map_err(|err| {
+                    anyhow::anyhow!(
+                        "failed syncing staged legacy HCS home disk '{}': {err}",
+                        staged_path.display()
+                    )
+                })?;
             let output = std::process::Command::new(&vmhost_bin)
-                .args(["--apply-disk-acl", "--path", &win_path])
+                .args(["--apply-disk-acl", "--path", &staged_win_path])
                 .stdin(std::process::Stdio::null())
                 .output()
                 .map_err(|e| {
                     anyhow::anyhow!(
-                        "invoke `{vmhost_bin}` --apply-disk-acl for migrated `{win_path}`: {e}"
+                        "invoke `{vmhost_bin}` --apply-disk-acl for staged `{staged_win_path}`: {e}"
                     )
                 })?;
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 anyhow::bail!(
-                    "`{vmhost_bin} --apply-disk-acl --path {win_path}` failed ({}): {} {}",
+                    "`{vmhost_bin} --apply-disk-acl --path {staged_win_path}` failed ({}): {} {}",
                     output.status,
                     stderr.trim(),
                     stdout.trim()
                 );
             }
-            return Ok(());
+            std::fs::rename(&staged_path, home_disk_path).map_err(|err| {
+                anyhow::anyhow!(
+                    "failed atomically publishing prepared HCS home disk '{}' -> '{}': {err}",
+                    staged_path.display(),
+                    home_disk_path.display()
+                )
+            })?;
+            Ok(())
+        })();
+        if let Err(err) = migrate_res {
+            let _ = std::fs::remove_file(&staged_path);
+            return Err(err);
         }
+        return Ok(());
     }
 
     let output = std::process::Command::new(&vmhost_bin)
@@ -14969,27 +16003,36 @@ fn cmd_exec(args: ExecCliArgs, json_mode: bool) -> anyhow::Result<ExitCode> {
             .ok()
             .filter(|&id| id > 0),
     );
+    let exec_reacquire_spec = LeaseReacquireSpec {
+        lease_id_slot: lease_guard.lease_id_handle(),
+        base_request: berth::berth::LeaseRequest {
+            work_session_id: Some(lease.work_session_id.clone()),
+            ..lease_req.clone()
+        },
+        pinned_account_id: lease.account_id,
+        pinned_cage_id: Some(lease.cage.cage_id.clone()),
+        pinned_landing_node_id: lease.landing_node_id(),
+        expected_region: Some((
+            lease.cage.timezone.clone(),
+            lease.cage.locale.clone(),
+            lease.cage.country_code.clone(),
+        )),
+    };
+    if let Some(missing) = exec_reacquire_spec.missing_immutable_pins() {
+        shim.shutdown();
+        lease_guard.release_now();
+        anyhow::bail!(
+            "lease `{}` returned by Berth Central is missing required immutable renewal pin ({missing}); released incomplete lease before exec",
+            lease.lease_id
+        );
+    }
     let mut lease_renewer = LeaseRenewalHandle::start(
         config.clone(),
         resolved_auth.bearer_token.clone(),
         lease.lease_id.clone(),
         lease.expires_at.clone(),
         shim.lease_token_updater(),
-        Some(LeaseReacquireSpec {
-            lease_id_slot: lease_guard.lease_id_handle(),
-            base_request: berth::berth::LeaseRequest {
-                work_session_id: Some(lease.work_session_id.clone()),
-                ..lease_req.clone()
-            },
-            pinned_account_id: lease.account_id,
-            pinned_cage_id: Some(lease.cage.cage_id.clone()),
-            pinned_landing_node_id: lease.landing_node_id(),
-            expected_region: Some((
-                lease.cage.timezone.clone(),
-                lease.cage.locale.clone(),
-                lease.cage.country_code.clone(),
-            )),
-        }),
+        Some(exec_reacquire_spec),
     )?;
 
     let account_key = lease
@@ -15189,14 +16232,26 @@ fn cmd_exec(args: ExecCliArgs, json_mode: bool) -> anyhow::Result<ExitCode> {
     }
 
     let result = exec_res?;
-    if let Some(ref out_path) = args.output {
+    // NEVER overwrite `-o <output_file>` when execution failed (`exit_code != 0`)
+    // so an automation run never clobbers a previously valid output artifact!
+    if result.exit_code == 0
+        && let Some(ref out_path) = args.output
+    {
         berth::berth::write_private_file_atomic(out_path, result.answer.as_bytes())?;
     }
 
     if json_mode {
         println!("{}", serde_json::to_string_pretty(&result)?);
-    } else if !result.answer.is_empty() {
-        println!("{}", result.answer);
+    } else {
+        if !result.answer.is_empty() {
+            println!("{}", result.answer);
+        }
+        if result.exit_code != 0
+            && let Some(ref diag) = result.stderr
+            && !diag.is_empty()
+        {
+            eprintln!("{diag}");
+        }
     }
 
     Ok(u8::try_from(result.exit_code)
@@ -20202,6 +21257,7 @@ mod vm_and_exec_cli_tests {
                                     session_id,
                                     exit_code: 0,
                                     signal: None,
+                                    stderr: None,
                                 },
                             ))
                             .await
@@ -20629,6 +21685,7 @@ mod vm_and_exec_cli_tests {
                         session_id,
                         exit_code: 0,
                         signal: None,
+                        stderr: None,
                     },
                 ))
                 .await
@@ -20695,6 +21752,7 @@ mod vm_and_exec_cli_tests {
                 upstream,
                 &[],
                 false,
+                None,
                 None,
                 None,
                 true,
@@ -20907,6 +21965,7 @@ mod vm_and_exec_cli_tests {
             session_id: "s-merge".into(),
             generation: 1,
             files: vec![colliding_host_file, extra_host_file],
+            truncated: Some(false),
         };
         let (merged, synced_count, dropped_cap_paths) =
             merge_workflow_sync_files(vec![adapter_file], Some(host_msg), "s-merge", 1);
@@ -21116,6 +22175,7 @@ mod vm_and_exec_cli_tests {
                 false,
                 None,
                 None,
+                None,
                 true,
                 InteractivePtyIo::Memory {
                     input: Vec::new(),
@@ -21311,6 +22371,7 @@ mod vm_and_exec_cli_tests {
                 "claude",
                 None,
                 false,
+                false,
                 true,
                 &mut no_shutdown,
             )
@@ -21376,6 +22437,7 @@ mod vm_and_exec_cli_tests {
                     session_id: "sess-seed-err".to_string(),
                     generation: 1,
                     files: Vec::new(),
+                    truncated: Some(false),
                 })
                 .await
                 .unwrap();
@@ -21388,6 +22450,7 @@ mod vm_and_exec_cli_tests {
                 &cage_home,
                 "claude",
                 None,
+                false,
                 false,
                 true,
                 &mut no_shutdown_err,
@@ -21472,6 +22535,7 @@ mod vm_and_exec_cli_tests {
                 &cage_home,
                 "claude",
                 None,
+                false,
                 false,
                 true,
                 &mut no_shutdown2,
@@ -21894,6 +22958,7 @@ mod vm_and_exec_cli_tests {
                         session_id,
                         exit_code: 0,
                         signal: None,
+                        stderr: None,
                     },
                 ))
                 .await
@@ -21995,6 +23060,7 @@ mod vm_and_exec_cli_tests {
                 upstream,
                 &["--resume".to_string(), sid[..8].to_string()],
                 false,
+                None,
                 None,
                 None,
                 true,
@@ -22388,6 +23454,7 @@ mod vm_and_exec_cli_tests {
             session_id: "s-tier".to_string(),
             generation: 1,
             files: host_files,
+            truncated: Some(false),
         };
         let (merged, synced_count, dropped_cap_paths) =
             merge_workflow_sync_files(priority, Some(host_msg), "s-tier", 1);
@@ -22502,6 +23569,7 @@ mod vm_and_exec_cli_tests {
                 session_id: "sess-f1".into(),
                 generation: 1,
                 files: vec![],
+                truncated: Some(false),
             };
             let res = send_workflow_assets_and_fence(
                 &mut sub,
@@ -22596,6 +23664,7 @@ mod vm_and_exec_cli_tests {
                     session_id: "sess-f2".into(),
                     generation: 1,
                     files: vec![],
+                    truncated: Some(false),
                 },
                 &mut no_shutdown,
             )
@@ -22783,6 +23852,7 @@ args = ["/root/.local/share/personal-statusline/codex.py"]
                 mk("hooks/small.sh", small_hook),
                 mk("skills/example/scripts/status.py", &huge_skill_script),
             ],
+            truncated: Some(false),
         };
 
         let (bounded, _, dropped) = pack_vm_workflow_sync(
@@ -22804,9 +23874,17 @@ args = ["/root/.local/share/personal-statusline/codex.py"]
                 .any(|p| p == "skills/example/scripts/status.py"),
             "oversized Tier-4 skill script must be trimmed by 256 KiB cap"
         );
-        let Some(berth_protocol::ControlMessage::WorkflowAssetSync { files, .. }) = bounded else {
+        let Some(berth_protocol::ControlMessage::WorkflowAssetSync {
+            files, truncated, ..
+        }) = bounded
+        else {
             panic!("expected bounded WorkflowAssetSync");
         };
+        assert_eq!(
+            truncated,
+            Some(true),
+            "trimmed workflow sync must set truncated=Some(true) so guestd does not prune managed files"
+        );
         let settings_file = files
             .iter()
             .find(|f| f.rel_path == berth::vm::GUEST_WORKSTATION_SETTINGS_RELPATH)
@@ -22817,9 +23895,9 @@ args = ["/root/.local/share/personal-statusline/codex.py"]
                 .unwrap(),
         )
         .unwrap();
-        assert!(
-            parsed.get("statusLine").is_none(),
-            "statusLine referencing trimmed skill script must be dropped on recompilation"
+        assert_eq!(
+            parsed["statusLine"]["command"], "python3 -B /opt/tools/statusline/claude.py",
+            "statusLine referencing trimmed skill script must fall back to built-in guest statusline on recompilation"
         );
         let hooks = parsed["hooks"]["PreToolUse"][0]["hooks"]
             .as_array()
@@ -22844,5 +23922,505 @@ args = ["/root/.local/share/personal-statusline/codex.py"]
             codex_err.is_err(),
             "Codex launch must fail closed if mandatory .codex/config.toml is missing"
         );
+    }
+
+    #[test]
+    fn r4_p1_05_legacy_grok_resume_rejects_filename_stem_updates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cage_home = tmp.path();
+        let s1 = cage_home.join(".grok/sessions/ws-group/aaaaaaaa-1111-4111-8111-111111111111");
+        let s2 = cage_home.join(".grok/sessions/ws-group/bbbbbbbb-2222-4222-8222-222222222222");
+        std::fs::create_dir_all(&s1).unwrap();
+        std::fs::create_dir_all(&s2).unwrap();
+        std::fs::write(s1.join("updates.jsonl"), b"{\"type\":\"user_message\"}\n").unwrap();
+        std::fs::write(s2.join("updates.jsonl"), b"{\"type\":\"user_message\"}\n").unwrap();
+        std::fs::create_dir_all(s1.join("nested")).unwrap();
+        std::fs::write(
+            s1.join("nested/updates.jsonl"),
+            b"{\"type\":\"user_message\"}\n",
+        )
+        .unwrap();
+
+        // Requesting `--resume updates` MUST NOT match unrelated sessions by filename stem!
+        let bad = collect_seedable_agent_session_files(cage_home, "grok", Some("updates"), true);
+        assert!(
+            bad.is_empty(),
+            "requesting --resume updates MUST NOT match unrelated sessions: {bad:?}"
+        );
+
+        // Requesting exact valid SID matches its primary `updates.jsonl` ONLY (not nested).
+        let ok = collect_seedable_agent_session_files(
+            cage_home,
+            "grok",
+            Some("aaaaaaaa-1111-4111-8111-111111111111"),
+            true,
+        );
+        let primaries: Vec<&str> = ok
+            .iter()
+            .filter(|c| c.is_primary_resume)
+            .map(|c| c.rel_path.as_str())
+            .collect();
+        assert_eq!(
+            primaries,
+            vec![".grok/sessions/ws-group/aaaaaaaa-1111-4111-8111-111111111111/updates.jsonl"]
+        );
+    }
+
+    #[test]
+    fn r4_p1_11_forced_stop_never_kills_replacement_for_empty_runtime_id_prewarming() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct PrewarmRaceBackend {
+            force_kill_called: AtomicBool,
+            cancel_persisted_called: AtomicBool,
+        }
+        impl berth::vm::VmBackend for PrewarmRaceBackend {
+            fn name(&self) -> &'static str {
+                "hcs"
+            }
+            fn probe_host(&self) -> berth::vm::HostVmCapabilities {
+                berth::vm::HostVmCapabilities {
+                    backend_name: "hcs",
+                    available: true,
+                    platform: "windows".into(),
+                    arch: "x86_64".into(),
+                    kvm_available: false,
+                    hcs_available: true,
+                    apple_vz_available: false,
+                    is_wsl2: false,
+                    details: Vec::new(),
+                    remediation: None,
+                }
+            }
+            fn supports_persistent_warm_vm(&self) -> bool {
+                true
+            }
+            fn list_warm_vms_info(&self) -> Result<Vec<berth::vm::WarmVmInfo>, berth::vm::VmError> {
+                Ok(vec![berth::vm::WarmVmInfo {
+                    vm_id: "vm-acct-race".into(),
+                    runtime_id: String::new(),
+                    state: "Prewarming".into(),
+                    generation_id: Some("gen-1".into()),
+                    regional_profile: None,
+                    spec_digest: String::new(),
+                    active_connections: 0,
+                    activity_known: true,
+                    last_used_unix: 0,
+                    prewarmed: false,
+                    has_unpreserved_projection: false,
+                    control_endpoint: None,
+                }])
+            }
+            fn ensure_vm(
+                &self,
+                _spec: &berth::vm::AccountVmSpec,
+            ) -> Result<berth::vm::VmHandle, berth::vm::VmError> {
+                unreachable!()
+            }
+            fn open_transport(
+                &self,
+                _handle: &berth::vm::VmHandle,
+            ) -> Result<berth::vm::GuestTransport, berth::vm::VmError> {
+                unreachable!()
+            }
+            fn configure_memory(
+                &self,
+                _handle: &berth::vm::VmHandle,
+                _policy: &berth::vm::MemoryPolicy,
+            ) -> Result<(), berth::vm::VmError> {
+                unreachable!()
+            }
+            fn shutdown_graceful(
+                &self,
+                _handle: &berth::vm::VmHandle,
+                _fstrim: bool,
+                _grace: std::time::Duration,
+            ) -> Result<(), berth::vm::VmError> {
+                unreachable!()
+            }
+            fn cancel_persisted_warm_vm(
+                &self,
+                _handle: &berth::vm::VmHandle,
+            ) -> Result<(), berth::vm::VmError> {
+                self.cancel_persisted_called.store(true, Ordering::SeqCst);
+                // Simulate a live replacement VM that started right after inventory!
+                Err(berth::vm::VmError::LockConflict(
+                    "VM 'vm-acct-race' is busy (already Running after pre-warm)".into(),
+                ))
+            }
+            fn force_kill(&self, _handle: &berth::vm::VmHandle) -> Result<(), berth::vm::VmError> {
+                self.force_kill_called.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = berth::vm::ImageStore::open(tmp.path().join("store"));
+        let mock = std::sync::Arc::new(PrewarmRaceBackend {
+            force_kill_called: AtomicBool::new(false),
+            cancel_persisted_called: AtomicBool::new(false),
+        });
+        let backend: std::sync::Arc<dyn berth::vm::VmBackend> = mock.clone();
+        let err = stop_warm_vms_with_backend(&backend, tmp.path(), &store, None, true, true)
+            .expect_err(
+                "live replacement VM started after Prewarming inventory MUST survive --force",
+            );
+        assert!(err.to_string().contains("is busy"));
+        assert!(mock.cancel_persisted_called.load(Ordering::SeqCst));
+        assert!(
+            !mock.force_kill_called.load(Ordering::SeqCst),
+            "force_kill MUST NEVER be sent with empty runtime_id from a Prewarming inventory entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn r4_p1_13_provenance_workflow_negotiation_blocks_agy_mandatory_rule_and_skips_claude_skill_config_toml()
+     {
+        let (legacy_tr, _guest_tr) = berth::vm::GuestTransport::duplex_pair(64 * 1024).unwrap();
+        // Legacy `gen-20261227-v870` advertises `workflow-assets` WITHOUT `workflow-sync-truncated`.
+        legacy_tr.set_guest_capabilities(vec!["workflow-assets".into()]);
+
+        // 1. Truncated Antigravity sync with mandatory adapter rule `.gemini/config/rules/workstation.md`
+        //    MUST fail closed on legacy guests instead of silently skipping the required rule!
+        let agy_sync = berth_protocol::ControlMessage::WorkflowAssetSync {
+            session_id: "s-agy".into(),
+            generation: 1,
+            files: vec![berth_protocol::SyncedAssetFile {
+                rel_path: ".gemini/config/rules/workstation.md".into(),
+                sha256_hex: "00".repeat(32),
+                mode: Some(0o444),
+                data_b64: "ZHVtbXk=".into(),
+            }],
+            truncated: Some(true),
+        };
+        let agy_mandatory: std::collections::BTreeSet<String> =
+            [".gemini/config/rules/workstation.md".to_string()]
+                .into_iter()
+                .collect();
+        let agy_res = negotiate_workflow_sync_for_guest_capabilities(
+            "agy",
+            &legacy_tr,
+            Some(agy_sync),
+            &agy_mandatory,
+            true,
+        );
+        assert!(
+            agy_res.is_err(),
+            "missing mandatory Antigravity rule on legacy guest MUST fail closed"
+        );
+
+        // 2. Truncated Claude sync containing an OPTIONAL host skill `skills/demo/config.toml`
+        //    (NOT in adapter-owned `mandatory_relpaths`) MUST cleanly skip instead of blocking!
+        let claude_sync = berth_protocol::ControlMessage::WorkflowAssetSync {
+            session_id: "s-claude".into(),
+            generation: 1,
+            files: vec![berth_protocol::SyncedAssetFile {
+                rel_path: "skills/demo/config.toml".into(),
+                sha256_hex: "00".repeat(32),
+                mode: Some(0o444),
+                data_b64: "ZHVtbXk=".into(),
+            }],
+            truncated: Some(true),
+        };
+        let claude_mandatory = std::collections::BTreeSet::new();
+        let claude_res = negotiate_workflow_sync_for_guest_capabilities(
+            "claude",
+            &legacy_tr,
+            Some(claude_sync),
+            &claude_mandatory,
+            true,
+        )
+        .expect("optional Claude skill config.toml MUST NOT block launch");
+        assert!(
+            claude_res.is_none(),
+            "optional truncated Claude workflow sync on legacy guest must skip cleanly"
+        );
+
+        // 3. R8 P1-03: Even when a MODERN guest advertises `workflow-sync-truncated`,
+        //    a legacy `87434fb` VM-host relay (`relay_supports_workflow_sync_truncated = false`)
+        //    drops `truncated: true` on re-serialization -> MUST STILL fail closed!
+        let (legacy_relay_tr, _guest_tr2) =
+            berth::vm::GuestTransport::duplex_pair(64 * 1024).unwrap();
+        legacy_relay_tr.set_guest_capabilities(vec![
+            "workflow-assets".into(),
+            "workflow-sync-truncated".into(),
+        ]);
+        legacy_relay_tr.set_relay_supports_workflow_sync_truncated(false);
+        assert!(!legacy_relay_tr.supports_workflow_sync_truncated());
+        let agy_sync_relay = berth_protocol::ControlMessage::WorkflowAssetSync {
+            session_id: "s-agy-relay".into(),
+            generation: 1,
+            files: vec![berth_protocol::SyncedAssetFile {
+                rel_path: ".gemini/config/rules/workstation.md".into(),
+                sha256_hex: "00".repeat(32),
+                mode: Some(0o444),
+                data_b64: "ZHVtbXk=".into(),
+            }],
+            truncated: Some(true),
+        };
+        assert!(
+            negotiate_workflow_sync_for_guest_capabilities(
+                "agy",
+                &legacy_relay_tr,
+                Some(agy_sync_relay),
+                &agy_mandatory,
+                true,
+            )
+            .is_err(),
+            "legacy 87434fb VM-host relay dropping truncated flag MUST fail closed even with modern guest"
+        );
+    }
+
+    #[test]
+    fn r5_p1_06_forced_stop_refuses_identity_unbound_live_entry_missing_runtime_id() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct MissingRuntimeIdLiveBackend {
+            force_kill_called: AtomicBool,
+        }
+        impl berth::vm::VmBackend for MissingRuntimeIdLiveBackend {
+            fn name(&self) -> &'static str {
+                "hcs"
+            }
+            fn probe_host(&self) -> berth::vm::HostVmCapabilities {
+                berth::vm::HostVmCapabilities {
+                    backend_name: "hcs",
+                    available: true,
+                    platform: "windows".into(),
+                    arch: "x86_64".into(),
+                    kvm_available: false,
+                    hcs_available: true,
+                    apple_vz_available: false,
+                    is_wsl2: false,
+                    details: Vec::new(),
+                    remediation: None,
+                }
+            }
+            fn supports_persistent_warm_vm(&self) -> bool {
+                true
+            }
+            fn list_warm_vms_info(&self) -> Result<Vec<berth::vm::WarmVmInfo>, berth::vm::VmError> {
+                Ok(vec![berth::vm::WarmVmInfo {
+                    vm_id: "vm-acct-live-missing-rid".into(),
+                    runtime_id: String::new(),
+                    state: "Running".into(),
+                    generation_id: None,
+                    regional_profile: None,
+                    spec_digest: String::new(),
+                    active_connections: 0,
+                    activity_known: false,
+                    last_used_unix: 0,
+                    prewarmed: false,
+                    has_unpreserved_projection: false,
+                    control_endpoint: None,
+                }])
+            }
+            fn ensure_vm(
+                &self,
+                _spec: &berth::vm::AccountVmSpec,
+            ) -> Result<berth::vm::VmHandle, berth::vm::VmError> {
+                unreachable!()
+            }
+            fn open_transport(
+                &self,
+                _handle: &berth::vm::VmHandle,
+            ) -> Result<berth::vm::GuestTransport, berth::vm::VmError> {
+                unreachable!()
+            }
+            fn configure_memory(
+                &self,
+                _handle: &berth::vm::VmHandle,
+                _policy: &berth::vm::MemoryPolicy,
+            ) -> Result<(), berth::vm::VmError> {
+                unreachable!()
+            }
+            fn shutdown_graceful(
+                &self,
+                _handle: &berth::vm::VmHandle,
+                _fstrim: bool,
+                _grace: std::time::Duration,
+            ) -> Result<(), berth::vm::VmError> {
+                unreachable!()
+            }
+            fn force_kill(&self, _handle: &berth::vm::VmHandle) -> Result<(), berth::vm::VmError> {
+                self.force_kill_called.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = berth::vm::ImageStore::open(tmp.path().join("store"));
+        let mock = std::sync::Arc::new(MissingRuntimeIdLiveBackend {
+            force_kill_called: AtomicBool::new(false),
+        });
+        let backend: std::sync::Arc<dyn berth::vm::VmBackend> = mock.clone();
+        let err = stop_warm_vms_with_backend(&backend, tmp.path(), &store, None, true, true)
+            .expect_err(
+                "live HCS inventory entry missing runtime_id MUST refuse identity-unbound --force",
+            );
+        assert!(err.to_string().contains("identity-unbound"));
+        assert!(
+            !mock.force_kill_called.load(Ordering::SeqCst),
+            "MUST NEVER invoke force_kill without a verified runtime_id on persistent warm-VM backends"
+        );
+    }
+
+    #[test]
+    fn r5_p2_04_and_05_nested_empty_grok_file_skipped_and_central_url_path_is_case_sensitive() {
+        // R5 P2-05: URL comparison treats scheme+host case-insensitively and path case-sensitively.
+        assert!(berth::berth::central_urls_match(
+            "HTTPS://Berth.Example.COM/Team/",
+            "https://berth.example.com/Team"
+        ));
+        assert!(!berth::berth::central_urls_match(
+            "https://berth.example.com/Team",
+            "https://berth.example.com/team"
+        ));
+
+        // R5 P2-04: An empty nested `.grok/sessions/<group>/<sid>/nested/updates.jsonl`
+        // MUST NOT abort seeding when primary `updates.jsonl` is valid!
+        let tmp = tempfile::tempdir().unwrap();
+        let sdir = tmp.path().join(".grok/sessions/grp1/sid-valid");
+        std::fs::create_dir_all(sdir.join("nested")).unwrap();
+        std::fs::write(sdir.join("updates.jsonl"), b"{\"type\":\"user_message\"}\n").unwrap();
+        std::fs::write(sdir.join("nested/updates.jsonl"), b"").unwrap();
+        let files =
+            collect_seedable_agent_session_files(tmp.path(), "grok", Some("sid-valid"), true);
+        assert!(
+            files.iter().any(
+                |f| f.rel_path == ".grok/sessions/grp1/sid-valid/updates.jsonl"
+                    && f.is_primary_resume
+            ),
+            "primary updates.jsonl must be collected"
+        );
+        assert!(
+            !files
+                .iter()
+                .any(|f| f.rel_path.ends_with("nested/updates.jsonl")),
+            "empty non-primary nested/updates.jsonl must be skipped instead of aborting resume"
+        );
+    }
+
+    #[tokio::test]
+    async fn r9_p1_07_legacy_guest_resident_mirrored_session_resumes_by_raw_id_and_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let real_home = tmp.path().join("host-home");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&real_home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let acct = "acct-legacy-resident";
+        let sid = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
+        // Simulate a session created inside a persistent legacy guest VM that was
+        // mirrored to `cages/<acct>/sessions-mirror/claude/` on exit, with NO copy
+        // in legacy `cages/<acct>/home/` or `host-home/.claude/`!
+        let mut mirror = berth::vm::SessionMirror::new(&state_dir, acct).unwrap();
+        let line = format!(
+            "{{\"type\":\"user\",\"sessionId\":\"{sid}\",\"cwd\":\"/workspace\",\"message\":{{\"role\":\"user\",\"content\":\"guest-created\"}}}}\n"
+        );
+        mirror
+            .apply_chunk(&berth::vm::MirrorChunk::from_raw_bytes(
+                acct,
+                "claude",
+                berth::vm::MirrorArtifactKind::JsonlRecord,
+                format!("-workspace/{sid}.jsonl"),
+                1,
+                0,
+                None,
+                line.as_bytes(),
+                true,
+            ))
+            .unwrap();
+
+        // 1. Exact raw-ID legacy hydration confirms guest-resident session without
+        //    copying anything into legacy `cages/<acct>/home/`!
+        let (cage_home_opt, mapped, guest_resident) = hydrate_legacy_cage_fallback(
+            &state_dir,
+            acct,
+            None,
+            "claude",
+            &ws,
+            &real_home,
+            Some(sid),
+            false,
+        )
+        .expect("exact raw-ID guest-resident hydrate must succeed");
+        assert!(
+            guest_resident,
+            "verified mirrored session must be guest-resident"
+        );
+        assert_eq!(mapped, None);
+        let cage_home = cage_home_opt.unwrap();
+
+        // 2. Prefix (8+ chars) expands to full ID AND confirms guest-resident!
+        let (_, mapped_prefix, guest_resident_prefix) = hydrate_legacy_cage_fallback(
+            &state_dir,
+            acct,
+            Some(&cage_home),
+            "claude",
+            &ws,
+            &real_home,
+            Some("77777777"),
+            false,
+        )
+        .expect("unique prefix guest-resident hydrate must succeed");
+        assert!(guest_resident_prefix);
+        assert_eq!(mapped_prefix.as_deref(), Some(sid));
+
+        // 3. `seed_workspace_sessions_into_guest` accepts verified guest-resident
+        //    explicit `--resume` cleanly instead of failing with missing legacy file!
+        let (host_tr, _guest_tr) = berth::vm::GuestTransport::duplex_pair(64 * 1024).unwrap();
+        let mut sub = host_tr
+            .subscribe_session_control("sess-leg-res")
+            .await
+            .unwrap();
+        let mut no_shutdown = None;
+        let ok = seed_workspace_sessions_into_guest(
+            &mut sub,
+            &host_tr,
+            "sess-leg-res",
+            acct,
+            &cage_home,
+            "claude",
+            Some(sid),
+            true,
+            true,
+            true,
+            &mut no_shutdown,
+        )
+        .await
+        .expect("verified guest-resident explicit resume must NOT be rejected");
+        assert_eq!(ok, None);
+
+        // 4. Unknown/nonexistent explicit `--resume` STILL fails closed!
+        let (_, _, unknown_resident) = hydrate_legacy_cage_fallback(
+            &state_dir,
+            acct,
+            Some(&cage_home),
+            "claude",
+            &ws,
+            &real_home,
+            Some("99999999-0000-4000-8000-000000000000"),
+            false,
+        )
+        .unwrap();
+        assert!(!unknown_resident);
+        let err = seed_workspace_sessions_into_guest(
+            &mut sub,
+            &host_tr,
+            "sess-leg-res",
+            acct,
+            &cage_home,
+            "claude",
+            Some("99999999-0000-4000-8000-000000000000"),
+            true,
+            false,
+            true,
+            &mut no_shutdown,
+        )
+        .await
+        .expect_err("unknown explicit resume must still fail closed");
+        assert!(err.to_string().contains("no matching authoritative"));
     }
 }

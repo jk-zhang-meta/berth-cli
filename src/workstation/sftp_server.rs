@@ -894,6 +894,7 @@ impl ExtendedSftpServer {
             open_files: Mutex::new(HashSet::new()),
             next_dir_id: AtomicU64::new(1),
             open_dirs: Mutex::new(HashMap::new()),
+            fallback_dir_cache: Mutex::new(HashMap::new()),
         });
 
         let request_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SFTP_REQUESTS));
@@ -1086,9 +1087,12 @@ fn schedule_handle_order(
                 }
             });
             // Prune completed shared reads to keep per-handle vector strictly bounded.
-            fence
-                .active_shared
-                .retain_mut(|rx| matches!(rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+            fence.active_shared.retain_mut(|rx| {
+                matches!(
+                    rx.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                )
+            });
             let (tx, rx) = tokio::sync::oneshot::channel();
             fence.active_shared.push(rx);
             HandleOrderTicket {
@@ -1170,14 +1174,8 @@ fn packet_may_mutate(pkt_type: u8, payload: &Bytes, force_read_only: bool) -> bo
         return false;
     }
     match pkt_type {
-        SSH_FXP_WRITE
-        | SSH_FXP_SETSTAT
-        | SSH_FXP_FSETSTAT
-        | SSH_FXP_REMOVE
-        | SSH_FXP_MKDIR
-        | SSH_FXP_RMDIR
-        | SSH_FXP_RENAME
-        | SSH_FXP_SYMLINK => true,
+        SSH_FXP_WRITE | SSH_FXP_SETSTAT | SSH_FXP_FSETSTAT | SSH_FXP_REMOVE | SSH_FXP_MKDIR
+        | SSH_FXP_RMDIR | SSH_FXP_RENAME | SSH_FXP_SYMLINK => true,
         SSH_FXP_OPEN => {
             let mut peek = payload.clone();
             if read_u32(&mut peek).is_some()
@@ -1212,6 +1210,17 @@ fn packet_may_mutate(pkt_type: u8, payload: &Bytes, force_read_only: bool) -> bo
     }
 }
 
+struct CachedFallbackDir {
+    export_name: String,
+    generation: u64,
+    dir_mtime: Option<(i64, u32)>,
+    entries: Vec<FsDirEntry>,
+    cached_at: std::time::Instant,
+}
+
+const FALLBACK_DIR_CACHE_TTL: Duration = Duration::from_secs(5);
+const FALLBACK_DIR_CACHE_MAX_ENTRIES: usize = 4;
+
 struct SessionState {
     hub: Arc<SftpCoherenceHub>,
     force_read_only: bool,
@@ -1220,6 +1229,7 @@ struct SessionState {
     open_files: Mutex<HashSet<FsHandleId>>,
     next_dir_id: AtomicU64,
     open_dirs: Mutex<HashMap<u64, DirHandleState>>,
+    fallback_dir_cache: Mutex<HashMap<String, CachedFallbackDir>>,
 }
 
 impl SessionState {
@@ -1504,25 +1514,73 @@ impl SessionState {
         let Some(path) = read_string(buf) else {
             return encode_status_packet(id, SSH_FX_BAD_MESSAGE, "malformed OPENDIR path");
         };
+
+        // Fast path for paginated READDIR fallback right after READDIRPLUS returned
+        // OP_UNSUPPORTED (>2 MiB): reuse the already-enumerated snapshot if its
+        // grant generation and directory mtime still match within the short TTL!
+        let cached_opt = {
+            let mut cache = self
+                .fallback_dir_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.retain(|_, v| v.cached_at.elapsed() <= FALLBACK_DIR_CACHE_TTL);
+            cache.remove(&path)
+        };
+        if let Some(cached) = cached_opt {
+            let fs = Arc::clone(&self.hub.fs);
+            let check_path = path.clone();
+            let exp_name = cached.export_name.clone();
+            let exp_gen = cached.generation;
+            let expected_mtime = cached.dir_mtime;
+            let valid = tokio::task::spawn_blocking(move || {
+                if exp_name != "/" && fs.verify_grant_generation(&exp_name, exp_gen).is_err() {
+                    return false;
+                }
+                match (expected_mtime, fs.stat(&check_path)) {
+                    (Some(m), Ok(st)) => (st.mtime_secs, st.mtime_nsecs) == m,
+                    _ => false,
+                }
+            })
+            .await
+            .unwrap_or(false);
+            if valid {
+                let did = self.next_dir_id.fetch_add(1, Ordering::Relaxed);
+                self.open_dirs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        did,
+                        DirHandleState {
+                            export_name: cached.export_name,
+                            generation: cached.generation,
+                            entries: cached.entries,
+                            cursor: 0,
+                        },
+                    );
+                return encode_handle_packet(id, &format!("d:{did}"));
+            }
+        }
+
         let fs = Arc::clone(&self.hub.fs);
         match tokio::task::spawn_blocking(move || fs.readdir_plus(&path)).await {
             Ok(Ok((export_name, generation, entries))) => {
                 let did = self.next_dir_id.fetch_add(1, Ordering::Relaxed);
-                self.open_dirs.lock().unwrap_or_else(|e| e.into_inner()).insert(
-                    did,
-                    DirHandleState {
-                        export_name,
-                        generation,
-                        entries,
-                        cursor: 0,
-                    },
-                );
+                self.open_dirs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        did,
+                        DirHandleState {
+                            export_name,
+                            generation,
+                            entries,
+                            cursor: 0,
+                        },
+                    );
                 encode_handle_packet(id, &format!("d:{did}"))
             }
             Ok(Err(e)) => encode_fs_error_status(id, &e),
-            Err(e) => {
-                encode_status_packet(id, SSH_FX_FAILURE, &format!("opendir join error: {e}"))
-            }
+            Err(e) => encode_status_packet(id, SSH_FX_FAILURE, &format!("opendir join error: {e}")),
         }
     }
 
@@ -1814,18 +1872,58 @@ impl SessionState {
         };
         let max_reply_bytes = self.max_readdirplus_reply_bytes;
         let fs = Arc::clone(&self.hub.fs);
-        match tokio::task::spawn_blocking(move || fs.readdir_plus(&path)).await {
-            Ok(Ok((_export, _gen, mut entries))) => {
+        let cache_path = path.clone();
+        match tokio::task::spawn_blocking(move || {
+            let dir_mtime = fs
+                .stat(&path)
+                .ok()
+                .map(|st| (st.mtime_secs, st.mtime_nsecs));
+            fs.readdir_plus(&path)
+                .map(|(export, generation, entries)| (export, generation, entries, dir_mtime))
+        })
+        .await
+        {
+            Ok(Ok((export_name, generation, mut entries, dir_mtime))) => {
                 if let Some(limit) = max_entries {
                     entries.truncate(limit);
                 }
                 match try_encode_readdirplus_reply_capped(id, &entries, max_reply_bytes) {
                     Some(packet) => packet,
-                    None => encode_status_packet(
-                        id,
-                        SSH_FX_OP_UNSUPPORTED,
-                        "directory exceeds readdirplus single-reply size cap; use paginated READDIR",
-                    ),
+                    None => {
+                        if max_entries.is_none() {
+                            let mut cache = self
+                                .fallback_dir_cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            cache.retain(|_, v| v.cached_at.elapsed() <= FALLBACK_DIR_CACHE_TTL);
+                            while cache.len() >= FALLBACK_DIR_CACHE_MAX_ENTRIES {
+                                if let Some(oldest_key) = cache
+                                    .iter()
+                                    .min_by_key(|(_, v)| v.cached_at)
+                                    .map(|(k, _)| k.clone())
+                                {
+                                    cache.remove(&oldest_key);
+                                } else {
+                                    break;
+                                }
+                            }
+                            cache.insert(
+                                cache_path,
+                                CachedFallbackDir {
+                                    export_name,
+                                    generation,
+                                    dir_mtime,
+                                    entries,
+                                    cached_at: std::time::Instant::now(),
+                                },
+                            );
+                        }
+                        encode_status_packet(
+                            id,
+                            SSH_FX_OP_UNSUPPORTED,
+                            "directory exceeds readdirplus single-reply size cap; use paginated READDIR",
+                        )
+                    }
                 }
             }
             Ok(Err(e)) => encode_fs_error_status(id, &e),

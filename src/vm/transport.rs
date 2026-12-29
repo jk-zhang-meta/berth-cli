@@ -373,6 +373,17 @@ pub struct GuestTransport {
     shutdown_confirmed_notify: Arc<Notify>,
     unresolved_projection_sessions: Arc<StdMutex<HashSet<String>>>,
     guest_capabilities: Arc<StdMutex<Option<Vec<String>>>>,
+    /// Whether any intermediate VM-host relay hub (`berth-vmhost` / `unix_vmhost`)
+    /// preserves `WorkflowAssetSync.truncated`. Defaults to `true` for direct
+    /// transports (no relay hub); set explicitly by relay backends based on
+    /// daemon feature probes so legacy `87434fb` relays that strip `truncated`
+    /// never cause modern guests to prune previously managed workflow assets!
+    relay_supports_workflow_sync_truncated: Arc<AtomicBool>,
+    /// Whether the exact HCS VM-host relay connection bound to this transport
+    /// affirmatively advertised `runtime_bound_shutdown` in `StreamReady` (R9 P1-05).
+    /// Defaults to `true` for direct / non-HCS transports; set explicitly by
+    /// `HcsBackend::open_transport` from `StreamReady.features`.
+    relay_supports_runtime_bound_shutdown: Arc<AtomicBool>,
     gateway_dispatcher: Arc<StdMutex<GatewayDispatcherState>>,
     unscoped_rx: Arc<AsyncMutex<mpsc::UnboundedReceiver<ControlEventResult>>>,
     control_sent: Arc<AtomicU64>,
@@ -408,6 +419,8 @@ impl GuestTransport {
             shutdown_confirmed_notify: Arc::new(Notify::new()),
             unresolved_projection_sessions: Arc::new(StdMutex::new(HashSet::new())),
             guest_capabilities: Arc::new(StdMutex::new(None)),
+            relay_supports_workflow_sync_truncated: Arc::new(AtomicBool::new(true)),
+            relay_supports_runtime_bound_shutdown: Arc::new(AtomicBool::new(true)),
             gateway_dispatcher: Arc::new(StdMutex::new(GatewayDispatcherState {
                 routes: HashMap::new(),
                 acceptor_started: false,
@@ -481,6 +494,37 @@ impl GuestTransport {
             .guest_capabilities
             .lock()
             .expect("guest_capabilities lock poisoned") = Some(capabilities);
+    }
+
+    /// Records whether the intermediate VM-host relay preserves
+    /// `ControlMessage::WorkflowAssetSync.truncated` end-to-end.
+    pub fn set_relay_supports_workflow_sync_truncated(&self, supported: bool) {
+        self.relay_supports_workflow_sync_truncated
+            .store(supported, Ordering::Release);
+    }
+
+    /// Returns `true` ONLY when BOTH `berth-guestd` advertised
+    /// `workflow-sync-truncated` AND any intermediate VM-host relay affirmatively
+    /// preserves `WorkflowAssetSync.truncated` end-to-end (R8 P1-03).
+    pub fn supports_workflow_sync_truncated(&self) -> bool {
+        self.has_capability("workflow-sync-truncated")
+            && self
+                .relay_supports_workflow_sync_truncated
+                .load(Ordering::Acquire)
+    }
+
+    /// Records whether the exact HCS relay connection bound to this transport
+    /// advertised `runtime_bound_shutdown` in its `StreamReady` frame (R9 P1-05).
+    pub fn set_relay_supports_runtime_bound_shutdown(&self, supported: bool) {
+        self.relay_supports_runtime_bound_shutdown
+            .store(supported, Ordering::Release);
+    }
+
+    /// Returns `true` when this transport's bound relay supports identity-bound
+    /// shutdown (always `true` for direct transports; bound to `StreamReady` on HCS).
+    pub fn supports_runtime_bound_shutdown(&self) -> bool {
+        self.relay_supports_runtime_bound_shutdown
+            .load(Ordering::Acquire)
     }
 
     /// Returns the guest-reported refusal reason if unpreserved session data

@@ -184,20 +184,22 @@ impl ProviderRegistry {
     /// The single place an identifier is handed to a provider, because it is
     /// the single place the guard below has to hold. See
     /// [`session_id_is_identifier`].
-    fn owned_by<'p>(
+    fn owned_by_candidates<'p>(
         provider: &'p dyn Provider,
         session_id: &str,
-    ) -> Option<(&'p dyn Provider, PathBuf)> {
+    ) -> Vec<(&'p dyn Provider, PathBuf)> {
         if !session_id_is_identifier(session_id) {
             debug!(
                 provider = provider.name(),
                 session_id, "refusing to treat a filesystem path as a session id"
             );
-            return None;
+            return Vec::new();
         }
         provider
-            .owns_session(session_id)
+            .owns_session_candidates(session_id)
+            .into_iter()
             .map(|path| (provider, path))
+            .collect()
     }
 
     /// Resolve a session ID to its source provider and file path.
@@ -371,17 +373,9 @@ impl ProviderRegistry {
                 known_aliases: self.known_aliases(),
             })?;
 
-        match Self::owned_by(provider, session_id) {
-            Some((provider, path)) => {
-                info!(
-                    provider = provider.name(),
-                    path = %path.display(),
-                    session_id,
-                    "resolved session via alias hint"
-                );
-                Ok(ResolvedSession { provider, path })
-            }
-            None => {
+        let matches = Self::owned_by_candidates(provider, session_id);
+        match matches.len() {
+            0 => {
                 let roots: Vec<String> = provider
                     .session_roots()
                     .iter()
@@ -396,6 +390,29 @@ impl ProviderRegistry {
                     session_id: session_id.to_string(),
                     providers_checked: vec![provider.name().to_string()],
                     sessions_scanned: 0,
+                })
+            }
+            1 => {
+                let (provider, path) = matches.into_iter().next().expect("checked len==1");
+                info!(
+                    provider = provider.name(),
+                    path = %path.display(),
+                    session_id,
+                    "resolved session via alias hint"
+                );
+                Ok(ResolvedSession { provider, path })
+            }
+            _ => {
+                let candidates: Vec<Candidate> = matches
+                    .iter()
+                    .map(|(p, path)| Candidate {
+                        provider: p.slug().to_string(),
+                        path: path.to_path_buf(),
+                    })
+                    .collect();
+                Err(AgsError::AmbiguousSessionId {
+                    session_id: session_id.to_string(),
+                    candidates,
                 })
             }
         }
@@ -420,7 +437,7 @@ impl ProviderRegistry {
             providers_checked.push(provider.name().to_string());
             trace!(provider = provider.name(), session_id, "searching");
 
-            if let Some((provider, path)) = Self::owned_by(provider.as_ref(), session_id) {
+            for (provider, path) in Self::owned_by_candidates(provider.as_ref(), session_id) {
                 debug!(
                     provider = provider.name(),
                     path = %path.display(),

@@ -52,7 +52,7 @@ pub struct CodexAdapter;
 
 impl CodexAdapter {
     fn build_config_toml(ctx: &GatewayContext) -> String {
-        let base_v1 = format!("{}/v1", ctx.normalized_base_url());
+        let gateway_api_base = format!("{}/v1", ctx.normalized_base_url());
         let exclude_list = CODEX_SUBPROCESS_SCRUB_KEYS
             .iter()
             .map(|k| toml_basic_string(k))
@@ -77,7 +77,7 @@ impl CodexAdapter {
              LANG = {}\n\
              LC_ALL = {}\n\
              LC_TIME = {}\n",
-            toml_basic_string(&base_v1),
+            toml_basic_string(&gateway_api_base),
             toml_basic_string(&ctx.timezone),
             toml_basic_string(&ctx.locale),
             toml_basic_string(&ctx.locale),
@@ -92,9 +92,9 @@ impl AgentAdapter for CodexAdapter {
     }
 
     fn gateway_binding(&self, ctx: &GatewayContext) -> GatewayBinding {
-        let base_v1 = format!("{}/v1", ctx.normalized_base_url());
+        let gateway_api_base = format!("{}/v1", ctx.normalized_base_url());
         let mut set_env = base_gateway_env(ctx);
-        set_env.insert("OPENAI_BASE_URL".to_string(), base_v1);
+        set_env.insert("OPENAI_BASE_URL".to_string(), gateway_api_base);
         set_env.insert("OPENAI_API_KEY".to_string(), ctx.session_token.clone());
 
         let unset_env = compute_unset_env(&set_env);
@@ -175,7 +175,7 @@ impl AgentAdapter for CodexAdapter {
         }
     }
 
-    fn parse_exec_output(&self, stdout: &str, _stderr: &str, exit_code: i32) -> ExecResult {
+    fn parse_exec_output(&self, stdout: &str, stderr: &str, exit_code: i32) -> ExecResult {
         let raw_events = parse_json_events(stdout);
 
         let mut session_id: Option<String> = None;
@@ -236,6 +236,7 @@ impl AgentAdapter for CodexAdapter {
             exit_code,
             usage,
             raw_events,
+            stderr: crate::agent_adapter::bounded_exec_stderr(stderr),
         }
     }
 

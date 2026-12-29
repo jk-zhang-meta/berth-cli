@@ -731,6 +731,7 @@ impl AgentAdapter for MockOpenCodeAdapter {
             exit_code,
             usage: None,
             raw_events,
+            stderr: None,
         }
     }
 
@@ -1003,6 +1004,7 @@ impl AgentAdapter for StubAdapter {
             exit_code,
             usage: None,
             raw_events: Vec::new(),
+            stderr: None,
         }
     }
 
@@ -1356,4 +1358,66 @@ fn claude_adapter_microvm_gateway_binding_and_exec_modes_regression() {
         full_plan.stdin_payload.as_deref(),
         Some("run full workflow")
     );
+}
+
+#[test]
+fn p1_50_claude_text_mode_preserves_json_like_stdout_verbatim() {
+    let adapter = ClaudeAdapter;
+    let raw_json_answer = r#"{"result":"ok","count":2}"#;
+
+    let text_res = adapter.parse_exec_output_for_mode(raw_json_answer, "", 0, false);
+    assert_eq!(
+        text_res.answer, raw_json_answer,
+        "plain-text mode MUST preserve literal JSON text verbatim instead of stripping fields"
+    );
+
+    let json_res = adapter.parse_exec_output_for_mode(raw_json_answer, "", 0, true);
+    assert_eq!(
+        json_res.answer, "ok",
+        "JSON mode still decodes Claude envelope result field"
+    );
+}
+
+#[test]
+fn p1_51_agy_exec_resume_uses_conversation_flag() {
+    let adapter = AgyAdapter;
+    let mut req = ExecRequest::new("continue work");
+    req.resume_session_id = Some("conv-42".to_string());
+    let plan = adapter.build_exec_plan(&req);
+    assert!(
+        plan.argv
+            .windows(2)
+            .any(|w| w[0] == "--conversation" && w[1] == "conv-42"),
+        "Agy exec resume MUST emit `--conversation <id>`, got {:?}",
+        plan.argv
+    );
+    assert!(
+        !plan.argv.iter().any(|a| a == "--resume"),
+        "Agy exec resume MUST NOT emit unsupported `--resume` flag: {:?}",
+        plan.argv
+    );
+}
+
+#[test]
+fn p1_53_all_adapters_surface_bounded_exec_stderr() {
+    let long_stderr = format!("FATAL: {}", "x".repeat(12_000));
+    let adapters: [(&str, &dyn AgentAdapter); 4] = [
+        ("codex", &CodexAdapter),
+        ("claude", &ClaudeAdapter),
+        ("grok", &GrokAdapter),
+        ("agy", &AgyAdapter),
+    ];
+    for (name, adapter) in adapters {
+        let res = adapter.parse_exec_output_for_mode("", &long_stderr, 1, false);
+        let err = res
+            .stderr
+            .as_deref()
+            .expect("nonzero stderr must be surfaced in ExecResult.stderr");
+        assert!(err.starts_with("FATAL: "));
+        assert!(
+            err.len() <= 8 * 1024 + 64,
+            "{name} stderr must be bounded (got {} bytes)",
+            err.len()
+        );
+    }
 }

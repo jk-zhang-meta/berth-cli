@@ -49,7 +49,12 @@ pub const HCS_MIN_SCHEMA_VERSION: HcsSchemaVersion = HcsSchemaVersion { major: 2
 pub const DEFAULT_HCS_BOOT_WAIT_TIMEOUT_MS: u32 = 15_000;
 
 /// Minimum RPC timeout (in ms) for heavyweight VM lifecycle calls (`EnsureVm`, `ShutdownVm`).
-const MIN_LIFECYCLE_RPC_TIMEOUT_MS: u32 = 30_000;
+/// Sized to safely cover `berth-vmhost` disk preparation + HCS create (30s) + start (30s) + query (10s).
+const MIN_LIFECYCLE_RPC_TIMEOUT_MS: u32 = 90_000;
+
+/// Short per-backend capability probe cache TTL to eliminate redundant `berth-bridge.exe`
+/// `Ping` spawns across a single acquisition or `vm status` command (invalidated on RPC error).
+const VMHOST_CAPABILITIES_CACHE_TTL: Duration = Duration::from_secs(15);
 
 /// Sleep interval between transient `OpenHvSocket` retries while Linux boots inside HCS.
 const HCS_BOOT_RETRY_INTERVAL: Duration = Duration::from_millis(250);
@@ -117,9 +122,98 @@ pub fn windows_path_to_wsl_mnt(win_path: &str) -> Option<PathBuf> {
     Some(out)
 }
 
-/// Resolves the real Windows user profile folder on WSL2 using Windows' own
-/// `Environment.GetFolderPath('UserProfile')`, converting `<DRIVE>:\...` to
-/// `/mnt/<drive>/...`. Cached per process; never guesses `$USER` or hardcodes `C:`.
+fn wsl2_win_profile_cache_path() -> Option<PathBuf> {
+    if let Some(xdg) = non_empty_env("XDG_CACHE_HOME") {
+        return Some(PathBuf::from(xdg).join("berth").join("wsl-win-profile"));
+    }
+    dirs::home_dir().map(|h| h.join(".cache").join("berth").join("wsl-win-profile"))
+}
+
+fn read_validated_wsl2_profile_cache(cache_path: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(cache_path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed.starts_with("/mnt/")
+        || trimmed.contains("..")
+        || trimmed.bytes().any(|b| b == 0 || b < 0x20)
+    {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    path.is_dir().then_some(path)
+}
+
+fn persist_wsl2_profile_cache_atomic(cache_path: &Path, profile: &Path) {
+    let Some(parent) = cache_path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let tmp = parent.join(format!(
+        ".wsl-win-profile.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut bytes = profile.to_string_lossy().into_owned().into_bytes();
+    bytes.push(b'\n');
+    if std::fs::write(&tmp, &bytes).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        if std::fs::rename(&tmp, cache_path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn probe_wsl2_windows_profile_via_cmd() -> Option<PathBuf> {
+    let output = Command::new("cmd.exe")
+        .args(["/d", "/c", "echo", "%USERPROFILE%"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout.lines().next()?.trim();
+    if line.is_empty() || line.eq_ignore_ascii_case("%USERPROFILE%") {
+        return None;
+    }
+    let mnt = windows_path_to_wsl_mnt(line)?;
+    mnt.is_dir().then_some(mnt)
+}
+
+fn probe_wsl2_windows_profile_via_powershell() -> Option<PathBuf> {
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Environment]::GetFolderPath('UserProfile')",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mnt = windows_path_to_wsl_mnt(&stdout)?;
+    mnt.is_dir().then_some(mnt)
+}
+
+/// Resolves the real Windows user profile folder on WSL2, converting `<DRIVE>:\...`
+/// to `/mnt/<drive>/...`. Uses a validated on-disk cache (`<1ms`), falling back to
+/// fast `cmd.exe /d /c echo %USERPROFILE%` (~36ms) and finally `powershell.exe`
+/// only if `cmd.exe` fails; cached per process and never guesses `$USER` or hardcodes `C:`.
 pub fn resolve_wsl2_windows_profile_mnt() -> Option<PathBuf> {
     if !detect_wsl2() {
         return None;
@@ -127,24 +221,18 @@ pub fn resolve_wsl2_windows_profile_mnt() -> Option<PathBuf> {
     static CACHED: OnceLock<Option<PathBuf>> = OnceLock::new();
     CACHED
         .get_or_init(|| {
-            let output = Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "[Environment]::GetFolderPath('UserProfile')",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .output()
-                .ok()?;
-            if !output.status.success() {
-                return None;
+            let cache_path = wsl2_win_profile_cache_path();
+            if let Some(ref p) = cache_path
+                && let Some(cached) = read_validated_wsl2_profile_cache(p)
+            {
+                return Some(cached);
             }
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let mnt = windows_path_to_wsl_mnt(&stdout)?;
-            mnt.is_dir().then_some(mnt)
+            let resolved = probe_wsl2_windows_profile_via_cmd()
+                .or_else(probe_wsl2_windows_profile_via_powershell)?;
+            if let Some(ref p) = cache_path {
+                persist_wsl2_profile_cache_atomic(p, &resolved);
+            }
+            Some(resolved)
         })
         .clone()
 }
@@ -346,6 +434,18 @@ pub enum HcsControlRequest {
         force: bool,
         #[serde(default)]
         persisted_only: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_runtime_id: Option<String>,
+    },
+    /// Distinct runtime-bound shutdown op rejected fail-closed by pre-8.14.0
+    /// `berth-vmhost` daemons that would otherwise ignore `expected_runtime_id`.
+    ShutdownVmBound {
+        vm_id: String,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        persisted_only: bool,
+        expected_runtime_id: String,
     },
     ListVms,
     Quiesce {
@@ -383,6 +483,8 @@ pub enum HcsControlResponse {
         runtime_id: String,
         port: u32,
         service_guid: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        features: Vec<String>,
     },
     VmStopped {
         vm_id: String,
@@ -1165,12 +1267,15 @@ impl BridgeChildGuard {
         let Some(mut child) = self.child.take() else {
             return;
         };
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
         let deadline = Instant::now() + wait_budget;
         while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
             if let Ok(Some(_)) = child.try_wait() {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(10));
         }
         let _ = child.kill();
         let _ = child.wait();
@@ -1231,7 +1336,9 @@ where
 struct VmHostProbeCache {
     warm_vm: bool,
     multi_session: bool,
+    runtime_bound_shutdown: bool,
     owner_sid: String,
+    probed_at: Instant,
 }
 
 fn warm_vm_disabled_by_env() -> bool {
@@ -1255,10 +1362,19 @@ impl HcsBackend {
         }
     }
 
+    fn invalidate_vmhost_probe_cache(&self) {
+        if let Ok(mut guard) = self.vmhost_probe_cache.lock() {
+            *guard = None;
+        }
+    }
+
     fn probe_vmhost_capabilities(&self) -> Option<VmHostProbeCache> {
-        // Round 14 P2-2: Always probe live capabilities so neither a legacy ->
-        // multi-session upgrade nor a multi-session -> legacy replacement can
-        // ever reuse stale cached capabilities when choosing locking or transport.
+        if let Ok(guard) = self.vmhost_probe_cache.lock()
+            && let Some(ref cached) = *guard
+            && cached.probed_at.elapsed() < VMHOST_CAPABILITIES_CACHE_TTL
+        {
+            return Some(cached.clone());
+        }
         self.probe_vmhost_capabilities_fresh()
     }
 
@@ -1276,15 +1392,19 @@ impl HcsBackend {
             nonce: nonce.clone(),
         })
         else {
+            self.invalidate_vmhost_probe_cache();
             return None;
         };
         if resp_nonce != nonce {
+            self.invalidate_vmhost_probe_cache();
             return None;
         }
         let cache = VmHostProbeCache {
             warm_vm: features.iter().any(|f| f == "warm_vm"),
             multi_session: features.iter().any(|f| f == "multi_session"),
+            runtime_bound_shutdown: features.iter().any(|f| f == "runtime_bound_shutdown"),
             owner_sid,
+            probed_at: Instant::now(),
         };
         if let Ok(mut guard) = self.vmhost_probe_cache.lock() {
             *guard = Some(cache.clone());
@@ -1499,7 +1619,9 @@ impl HcsBackend {
 
     fn rpc_timeout_for(&self, request: &HcsControlRequest) -> Duration {
         let ms = match request {
-            HcsControlRequest::EnsureVm { .. } | HcsControlRequest::ShutdownVm { .. } => self
+            HcsControlRequest::EnsureVm { .. }
+            | HcsControlRequest::ShutdownVm { .. }
+            | HcsControlRequest::ShutdownVmBound { .. } => self
                 .config
                 .connect_timeout_ms
                 .max(MIN_LIFECYCLE_RPC_TIMEOUT_MS),
@@ -1563,30 +1685,39 @@ impl HcsBackend {
 
                 let resp = match rx.recv_timeout(rpc_timeout) {
                     Ok(Ok(resp)) => {
-                        guard.finish_graceful(Duration::from_millis(250));
+                        // Stdin was already dropped before the worker signaled completion;
+                        // poll briefly (25ms max at 2ms cadence) and reap cleanly without
+                        // incurring a 250ms per-RPC exit penalty.
+                        guard.finish_graceful(Duration::from_millis(25));
                         resp
                     }
                     Ok(Err(err)) => {
                         guard.kill_and_reap();
+                        self.invalidate_vmhost_probe_cache();
                         return Err(err);
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         guard.kill_and_reap();
+                        self.invalidate_vmhost_probe_cache();
                         return Err(VmError::Timeout(format!(
                             "berth-bridge.exe control RPC timed out after {rpc_timeout:?}"
                         )));
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                         guard.kill_and_reap();
+                        self.invalidate_vmhost_probe_cache();
                         return Err(VmError::Backend {
                             backend: BACKEND_NAME,
                             message: "berth-bridge.exe RPC worker terminated unexpectedly".into(),
                         });
                     }
                 };
-                resp.ok_or_else(|| VmError::Backend {
-                    backend: BACKEND_NAME,
-                    message: "berth-vmhost closed connection before replying".into(),
+                resp.ok_or_else(|| {
+                    self.invalidate_vmhost_probe_cache();
+                    VmError::Backend {
+                        backend: BACKEND_NAME,
+                        message: "berth-vmhost closed connection before replying".into(),
+                    }
                 })
             }
             HcsExecutionMode::NativeWindowsPipe => {
@@ -1621,14 +1752,18 @@ impl HcsBackend {
                         })?
                     };
 
-                    if let Ok(rt_handle) = tokio::runtime::Handle::try_current() {
+                    let res = if let Ok(rt_handle) = tokio::runtime::Handle::try_current() {
                         block_on_tokio_handle(&rt_handle, rpc_fut)
                     } else {
                         let rt = tokio::runtime::Builder::new_current_thread()
                             .enable_all()
                             .build()?;
                         rt.block_on(rpc_fut)
+                    };
+                    if res.is_err() {
+                        self.invalidate_vmhost_probe_cache();
                     }
+                    res
                 }
                 #[cfg(not(windows))]
                 {
@@ -1750,7 +1885,8 @@ impl VmBackend for HcsBackend {
                     !(sys.state.eq_ignore_ascii_case("Stopped")
                         || sys.state.eq_ignore_ascii_case("Off")
                         || sys.state.eq_ignore_ascii_case("Terminated")
-                        || sys.state.eq_ignore_ascii_case("Exited"))
+                        || sys.state.eq_ignore_ascii_case("Exited")
+                        || sys.state.eq_ignore_ascii_case("Aborted"))
                 });
             if !live_running && !is_non_running_persisted {
                 continue;
@@ -1774,9 +1910,19 @@ impl VmBackend for HcsBackend {
             } else {
                 entry.state
             };
+            // P1-15: Preserve live HCS runtime_id when persisted warm entry has an
+            // empty runtime_id (e.g. after daemon restart) so forced shutdown ALWAYS
+            // verifies `expected_runtime_id` against the exact live HCS instance!
+            let effective_runtime_id = if !entry.runtime_id.trim().is_empty() {
+                entry.runtime_id
+            } else {
+                matching_hcs
+                    .and_then(|s| s.runtime_id.clone())
+                    .unwrap_or_default()
+            };
             out.push(WarmVmInfo {
                 vm_id: entry.vm_id,
-                runtime_id: entry.runtime_id,
+                runtime_id: effective_runtime_id,
                 state: effective_state,
                 generation_id: entry.generation_id,
                 regional_profile,
@@ -1798,7 +1944,8 @@ impl VmBackend for HcsBackend {
             let is_terminal = sys.state.eq_ignore_ascii_case("Stopped")
                 || sys.state.eq_ignore_ascii_case("Off")
                 || sys.state.eq_ignore_ascii_case("Terminated")
-                || sys.state.eq_ignore_ascii_case("Exited");
+                || sys.state.eq_ignore_ascii_case("Exited")
+                || sys.state.eq_ignore_ascii_case("Aborted");
             let is_berth_owned = sys.owner.eq_ignore_ascii_case(&self.config.owner)
                 && sys.system_type.eq_ignore_ascii_case("VirtualMachine")
                 && sys.id.to_ascii_lowercase().starts_with("vm-");
@@ -2056,7 +2203,13 @@ impl VmBackend for HcsBackend {
 
         match self.execution_mode() {
             HcsExecutionMode::Wsl2Bridge => {
-                let (guard, mut stdin, mut stdout) = loop {
+                let (
+                    guard,
+                    mut stdin,
+                    mut stdout,
+                    relay_supports_truncated,
+                    relay_supports_bound_shutdown,
+                ) = loop {
                     let mut guard = self.spawn_wsl2_bridge()?;
                     let mut stdin = guard.take_stdin()?;
                     let mut stdout = guard.take_stdout()?;
@@ -2112,6 +2265,7 @@ impl VmBackend for HcsBackend {
                         Some(HcsControlResponse::StreamReady {
                             vm_id: resp_vm_id,
                             runtime_id: resp_runtime_id,
+                            features: resp_features,
                             ..
                         }) => {
                             if !resp_vm_id.eq_ignore_ascii_case(&handle.vm_id)
@@ -2124,7 +2278,17 @@ impl VmBackend for HcsBackend {
                                     handle.vm_id, handle.runtime_id, resp_vm_id, resp_runtime_id
                                 )));
                             }
-                            break (guard, stdin, stdout);
+                            let relay_supports_truncated =
+                                resp_features.iter().any(|f| f == "workflow_sync_truncated");
+                            let relay_supports_bound_shutdown =
+                                resp_features.iter().any(|f| f == "runtime_bound_shutdown");
+                            break (
+                                guard,
+                                stdin,
+                                stdout,
+                                relay_supports_truncated,
+                                relay_supports_bound_shutdown,
+                            );
                         }
                         Some(HcsControlResponse::Error { message }) => {
                             guard.kill_and_reap();
@@ -2200,9 +2364,10 @@ impl VmBackend for HcsBackend {
                         .finish_graceful(Duration::from_millis(25));
                 });
 
-                Ok(GuestTransport::new(berth_protocol::StreamMux::new_client(
-                    mux_io,
-                )))
+                let transport = GuestTransport::new(berth_protocol::StreamMux::new_client(mux_io));
+                transport.set_relay_supports_workflow_sync_truncated(relay_supports_truncated);
+                transport.set_relay_supports_runtime_bound_shutdown(relay_supports_bound_shutdown);
+                Ok(transport)
             }
             HcsExecutionMode::NativeWindowsPipe => {
                 #[cfg(windows)]
@@ -2219,91 +2384,113 @@ impl VmBackend for HcsBackend {
                             .then(|| handle.runtime_id.clone()),
                     };
 
-                    let pipe = block_on_tokio_handle(&rt_handle, async move {
-                        loop {
-                            let attempt_timeout = rpc_timeout.min(
-                                boot_deadline
-                                    .saturating_duration_since(Instant::now())
-                                    .max(Duration::from_millis(200)),
-                            );
-                            let pipe = open_windows_named_pipe(&pipe_path, attempt_timeout).await?;
-                            let (mut pipe_rd, mut pipe_wr) = tokio::io::split(pipe);
-                            let attempt = tokio::time::timeout(attempt_timeout, async {
-                                if let Some(ref key) = auth_key {
-                                    hcs_client_handshake_async(&mut pipe_rd, &mut pipe_wr, key)
+                    let (pipe, relay_supports_truncated, relay_supports_bound_shutdown) =
+                        block_on_tokio_handle(&rt_handle, async move {
+                            loop {
+                                let attempt_timeout = rpc_timeout.min(
+                                    boot_deadline
+                                        .saturating_duration_since(Instant::now())
+                                        .max(Duration::from_millis(200)),
+                                );
+                                let pipe =
+                                    open_windows_named_pipe(&pipe_path, attempt_timeout).await?;
+                                let (mut pipe_rd, mut pipe_wr) = tokio::io::split(pipe);
+                                let attempt = tokio::time::timeout(attempt_timeout, async {
+                                    if let Some(ref key) = auth_key {
+                                        hcs_client_handshake_async(
+                                            &mut pipe_rd,
+                                            &mut pipe_wr,
+                                            key,
+                                        )
                                         .await?;
-                                }
-                                write_hcs_control_frame_async(&mut pipe_wr, &open_req).await?;
-                                let resp: Option<HcsControlResponse> =
-                                    read_hcs_control_frame_async(&mut pipe_rd).await?;
-                                Ok::<_, VmError>(resp)
-                            })
-                            .await
-                            .map_err(|_| {
-                                VmError::Timeout(format!(
-                                    "Windows Named Pipe OpenHvSocket timed out after {attempt_timeout:?}"
-                                ))
-                            })??;
+                                    }
+                                    write_hcs_control_frame_async(&mut pipe_wr, &open_req).await?;
+                                    let resp: Option<HcsControlResponse> =
+                                        read_hcs_control_frame_async(&mut pipe_rd).await?;
+                                    Ok::<_, VmError>(resp)
+                                })
+                                .await
+                                .map_err(|_| {
+                                    VmError::Timeout(format!(
+                                        "Windows Named Pipe OpenHvSocket timed out after {attempt_timeout:?}"
+                                    ))
+                                })??;
 
-                            match attempt {
-                                Some(HcsControlResponse::StreamReady {
-                                    vm_id: resp_vm_id,
-                                    runtime_id: resp_runtime_id,
-                                    ..
-                                }) => {
-                                    if !resp_vm_id.eq_ignore_ascii_case(&handle.vm_id)
-                                        || (!handle.runtime_id.is_empty()
-                                            && !resp_runtime_id
-                                                .eq_ignore_ascii_case(&handle.runtime_id))
-                                    {
+                                match attempt {
+                                    Some(HcsControlResponse::StreamReady {
+                                        vm_id: resp_vm_id,
+                                        runtime_id: resp_runtime_id,
+                                        features: resp_features,
+                                        ..
+                                    }) => {
+                                        if !resp_vm_id.eq_ignore_ascii_case(&handle.vm_id)
+                                            || (!handle.runtime_id.is_empty()
+                                                && !resp_runtime_id
+                                                    .eq_ignore_ascii_case(&handle.runtime_id))
+                                        {
+                                            drop((pipe_rd, pipe_wr));
+                                            return Err(VmError::LockConflict(format!(
+                                                "HCS StreamReady identity mismatch (expected vm_id='{}' runtime_id='{}', got vm_id='{}' runtime_id='{}')",
+                                                handle.vm_id,
+                                                handle.runtime_id,
+                                                resp_vm_id,
+                                                resp_runtime_id
+                                            )));
+                                        }
+                                        let relay_supports_truncated = resp_features
+                                            .iter()
+                                            .any(|f| f == "workflow_sync_truncated");
+                                        let relay_supports_bound_shutdown = resp_features
+                                            .iter()
+                                            .any(|f| f == "runtime_bound_shutdown");
+                                        return Ok::<_, VmError>((
+                                            pipe_rd.unsplit(pipe_wr),
+                                            relay_supports_truncated,
+                                            relay_supports_bound_shutdown,
+                                        ));
+                                    }
+                                    Some(HcsControlResponse::Error { message }) => {
                                         drop((pipe_rd, pipe_wr));
-                                        return Err(VmError::LockConflict(format!(
-                                            "HCS StreamReady identity mismatch (expected vm_id='{}' runtime_id='{}', got vm_id='{}' runtime_id='{}')",
-                                            handle.vm_id,
-                                            handle.runtime_id,
-                                            resp_vm_id,
-                                            resp_runtime_id
-                                        )));
-                                    }
-                                    return Ok::<_, VmError>(pipe_rd.unsplit(pipe_wr));
-                                }
-                                Some(HcsControlResponse::Error { message }) => {
-                                    drop((pipe_rd, pipe_wr));
-                                    if Self::is_transient_hvsocket_boot_error(&message)
-                                        && Instant::now() < boot_deadline
-                                    {
-                                        let remaining =
-                                            boot_deadline.saturating_duration_since(Instant::now());
-                                        tokio::time::sleep(HCS_BOOT_RETRY_INTERVAL.min(remaining))
+                                        if Self::is_transient_hvsocket_boot_error(&message)
+                                            && Instant::now() < boot_deadline
+                                        {
+                                            let remaining = boot_deadline
+                                                .saturating_duration_since(Instant::now());
+                                            tokio::time::sleep(
+                                                HCS_BOOT_RETRY_INTERVAL.min(remaining),
+                                            )
                                             .await;
-                                        continue;
+                                            continue;
+                                        }
+                                        let lower = message.to_ascii_lowercase();
+                                        if lower.contains("is busy")
+                                            || lower.contains("runtime_id mismatch")
+                                        {
+                                            return Err(VmError::LockConflict(message));
+                                        }
+                                        return Err(VmError::Backend {
+                                            backend: BACKEND_NAME,
+                                            message,
+                                        });
                                     }
-                                    let lower = message.to_ascii_lowercase();
-                                    if lower.contains("is busy")
-                                        || lower.contains("runtime_id mismatch")
-                                    {
-                                        return Err(VmError::LockConflict(message));
+                                    other => {
+                                        return Err(VmError::Backend {
+                                            backend: BACKEND_NAME,
+                                            message: format!(
+                                                "unexpected OpenHvSocket response: {other:?}"
+                                            ),
+                                        });
                                     }
-                                    return Err(VmError::Backend {
-                                        backend: BACKEND_NAME,
-                                        message,
-                                    });
-                                }
-                                other => {
-                                    return Err(VmError::Backend {
-                                        backend: BACKEND_NAME,
-                                        message: format!(
-                                            "unexpected OpenHvSocket response: {other:?}"
-                                        ),
-                                    });
                                 }
                             }
-                        }
-                    })?;
+                        })?;
 
-                    Ok(GuestTransport::new(berth_protocol::StreamMux::new_client(
-                        pipe,
-                    )))
+                    let transport =
+                        GuestTransport::new(berth_protocol::StreamMux::new_client(pipe));
+                    transport.set_relay_supports_workflow_sync_truncated(relay_supports_truncated);
+                    transport
+                        .set_relay_supports_runtime_bound_shutdown(relay_supports_bound_shutdown);
+                    Ok(transport)
                 }
                 #[cfg(not(windows))]
                 {
@@ -2342,11 +2529,22 @@ impl VmBackend for HcsBackend {
         _fstrim: bool,
         _grace: Duration,
     ) -> Result<(), VmError> {
-        let resp = self.send_control_rpc(&HcsControlRequest::ShutdownVm {
-            vm_id: handle.vm_id.clone(),
-            force: false,
-            persisted_only: false,
-        })?;
+        let req = if !handle.runtime_id.trim().is_empty() {
+            HcsControlRequest::ShutdownVmBound {
+                vm_id: handle.vm_id.clone(),
+                force: false,
+                persisted_only: false,
+                expected_runtime_id: handle.runtime_id.clone(),
+            }
+        } else {
+            HcsControlRequest::ShutdownVm {
+                vm_id: handle.vm_id.clone(),
+                force: false,
+                persisted_only: false,
+                expected_runtime_id: None,
+            }
+        };
+        let resp = self.send_control_rpc(&req)?;
         match resp {
             HcsControlResponse::VmStopped { .. } => {
                 self.handles
@@ -2377,6 +2575,7 @@ impl VmBackend for HcsBackend {
             vm_id: handle.vm_id.clone(),
             force: false,
             persisted_only: true,
+            expected_runtime_id: None,
         })?;
         match resp {
             HcsControlResponse::VmStopped { .. } => Ok(()),
@@ -2397,12 +2596,58 @@ impl VmBackend for HcsBackend {
         }
     }
 
+    fn preflight_shutdown_capability(
+        &self,
+        handle: &VmHandle,
+        _force: bool,
+    ) -> Result<(), VmError> {
+        // R6 P2-07 / R8 P1-02 / R9 P1-05: Always perform a FRESH capability
+        // probe (never trusting a 15-second cached affirmative result!) BEFORE
+        // opening transport or issuing guest graceful shutdown, and callers ALSO
+        // verify `transport.supports_runtime_bound_shutdown()` bound directly to
+        // `StreamReady.features` before sending `ControlMessage::Shutdown`!
+        if !handle.runtime_id.trim().is_empty() {
+            let Some(cache) = self.probe_vmhost_capabilities_fresh() else {
+                return Err(VmError::Backend {
+                    backend: BACKEND_NAME,
+                    message: format!(
+                        "failed probing berth-vmhost capabilities before shutting down VM '{}'; refusing partial guest shutdown without confirmed `runtime_bound_shutdown` support",
+                        handle.vm_id
+                    ),
+                });
+            };
+            if !cache.runtime_bound_shutdown {
+                return Err(VmError::Backend {
+                    backend: BACKEND_NAME,
+                    message: format!(
+                        "running berth-vmhost daemon does not support runtime-bound shutdown (`runtime_bound_shutdown`) required to safely stop VM '{}'; upgrade berth-vmhost first",
+                        handle.vm_id
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn force_kill(&self, handle: &VmHandle) -> Result<(), VmError> {
-        let resp = self.send_control_rpc(&HcsControlRequest::ShutdownVm {
+        // R4 P1-12 / R5 P1-06: ALWAYS require a non-empty `runtime_id` on HCS
+        // forced termination and send the distinct `ShutdownVmBound` op so NEITHER
+        // legacy pre-8.14.0 daemons NOR missing-RuntimeId inventory races can EVER
+        // terminate an unrelated replacement VM!
+        let runtime_id = handle.runtime_id.trim();
+        if runtime_id.is_empty() {
+            return Err(VmError::LockConflict(format!(
+                "refusing identity-unbound forced termination for HCS VM '{}' without a verified runtime_id",
+                handle.vm_id
+            )));
+        }
+        let req = HcsControlRequest::ShutdownVmBound {
             vm_id: handle.vm_id.clone(),
             force: true,
             persisted_only: false,
-        })?;
+            expected_runtime_id: runtime_id.to_string(),
+        };
+        let resp = self.send_control_rpc(&req)?;
         match resp {
             HcsControlResponse::VmStopped { .. } => {
                 self.handles

@@ -304,6 +304,7 @@ fn hcs_backend_wave1_auth_codec_pipe_validation_and_spec() {
             vm_id: "vm-hcs-1".into(),
             force: false,
             persisted_only: false,
+            expected_runtime_id: Some("rt-hcs-1".into()),
         },
         HcsControlRequest::ListVms,
     ];
@@ -1905,6 +1906,7 @@ impl AgentAdapter for MockFifthAdapter {
             exit_code,
             usage: None,
             raw_events: Vec::new(),
+            stderr: None,
         }
     }
 
@@ -1984,20 +1986,14 @@ async fn exec_orchestrator_depth_guard_serialization_timeout_parallelism_and_fif
     let fake_live = Arc::new(FakeVmBackend::new());
     fake_live.set_guest_hook(Arc::new(|_handle, guest_tr| {
         tokio::spawn(async move {
-            let mut ctrl_stream = None;
-            let mut exec_stream = None;
-            while ctrl_stream.is_none() || exec_stream.is_none() {
+            let ctrl = loop {
                 let Some(s) = guest_tr.accept_channel().await else {
                     return;
                 };
-                match s.channel() {
-                    ChannelKind::Control => ctrl_stream = Some(s),
-                    ChannelKind::Exec => exec_stream = Some(s),
-                    _ => {}
+                if s.channel() == ChannelKind::Control {
+                    break s;
                 }
-            }
-            let ctrl = ctrl_stream.unwrap();
-            let exec = exec_stream.unwrap();
+            };
             let start = ctrl.recv_control().await.unwrap().unwrap();
             let (session_id, agent, env) = match start.payload {
                 ControlMessage::StartSession {
@@ -2010,6 +2006,26 @@ async fn exec_orchestrator_depth_guard_serialization_timeout_parallelism_and_fif
             };
             assert_eq!(agent, "opencode");
             assert!(!env.contains_key(HOST_CALL_DEPTH_ENV));
+            ctrl.send_control(&ControlEnvelope::new(
+                start.id,
+                ControlMessage::SessionStarted {
+                    session_id: session_id.clone(),
+                    pid: 101,
+                },
+            ))
+            .await
+            .unwrap();
+            let exec = loop {
+                let Some(s) = guest_tr.accept_channel().await else {
+                    return;
+                };
+                if s.channel() == ChannelKind::Exec {
+                    break s;
+                }
+            };
+            let bind_raw = exec.recv().await.unwrap().unwrap_or_default();
+            let bind_val: serde_json::Value = serde_json::from_slice(&bind_raw).unwrap();
+            assert_eq!(bind_val["session_id"].as_str(), Some(session_id.as_str()));
             let stdin_bytes = exec.recv().await.unwrap().unwrap_or_default();
             let reply = format!(
                 "guest-ran:{}:{}",
@@ -2024,6 +2040,7 @@ async fn exec_orchestrator_depth_guard_serialization_timeout_parallelism_and_fif
                     session_id,
                     exit_code: 0,
                     signal: None,
+                    stderr: None,
                 },
             ))
             .await
@@ -3546,19 +3563,14 @@ async fn exec_demux_concurrent_sessions_eof_error_cancel_guard_timeout_depth_and
     //    NEVER consume or drop each other's control events!
     let (host_tr, guest_tr) = GuestTransport::duplex_pair(128 * 1024).unwrap();
     let guest_demux = tokio::spawn(async move {
-        let mut ctrl_stream = None;
-        let mut exec_streams = Vec::new();
-        while ctrl_stream.is_none() || exec_streams.len() < 2 {
+        let ctrl = loop {
             let Some(s) = guest_tr.accept_channel().await else {
-                break;
+                return;
             };
-            match s.channel() {
-                ChannelKind::Control => ctrl_stream = Some(s),
-                ChannelKind::Exec => exec_streams.push(s),
-                _ => {}
+            if s.channel() == ChannelKind::Control {
+                break s;
             }
-        }
-        let ctrl = ctrl_stream.unwrap();
+        };
         let mut started = Vec::new();
         while started.len() < 2 {
             let env = ctrl.recv_control().await.unwrap().unwrap();
@@ -3566,21 +3578,8 @@ async fn exec_demux_concurrent_sessions_eof_error_cancel_guard_timeout_depth_and
                 started.push((env.id, session_id));
             }
         }
-
-        // Complete both exec streams
-        for s in exec_streams {
-            let input = s.recv().await.unwrap().unwrap_or_default();
-            s.send(Bytes::from(format!(
-                "echo:{}",
-                String::from_utf8_lossy(&input)
-            )))
-            .await
-            .unwrap();
-            s.finish().await.unwrap();
-        }
-
-        // Send interleaved reverse-order control events matched by exact session_id:
-        // SessionStarted(B), SessionStarted(A), SessionExited(B, code=7), SessionExited(A, code=0).
+        // Send interleaved reverse-order SessionStarted events matched by exact session_id
+        // BEFORE accepting Exec streams (matching real berth-guestd registration order!).
         let (id_a, sid_a) = started
             .iter()
             .find(|(_, sid)| sid == "sess-A")
@@ -3607,12 +3606,41 @@ async fn exec_demux_concurrent_sessions_eof_error_cancel_guard_timeout_depth_and
         ))
         .await
         .unwrap();
+
+        let mut exec_streams = Vec::new();
+        while exec_streams.len() < 2 {
+            let Some(s) = guest_tr.accept_channel().await else {
+                break;
+            };
+            if s.channel() == ChannelKind::Exec {
+                exec_streams.push(s);
+            }
+        }
+
+        // Complete both exec streams (consume StreamBind header first!)
+        for s in exec_streams {
+            let bind_raw = s.recv().await.unwrap().unwrap_or_default();
+            let bind_val: serde_json::Value = serde_json::from_slice(&bind_raw).unwrap();
+            assert!(bind_val.get("session_id").is_some());
+            let input = s.recv().await.unwrap().unwrap_or_default();
+            s.send(Bytes::from(format!(
+                "echo:{}",
+                String::from_utf8_lossy(&input)
+            )))
+            .await
+            .unwrap();
+            s.finish().await.unwrap();
+        }
+
+        // Send interleaved reverse-order SessionExited events matched by exact session_id:
+        // SessionExited(B, code=7), SessionExited(A, code=0).
         ctrl.send_control(&ControlEnvelope::new(
             *id_b,
             ControlMessage::SessionExited {
                 session_id: sid_b.clone(),
                 exit_code: 7,
                 signal: None,
+                stderr: None,
             },
         ))
         .await
@@ -3623,6 +3651,7 @@ async fn exec_demux_concurrent_sessions_eof_error_cancel_guard_timeout_depth_and
                 session_id: sid_a.clone(),
                 exit_code: 0,
                 signal: None,
+                stderr: None,
             },
         ))
         .await
@@ -3699,21 +3728,37 @@ async fn exec_demux_concurrent_sessions_eof_error_cancel_guard_timeout_depth_and
     // 2. Control EOF without explicit SessionExited MUST fail as transport error (NEVER exit 0)!
     let (host_eof, guest_eof) = GuestTransport::duplex_pair(64 * 1024).unwrap();
     let guest_eof_task = tokio::spawn(async move {
-        let mut ctrl = None;
-        let mut exec = None;
-        while ctrl.is_none() || exec.is_none() {
+        let ctrl = loop {
             let Some(s) = guest_eof.accept_channel().await else {
-                break;
+                return;
             };
-            match s.channel() {
-                ChannelKind::Control => ctrl = Some(s),
-                ChannelKind::Exec => exec = Some(s),
-                _ => {}
+            if s.channel() == ChannelKind::Control {
+                break s;
             }
-        }
-        let ctrl = ctrl.unwrap();
-        let exec = exec.unwrap();
-        let _start = ctrl.recv_control().await.unwrap().unwrap();
+        };
+        let start = ctrl.recv_control().await.unwrap().unwrap();
+        let sid = match start.payload {
+            ControlMessage::StartSession { session_id, .. } => session_id,
+            other => panic!("expected StartSession, got {other:?}"),
+        };
+        ctrl.send_control(&ControlEnvelope::new(
+            start.id,
+            ControlMessage::SessionStarted {
+                session_id: sid,
+                pid: 102,
+            },
+        ))
+        .await
+        .unwrap();
+        let exec = loop {
+            let Some(s) = guest_eof.accept_channel().await else {
+                return;
+            };
+            if s.channel() == ChannelKind::Exec {
+                break s;
+            }
+        };
+        let _bind = exec.recv().await;
         let _ = exec.recv().await;
         exec.send(Bytes::from_static(b"partial-output"))
             .await
@@ -3916,6 +3961,7 @@ async fn exec_demux_concurrent_sessions_eof_error_cancel_guard_timeout_depth_and
                 exit_code,
                 usage: None,
                 raw_events: Vec::new(),
+                stderr: None,
             }
         }
         fn workflow_assets(&self) -> WorkflowAssetSpec {
@@ -3937,21 +3983,34 @@ async fn exec_demux_concurrent_sessions_eof_error_cancel_guard_timeout_depth_and
     fake_bind.set_guest_hook(Arc::new(move |_handle, guest_tr| {
         let synced = Arc::clone(&synced_cb);
         tokio::spawn(async move {
-            let mut ctrl = None;
-            let mut exec = None;
-            while ctrl.is_none() || exec.is_none() {
+            let ctrl = loop {
                 let Some(s) = guest_tr.accept_channel().await else {
                     return;
                 };
-                match s.channel() {
-                    ChannelKind::Control => ctrl = Some(s),
-                    ChannelKind::Exec => exec = Some(s),
-                    _ => {}
+                if s.channel() == ChannelKind::Control {
+                    break s;
                 }
-            }
-            let ctrl = ctrl.unwrap();
-            let exec = exec.unwrap();
-            let env1 = ctrl.recv_control().await.unwrap().unwrap();
+            };
+            let env0 = ctrl.recv_control().await.unwrap().unwrap();
+            let env1 = match env0.payload {
+                ControlMessage::Hello { .. } => {
+                    ctrl.send_control(&ControlEnvelope::new(
+                        env0.id,
+                        ControlMessage::HelloAck {
+                            vm_epoch: 0,
+                            guest_version: "test".into(),
+                            capabilities: vec![
+                                "workflow-assets".into(),
+                                "workflow-sync-truncated".into(),
+                            ],
+                        },
+                    ))
+                    .await
+                    .unwrap();
+                    ctrl.recv_control().await.unwrap().unwrap()
+                }
+                _ => env0,
+            };
             let session_id = match env1.payload {
                 ControlMessage::StartSession {
                     session_id,
@@ -3971,13 +4030,52 @@ async fn exec_demux_concurrent_sessions_eof_error_cancel_guard_timeout_depth_and
                 }
                 other => panic!("expected StartSession, got {other:?}"),
             };
+            ctrl.send_control(&ControlEnvelope::new(
+                env1.id,
+                ControlMessage::SessionStarted {
+                    session_id: session_id.clone(),
+                    pid: 103,
+                },
+            ))
+            .await
+            .unwrap();
             let env2 = ctrl.recv_control().await.unwrap().unwrap();
             match env2.payload {
                 ControlMessage::WorkflowAssetSync { files, .. } => {
                     *synced.lock().unwrap() = files.into_iter().map(|f| f.rel_path).collect();
                 }
-                other => panic!("expected WorkflowAssetSync for config_patches + extra prompt files, got {other:?}"),
+                other => panic!(
+                    "expected WorkflowAssetSync for config_patches + extra prompt files, got {other:?}"
+                ),
             }
+            let env3 = ctrl.recv_control().await.unwrap().unwrap();
+            match env3.payload {
+                ControlMessage::Hello { .. } => {
+                    ctrl.send_control(&ControlEnvelope::new(
+                        env3.id,
+                        ControlMessage::HelloAck {
+                            vm_epoch: 0,
+                            guest_version: "test".into(),
+                            capabilities: vec![
+                                "workflow-assets".into(),
+                                "workflow-sync-truncated".into(),
+                            ],
+                        },
+                    ))
+                    .await
+                    .unwrap();
+                }
+                other => panic!("expected WorkflowAssetSync completion Hello fence, got {other:?}"),
+            }
+            let exec = loop {
+                let Some(s) = guest_tr.accept_channel().await else {
+                    return;
+                };
+                if s.channel() == ChannelKind::Exec {
+                    break s;
+                }
+            };
+            let _bind = exec.recv().await;
             let _ = exec.recv().await;
             exec.send(Bytes::from_static(b"multi-ok")).await.unwrap();
             exec.finish().await.unwrap();
@@ -3987,6 +4085,7 @@ async fn exec_demux_concurrent_sessions_eof_error_cancel_guard_timeout_depth_and
                     session_id,
                     exit_code: 0,
                     signal: None,
+                    stderr: None,
                 },
             ))
             .await
@@ -4394,7 +4493,137 @@ if n >= 2:
         .open_transport(&handle)
         .expect("transient AF_HYPERV connect error should retry and succeed on attempt 2");
     assert_eq!(fs::read_to_string(&counter_file).unwrap().trim(), "2");
+    // R8 P1-03: Legacy StreamReady (omitting `features`) MUST fail closed so
+    // truncated workflow sync is disabled when a pre-8.14.0 relay could strip it.
+    transport.set_guest_capabilities(vec!["workflow-sync-truncated".to_string()]);
+    assert!(
+        !transport.supports_workflow_sync_truncated(),
+        "legacy HCS StreamReady without workflow_sync_truncated feature MUST fail closed"
+    );
     transport.close().await;
+
+    // Modern StreamReady advertising `workflow_sync_truncated` enables end-to-end support.
+    let modern_script = tmp.path().join("mock-bridge-modern-features.py");
+    fs::write(
+        &modern_script,
+        r#"#!/usr/bin/env python3
+import json, struct, sys, time
+hdr = sys.stdin.buffer.read(4)
+length = struct.unpack(">I", hdr)[0]
+_req = sys.stdin.buffer.read(length)
+resp = {
+    "status": "stream_ready",
+    "vm_id": "vm-retry",
+    "runtime_id": "1122",
+    "port": 5000,
+    "service_guid": "00001388-facb-11e6-bd58-64006a7986d3",
+    "features": ["warm_vm", "multi_session", "runtime_bound_shutdown", "workflow_sync_truncated"],
+}
+payload = json.dumps(resp).encode("utf-8")
+sys.stdout.buffer.write(struct.pack(">I", len(payload)) + payload)
+sys.stdout.buffer.flush()
+time.sleep(0.3)
+"#,
+    )
+    .unwrap();
+    let mut mod_perms = fs::metadata(&modern_script).unwrap().permissions();
+    mod_perms.set_mode(0o755);
+    fs::set_permissions(&modern_script, mod_perms).unwrap();
+    let modern_backend = HcsBackend::new(HcsConfig {
+        bridge_exe_path: Some(modern_script),
+        mode_override: Some(HcsExecutionMode::Wsl2Bridge),
+        connect_timeout_ms: 2_000,
+        boot_wait_timeout_ms: 3_000,
+        ..HcsConfig::default()
+    });
+    let modern_tr = modern_backend
+        .open_transport(&handle)
+        .expect("modern StreamReady with features should open cleanly");
+    assert!(
+        !modern_tr.supports_workflow_sync_truncated(),
+        "must still require guest capability even when relay advertises workflow_sync_truncated"
+    );
+    modern_tr.set_guest_capabilities(vec!["workflow-sync-truncated".to_string()]);
+    assert!(
+        modern_tr.supports_workflow_sync_truncated(),
+        "modern HCS relay + modern guest MUST advertise workflow_sync_truncated"
+    );
+    assert!(
+        modern_tr.supports_runtime_bound_shutdown(),
+        "modern HCS StreamReady advertising runtime_bound_shutdown MUST bind true"
+    );
+    modern_tr.close().await;
+
+    // R9 P1-05: Modern `Pong` (caching `runtime_bound_shutdown = true`) followed
+    // by a legacy daemon taking over before `OpenHvSocket` (`StreamReady` omitting
+    // `features`) MUST bind `supports_runtime_bound_shutdown() == false`, AND a
+    // subsequent `preflight_shutdown_capability` MUST re-probe fresh (rejecting
+    // the stale affirmative cache)!
+    let switch_counter = tmp.path().join("switch_attempts.txt");
+    let switch_script = tmp.path().join("mock-bridge-modern-to-legacy.py");
+    fs::write(
+        &switch_script,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, struct, sys, time
+counter_path = {counter_path:?}
+try:
+    with open(counter_path, "r") as f:
+        n = int(f.read().strip())
+except FileNotFoundError:
+    n = 0
+n += 1
+with open(counter_path, "w") as f:
+    f.write(str(n))
+hdr = sys.stdin.buffer.read(4)
+length = struct.unpack(">I", hdr)[0]
+req = json.loads(sys.stdin.buffer.read(length).decode("utf-8"))
+if req.get("op") == "ping":
+    feats = ["warm_vm", "multi_session", "runtime_bound_shutdown", "workflow_sync_truncated"] if n == 1 else ["warm_vm", "multi_session"]
+    resp = {{"status": "pong", "nonce": req.get("nonce", ""), "owner_sid": "S-1-5-21-1", "caller_sid": "S-1-5-21-1", "pipe": r"\\.\pipe\Berth\vmhost", "auth_verified": True, "features": feats}}
+else:
+    resp = {{"status": "stream_ready", "vm_id": "vm-retry", "runtime_id": "1122", "port": 5000, "service_guid": "00001388-facb-11e6-bd58-64006a7986d3"}}
+payload = json.dumps(resp).encode("utf-8")
+sys.stdout.buffer.write(struct.pack(">I", len(payload)) + payload)
+sys.stdout.buffer.flush()
+if req.get("op") != "ping":
+    time.sleep(0.3)
+"#,
+            counter_path = switch_counter.display().to_string(),
+        ),
+    )
+    .unwrap();
+    let mut sw_perms = fs::metadata(&switch_script).unwrap().permissions();
+    sw_perms.set_mode(0o755);
+    fs::set_permissions(&switch_script, sw_perms).unwrap();
+    let switch_backend = HcsBackend::new(HcsConfig {
+        bridge_exe_path: Some(switch_script),
+        mode_override: Some(HcsExecutionMode::Wsl2Bridge),
+        connect_timeout_ms: 2_000,
+        boot_wait_timeout_ms: 3_000,
+        ..HcsConfig::default()
+    });
+    // Populate affirmative cache via attempt 1 (modern Pong).
+    assert!(switch_backend.supports_persistent_warm_vm());
+    // Attempt 2: OpenHvSocket hits legacy daemon -> StreamReady omits features!
+    let legacy_tr = switch_backend
+        .open_transport(&handle)
+        .expect("open_transport against legacy StreamReady should succeed");
+    assert!(
+        !legacy_tr.supports_runtime_bound_shutdown(),
+        "R9 P1-05: legacy StreamReady MUST override stale Pong cache and withhold shutdown authorization"
+    );
+    legacy_tr.close().await;
+    // Attempt 3: preflight_shutdown_capability MUST re-probe fresh (rejecting stale cache)!
+    let preflight_err = switch_backend
+        .preflight_shutdown_capability(&handle, false)
+        .expect_err(
+            "R9 P1-05: fresh preflight must reject legacy daemon despite recent modern Pong cache",
+        );
+    assert!(
+        preflight_err.to_string().contains("runtime_bound_shutdown"),
+        "unexpected preflight error: {preflight_err}"
+    );
 
     // Non-transient error ("unknown VM") MUST NOT retry!
     let fatal_counter = tmp.path().join("fatal_attempts.txt");
@@ -8799,9 +9028,9 @@ fn claude_boundary_compiler_filters_statusline_marketplaces_plugins_hooks_and_mo
         parsed.get("model").is_none(),
         "host model 'fable' must be omitted by default"
     );
-    assert!(
-        parsed.get("statusLine").is_none(),
-        "unprojected host statusLine outside ~/.claude must be omitted so VM built-in statusline wins"
+    assert_eq!(
+        parsed["statusLine"]["command"], "python3 -B /opt/tools/statusline/claude.py",
+        "unprojected host statusLine outside ~/.claude must explicitly fall back to VM built-in statusline"
     );
     assert_eq!(
         parsed["extraKnownMarketplaces"],
@@ -8922,7 +9151,10 @@ fn claude_boundary_compiler_filters_statusline_marketplaces_plugins_hooks_and_mo
     )
     .unwrap();
     assert_eq!(node_sl_val["theme"], "light");
-    assert!(node_sl_val.get("statusLine").is_none());
+    assert_eq!(
+        node_sl_val["statusLine"]["command"], "python3 -B /opt/tools/statusline/claude.py",
+        "rejected host statusLine must explicitly fall back to built-in guest statusline"
+    );
 
     // Even an EXISTING host file under `~/.claude/venv/bin/python3` must NOT qualify
     // as a guest system interpreter or be projected as a statusline script.
@@ -8972,9 +9204,9 @@ fn claude_boundary_compiler_filters_statusline_marketplaces_plugins_hooks_and_mo
                 .unwrap(),
         )
         .unwrap();
-        assert!(
-            val.get("statusLine").is_none(),
-            "statusLine must be omitted for unsupported command: {bogus_cmd}"
+        assert_eq!(
+            val["statusLine"]["command"], "python3 -B /opt/tools/statusline/claude.py",
+            "unsupported host statusLine must explicitly fall back to built-in guest statusline for: {bogus_cmd}"
         );
     }
 }
@@ -12582,4 +12814,390 @@ async fn multi_session_shutdown_requires_affirmative_shutdown_ready_without_loca
     assert_eq!(backend_b.graceful_calls.load(Ordering::SeqCst), 1);
     assert_eq!(backend_b.force_kills.load(Ordering::SeqCst), 0);
     assert!(!fake_b.is_running("vm-r8-2b"));
+}
+
+#[test]
+fn p1_04_p2_22_claude_settings_fallback_statusline_and_safe_field_projection() {
+    use crate::vm::assets::build_sanitized_claude_settings_assets_with_options;
+    use base64::Engine as _;
+
+    let tmp = TempDir::new().unwrap();
+    let host_home = tmp.path().join("home");
+    fs::create_dir_all(&host_home).unwrap();
+
+    // Even when host `~/.claude/settings.json` does NOT exist at all, we still emit
+    // `workstation-settings.json` with the built-in guest statusLine!
+    let missing_assets =
+        build_sanitized_claude_settings_assets_with_options(&host_home, true, false, None).unwrap();
+    assert_eq!(missing_assets.len(), 1);
+    let missing_val: serde_json::Value = serde_json::from_slice(
+        &base64::engine::general_purpose::STANDARD
+            .decode(&missing_assets[0].data_b64)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        missing_val["statusLine"]["command"],
+        "python3 -B /opt/tools/statusline/claude.py"
+    );
+
+    // Safe `modelSettings`, `pluginConfigs`, and `skipDangerousModePermissionPrompt`
+    // survive sanitization while secrets & host-path leaks are stripped.
+    let claude_dir = host_home.join(".claude");
+    fs::create_dir_all(&claude_dir).unwrap();
+    fs::write(
+        claude_dir.join("settings.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "skipDangerousModePermissionPrompt": true,
+            "modelSettings": {
+                "claude-sonnet-4-5": { "maxTokens": 8192 },
+                "leaked": { "path": "/Users/alice/secret-key.pem" }
+            },
+            "pluginConfigs": {
+                "safe-plugin": { "enabled": true, "mode": "compact" },
+                "secret-plugin": { "token": "sk-ant-api03-1234567890abcdefghijklmnop" },
+                "nested-safe-outer": { "nested": { "apiKey": "plain-unprefixed-value" } }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let assets =
+        build_sanitized_claude_settings_assets_with_options(&host_home, true, false, None).unwrap();
+    let val: serde_json::Value = serde_json::from_slice(
+        &base64::engine::general_purpose::STANDARD
+            .decode(&assets[0].data_b64)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(val["skipDangerousModePermissionPrompt"], true);
+    assert_eq!(val["modelSettings"]["claude-sonnet-4-5"]["maxTokens"], 8192);
+    assert!(val["modelSettings"].get("leaked").is_none());
+    assert_eq!(val["pluginConfigs"]["safe-plugin"]["enabled"], true);
+    assert!(val["pluginConfigs"].get("secret-plugin").is_none());
+    assert!(
+        val["pluginConfigs"].get("nested-safe-outer").is_none(),
+        "nested secret-named key inside pluginConfigs MUST be recursively rejected even with safe outer key"
+    );
+    assert_eq!(
+        val["statusLine"]["command"],
+        "python3 -B /opt/tools/statusline/claude.py"
+    );
+}
+
+#[test]
+fn p1_18_image_store_publish_with_policy_rejects_older_generation_downgrade() {
+    let tmp = TempDir::new().unwrap();
+    let store = ImageStore::open(tmp.path().join("img-store"));
+
+    let s_new = tmp.path().join("stage-new");
+    let s_old = tmp.path().join("stage-old");
+    let mut m_new = create_test_generation(&s_new, "gen-20261230-new", false);
+    let mut m_old = create_test_generation(&s_old, "gen-20261229-old", false);
+    m_new.created_at = "2026-12-30T12:00:00Z".to_string();
+    m_old.created_at = "2026-12-29T12:00:00Z".to_string();
+
+    store
+        .publish_with_policy(&m_new, Some(&s_new), None, false)
+        .expect("publishing newer generation succeeds");
+
+    let err = store
+        .publish_with_policy(&m_old, Some(&s_old), None, false)
+        .expect_err(
+            "older generation MUST be rejected inside store lock when allow_downgrade=false",
+        );
+    assert!(
+        err.to_string().contains("rollback protection"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        store.read_active().unwrap().unwrap().active,
+        "gen-20261230-new"
+    );
+}
+
+#[tokio::test]
+async fn r4_p1_14_guest_transport_exec_cancels_started_session_on_workflow_rejection() {
+    let (host_tr, guest_tr) = GuestTransport::duplex_pair(64 * 1024).unwrap();
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let exec_opened = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancelled_srv = Arc::clone(&cancelled);
+    let exec_opened_srv = Arc::clone(&exec_opened);
+
+    let guest_task = tokio::spawn(async move {
+        let ctrl = loop {
+            let Some(s) = guest_tr.accept_channel().await else {
+                return;
+            };
+            if s.channel() == ChannelKind::Control {
+                break s;
+            }
+        };
+        // Watch in parallel whether any unexpected `ChannelKind::Exec` is ever opened.
+        let guest_tr_watch = guest_tr.clone();
+        let exec_watch = tokio::spawn(async move {
+            while let Some(s) = guest_tr_watch.accept_channel().await {
+                if s.channel() == ChannelKind::Exec {
+                    exec_opened_srv.store(true, Ordering::SeqCst);
+                }
+            }
+        });
+
+        let env0 = ctrl.recv_control().await.unwrap().unwrap();
+        assert!(matches!(env0.payload, ControlMessage::Hello { .. }));
+        ctrl.send_control(&ControlEnvelope::new(
+            env0.id,
+            ControlMessage::HelloAck {
+                vm_epoch: 0,
+                guest_version: "test".into(),
+                capabilities: vec!["workflow-assets".into(), "workflow-sync-truncated".into()],
+            },
+        ))
+        .await
+        .unwrap();
+
+        let env1 = ctrl.recv_control().await.unwrap().unwrap();
+        let sid = match env1.payload {
+            ControlMessage::StartSession { session_id, .. } => session_id,
+            other => panic!("expected StartSession, got {other:?}"),
+        };
+        ctrl.send_control(&ControlEnvelope::new(
+            env1.id,
+            ControlMessage::SessionStarted {
+                session_id: sid.clone(),
+                pid: 4242,
+            },
+        ))
+        .await
+        .unwrap();
+
+        let env2 = ctrl.recv_control().await.unwrap().unwrap();
+        assert!(matches!(
+            env2.payload,
+            ControlMessage::WorkflowAssetSync { .. }
+        ));
+        ctrl.send_control(&ControlEnvelope::new(
+            env2.id,
+            ControlMessage::Error {
+                code: "E_WORKFLOW_ASSET".into(),
+                message: "simulated rejection".into(),
+            },
+        ))
+        .await
+        .unwrap();
+
+        // Keep shared transport open and await CancelSession!
+        while let Ok(Some(env)) = ctrl.recv_control().await {
+            if matches!(
+                env.payload,
+                ControlMessage::CancelSession { ref session_id } if session_id == &sid
+            ) {
+                cancelled_srv.store(true, Ordering::SeqCst);
+                break;
+            }
+        }
+        exec_watch.abort();
+        guest_tr.close().await;
+    });
+
+    let lease = VmSessionLease {
+        account_key: "acct-r4-p1-14".into(),
+        session_id: "sess-r4-p1-14".into(),
+        handle: VmHandle {
+            vm_id: "vm-r4-p1-14".into(),
+            account_key: "acct-r4-p1-14".into(),
+            backend_name: "fake".into(),
+            generation_id: "gen-1".into(),
+            runtime_id: "rt-1".into(),
+            control_endpoint: "memory://vm-r4-p1-14".into(),
+            vsock_cid: Some(3),
+            vsock_port: 5000,
+            pid: Some(1),
+            created_at_unix: 0,
+        },
+        transport: host_tr.clone(),
+    };
+    let inv = CompiledExecInvocation {
+        session_id: "sess-r4-p1-14".into(),
+        agent_id: "codex".into(),
+        guest_cwd: "/workspace".into(),
+        plan: ExecPlan {
+            argv: vec!["codex".into()],
+            stdin_payload: Some("hi".into()),
+            extra_env: BTreeMap::new(),
+            read_only_workspace: true,
+            workstation_enabled: false,
+        },
+        gateway_binding: GatewayBinding::default(),
+        prompt_injection: PromptInjection::default(),
+        guest_env: BTreeMap::new(),
+        unset_env: Vec::new(),
+        config_patches: vec![crate::agent_adapter::GuestConfigFile::replace(
+            "/home/dev/.codex/config.toml",
+            "model = \"gpt-5\"\n",
+            0o600,
+        )],
+        subprocess_scrub_keys: Vec::new(),
+        next_host_call_depth: 1,
+        host_child_env: BTreeMap::new(),
+        gateway_loopback_port: 18080,
+        session_token: "tok".into(),
+        timezone: None,
+        locale: None,
+        strict_region: false,
+        workstation_host_os: None,
+        workstation_host_arch: None,
+        workstation_shell: None,
+        workstation_mode: None,
+        ephemeral_session_mount_relpath: None,
+    };
+
+    let err = GuestTransportExecDriver
+        .run_exec(&lease, &inv, Duration::from_secs(3))
+        .await
+        .expect_err("E_WORKFLOW_ASSET must fail run_exec");
+    assert!(err.to_string().contains("E_WORKFLOW_ASSET"));
+
+    tokio::time::timeout(Duration::from_secs(2), guest_task)
+        .await
+        .expect("guest task should observe CancelSession")
+        .unwrap();
+    assert!(
+        cancelled.load(Ordering::SeqCst),
+        "post-SessionStarted workflow rejection MUST send CancelSession"
+    );
+    assert!(
+        !exec_opened.load(Ordering::SeqCst),
+        "ChannelKind::Exec MUST NOT be opened after WorkflowAssetSync rejection"
+    );
+    host_tr.close().await;
+}
+
+#[tokio::test]
+async fn r7_p1_02_warm_vm_recycle_preflights_shutdown_capability_before_guest_shutdown() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct LegacyRecycleBackend {
+        open_transport_called: AtomicBool,
+        shutdown_called: AtomicBool,
+    }
+    impl VmBackend for LegacyRecycleBackend {
+        fn name(&self) -> &'static str {
+            "hcs"
+        }
+        fn probe_host(&self) -> HostVmCapabilities {
+            HostVmCapabilities {
+                backend_name: "hcs",
+                available: true,
+                platform: "windows".into(),
+                arch: "x86_64".into(),
+                kvm_available: false,
+                hcs_available: true,
+                apple_vz_available: false,
+                is_wsl2: false,
+                details: Vec::new(),
+                remediation: None,
+            }
+        }
+        fn supports_persistent_warm_vm(&self) -> bool {
+            true
+        }
+        fn inspect_warm_vm(&self, vm_id: &str) -> Result<Option<WarmVmInfo>, VmError> {
+            Ok(Some(WarmVmInfo {
+                vm_id: vm_id.to_string(),
+                runtime_id: "rt-old-legacy".into(),
+                state: "Running".into(),
+                generation_id: Some("gen-old".into()),
+                regional_profile: None,
+                spec_digest: "old-digest".into(),
+                active_connections: 0,
+                activity_known: true,
+                last_used_unix: 100,
+                prewarmed: true,
+                has_unpreserved_projection: false,
+                control_endpoint: Some("\\\\.\\pipe\\berth-vmhost-test".into()),
+            }))
+        }
+        fn warm_vm_matches_spec(
+            &self,
+            _warm: &WarmVmInfo,
+            _spec: &AccountVmSpec,
+        ) -> Result<bool, VmError> {
+            Ok(false) // drifted -> triggers automatic recycle!
+        }
+        fn ensure_vm(&self, _spec: &AccountVmSpec) -> Result<VmHandle, VmError> {
+            unreachable!("preflight must fail before booting replacement VM")
+        }
+        fn open_transport(&self, _handle: &VmHandle) -> Result<GuestTransport, VmError> {
+            self.open_transport_called.store(true, Ordering::SeqCst);
+            unreachable!("preflight must fail BEFORE opening guest transport for Shutdown")
+        }
+        fn configure_memory(
+            &self,
+            _handle: &VmHandle,
+            _policy: &MemoryPolicy,
+        ) -> Result<(), VmError> {
+            Ok(())
+        }
+        fn shutdown_graceful(
+            &self,
+            _handle: &VmHandle,
+            _fstrim: bool,
+            _grace: Duration,
+        ) -> Result<(), VmError> {
+            self.shutdown_called.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn preflight_shutdown_capability(
+            &self,
+            handle: &VmHandle,
+            _force: bool,
+        ) -> Result<(), VmError> {
+            Err(VmError::Backend {
+                backend: "hcs",
+                message: format!(
+                    "running berth-vmhost daemon does not support runtime_bound_shutdown for '{}'",
+                    handle.vm_id
+                ),
+            })
+        }
+        fn force_kill(&self, _handle: &VmHandle) -> Result<(), VmError> {
+            unreachable!()
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home_img = tmp.path().join("home.img");
+    fs::write(&home_img, b"stub").unwrap();
+    let mock = Arc::new(LegacyRecycleBackend {
+        open_transport_called: AtomicBool::new(false),
+        shutdown_called: AtomicBool::new(false),
+    });
+    let mgr = VmManager::new(
+        mock.clone() as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    );
+    let mut spec = sample_spec(
+        tmp.path(),
+        "acct-legacy-recycle",
+        "vm-acct-legacy-recycle",
+        Duration::from_secs(60),
+    );
+    spec.layers.home_disk_path = home_img;
+    let err = mgr.acquire_session(&spec, "s-r7-p1-02").await.expect_err(
+        "drifted warm VM on legacy vmhost lacking runtime_bound_shutdown must fail preflight",
+    );
+    assert!(
+        err.to_string().contains("runtime_bound_shutdown"),
+        "expected preflight capability error, got: {err}"
+    );
+    assert!(
+        !mock.open_transport_called.load(Ordering::SeqCst),
+        "automatic recycle MUST NOT open transport or send guest Shutdown when preflight fails"
+    );
+    assert!(
+        !mock.shutdown_called.load(Ordering::SeqCst),
+        "automatic recycle MUST NOT invoke host shutdown when preflight fails"
+    );
 }

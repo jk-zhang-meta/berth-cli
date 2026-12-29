@@ -808,6 +808,7 @@ exit 7
             session_id: "sess-pty".to_string(),
             exit_code: 0,
             signal: None,
+            stderr: None,
         }
     );
 
@@ -833,6 +834,7 @@ exit 7
                 mode: Some(0o444),
                 data_b64: BASE64_STD.encode(bad_bytes),
             }],
+            truncated: Some(false),
         },
     ))
     .await
@@ -1223,6 +1225,7 @@ async fn protocol_security_rejections_and_session_signal_forwarding() {
             session_id: "sess-sec".to_string(),
             exit_code: 0,
             signal: None,
+            stderr: None,
         }
     );
 
@@ -1652,10 +1655,12 @@ async fn exec_channel_clean_pipe_eof_and_stream_bind_over_mux() {
             session_id: "sess-exec-1".to_string(),
             exit_code: 0,
             signal: None,
+            stderr: Some("diagnostic-stderr\n".to_string()),
         }
     );
 
-    // 2. When stdout is empty and command fails on stderr, exec stream surfaces stderr error text.
+    // 2. When stdout is empty and command fails on stderr, stdout stays clean
+    //    (never polluting `-o`) and `SessionExited.stderr` surfaces the error text!
     let mut err_start = start_session_msg(
         "sess-exec-err",
         vec!["/bin/sh", "-c", "echo fatal-stderr >&2; exit 4"],
@@ -1693,7 +1698,11 @@ async fn exec_channel_clean_pipe_eof_and_stream_bind_over_mux() {
     {
         err_out.extend_from_slice(&chunk);
     }
-    assert_eq!(String::from_utf8_lossy(&err_out), "fatal-stderr\n");
+    assert_eq!(
+        String::from_utf8_lossy(&err_out),
+        "",
+        "stderr must stay separated from exec stdout stream"
+    );
 
     let exited_err = tokio::time::timeout(Duration::from_secs(5), ctrl.recv_control())
         .await
@@ -1706,6 +1715,7 @@ async fn exec_channel_clean_pipe_eof_and_stream_bind_over_mux() {
             session_id: "sess-exec-err".to_string(),
             exit_code: 4,
             signal: None,
+            stderr: Some("fatal-stderr\n".to_string()),
         }
     );
 
@@ -2642,6 +2652,7 @@ async fn two_clients_through_vm_mux_hub_run_isolated_concurrent_guest_sessions()
                     data_b64: BASE64_STD.encode(claude_rules),
                     mode: Some(0o444),
                 }],
+                truncated: Some(false),
             },
         ))
         .await
@@ -2671,6 +2682,7 @@ async fn two_clients_through_vm_mux_hub_run_isolated_concurrent_guest_sessions()
                     data_b64: BASE64_STD.encode(codex_rules),
                     mode: Some(0o444),
                 }],
+                truncated: Some(false),
             },
         ))
         .await
@@ -3006,6 +3018,190 @@ async fn guest_daemon_reaps_completed_stream_tasks_across_repeated_hub_reattachm
         daemon.tracked_stream_task_count()
     );
 
+    hub.close().await;
+    let _ = daemon_task.await;
+}
+
+#[tokio::test]
+async fn r9_p1_06_legacy_workflow_sync_frame_without_truncated_never_prunes_modern_guest() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let config = make_daemon_config(tmp.path());
+    fs::create_dir_all(&config.home_dir).expect("mkdir home");
+    let daemon = GuestDaemon::new(config, Arc::new(MockGuestOsOps::new()));
+    let (hub_up_io, guest_io) = tokio::io::duplex(256 * 1024);
+    let daemon_task = {
+        let d = Arc::clone(&daemon);
+        tokio::spawn(async move { d.serve_transport(guest_io).await })
+    };
+    // Route through real `VmMuxHub` to verify relay reserialization preserves
+    // `Some(false)`, `Some(true)`, AND `None` end-to-end!
+    let hub = berth_protocol::VmMuxHub::new(StreamMux::new_client(hub_up_io));
+    let (cli_io, hub_cli_io) = tokio::io::duplex(256 * 1024);
+    let serve = {
+        let h = Arc::clone(&hub);
+        tokio::spawn(async move { h.serve_client(hub_cli_io).await })
+    };
+
+    let mux = StreamMux::new_client(cli_io);
+    let ctrl = mux.open_stream(ChannelKind::Control).await.expect("ctrl");
+
+    ctrl.send_control(&ControlEnvelope::new(
+        1,
+        ControlMessage::StartSession {
+            session_id: "sess-legacy-wf".to_string(),
+            agent: "claude".to_string(),
+            argv: vec!["/bin/sleep".to_string(), "30".to_string()],
+            env: BTreeMap::new(),
+            guest_cwd: tmp.path().to_string_lossy().into_owned(),
+            term: "xterm-256color".to_string(),
+            cols: 80,
+            rows: 24,
+            workstation_enabled: false,
+            read_only_workspace: false,
+            prompt_file_path: None,
+            prompt_content: None,
+            gateway_loopback_port: 0,
+            session_token: "tok-legacy-wf".to_string(),
+            timezone: None,
+            locale: None,
+            strict_region: false,
+            workstation_host_os: None,
+            workstation_host_arch: None,
+            workstation_shell: None,
+            workstation_mode: None,
+            ephemeral_session_mount_relpath: None,
+        },
+    ))
+    .await
+    .expect("start");
+    let _ = ctrl.recv_control().await.expect("recv").expect("started");
+
+    // 1. Modern complete generation (`truncated: Some(false)`) through `VmMuxHub`.
+    let alpha = b"# Alpha\n";
+    let beta = b"# Beta\n";
+    ctrl.send_control(&ControlEnvelope::new(
+        2,
+        ControlMessage::WorkflowAssetSync {
+            session_id: "sess-legacy-wf".to_string(),
+            generation: 1,
+            files: vec![
+                SyncedAssetFile {
+                    rel_path: ".claude/skills/alpha/SKILL.md".to_string(),
+                    sha256_hex: sha256_hex(alpha),
+                    mode: Some(0o444),
+                    data_b64: BASE64_STD.encode(alpha),
+                },
+                SyncedAssetFile {
+                    rel_path: ".claude/skills/beta/SKILL.md".to_string(),
+                    sha256_hex: sha256_hex(beta),
+                    mode: Some(0o444),
+                    data_b64: BASE64_STD.encode(beta),
+                },
+            ],
+            truncated: Some(false),
+        },
+    ))
+    .await
+    .expect("gen1");
+    ctrl.send_control(&ControlEnvelope::new(
+        3,
+        ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            vm_epoch: 1,
+            account_key: "acct-leg".to_string(),
+            client_nonce: "fence-1".to_string(),
+        },
+    ))
+    .await
+    .expect("fence1");
+    let _ = ctrl.recv_control().await.expect("recv").expect("ack1");
+    let ctx = daemon.session_manager().get("sess-legacy-wf").expect("ctx");
+    assert!(
+        !ctx.last_workflow_truncated(),
+        "modern complete generation (`Some(false)`) relayed via VmMuxHub MUST permit pruning"
+    );
+
+    // 2. Raw legacy `87434fb` frame omitting `truncated` -> decoded as `None`
+    //    -> MUST set `last_workflow_truncated() == true` (fail closed, NEVER prune!).
+    let legacy_wire = serde_json::json!({
+        "id": 4,
+        "payload": {
+            "type": "workflow_asset_sync",
+            "session_id": "sess-legacy-wf",
+            "generation": 2,
+            "files": [{
+                "rel_path": ".claude/skills/alpha/SKILL.md",
+                "sha256_hex": sha256_hex(b"# Alpha2\n"),
+                "mode": 292,
+                "data_b64": BASE64_STD.encode(b"# Alpha2\n"),
+            }]
+        }
+    });
+    let legacy_env =
+        ControlEnvelope::decode_json_bytes(legacy_wire.to_string().as_bytes()).expect("decode");
+    ctrl.send_control(&legacy_env).await.expect("gen2");
+    ctrl.send_control(&ControlEnvelope::new(
+        5,
+        ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            vm_epoch: 1,
+            account_key: "acct-leg".to_string(),
+            client_nonce: "fence-2".to_string(),
+        },
+    ))
+    .await
+    .expect("fence2");
+    let _ = ctrl.recv_control().await.expect("recv").expect("ack2");
+    assert!(
+        ctx.last_workflow_truncated(),
+        "raw legacy WorkflowAssetSync frame omitting `truncated` MUST withhold pruning"
+    );
+
+    // 3. Modern explicitly truncated generation (`Some(true)`) through `VmMuxHub`.
+    ctrl.send_control(&ControlEnvelope::new(
+        6,
+        ControlMessage::WorkflowAssetSync {
+            session_id: "sess-legacy-wf".to_string(),
+            generation: 3,
+            files: vec![SyncedAssetFile {
+                rel_path: ".claude/skills/alpha/SKILL.md".to_string(),
+                sha256_hex: sha256_hex(b"# Alpha3\n"),
+                mode: Some(0o444),
+                data_b64: BASE64_STD.encode(b"# Alpha3\n"),
+            }],
+            truncated: Some(true),
+        },
+    ))
+    .await
+    .expect("gen3");
+    ctrl.send_control(&ControlEnvelope::new(
+        7,
+        ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            vm_epoch: 1,
+            account_key: "acct-leg".to_string(),
+            client_nonce: "fence-3".to_string(),
+        },
+    ))
+    .await
+    .expect("fence3");
+    let _ = ctrl.recv_control().await.expect("recv").expect("ack3");
+    assert!(
+        ctx.last_workflow_truncated(),
+        "modern truncated generation (`Some(true)`) relayed via VmMuxHub MUST withhold pruning"
+    );
+
+    let _ = ctrl
+        .send_control(&ControlEnvelope::new(
+            8,
+            ControlMessage::CancelSession {
+                session_id: "sess-legacy-wf".to_string(),
+            },
+        ))
+        .await;
+    drop(ctrl);
+    mux.close().await;
+    let _ = serve.await;
     hub.close().await;
     let _ = daemon_task.await;
 }

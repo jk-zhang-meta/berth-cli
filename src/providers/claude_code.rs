@@ -67,8 +67,11 @@ impl ClaudeCode {
     /// `~/.claude` when `CLAUDE_CONFIG_DIR` is set but empty.
     pub fn home_dir() -> Option<PathBuf> {
         for key in ["CLAUDE_HOME", "CLAUDE_CONFIG_DIR"] {
-            if let Some(value) = std::env::var_os(key).filter(|value| !value.is_empty()) {
-                return Some(PathBuf::from(value));
+            if let Some(value) = std::env::var_os(key)
+                && let Some(resolved) =
+                    crate::vm::host_session_store::resolve_provider_env_path(value)
+            {
+                return Some(resolved);
             }
         }
         dirs::home_dir().map(|h| h.join(".claude"))
@@ -170,6 +173,8 @@ impl ClaudeCode {
                     claude_home.display()
                 );
             }
+        } else {
+            crate::pipeline::create_private_dir_all(claude_home)?;
         }
         let projects_dir = claude_home.join("projects");
         if let Ok(meta) = std::fs::symlink_metadata(&projects_dir) {
@@ -185,7 +190,16 @@ impl ClaudeCode {
                 "missing target workspace path (pass `--workspace <DIR>` instead of defaulting to /tmp)"
             )
         })?;
-        self.write_session_into_projects_dir(&projects_dir, workspace_str, session, opts)
+        if !opts.force {
+            self.write_session_inner(
+                ClaudeWriteTarget::ProviderHome(claude_home),
+                workspace_str,
+                session,
+                opts,
+            )
+        } else {
+            self.write_session_into_projects_dir(&projects_dir, workspace_str, session, opts)
+        }
     }
 
     fn write_session_into_projects_dir(
@@ -285,6 +299,21 @@ impl ClaudeCode {
                     warnings: Vec::new(),
                 })
             }
+            ClaudeWriteTarget::ProviderHome(claude_home_dir) => {
+                let target_path = crate::cage_fs::write_new_file_under_cage_dir(
+                    claude_home_dir,
+                    &["projects", &dir_key],
+                    &filename,
+                    &content_bytes,
+                )?;
+                Ok(WrittenSession {
+                    paths: vec![target_path],
+                    session_id: target_session_id.clone(),
+                    resume_command: self.resume_command(&target_session_id),
+                    backups: Vec::new(),
+                    warnings: Vec::new(),
+                })
+            }
             ClaudeWriteTarget::ProjectsDir(projects_dir) => {
                 let target_path = projects_dir.join(&dir_key).join(&filename);
                 let outcome = crate::pipeline::atomic_write(
@@ -307,6 +336,7 @@ impl ClaudeCode {
 
 enum ClaudeWriteTarget<'a> {
     CageHome(&'a Path),
+    ProviderHome(&'a Path),
     ProjectsDir(&'a Path),
 }
 

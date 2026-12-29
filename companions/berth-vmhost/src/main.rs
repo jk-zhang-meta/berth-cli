@@ -1422,6 +1422,7 @@ mod server_win {
                     vm_id,
                     force,
                     persisted_only,
+                    expected_runtime_id,
                 } => {
                     let vm_lock = vm_lifecycle_lock(&vm_locks, &vm_id);
                     let _vm_guard = vm_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1429,6 +1430,7 @@ mod server_win {
                         &vm_id,
                         force,
                         persisted_only,
+                        expected_runtime_id.as_deref(),
                         owner_sid,
                         &registry,
                         &hcs_api,
@@ -1436,6 +1438,37 @@ mod server_win {
                         &hubs,
                         &rt,
                     );
+                    let mut writer = PipeIoAdapter(&pipe);
+                    write_control_frame(&mut writer, &resp)?;
+                }
+                ControlRequest::ShutdownVmBound {
+                    vm_id,
+                    force,
+                    persisted_only,
+                    expected_runtime_id,
+                } => {
+                    let vm_lock = vm_lifecycle_lock(&vm_locks, &vm_id);
+                    let _vm_guard = vm_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let resp = if expected_runtime_id.trim().is_empty() {
+                        ControlResponse::Error {
+                            message: format!(
+                                "ShutdownVmBound for '{vm_id}' requires non-empty expected_runtime_id"
+                            ),
+                        }
+                    } else {
+                        handle_shutdown_vm(
+                            &vm_id,
+                            force,
+                            persisted_only,
+                            Some(expected_runtime_id.as_str()),
+                            owner_sid,
+                            &registry,
+                            &hcs_api,
+                            &warm_store,
+                            &hubs,
+                            &rt,
+                        )
+                    };
                     let mut writer = PipeIoAdapter(&pipe);
                     write_control_frame(&mut writer, &resp)?;
                 }
@@ -1454,6 +1487,64 @@ mod server_win {
                         match get_or_load_hcs_api(&hcs_api) {
                             Some(api) => match api.enumerate_compute_systems_strict(5_000) {
                                 Ok(hcs_systems) => {
+                                    // Reconcile any confirmed terminated HCS VMs inside their
+                                    // lifecycle lock so stale lifetime disk locks are released
+                                    // before reporting inventory or blocking subsequent EnsureVm!
+                                    let snapshot_managed = registry
+                                        .lock()
+                                        .map_err(|_| anyhow::anyhow!("registry mutex poisoned"))?
+                                        .list_metadata();
+                                    for item in snapshot_managed {
+                                        if item.active_connections > 0 {
+                                            continue;
+                                        }
+                                        let hcs_match = hcs_systems
+                                            .iter()
+                                            .find(|s| s.id.eq_ignore_ascii_case(&item.vm_id));
+                                        let looks_terminal = match hcs_match {
+                                            None => true,
+                                            Some(sys) => is_hcs_terminal_state(&sys.state),
+                                        };
+                                        if !looks_terminal {
+                                            continue;
+                                        }
+                                        let vm_lock = vm_lifecycle_lock(&vm_locks, &item.vm_id);
+                                        let Ok(_vm_guard) = vm_lock.try_lock() else {
+                                            continue;
+                                        };
+                                        let entry_opt = registry.lock().ok().and_then(|reg| {
+                                            if reg.active_connections(&item.vm_id) > 0 {
+                                                return None;
+                                            }
+                                            reg.get_entry(&item.vm_id)
+                                        });
+                                        if let Some((live_meta, live_handle)) = entry_opt
+                                            && live_meta.runtime_id == item.runtime_id
+                                            && is_vm_explicitly_terminated(
+                                                &item.vm_id,
+                                                &live_handle,
+                                                Some(&api),
+                                            )
+                                        {
+                                            close_vm_hub(&hubs, &rt, &item.vm_id);
+                                            let removed =
+                                                registry.lock().ok().and_then(|mut reg| {
+                                                    if reg.active_connections(&item.vm_id) > 0 {
+                                                        return None;
+                                                    }
+                                                    reg.remove_if_runtime_matches(
+                                                        &item.vm_id,
+                                                        &live_meta.runtime_id,
+                                                    )
+                                                });
+                                            drop(live_handle);
+                                            if let Some((h, disk_lock)) = removed {
+                                                drop(h);
+                                                drop(disk_lock);
+                                            }
+                                        }
+                                    }
+
                                     let mut managed = registry
                                         .lock()
                                         .map_err(|_| anyhow::anyhow!("registry mutex poisoned"))?
@@ -1671,6 +1762,10 @@ mod server_win {
                                 runtime_id: runtime_id.to_string(),
                                 port,
                                 service_guid,
+                                features: VMHOST_PROTOCOL_FEATURES
+                                    .iter()
+                                    .map(|s| (*s).to_string())
+                                    .collect(),
                             },
                         )?;
                     }
@@ -2186,10 +2281,12 @@ mod server_win {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn handle_shutdown_vm(
         vm_id: &str,
         force: bool,
         persisted_only: bool,
+        expected_runtime_id: Option<&str>,
         owner_sid: &str,
         registry: &Arc<Mutex<VmRegistry>>,
         hcs_api: &HcsApiSlot,
@@ -2245,10 +2342,35 @@ mod server_win {
                         ),
                     };
                 }
-                let is_terminal = untracked.state.eq_ignore_ascii_case("Stopped")
-                    || untracked.state.eq_ignore_ascii_case("Off")
-                    || untracked.state.eq_ignore_ascii_case("Terminated")
-                    || untracked.state.eq_ignore_ascii_case("Exited");
+                let is_terminal = is_hcs_terminal_state(&untracked.state);
+                // P1 #16: Verify `expected_runtime_id` on untracked HCS VMs BEFORE
+                // terminating so a stale shutdown after daemon restart can NEVER
+                // kill a replacement runtime sharing the same `vm_id`!
+                if let Some(exp_rid) = expected_runtime_id.map(str::trim).filter(|s| !s.is_empty())
+                    && !is_terminal
+                {
+                    let live_rid = untracked
+                        .runtime_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if live_rid.is_none_or(|rid| !rid.eq_ignore_ascii_case(exp_rid)) {
+                        return ControlResponse::Error {
+                            message: format!(
+                                "untracked HCS VM '{vm_id}' runtime_id mismatch (expected '{exp_rid}', live '{}'); refusing to terminate replacement runtime",
+                                live_rid.unwrap_or("<unknown>")
+                            ),
+                        };
+                    }
+                }
+                if persisted_only && !is_terminal {
+                    return ControlResponse::Error {
+                        message: format!(
+                            "VM '{vm_id}' is busy (live untracked HCS instance '{}'); refusing persisted-only cancellation",
+                            untracked.state
+                        ),
+                    };
+                }
                 if !force && !is_terminal {
                     return ControlResponse::Error {
                         message: format!(
@@ -2294,6 +2416,17 @@ mod server_win {
                 Err(message) => ControlResponse::Error { message },
             };
         };
+        if let Some(exp_rid) = expected_runtime_id.map(str::trim).filter(|s| !s.is_empty())
+            && !meta.runtime_id.is_empty()
+            && !meta.runtime_id.eq_ignore_ascii_case(exp_rid)
+        {
+            return ControlResponse::Error {
+                message: format!(
+                    "VM '{vm_id}' runtime_id changed (expected '{exp_rid}', live '{}'); refusing to terminate replacement runtime",
+                    meta.runtime_id
+                ),
+            };
+        }
         if !force {
             let active =
                 wait_briefly_for_idle_connections(registry, vm_id, Duration::from_millis(500));

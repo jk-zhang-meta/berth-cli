@@ -50,8 +50,9 @@ pub use downloader::{
 pub use exec::{
     CompiledExecInvocation, DEFAULT_EXEC_TIMEOUT, ExecOrchestrator, ExecSessionDriver,
     GuestTransportExecDriver, HOST_CALL_DEPTH_ENV, MAX_HOST_CALL_DEPTH, OrchestratedExecParams,
-    RawExecOutput, apply_host_child_depth_env, host_child_env_with_depth, parse_host_call_depth,
-    read_host_call_depth_from_env, validate_host_call_depth,
+    RawExecOutput, apply_host_child_depth_env, has_codex_base_url_config_override,
+    host_child_env_with_depth, parse_host_call_depth, read_host_call_depth_from_env,
+    validate_host_call_depth,
 };
 pub use fake_backend::{FakeFaultConfig, FakeGuestHook, FakeShutdownRecord, FakeVmBackend};
 pub use firecracker::{

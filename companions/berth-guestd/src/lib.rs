@@ -520,6 +520,7 @@ impl GuestDaemon {
                             session_id: ev.session_id,
                             exit_code: ev.exit_code,
                             signal: ev.signal,
+                            stderr: ev.stderr,
                         },
                     );
                     let _ = w.send_control(&env).await;
@@ -628,6 +629,8 @@ impl GuestDaemon {
                         "fstrim".to_string(),
                         "regional-fs-sync".to_string(),
                         "home-session-seed".to_string(),
+                        "workflow-sync-truncated".to_string(),
+                        "exec-stderr".to_string(),
                         "session-projection-v1".to_string(),
                     ],
                 })
@@ -925,6 +928,7 @@ impl GuestDaemon {
                 session_id,
                 generation,
                 files,
+                truncated,
             } => {
                 let Some(ctx) = self.session_manager.get(&session_id) else {
                     return Some(ControlMessage::Error {
@@ -932,7 +936,16 @@ impl GuestDaemon {
                         message: format!("unknown session: {session_id}"),
                     });
                 };
-                match ctx.apply_workflow_assets(generation, &files) {
+                // R9 P1-06: Only prune stale previously-managed files when the sender
+                // affirmatively signals a complete generation (`Some(false)`). Both
+                // `Some(true)` (explicit truncation) AND `None` (legacy `87434fb`
+                // client or stripped by legacy `87434fb` relay) preserve existing files!
+                let preserve_existing_managed = truncated != Some(false);
+                match ctx.apply_workflow_assets_with_truncation(
+                    generation,
+                    &files,
+                    preserve_existing_managed,
+                ) {
                     Ok(_) => None,
                     Err(err) => Some(ControlMessage::Error {
                         code: "E_WORKFLOW_ASSET".to_string(),

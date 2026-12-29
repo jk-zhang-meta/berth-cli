@@ -152,7 +152,7 @@ impl AgentAdapter for ClaudeAdapter {
         }
     }
 
-    fn parse_exec_output(&self, stdout: &str, _stderr: &str, exit_code: i32) -> ExecResult {
+    fn parse_exec_output(&self, stdout: &str, stderr: &str, exit_code: i32) -> ExecResult {
         let raw_events = parse_json_events(stdout);
 
         let mut session_id: Option<String> = None;
@@ -228,7 +228,32 @@ impl AgentAdapter for ClaudeAdapter {
             exit_code,
             usage,
             raw_events,
+            stderr: crate::agent_adapter::bounded_exec_stderr(stderr),
         }
+    }
+
+    fn parse_exec_output_for_mode(
+        &self,
+        stdout: &str,
+        stderr: &str,
+        exit_code: i32,
+        json_output: bool,
+    ) -> ExecResult {
+        if !json_output {
+            // Plain-text mode (`--output-format text`): NEVER reinterpret arbitrary
+            // JSON printed as a literal answer (e.g. `{"result":"ok","count":2}`) as
+            // Claude's event protocol!
+            return ExecResult {
+                agent: CLAUDE_SPEC.id.to_string(),
+                session_id: None,
+                answer: stdout.trim_end_matches(['\r', '\n']).to_string(),
+                exit_code,
+                usage: None,
+                raw_events: Vec::new(),
+                stderr: crate::agent_adapter::bounded_exec_stderr(stderr),
+            };
+        }
+        self.parse_exec_output(stdout, stderr, exit_code)
     }
 
     fn workflow_assets(&self) -> WorkflowAssetSpec {

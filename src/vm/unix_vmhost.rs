@@ -59,6 +59,7 @@ pub const UNIX_VMHOST_FEATURES: &[&str] = &[
     "recycle_idle",
     "prewarm_registry",
     "multi_session",
+    "workflow_sync_truncated",
 ];
 
 /// Schema version for Unix `warm-vms.json`.
@@ -307,6 +308,8 @@ pub enum UnixVmHostResponse {
     StreamReady {
         vm_id: String,
         runtime_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        features: Vec<String>,
     },
     Ok,
     VmStopped {
@@ -2331,6 +2334,10 @@ pub fn run_unix_vmhost_daemon(
                                         let ready = UnixVmHostResponse::StreamReady {
                                             vm_id: vm_id.clone(),
                                             runtime_id,
+                                            features: UNIX_VMHOST_FEATURES
+                                                .iter()
+                                                .map(|s| (*s).to_string())
+                                                .collect(),
                                         };
                                         if write_unix_vmhost_frame(&mut stream, &ready).is_err() {
                                             break;
@@ -2445,6 +2452,7 @@ pub struct UnixVmHostPingInfo {
     pub pid: u32,
     pub warm_vm: bool,
     pub multi_session: bool,
+    pub workflow_sync_truncated: bool,
 }
 
 /// Probes whether a live Unix warm-VM daemon is listening on `socket_path`.
@@ -2481,6 +2489,7 @@ pub fn probe_unix_vmhost_socket(socket_path: &Path) -> Option<UnixVmHostPingInfo
             pid,
             warm_vm: features.iter().any(|f| f == "warm_vm"),
             multi_session: features.iter().any(|f| f == "multi_session"),
+            workflow_sync_truncated: features.iter().any(|f| f == "workflow_sync_truncated"),
         }),
         _ => None,
     }
@@ -2840,10 +2849,13 @@ impl VmBackend for UnixVmHostBackend {
                             .then(|| handle.runtime_id.clone()),
                     },
                 )?;
-                match read_unix_vmhost_frame::<_, UnixVmHostResponse>(&mut stream)? {
+                let relay_supports_truncated = match read_unix_vmhost_frame::<_, UnixVmHostResponse>(
+                    &mut stream,
+                )? {
                     Some(UnixVmHostResponse::StreamReady {
                         vm_id: resp_vm_id,
                         runtime_id: resp_runtime_id,
+                        features: resp_features,
                     }) => {
                         if resp_vm_id != handle.vm_id
                             || (!handle.runtime_id.is_empty()
@@ -2854,6 +2866,7 @@ impl VmBackend for UnixVmHostBackend {
                                 handle.vm_id, handle.runtime_id, resp_vm_id, resp_runtime_id
                             )));
                         }
+                        resp_features.iter().any(|f| f == "workflow_sync_truncated")
                     }
                     Some(UnixVmHostResponse::Error { message }) => {
                         let lower = message.to_ascii_lowercase();
@@ -2873,14 +2886,15 @@ impl VmBackend for UnixVmHostBackend {
                             ),
                         });
                     }
-                }
+                };
                 stream.set_read_timeout(None)?;
                 stream.set_write_timeout(None)?;
                 stream.set_nonblocking(true)?;
                 let async_stream = tokio::net::UnixStream::from_std(stream)?;
-                return Ok(GuestTransport::new(berth_protocol::StreamMux::new_client(
-                    async_stream,
-                )));
+                let transport =
+                    GuestTransport::new(berth_protocol::StreamMux::new_client(async_stream));
+                transport.set_relay_supports_workflow_sync_truncated(relay_supports_truncated);
+                return Ok(transport);
             }
             #[cfg(not(unix))]
             {

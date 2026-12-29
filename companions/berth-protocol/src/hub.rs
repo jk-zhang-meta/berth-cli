@@ -2192,6 +2192,7 @@ mod tests {
                                                 session_id,
                                                 exit_code: 143,
                                                 signal: Some(15),
+                                                stderr: None,
                                             },
                                         );
                                         let _ = wr.send_control(&exited).await;
@@ -2882,6 +2883,7 @@ mod tests {
                                     session_id: "sess-a".into(),
                                     exit_code: 0,
                                     signal: None,
+                                    stderr: None,
                                 },
                             ))
                             .await;
@@ -3302,6 +3304,7 @@ mod tests {
                                         session_id,
                                         exit_code: 0,
                                         signal: None,
+                                        stderr: None,
                                     },
                                 ))
                                 .await;
@@ -4025,6 +4028,7 @@ mod tests {
                                     session_id,
                                     exit_code: -15,
                                     signal: Some(15),
+                                    stderr: None,
                                 },
                             ))
                             .await;

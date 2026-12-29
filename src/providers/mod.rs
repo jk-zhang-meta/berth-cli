@@ -541,6 +541,15 @@ pub trait Provider: Send + Sync {
     /// [`crate::discovery::SourceHint::Path`].
     fn owns_session(&self, session_id: &str) -> Option<PathBuf>;
 
+    /// Return all candidate session paths owned by this provider for `session_id`.
+    ///
+    /// Providers that support suffix/prefix matching override this so callers
+    /// can report [`crate::error::AgsError::AmbiguousSessionId`] instead of
+    /// silently picking the first filesystem entry.
+    fn owns_session_candidates(&self, session_id: &str) -> Vec<PathBuf> {
+        self.owns_session(session_id).into_iter().collect()
+    }
+
     /// Read a session from its native format into canonical IR.
     fn read_session(&self, path: &Path) -> anyhow::Result<CanonicalSession>;
 

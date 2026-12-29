@@ -1075,6 +1075,19 @@ impl ImageStore {
         artifacts_dir: Option<&Path>,
         pubkey: Option<&Ed25519PublicKey>,
     ) -> Result<ActiveGenerationState, VmError> {
+        self.publish_with_policy(manifest, artifacts_dir, pubkey, true)
+    }
+
+    /// Atomically verifies and publishes a generation while holding the store lock,
+    /// revalidating monotonic `created_at` downgrade protection inside the lock
+    /// when `allow_downgrade == false`.
+    pub fn publish_with_policy(
+        &self,
+        manifest: &GenerationManifest,
+        artifacts_dir: Option<&Path>,
+        pubkey: Option<&Ed25519PublicKey>,
+        allow_downgrade: bool,
+    ) -> Result<ActiveGenerationState, VmError> {
         manifest.validate(pubkey.is_some())?;
         if let Some(pk) = pubkey {
             manifest.verify_signature(pk)?;
@@ -1084,6 +1097,33 @@ impl ImageStore {
         }
 
         let _lock = self.lock_store()?;
+        if !allow_downgrade && let Some(cur_active) = self.read_active()? {
+            let active_manifest_path = self.manifest_path(&cur_active.active).map_err(|e| {
+                VmError::VerificationFailed(format!(
+                    "rollback protection: cannot resolve active generation '{}' manifest path ({e}); pass --allow-downgrade to override",
+                    cur_active.active
+                ))
+            })?;
+            let active_manifest =
+                GenerationManifest::load_file(&active_manifest_path).map_err(|e| {
+                    VmError::VerificationFailed(format!(
+                        "rollback protection: active generation '{}' manifest at '{}' is missing or unreadable ({e}); pass --allow-downgrade to override",
+                        cur_active.active,
+                        active_manifest_path.display()
+                    ))
+                })?;
+            if cur_active.active != manifest.generation_id
+                && is_manifest_created_at_older(&manifest.created_at, &active_manifest.created_at)
+            {
+                return Err(VmError::VerificationFailed(format!(
+                    "rollback protection: refusing concurrent downgrade from active generation '{}' (created_at={}) to older generation '{}' (created_at={})",
+                    active_manifest.generation_id,
+                    active_manifest.created_at,
+                    manifest.generation_id,
+                    manifest.created_at
+                )));
+            }
+        }
         let gen_dir = self.generation_dir(&manifest.generation_id)?;
         if gen_dir.exists() {
             let existing_path = gen_dir.join("manifest.json");
@@ -1588,6 +1628,16 @@ fn copy_file_verified(
         return Err(err);
     }
     Ok(())
+}
+
+fn is_manifest_created_at_older(candidate: &str, active: &str) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(candidate),
+        chrono::DateTime::parse_from_rfc3339(active),
+    ) {
+        (Ok(c), Ok(a)) => c < a,
+        _ => candidate < active,
+    }
 }
 
 fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), VmError> {

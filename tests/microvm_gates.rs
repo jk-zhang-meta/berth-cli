@@ -1356,6 +1356,7 @@ async fn gate1_cross_session_zero_misrouting_on_shared_account_vm() {
                     session_id: sid_b.clone(),
                     exit_code: 42,
                     signal: None,
+                    stderr: None,
                 },
             ),
             ControlEnvelope::new(
@@ -1364,6 +1365,7 @@ async fn gate1_cross_session_zero_misrouting_on_shared_account_vm() {
                     session_id: sid_a.clone(),
                     exit_code: 0,
                     signal: None,
+                    stderr: None,
                 },
             ),
         ];
@@ -3093,6 +3095,7 @@ impl AgentAdapter for Gate5FifthAdapter {
             exit_code,
             usage: None,
             raw_events: Vec::new(),
+            stderr: None,
         }
     }
 
@@ -3690,20 +3693,14 @@ async fn gate5_mux_fairness_exec_recursion_and_5th_agent_extensibility() {
     let fake_live = Arc::new(FakeVmBackend::new());
     fake_live.set_guest_hook(Arc::new(|_handle, guest_tr| {
         tokio::spawn(async move {
-            let mut ctrl = None;
-            let mut exec = None;
-            while ctrl.is_none() || exec.is_none() {
+            let ctrl = loop {
                 let Some(s) = guest_tr.accept_channel().await else {
                     return;
                 };
-                match s.channel() {
-                    ChannelKind::Control => ctrl = Some(s),
-                    ChannelKind::Exec => exec = Some(s),
-                    _ => {}
+                if s.channel() == ChannelKind::Control {
+                    break s;
                 }
-            }
-            let ctrl = ctrl.unwrap();
-            let exec = exec.unwrap();
+            };
             let env_msg = ctrl.recv_control().await.unwrap().unwrap();
             let (sid, agent, env) = match env_msg.payload {
                 ControlMessage::StartSession {
@@ -3722,6 +3719,26 @@ async fn gate5_mux_fairness_exec_recursion_and_5th_agent_extensibility() {
             for k in env.keys() {
                 assert!(!is_forbidden_berth_env_key(k));
             }
+            ctrl.send_control(&ControlEnvelope::new(
+                env_msg.id,
+                ControlMessage::SessionStarted {
+                    session_id: sid.clone(),
+                    pid: 104,
+                },
+            ))
+            .await
+            .unwrap();
+            let exec = loop {
+                let Some(s) = guest_tr.accept_channel().await else {
+                    return;
+                };
+                if s.channel() == ChannelKind::Exec {
+                    break s;
+                }
+            };
+            let bind_raw = exec.recv().await.unwrap().unwrap_or_default();
+            let bind_val: serde_json::Value = serde_json::from_slice(&bind_raw).unwrap();
+            assert_eq!(bind_val["session_id"].as_str(), Some(sid.as_str()));
             let stdin_data = exec.recv().await.unwrap().unwrap_or_default();
             exec.send(Bytes::from(format!(
                 "guest-5th:{}",
@@ -3736,6 +3753,7 @@ async fn gate5_mux_fairness_exec_recursion_and_5th_agent_extensibility() {
                     session_id: sid,
                     exit_code: 0,
                     signal: None,
+                    stderr: None,
                 },
             ))
             .await
@@ -3965,21 +3983,33 @@ async fn gate5_mux_fairness_exec_recursion_and_5th_agent_extensibility() {
     let fake_eof = Arc::new(FakeVmBackend::new());
     fake_eof.set_guest_hook(Arc::new(|_handle, guest_tr| {
         tokio::spawn(async move {
-            let mut ctrl = None;
-            let mut exec = None;
-            while ctrl.is_none() || exec.is_none() {
+            let ctrl = loop {
                 let Some(s) = guest_tr.accept_channel().await else {
                     return;
                 };
-                match s.channel() {
-                    ChannelKind::Control => ctrl = Some(s),
-                    ChannelKind::Exec => exec = Some(s),
-                    _ => {}
+                if s.channel() == ChannelKind::Control {
+                    break s;
                 }
-            }
-            let ctrl = ctrl.unwrap();
-            let exec = exec.unwrap();
-            let _start = ctrl.recv_control().await.unwrap().unwrap();
+            };
+            let start = ctrl.recv_control().await.unwrap().unwrap();
+            let session_id = match start.payload {
+                ControlMessage::StartSession { session_id, .. } => session_id,
+                other => panic!("expected StartSession, got {other:?}"),
+            };
+            ctrl.send_control(&ControlEnvelope::new(
+                start.id,
+                ControlMessage::SessionStarted { session_id, pid: 1 },
+            ))
+            .await
+            .unwrap();
+            let exec = loop {
+                let Some(s) = guest_tr.accept_channel().await else {
+                    return;
+                };
+                if s.channel() == ChannelKind::Exec {
+                    break s;
+                }
+            };
             let _ = exec.recv().await;
             exec.send(Bytes::from_static(b"partial-output-before-crash"))
                 .await

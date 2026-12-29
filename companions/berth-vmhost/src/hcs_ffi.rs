@@ -1472,7 +1472,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_valid_hcs_schema_v2_linux_kernel_direct_json() {
+    fn builds_valid_hcs_linux_kernel_direct_json() {
         let json_str = sample_spec().to_hcs_json().unwrap();
         let val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
 

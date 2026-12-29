@@ -306,6 +306,26 @@ pub struct ExecResult {
     pub exit_code: i32,
     pub usage: Option<serde_json::Value>,
     pub raw_events: Vec<serde_json::Value>,
+    /// Bounded diagnostic stderr output captured from the execution (omitted when empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<String>,
+}
+
+/// Bounds diagnostic `stderr` captured from a non-interactive `exec` run to 8 KiB.
+pub fn bounded_exec_stderr(stderr: &str) -> Option<String> {
+    const MAX_EXEC_STDERR_BYTES: usize = 8 * 1024;
+    let trimmed = stderr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= MAX_EXEC_STDERR_BYTES {
+        return Some(trimmed.to_string());
+    }
+    let mut end = MAX_EXEC_STDERR_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("{}...[truncated]", &trimmed[..end]))
 }
 
 /// Read-only host workflow asset policy for an agent's state directory.
@@ -381,6 +401,19 @@ pub trait AgentAdapter: Send + Sync {
 
     /// Parses raw stdout/stderr and exit status into a structured [`ExecResult`].
     fn parse_exec_output(&self, stdout: &str, stderr: &str, exit_code: i32) -> ExecResult;
+
+    /// Parses raw stdout/stderr knowing whether structured JSON/stream-json
+    /// output was requested. Defaults to [`Self::parse_exec_output`].
+    fn parse_exec_output_for_mode(
+        &self,
+        stdout: &str,
+        stderr: &str,
+        exit_code: i32,
+        json_output: bool,
+    ) -> ExecResult {
+        let _ = json_output;
+        self.parse_exec_output(stdout, stderr, exit_code)
+    }
 
     /// Declares read-only host workflow assets and forbidden secret filenames.
     fn workflow_assets(&self) -> WorkflowAssetSpec;

@@ -121,7 +121,7 @@ impl AgentAdapter for AgyAdapter {
         }
 
         if let Some(session_id) = trimmed_non_empty(req.resume_session_id.as_deref()) {
-            argv.push("--resume".to_string());
+            argv.push("--conversation".to_string());
             argv.push(session_id.to_string());
         }
 
@@ -149,7 +149,7 @@ impl AgentAdapter for AgyAdapter {
         }
     }
 
-    fn parse_exec_output(&self, stdout: &str, _stderr: &str, exit_code: i32) -> ExecResult {
+    fn parse_exec_output(&self, stdout: &str, stderr: &str, exit_code: i32) -> ExecResult {
         let raw_events = parse_json_events(stdout);
 
         let mut session_id: Option<String> = None;
@@ -238,6 +238,7 @@ impl AgentAdapter for AgyAdapter {
             exit_code,
             usage,
             raw_events,
+            stderr: crate::agent_adapter::bounded_exec_stderr(stderr),
         }
     }
 

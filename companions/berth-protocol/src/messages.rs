@@ -178,6 +178,8 @@ pub enum ControlMessage {
         session_id: String,
         exit_code: i32,
         signal: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stderr: Option<String>,
     },
     MountGrant {
         session_id: String,
@@ -252,6 +254,13 @@ pub enum ControlMessage {
         session_id: String,
         generation: u64,
         files: Vec<SyncedAssetFile>,
+        /// Explicit completeness indicator for `berth-guestd` stale-file pruning:
+        /// - `Some(false)`: complete generation; stale previously-managed files may be pruned.
+        /// - `Some(true)`: truncated/incomplete generation; NEVER prune previously-managed files.
+        /// - `None` (legacy `87434fb` sender or stripped by legacy `87434fb` relay):
+        ///   completeness is unknown -> fail closed and NEVER prune previously-managed files!
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        truncated: Option<bool>,
     },
     SeedHomeFileChunk {
         session_id: String,
@@ -464,11 +473,13 @@ impl fmt::Debug for ControlMessage {
                 session_id,
                 exit_code,
                 signal,
+                stderr,
             } => f
                 .debug_struct("SessionExited")
                 .field("session_id", session_id)
                 .field("exit_code", exit_code)
                 .field("signal", signal)
+                .field("stderr_len", &stderr.as_ref().map(String::len))
                 .finish(),
             Self::MountGrant {
                 session_id,
@@ -607,11 +618,13 @@ impl fmt::Debug for ControlMessage {
                 session_id,
                 generation,
                 files,
+                truncated,
             } => f
                 .debug_struct("WorkflowAssetSync")
                 .field("session_id", session_id)
                 .field("generation", generation)
                 .field("files", files)
+                .field("truncated", truncated)
                 .finish(),
             Self::SeedHomeFileChunk {
                 session_id,
@@ -799,6 +812,7 @@ mod tests {
                 session_id: "sess-001".to_string(),
                 exit_code: 0,
                 signal: None,
+                stderr: None,
             },
             ControlMessage::MountGrant {
                 session_id: "sess-001".to_string(),
@@ -884,6 +898,7 @@ mod tests {
                     mode: Some(0o444),
                     data_b64: "IyBTa2lsbA==".to_string(),
                 }],
+                truncated: Some(false),
             },
             ControlMessage::SeedHomeFileChunk {
                 session_id: "sess-001".to_string(),
@@ -1128,5 +1143,60 @@ mod tests {
         assert!(debug_str.contains("ja_JP.UTF-8"));
         assert!(debug_str.contains("strict_region: true"));
         assert!(!debug_str.contains("secret-v850-tok"));
+    }
+
+    #[test]
+    fn r9_p1_06_workflow_asset_sync_distinguishes_legacy_omission_from_explicit_complete() {
+        // 1. Raw legacy `87434fb` JSON frame (omitting `truncated`) MUST deserialize
+        //    to `truncated: None` so modern guests NEVER prune unknown-completeness batches!
+        let legacy_json = br#"{"id":1,"payload":{"type":"workflow_asset_sync","session_id":"sess-legacy","generation":2,"files":[]}}"#;
+        let decoded_legacy = ControlEnvelope::decode_json_bytes(legacy_json).expect("decode");
+        match decoded_legacy.payload {
+            ControlMessage::WorkflowAssetSync { truncated, .. } => {
+                assert_eq!(
+                    truncated, None,
+                    "legacy frame omitting `truncated` MUST decode to None (unknown completeness)"
+                );
+            }
+            other => panic!("expected WorkflowAssetSync, got {other:?}"),
+        }
+
+        // 2. Modern explicitly complete generation (`Some(false)`) serializes `"truncated":false`
+        //    and roundtrips cleanly (preserving completeness through modern `VmMuxHub` relays).
+        let complete = ControlEnvelope::new(
+            2,
+            ControlMessage::WorkflowAssetSync {
+                session_id: "sess-mod".to_string(),
+                generation: 3,
+                files: Vec::new(),
+                truncated: Some(false),
+            },
+        );
+        let wire_complete = complete.encode_json_bytes().expect("encode complete");
+        assert!(
+            String::from_utf8_lossy(&wire_complete).contains("\"truncated\":false"),
+            "explicitly complete generation must emit truncated:false on wire"
+        );
+        assert_eq!(
+            ControlEnvelope::decode_json_bytes(&wire_complete).expect("decode complete"),
+            complete
+        );
+
+        // 3. Modern explicitly truncated generation (`Some(true)`) roundtrips cleanly.
+        let partial = ControlEnvelope::new(
+            3,
+            ControlMessage::WorkflowAssetSync {
+                session_id: "sess-mod".to_string(),
+                generation: 4,
+                files: Vec::new(),
+                truncated: Some(true),
+            },
+        );
+        let wire_partial = partial.encode_json_bytes().expect("encode partial");
+        assert!(String::from_utf8_lossy(&wire_partial).contains("\"truncated\":true"));
+        assert_eq!(
+            ControlEnvelope::decode_json_bytes(&wire_partial).expect("decode partial"),
+            partial
+        );
     }
 }

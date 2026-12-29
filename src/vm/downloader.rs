@@ -263,8 +263,10 @@ pub fn download_and_publish_generation_with_options(
         downloaded_artifacts.push(art.filename);
     }
 
-    // Step 7: Atomically verify & publish into ImageStore.
-    let active_state = store.publish(&manifest, Some(&stage_dir), Some(pubkey))?;
+    // Step 7: Atomically verify & publish into ImageStore (revalidating
+    // downgrade policy inside the publication lock to prevent concurrent races).
+    let active_state =
+        store.publish_with_policy(&manifest, Some(&stage_dir), Some(pubkey), allow_downgrade)?;
     Ok(DownloadPublishResult {
         active_state,
         manifest,
@@ -403,11 +405,8 @@ fn stream_download_verified_artifact(
     dst_path: &Path,
     options: &DownloadOptions,
 ) -> Result<(), VmError> {
-    let tmp_path = dst_path.with_file_name(format!(
-        ".dl-{}-{}.tmp",
-        art.filename,
-        uuid::Uuid::new_v4()
-    ));
+    let tmp_path =
+        dst_path.with_file_name(format!(".dl-{}-{}.tmp", art.filename, uuid::Uuid::new_v4()));
 
     let download_res = (|| -> Result<(), VmError> {
         let mut file = File::create(&tmp_path)?;
@@ -552,9 +551,9 @@ fn parse_host_port(
     raw: &str,
 ) -> Result<(String, u16), VmError> {
     if let Some(rest) = authority.strip_prefix('[') {
-        let end = rest
-            .find(']')
-            .ok_or_else(|| VmError::InvalidConfig(format!("unterminated IPv6 host in URL: {raw}")))?;
+        let end = rest.find(']').ok_or_else(|| {
+            VmError::InvalidConfig(format!("unterminated IPv6 host in URL: {raw}"))
+        })?;
         let host = &rest[..end];
         let tail = &rest[end + 1..];
         let port = if tail.is_empty() {
@@ -1160,7 +1159,9 @@ where
 
     if matches!(status, 301 | 302 | 303 | 307 | 308) {
         let loc = location.ok_or_else(|| {
-            VmError::ImageStore(format!("HTTP {status} without Location header for {full_url}"))
+            VmError::ImageStore(format!(
+                "HTTP {status} without Location header for {full_url}"
+            ))
         })?;
         return Ok(StreamOutcome::Redirect(loc));
     }
@@ -1218,9 +1219,8 @@ where
 
             // Consume trailing CRLF after chunk payload.
             let mut trailer = String::new();
-            br.read_line(&mut trailer).map_err(|e| {
-                VmError::ImageStore(format!("read chunk CRLF for {full_url}: {e}"))
-            })?;
+            br.read_line(&mut trailer)
+                .map_err(|e| VmError::ImageStore(format!("read chunk CRLF for {full_url}: {e}")))?;
         }
     } else if let Some(len) = content_length {
         if len > max_bytes {
@@ -1235,9 +1235,9 @@ where
         let mut remaining = len;
         while remaining > 0 {
             let to_read = (remaining as usize).min(buf.len());
-            let read_n = br.read(&mut buf[..to_read]).map_err(|e| {
-                VmError::ImageStore(format!("read HTTP body for {full_url}: {e}"))
-            })?;
+            let read_n = br
+                .read(&mut buf[..to_read])
+                .map_err(|e| VmError::ImageStore(format!("read HTTP body for {full_url}: {e}")))?;
             if read_n == 0 {
                 return Err(VmError::ImageStore(format!(
                     "truncated HTTP body for {full_url}: expected {len} bytes, got {total}"
@@ -1249,13 +1249,16 @@ where
         }
     } else {
         loop {
-            let read_n = br.read(&mut buf).map_err(|e| {
-                VmError::ImageStore(format!("read HTTP body for {full_url}: {e}"))
-            })?;
+            let read_n = br
+                .read(&mut buf)
+                .map_err(|e| VmError::ImageStore(format!("read HTTP body for {full_url}: {e}")))?;
             if read_n == 0 {
                 break;
             }
-            if total.checked_add(read_n as u64).is_none_or(|n| n > max_bytes) {
+            if total
+                .checked_add(read_n as u64)
+                .is_none_or(|n| n > max_bytes)
+            {
                 return Err(VmError::VerificationFailed(format!(
                     "download '{label}' exceeded maximum allowed size {max_bytes} bytes"
                 )));

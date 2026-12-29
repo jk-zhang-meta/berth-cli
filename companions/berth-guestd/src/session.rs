@@ -240,6 +240,9 @@ pub struct SessionExitEvent {
     pub session_id: String,
     pub exit_code: i32,
     pub signal: Option<i32>,
+    /// Bounded diagnostic stderr captured from non-interactive exec pipes
+    /// (kept strictly separate from stdout so `-o` is never polluted!).
+    pub stderr: Option<String>,
     /// Populated when BOTH host projection write-back AND durable guest
     /// `/home/dev` recovery failed, meaning volatile `tmpfs` still holds
     /// unpreserved user data and VM shutdown MUST be refused until recovered.
@@ -1461,9 +1464,11 @@ pub struct SessionContext {
     mounts: Mutex<BTreeMap<String, SessionMountMeta>>,
     mounted_handles: Mutex<BTreeMap<String, MountedSshfsHandle>>,
     last_workflow_generation: Mutex<Option<u64>>,
+    last_workflow_truncated: std::sync::atomic::AtomicBool,
     barrier_seq: Mutex<u64>,
     phantom_baselines: Mutex<BTreeMap<String, PhantomSeedBaseline>>,
     phantom_drain: Mutex<Option<PhantomDrainCoord>>,
+    exec_stderr: Arc<Mutex<Option<String>>>,
     exited: Mutex<bool>,
 }
 
@@ -1555,10 +1560,11 @@ impl SessionContext {
     /// releases the `--exec-trampoline` start gate.
     pub fn attach_exec_stream(&self, stream: MuxStream) -> Result<(), SessionError> {
         let sid = self.session_id.clone();
+        let exec_stderr_slot = Arc::clone(&self.exec_stderr);
         let task = if let Some(pipes) = self.exec_pipes.lock().expect("exec pipes lock").take() {
             self.exec_attach_notify.notify_waiters();
             tokio::spawn(async move {
-                pty_unix::pump_exec_pipes(sid, pipes, stream).await;
+                pty_unix::pump_exec_pipes(sid, pipes, stream, exec_stderr_slot).await;
             })
         } else if let Some(master) = self.pty_master.as_ref().map(Arc::clone) {
             if let Err(err) = master.configure_exec_mode() {
@@ -1788,6 +1794,15 @@ impl SessionContext {
         generation: u64,
         files: &[SyncedAssetFile],
     ) -> Result<PathBuf, SessionError> {
+        self.apply_workflow_assets_with_truncation(generation, files, false)
+    }
+
+    pub fn apply_workflow_assets_with_truncation(
+        &self,
+        generation: u64,
+        files: &[SyncedAssetFile],
+        truncated: bool,
+    ) -> Result<PathBuf, SessionError> {
         let mut gen_guard = self
             .last_workflow_generation
             .lock()
@@ -2013,12 +2028,13 @@ impl SessionContext {
         // without ever touching writable session history or user-owned files.
         if self.namespace_mode == NamespaceMode::LinuxKernel && self.home_dir.is_dir() {
             let rel_paths: Vec<PathBuf> = validated.iter().map(|(p, _, _)| p.clone()).collect();
-            let _ = project_workflow_assets_to_home_dir(
+            let _ = project_workflow_assets_to_home_dir_with_truncation(
                 &self.home_dir,
                 &gen_dir,
                 &self.agent,
                 generation,
                 &rel_paths,
+                truncated,
                 self.namespace_mode,
                 self.dev_uid,
                 self.dev_gid,
@@ -2027,7 +2043,17 @@ impl SessionContext {
         }
 
         *gen_guard = Some(generation);
+        self.last_workflow_truncated
+            .store(truncated, std::sync::atomic::Ordering::Release);
         Ok(gen_dir)
+    }
+
+    /// Returns whether the most recently applied `WorkflowAssetSync` generation
+    /// withheld stale-file pruning (`true` for explicit `Some(true)` OR legacy
+    /// omission `None`, `false` only for explicit `Some(false)`).
+    pub fn last_workflow_truncated(&self) -> bool {
+        self.last_workflow_truncated
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn publish_workstation_state(&self) -> Result<(), SessionError> {
@@ -3247,9 +3273,11 @@ impl SessionManager {
             mounts: Mutex::new(BTreeMap::new()),
             mounted_handles: Mutex::new(BTreeMap::new()),
             last_workflow_generation: Mutex::new(None),
+            last_workflow_truncated: std::sync::atomic::AtomicBool::new(false),
             barrier_seq: Mutex::new(0),
             phantom_baselines: Mutex::new(BTreeMap::new()),
             phantom_drain: Mutex::new(None),
+            exec_stderr: Arc::new(Mutex::new(None)),
             exited: Mutex::new(false),
         });
         if let Err(err) = ctx.publish_workstation_state() {
@@ -3305,12 +3333,19 @@ impl SessionManager {
             };
             pid_registry.unregister(pid);
 
-            if let Some(c) = ctx_weak.upgrade() {
+            let captured_stderr = if let Some(c) = ctx_weak.upgrade() {
                 // If a fast non-interactive exec command exited before the host
                 // opened ChannelKind::Exec to drain its buffered pipes, wait
-                // briefly for attach before removing the session and emitting SessionExited.
+                // briefly for attach and pipe drain before emitting SessionExited.
                 c.wait_for_exec_attach_if_pending().await;
-            }
+                let pump_handle = c.pty_pump_task.lock().expect("pty pump lock").take();
+                if let Some(handle) = pump_handle {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+                }
+                c.exec_stderr.lock().expect("exec stderr lock").clone()
+            } else {
+                None
+            };
 
             let (remaining_handles, drain_outcome, baselines) = if let Some(c) = ctx_weak.upgrade()
             {
@@ -3409,6 +3444,7 @@ impl SessionManager {
                     session_id: sid.clone(),
                     exit_code,
                     signal,
+                    stderr: captured_stderr,
                     recovery_failed_reason,
                 })
                 .await;
@@ -6098,7 +6134,8 @@ pub(crate) fn seed_guest_agent_home_defaults(
                 }
 
                 // 2. Writable `<home_dir>/.claude/settings.json`: wire built-in
-                //    Layer 2 statusline script (if present) + skip redundant
+                //    Layer 2 statusline script (if present) and repair missing or
+                //    broken/stale `statusLine` values + skip redundant
                 //    dangerous-mode confirmation prompt.
                 let has_statusline = tools_dir.join("statusline/claude.py").is_file();
                 if merge_writable_home_json(
@@ -6110,7 +6147,11 @@ pub(crate) fn seed_guest_agent_home_defaults(
                     os_ops,
                     |settings| {
                         let mut changed = false;
-                        if has_statusline && !settings.contains_key("statusLine") {
+                        if has_statusline
+                            && !settings.get("statusLine").is_some_and(|v| {
+                                is_valid_guest_statusline_entry(v, home_dir, tools_dir)
+                            })
+                        {
                             settings.insert(
                                 "statusLine".to_string(),
                                 serde_json::json!({
@@ -6154,7 +6195,11 @@ pub(crate) fn seed_guest_agent_home_defaults(
                     os_ops,
                     |settings| {
                         let mut changed = false;
-                        if has_statusline && !settings.contains_key("statusLine") {
+                        if has_statusline
+                            && !settings.get("statusLine").is_some_and(|v| {
+                                is_valid_guest_statusline_entry(v, home_dir, tools_dir)
+                            })
+                        {
                             settings.insert(
                                 "statusLine".to_string(),
                                 serde_json::json!({
@@ -6203,6 +6248,7 @@ pub(crate) fn seed_guest_agent_home_defaults(
 ///   symlinks to regular files.
 /// - Never follows or clobbers non-legacy symlinks, unmanaged files, user-modified
 ///   files (SHA-256 mismatch against manifest), credentials, or conversation history.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn project_workflow_assets_to_home_dir(
     home_dir: &Path,
@@ -6210,6 +6256,33 @@ pub(crate) fn project_workflow_assets_to_home_dir(
     agent: &str,
     generation: u64,
     rel_paths: &[PathBuf],
+    namespace_mode: NamespaceMode,
+    dev_uid: u32,
+    dev_gid: u32,
+    os_ops: &dyn GuestOsOps,
+) -> BTreeSet<PathBuf> {
+    project_workflow_assets_to_home_dir_with_truncation(
+        home_dir,
+        gen_dir,
+        agent,
+        generation,
+        rel_paths,
+        false,
+        namespace_mode,
+        dev_uid,
+        dev_gid,
+        os_ops,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn project_workflow_assets_to_home_dir_with_truncation(
+    home_dir: &Path,
+    gen_dir: &Path,
+    agent: &str,
+    generation: u64,
+    rel_paths: &[PathBuf],
+    truncated: bool,
     namespace_mode: NamespaceMode,
     dev_uid: u32,
     dev_gid: u32,
@@ -6224,6 +6297,7 @@ pub(crate) fn project_workflow_assets_to_home_dir(
             agent,
             generation,
             rel_paths,
+            truncated,
             namespace_mode,
             dev_uid,
             dev_gid,
@@ -6269,7 +6343,14 @@ pub(crate) fn project_workflow_assets_to_home_dir(
                 || contains_forbidden_guest_brand(&home_rel_key)
                 || is_forbidden_credential_path(&home_rel)
                 || is_protected_session_history_path(&home_rel)
+                || matches!(
+                    home_rel_key.as_str(),
+                    ".claude/workstation-settings.json" | ".claude/workstation-mcp.json"
+                )
             {
+                // Keep per-session workstation settings/MCP strictly isolated inside
+                // each session's private workflow mount (`/run/sys-state/workflow/current/...`)
+                // so concurrent Claude sessions never clobber each other in shared `/home/dev`.
                 continue;
             }
 
@@ -6463,12 +6544,18 @@ pub(crate) fn project_workflow_assets_to_home_dir(
 
         // Stale cleanup: remove only regular files recorded in the persisted
         // manifest belonging to THIS agent's config directory that are no longer
-        // active AND still match their recorded SHA-256. Preserve sibling agents'
-        // entries untouched so concurrent `claude` + `codex` sessions on the same
-        // account VM never prune each other's projected workflow assets.
+        // active AND still match their recorded SHA-256.
+        // NEVER prune when `truncated == true` (incomplete/frame-capped generation):
+        // preserve all previously managed entries cleanly!
         let current_agent_dir = agent_config_dir_for_agent(agent);
         for (old_key, old_entry) in &loaded_manifest.entries {
             if next_manifest.entries.contains_key(old_key) {
+                continue;
+            }
+            if truncated {
+                next_manifest
+                    .entries
+                    .insert(old_key.clone(), old_entry.clone());
                 continue;
             }
             let Ok(old_rel) = validate_workflow_rel_path(old_key) else {
@@ -6526,6 +6613,240 @@ pub(crate) fn project_workflow_assets_to_home_dir(
 
         active_files
     }
+}
+
+fn split_statusline_shell_tokens(cmd: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = cmd.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\'
+                && let Some(&next) = chars.peek()
+                && matches!(next, '"' | '\\' | '$' | '`')
+            {
+                cur.push(chars.next().unwrap());
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                in_token = true;
+            }
+            '"' => {
+                in_double = true;
+                in_token = true;
+            }
+            '\\' => {
+                let next = chars.next()?;
+                cur.push(next);
+                in_token = true;
+            }
+            c if c.is_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            '|' | ';' | '&' => {
+                // R9 P2-10: Stop tokenizing at unquoted shell pipeline/command
+                // separators (even without surrounding spaces, e.g. `/bin/echo hi|jq .`)
+                // so only the leading command is validated.
+                if in_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+                break;
+            }
+            '<' | '>' => {
+                // R10-P2-09: Emit redirection operators as standalone tokens so
+                // leading redirections (e.g. `</dev/null bash /workspace/...` or
+                // `2>/dev/null python3 ...`) can be skipped cleanly instead of
+                // truncating the executable!
+                if in_token {
+                    // Keep fd-prefixed redirections like `2>` attached to operator.
+                    if cur.bytes().all(|b| b.is_ascii_digit()) {
+                        cur.push(ch);
+                        if matches!(chars.peek(), Some('>' | '&'))
+                            && let Some(next) = chars.next()
+                        {
+                            cur.push(next);
+                        }
+                        tokens.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    } else {
+                        tokens.push(std::mem::take(&mut cur));
+                        in_token = false;
+                        let mut op = String::from(ch);
+                        if matches!(chars.peek(), Some('>' | '<' | '&'))
+                            && let Some(next) = chars.next()
+                        {
+                            op.push(next);
+                        }
+                        tokens.push(op);
+                    }
+                } else {
+                    let mut op = String::from(ch);
+                    if matches!(chars.peek(), Some('>' | '<' | '&'))
+                        && let Some(next) = chars.next()
+                    {
+                        op.push(next);
+                    }
+                    tokens.push(op);
+                }
+            }
+            other => {
+                cur.push(other);
+                in_token = true;
+            }
+        }
+    }
+    if in_single || in_double {
+        return None;
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    Some(tokens)
+}
+
+fn check_guest_statusline_file_exists(target: &str, home_dir: &Path, tools_dir: &Path) -> bool {
+    if let Some(rel) = target.strip_prefix(&format!("{GUEST_TOOLS_DIR}/")) {
+        return tools_dir.join(rel).is_file();
+    }
+    if let Some(rel) = target.strip_prefix(&format!("{GUEST_HOME_DIR}/")) {
+        return home_dir.join(rel).is_file();
+    }
+    // R9 P2-10: `/workspace/...` is mounted on demand AFTER home default seeding;
+    // preserve valid workspace-private custom statusline commands!
+    if target == GUEST_WORKSPACE_DIR || target.starts_with(&format!("{GUEST_WORKSPACE_DIR}/")) {
+        return true;
+    }
+    if target.starts_with('/') {
+        return Path::new(target).is_file();
+    }
+    true
+}
+
+fn is_valid_guest_statusline_entry(
+    val: &serde_json::Value,
+    home_dir: &Path,
+    tools_dir: &Path,
+) -> bool {
+    let cmd = match val {
+        serde_json::Value::String(s) => s.trim(),
+        serde_json::Value::Object(obj) => {
+            if let Some(t) = obj.get("type").and_then(serde_json::Value::as_str)
+                && t != "command"
+            {
+                return false;
+            }
+            match obj.get("command").and_then(serde_json::Value::as_str) {
+                Some(s) => s.trim(),
+                None => return false,
+            }
+        }
+        _ => return false,
+    };
+    if cmd.is_empty() {
+        return false;
+    }
+    let Some(tokens) = split_statusline_shell_tokens(cmd) else {
+        return false;
+    };
+    // Skip leading redirections (`</dev/null`, `2> /dev/null`), `VAR=val`
+    // assignments, and benign `env` wrapper.
+    let is_redir_op = |t: &str| {
+        let rest = t.trim_start_matches(|c: char| c.is_ascii_digit());
+        matches!(rest, "<" | ">" | ">>" | "<<" | "<&" | ">&" | "<>")
+    };
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if is_redir_op(tok) {
+            idx += 2;
+            continue;
+        }
+        if tok == "env" || tok == "/usr/bin/env" {
+            idx += 1;
+            continue;
+        }
+        if let Some((k, _)) = tok.split_once('=')
+            && !k.is_empty()
+            && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+    let Some(exe) = tokens.get(idx) else {
+        return false;
+    };
+    if exe.starts_with('/') && !check_guest_statusline_file_exists(exe, home_dir, tools_dir) {
+        return false;
+    }
+    let exe_base = exe.rsplit('/').next().unwrap_or(exe.as_str());
+    let args = &tokens[idx + 1..];
+    // For interpreters (`python3`/`python`/`sh`/`bash`/`dash`), validate ONLY
+    // the script operand (ignoring flags like `-B`/`-u` and trailing directory
+    // arguments passed to the script itself!).
+    if matches!(exe_base, "python3" | "python" | "sh" | "bash" | "dash") {
+        let mut j = 0usize;
+        while j < args.len() {
+            let arg = args[j].as_str();
+            if is_redir_op(arg) {
+                j += 2;
+                continue;
+            }
+            if arg == "--" {
+                if let Some(script) = args.get(j + 1)
+                    && script.starts_with('/')
+                {
+                    return check_guest_statusline_file_exists(script, home_dir, tools_dir);
+                }
+                return true;
+            }
+            if matches!(arg, "-c" | "-m")
+                || (matches!(exe_base, "python3" | "python")
+                    && (arg.starts_with("-c") || arg.starts_with("-m")))
+                || (matches!(exe_base, "sh" | "bash" | "dash")
+                    && arg.starts_with('-')
+                    && arg[1..].contains('c'))
+            {
+                return true;
+            }
+            if matches!(arg, "-W" | "-X" | "-o" | "+o") {
+                j += 2;
+                continue;
+            }
+            if arg.starts_with('-') && arg != "-" {
+                j += 1;
+                continue;
+            }
+            if arg.starts_with('/') {
+                return check_guest_statusline_file_exists(arg, home_dir, tools_dir);
+            }
+            return true;
+        }
+    }
+    true
 }
 
 fn make_tree_writable_for_cleanup(root: &Path) {
@@ -7237,7 +7558,12 @@ mod pty_unix {
         }
     }
 
-    pub(crate) async fn pump_exec_pipes(session_id: String, pipes: ExecPipes, stream: MuxStream) {
+    pub(crate) async fn pump_exec_pipes(
+        session_id: String,
+        pipes: ExecPipes,
+        stream: MuxStream,
+        stderr_out: Arc<std::sync::Mutex<Option<String>>>,
+    ) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let ExecPipes {
@@ -7261,7 +7587,7 @@ mod pty_unix {
 
         let sid_err = session_id.clone();
         let mut stderr_task = tokio::spawn(async move {
-            const MAX_STDERR_CAPTURE: usize = 64 * 1024;
+            const MAX_STDERR_CAPTURE: usize = 8 * 1024;
             let mut captured = Vec::new();
             let mut buf = [0u8; 4096];
             loop {
@@ -7303,9 +7629,16 @@ mod pty_unix {
             }
         }
 
+        // Keep child stderr strictly separate from stdout (NEVER mix stderr
+        // warnings into the exec stdout stream / `-o` output file!). Store the
+        // bounded diagnostic stderr on SessionContext so `SessionExited.stderr`
+        // delivers it cleanly to the host!
         match tokio::time::timeout(std::time::Duration::from_secs(2), &mut stderr_task).await {
-            Ok(Ok(stderr_buf)) if stdout_bytes == 0 && !stderr_buf.is_empty() => {
-                let _ = writer.send(Bytes::from(stderr_buf)).await;
+            Ok(Ok(stderr_buf)) if !stderr_buf.is_empty() => {
+                let text = String::from_utf8_lossy(&stderr_buf).into_owned();
+                if let Ok(mut slot) = stderr_out.lock() {
+                    *slot = Some(text);
+                }
             }
             Err(_) => {
                 stderr_task.abort();
@@ -10063,8 +10396,14 @@ sleep 30
             1000,
             &ops,
         );
-        assert!(projected.contains(&home_dir.join(".claude/workstation-settings.json")));
-        assert!(projected.contains(&home_dir.join(".claude/workstation-mcp.json")));
+        assert!(
+            !projected.contains(&home_dir.join(".claude/workstation-settings.json")),
+            "per-session workstation-settings.json stays isolated in /run/sys-state/workflow/current"
+        );
+        assert!(
+            !projected.contains(&home_dir.join(".claude/workstation-mcp.json")),
+            "per-session workstation-mcp.json stays isolated in /run/sys-state/workflow/current"
+        );
         assert!(projected.contains(&home_dir.join(".claude/hooks/pre-tool.sh")));
         assert!(projected.contains(&home_dir.join(".claude/skills/pac/SKILL.md")));
         assert!(
@@ -10548,7 +10887,7 @@ sleep 30
     }
 
     #[tokio::test]
-    async fn workstation_state_json_v2_publishes_real_host_metadata_and_mounts() {
+    async fn workstation_state_publishes_host_metadata_and_mounts() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let (mgr, _ops, _runner, _rx) = make_test_manager(tmp.path());
 
@@ -11176,5 +11515,213 @@ sleep 30
             !mgr.has_unpreserved_phantoms(),
             "phantom MUST release once the final known pending file is durably ACKed"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p1_45_truncated_workflow_sync_never_prunes_existing_managed_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_dir = tmp.path().join("home");
+        let gen1_dir = tmp.path().join("gen-1");
+        let gen2_dir = tmp.path().join("gen-2");
+        fs::create_dir_all(home_dir.join(".claude/skills/alpha")).unwrap();
+        fs::create_dir_all(gen1_dir.join(".claude/skills/alpha")).unwrap();
+        fs::create_dir_all(gen1_dir.join(".claude/skills/beta")).unwrap();
+        fs::create_dir_all(gen2_dir.join(".claude/skills/alpha")).unwrap();
+
+        fs::write(
+            gen1_dir.join(".claude/skills/alpha/SKILL.md"),
+            b"# Alpha 1\n",
+        )
+        .unwrap();
+        fs::write(gen1_dir.join(".claude/skills/beta/SKILL.md"), b"# Beta 1\n").unwrap();
+        fs::write(
+            gen2_dir.join(".claude/skills/alpha/SKILL.md"),
+            b"# Alpha 2\n",
+        )
+        .unwrap();
+
+        let ops = MockGuestOsOps::new();
+        let gen1_paths = vec![
+            PathBuf::from(".claude/skills/alpha/SKILL.md"),
+            PathBuf::from(".claude/skills/beta/SKILL.md"),
+        ];
+        let _ = project_workflow_assets_to_home_dir_with_truncation(
+            &home_dir,
+            &gen1_dir,
+            "claude",
+            1,
+            &gen1_paths,
+            false,
+            NamespaceMode::Simulated,
+            1000,
+            1000,
+            &ops,
+        );
+        let beta_dst = home_dir.join(".claude/skills/beta/SKILL.md");
+        assert_eq!(fs::read(&beta_dst).unwrap(), b"# Beta 1\n");
+
+        // Gen 2 is truncated (frame cap omitted beta): beta MUST NOT be pruned!
+        let gen2_paths = vec![PathBuf::from(".claude/skills/alpha/SKILL.md")];
+        let _ = project_workflow_assets_to_home_dir_with_truncation(
+            &home_dir,
+            &gen2_dir,
+            "claude",
+            2,
+            &gen2_paths,
+            true,
+            NamespaceMode::Simulated,
+            1000,
+            1000,
+            &ops,
+        );
+        assert_eq!(
+            fs::read(home_dir.join(".claude/skills/alpha/SKILL.md")).unwrap(),
+            b"# Alpha 2\n"
+        );
+        assert!(
+            beta_dst.is_file(),
+            "truncated workflow generation MUST preserve previously managed files"
+        );
+        assert_eq!(fs::read(&beta_dst).unwrap(), b"# Beta 1\n");
+
+        // R9 P1-06: Raw legacy `87434fb` wire JSON omitting `truncated` decodes
+        // to `truncated: None` -> `preserve_existing_managed = (None != Some(false))`
+        // == `true`, so beta STILL MUST NOT be pruned!
+        let legacy_env = berth_protocol::ControlEnvelope::decode_json_bytes(
+            br#"{"id":9,"payload":{"type":"workflow_asset_sync","session_id":"s","generation":3,"files":[]}}"#,
+        )
+        .expect("decode legacy workflow sync");
+        let preserve_legacy = match legacy_env.payload {
+            berth_protocol::ControlMessage::WorkflowAssetSync { truncated, .. } => {
+                assert_eq!(truncated, None);
+                truncated != Some(false)
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        };
+        assert!(preserve_legacy);
+        let _ = project_workflow_assets_to_home_dir_with_truncation(
+            &home_dir,
+            &gen2_dir,
+            "claude",
+            3,
+            &gen2_paths,
+            preserve_legacy,
+            NamespaceMode::Simulated,
+            1000,
+            1000,
+            &ops,
+        );
+        assert!(
+            beta_dst.is_file(),
+            "legacy workflow sync omitting `truncated` MUST NOT prune previously managed beta"
+        );
+
+        // Modern explicitly complete generation (`Some(false)`) DOES prune stale beta!
+        let _ = project_workflow_assets_to_home_dir_with_truncation(
+            &home_dir,
+            &gen2_dir,
+            "claude",
+            4,
+            &gen2_paths,
+            false,
+            NamespaceMode::Simulated,
+            1000,
+            1000,
+            &ops,
+        );
+        assert!(
+            !beta_dst.exists(),
+            "explicitly complete generation (`truncated: Some(false)`) MUST prune stale beta"
+        );
+    }
+
+    #[test]
+    fn p1_04_is_valid_guest_statusline_entry_rejects_broken_and_accepts_existing_scripts() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_dir = tmp.path().join("home");
+        let tools_dir = tmp.path().join("tools");
+        fs::create_dir_all(tools_dir.join("statusline")).unwrap();
+        fs::create_dir_all(home_dir.join(".claude")).unwrap();
+        fs::write(tools_dir.join("statusline/claude.py"), b"print('ok')\n").unwrap();
+
+        let valid = serde_json::json!({
+            "type": "command",
+            "command": "python3 -B /opt/tools/statusline/claude.py"
+        });
+        assert!(is_valid_guest_statusline_entry(
+            &valid, &home_dir, &tools_dir
+        ));
+
+        let missing_script = serde_json::json!({
+            "type": "command",
+            "command": "python3 -B /opt/tools/statusline/missing.py"
+        });
+        assert!(!is_valid_guest_statusline_entry(
+            &missing_script,
+            &home_dir,
+            &tools_dir
+        ));
+
+        let missing_home_script = serde_json::json!({
+            "type": "command",
+            "command": "sh /home/dev/.claude/deleted-statusline.sh"
+        });
+        assert!(!is_valid_guest_statusline_entry(
+            &missing_home_script,
+            &home_dir,
+            &tools_dir
+        ));
+
+        let wrong_type = serde_json::json!({
+            "type": "invalid",
+            "command": "python3 -B /opt/tools/statusline/claude.py"
+        });
+        assert!(!is_valid_guest_statusline_entry(
+            &wrong_type,
+            &home_dir,
+            &tools_dir
+        ));
+
+        // P2-02: Quoted script paths with spaces and directory arguments MUST be accepted!
+        fs::write(home_dir.join(".claude/my script.py"), b"print('ok')\n").unwrap();
+        let quoted_with_dir_arg = serde_json::json!({
+            "type": "command",
+            "command": "python3 -B \"/home/dev/.claude/my script.py\" --dir /tmp"
+        });
+        assert!(is_valid_guest_statusline_entry(
+            &quoted_with_dir_arg,
+            &home_dir,
+            &tools_dir
+        ));
+
+        // R9 P2-10: Workspace-private scripts (mounted later) and pipelines without
+        // whitespace around `|` MUST be preserved instead of replaced!
+        let ws_script = serde_json::json!({
+            "type": "command",
+            "command": "bash /workspace/.claude/statusline.sh"
+        });
+        assert!(is_valid_guest_statusline_entry(
+            &ws_script, &home_dir, &tools_dir
+        ));
+        let tight_pipe = serde_json::json!({
+            "type": "command",
+            "command": "python3 -B /opt/tools/statusline/claude.py|head -n 1"
+        });
+        assert!(is_valid_guest_statusline_entry(
+            &tight_pipe,
+            &home_dir,
+            &tools_dir
+        ));
+        // R10-P2-09: Leading redirections (`</dev/null bash /workspace/...`) MUST be accepted!
+        let leading_redir = serde_json::json!({
+            "type": "command",
+            "command": "</dev/null bash /workspace/.claude/statusline.sh"
+        });
+        assert!(is_valid_guest_statusline_entry(
+            &leading_redir,
+            &home_dir,
+            &tools_dir
+        ));
     }
 }

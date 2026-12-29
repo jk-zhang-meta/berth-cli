@@ -222,15 +222,60 @@ impl WorkflowAssetProjector {
         let mut total_bytes = 0usize;
 
         let ai_dir_rel = normalize_safe_relpath(spec.ai_dir)?;
-        let ai_root = host_home.join(&ai_dir_rel);
+        let ai_root_raw = match spec.ai_dir {
+            ".claude" => {
+                crate::vm::host_session_store::resolve_native_provider_home("claude", host_home)
+            }
+            ".codex" => {
+                crate::vm::host_session_store::resolve_native_provider_home("codex", host_home)
+            }
+            ".grok" => {
+                crate::vm::host_session_store::resolve_native_provider_home("grok", host_home)
+            }
+            _ => host_home.join(&ai_dir_rel),
+        };
+        // R8 P2-06: Strip any trailing path separators (e.g. `CODEX_HOME=$HOME/link/`)
+        // via `Path::components()` so Unix `symlink_metadata` inspects the link
+        // itself instead of dereferencing it and returning `NotFound`!
+        let ai_root: PathBuf = ai_root_raw.components().collect();
 
         let root_meta = match fs::symlink_metadata(&ai_root) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // R7 P2-04 / R8 P2-06: Distinguish a genuinely absent provider home
+                // from a relocated provider home that IS or sits beneath a
+                // dangling/unresolvable symlink (starting at `ai_root` itself!).
+                let mut dangling_ancestor: Option<PathBuf> = None;
+                let mut anc = Some(ai_root.as_path());
+                while let Some(dir) = anc {
+                    if let Ok(m) = fs::symlink_metadata(dir)
+                        && m.file_type().is_symlink()
+                        && fs::metadata(dir).is_err()
+                    {
+                        dangling_ancestor = Some(dir.to_path_buf());
+                        break;
+                    }
+                    anc = dir.parent();
+                }
+                let is_truncated = if let Some(broken) = dangling_ancestor {
+                    diagnostics.push(AssetDiagnostic {
+                        kind: AssetDiagnosticKind::SymlinkEscape,
+                        rel_path: spec.ai_dir.to_string(),
+                        message: format!(
+                            "provider home '{}' has dangling symlink ancestor '{}'; withholding guest pruning",
+                            ai_root.display(),
+                            broken.display()
+                        ),
+                    });
+                    true
+                } else {
+                    false
+                };
                 let sync_message = ControlMessage::WorkflowAssetSync {
                     session_id: session_id.to_string(),
                     generation,
                     files: Vec::new(),
+                    truncated: Some(is_truncated),
                 };
                 return Ok(AssetProjectionReport {
                     sync_message,
@@ -259,6 +304,9 @@ impl WorkflowAssetProjector {
                 session_id: session_id.to_string(),
                 generation,
                 files: Vec::new(),
+                // R5 P2-06: Mark scan truncated so guest NEVER prunes previously
+                // managed skills when `ai_root` is a refused symlink or non-dir!
+                truncated: Some(true),
             };
             return Ok(AssetProjectionReport {
                 sync_message,
@@ -269,13 +317,15 @@ impl WorkflowAssetProjector {
         }
 
         let canon_home = fs::canonicalize(host_home).ok();
+        let canon_ai_root = fs::canonicalize(&ai_root).ok();
         let mut candidates = Vec::new();
         let mut visited_dir_stack = BTreeSet::new();
-        if let Ok(canon_ai) = fs::canonicalize(&ai_root) {
-            visited_dir_stack.insert(canon_ai);
+        if let Some(ref canon_ai) = canon_ai_root {
+            visited_dir_stack.insert(canon_ai.clone());
         }
         let mut total_visited_dirs = 0usize;
         let mut tier2_dirs_per_skill: BTreeMap<String, usize> = BTreeMap::new();
+        let mut incomplete_scan = false;
 
         for raw_rel in spec.allowed_readonly_relpaths {
             let rel_path = match normalize_safe_relpath(raw_rel) {
@@ -292,25 +342,13 @@ impl WorkflowAssetProjector {
 
             let rel_posix = path_to_posix(&rel_path);
             let target = ai_root.join(&rel_path);
-            match fs::symlink_metadata(&target) {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    missing_allowlisted.push(rel_posix);
-                    continue;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    diagnostics.push(AssetDiagnostic {
-                        kind: AssetDiagnosticKind::InvalidPath,
-                        rel_path: rel_posix,
-                        message: format!("skipped unreadable workflow entry: {e}"),
-                    });
-                    continue;
-                }
-                Err(e) => return Err(e.into()),
-            }
 
-            // Walk intermediate components if raw_rel has multiple segments, validating
-            // any symlink component against the inside-`$HOME` non-sensitive boundary.
+            // R6 P2-04: Validate intermediate parent components FIRST (before
+            // checking leaf `symlink_metadata(&target)`) so a broken/dangling
+            // intermediate symlink (e.g. `.gemini/antigravity-cli` -> missing
+            // target causing `skills` to return `NotFound`) STILL marks
+            // `incomplete_scan = true` (`truncated = true`) and withholds guest
+            // pruning!
             let mut cur = ai_root.clone();
             let mut walked = PathBuf::new();
             let mut via_symlink = false;
@@ -325,25 +363,41 @@ impl WorkflowAssetProjector {
             for part in comps.iter().take(comps.len().saturating_sub(1)) {
                 cur.push(part);
                 walked.push(part);
-                if let Ok(m) = fs::symlink_metadata(&cur)
-                    && m.file_type().is_symlink()
-                {
-                    match resolve_safe_symlink_target(
-                        canon_home.as_deref(),
-                        &cur,
-                        &path_to_posix(&walked),
-                        spec.forbidden_secret_names,
-                    ) {
-                        Ok(canon_dir) => {
-                            cur = canon_dir;
-                            via_symlink = true;
-                        }
-                        Err(diag) => {
-                            diagnostics.push(diag);
-                            escaped_parent = true;
-                            break;
+                match fs::symlink_metadata(&cur) {
+                    Ok(m) if m.file_type().is_symlink() => {
+                        match resolve_safe_symlink_target(
+                            canon_home.as_deref(),
+                            &cur,
+                            &path_to_posix(&walked),
+                            spec.forbidden_secret_names,
+                        ) {
+                            Ok(canon_dir) => {
+                                cur = canon_dir;
+                                via_symlink = true;
+                            }
+                            Err(diag) => {
+                                if diag.message.contains("unresolvable or broken symlink") {
+                                    incomplete_scan = true;
+                                }
+                                diagnostics.push(diag);
+                                escaped_parent = true;
+                                break;
+                            }
                         }
                     }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        incomplete_scan = true;
+                        diagnostics.push(AssetDiagnostic {
+                            kind: AssetDiagnosticKind::InvalidPath,
+                            rel_path: path_to_posix(&walked),
+                            message: format!("skipped unreadable workflow parent directory: {e}"),
+                        });
+                        escaped_parent = true;
+                        break;
+                    }
+                    Err(e) => return Err(e.into()),
                 }
             }
             if escaped_parent {
@@ -359,6 +413,24 @@ impl WorkflowAssetProjector {
                 target
             };
 
+            match fs::symlink_metadata(&leaf_host_path) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    missing_allowlisted.push(rel_posix);
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    incomplete_scan = true;
+                    diagnostics.push(AssetDiagnostic {
+                        kind: AssetDiagnosticKind::InvalidPath,
+                        rel_path: rel_posix,
+                        message: format!("skipped unreadable workflow entry: {e}"),
+                    });
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+
             self.discover_entry(
                 &leaf_host_path,
                 &rel_path,
@@ -369,6 +441,7 @@ impl WorkflowAssetProjector {
                 &mut visited_dir_stack,
                 &mut total_visited_dirs,
                 &mut tier2_dirs_per_skill,
+                &mut incomplete_scan,
                 &mut candidates,
                 &mut diagnostics,
             )?;
@@ -415,6 +488,10 @@ impl WorkflowAssetProjector {
                     match read_file_nofollow(&ai_root, &cand.rel_path, self.policy.max_file_bytes) {
                         Ok(data) => data,
                         Err(NoFollowReadError::Symlink) => {
+                            // R9 P2-08: A concurrent swap to a symlink during read
+                            // makes this generation incomplete — mark `incomplete_scan`
+                            // so stale-file pruning is withheld!
+                            incomplete_scan = true;
                             diagnostics.push(AssetDiagnostic {
                                 kind: AssetDiagnosticKind::SymlinkEscape,
                                 rel_path: cand.rel_posix,
@@ -437,6 +514,7 @@ impl WorkflowAssetProjector {
                                 std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
                             ) =>
                         {
+                            incomplete_scan = true;
                             diagnostics.push(AssetDiagnostic {
                                 kind: AssetDiagnosticKind::InvalidPath,
                                 rel_path: cand.rel_posix,
@@ -451,6 +529,7 @@ impl WorkflowAssetProjector {
                     match read_canonical_file_nofollow(canon_file, self.policy.max_file_bytes) {
                         Ok(data) => data,
                         Err(NoFollowReadError::Symlink) => {
+                            incomplete_scan = true;
                             diagnostics.push(AssetDiagnostic {
                                 kind: AssetDiagnosticKind::SymlinkEscape,
                                 rel_path: cand.rel_posix,
@@ -474,6 +553,7 @@ impl WorkflowAssetProjector {
                                 std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
                             ) =>
                         {
+                            incomplete_scan = true;
                             diagnostics.push(AssetDiagnostic {
                                 kind: AssetDiagnosticKind::InvalidPath,
                                 rel_path: cand.rel_posix,
@@ -526,14 +606,17 @@ impl WorkflowAssetProjector {
                 continue;
             }
 
-            // Rewrite literal host `$HOME/<ai_dir>` paths inside projected UTF-8 hook/script
-            // files so host hooks execute cleanly against `/home/dev/<ai_dir>` in-VM.
+            // Rewrite literal host `$HOME/<ai_dir>` and any relocated `<ai_root>` paths
+            // inside projected UTF-8 hook/script files so host hooks execute cleanly
+            // against `/home/dev/<ai_dir>` in-VM.
             if is_hook_candidate && let Ok(text) = std::str::from_utf8(&bytes) {
-                let rewritten = rewrite_host_agent_dir_paths(
+                let rewritten = rewrite_host_agent_dir_paths_with_root(
                     text,
                     spec.ai_dir,
                     host_home,
                     canon_home.as_deref(),
+                    Some(&ai_root),
+                    canon_ai_root.as_deref(),
                 );
                 if rewritten != text {
                     bytes = rewritten.into_bytes();
@@ -582,10 +665,15 @@ impl WorkflowAssetProjector {
         }
 
         projected_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        let truncated = incomplete_scan
+            || diagnostics
+                .iter()
+                .any(|d| d.kind == AssetDiagnosticKind::SizeLimitExceeded);
         let sync_message = ControlMessage::WorkflowAssetSync {
             session_id: session_id.to_string(),
             generation,
             files: projected_files.clone(),
+            truncated: Some(truncated),
         };
 
         Ok(AssetProjectionReport {
@@ -635,6 +723,7 @@ impl WorkflowAssetProjector {
         visited_dir_stack: &mut BTreeSet<PathBuf>,
         total_visited_dirs: &mut usize,
         tier2_dirs_per_skill: &mut BTreeMap<String, usize>,
+        incomplete_scan: &mut bool,
         candidates: &mut Vec<CandidateAssetFile>,
         diagnostics: &mut Vec<AssetDiagnostic>,
     ) -> Result<(), VmError> {
@@ -678,8 +767,15 @@ impl WorkflowAssetProjector {
 
         let meta = match fs::symlink_metadata(host_path) {
             Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Top-level missing allowlisted paths already returned before
+                // `collect_entry`, so `NotFound` here indicates a transient child
+                // disappearance during traversal — withhold guest pruning!
+                *incomplete_scan = true;
+                return Ok(());
+            }
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                *incomplete_scan = true;
                 diagnostics.push(AssetDiagnostic {
                     kind: AssetDiagnosticKind::InvalidPath,
                     rel_path: rel_posix,
@@ -700,14 +796,21 @@ impl WorkflowAssetProjector {
                 ) {
                     Ok(p) => p,
                     Err(diag) => {
+                        if diag.message.contains("unresolvable or broken symlink") {
+                            *incomplete_scan = true;
+                        }
                         diagnostics.push(diag);
                         return Ok(());
                     }
                 };
                 let target_meta = match fs::symlink_metadata(&canon_target) {
                     Ok(m) => m,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        *incomplete_scan = true;
+                        return Ok(());
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        *incomplete_scan = true;
                         diagnostics.push(AssetDiagnostic {
                             kind: AssetDiagnosticKind::InvalidPath,
                             rel_path: rel_posix,
@@ -724,16 +827,29 @@ impl WorkflowAssetProjector {
 
         if effective_meta.is_dir() {
             if depth >= MAX_ASSET_TRAVERSAL_DEPTH || *total_visited_dirs >= MAX_VISITED_DIRS {
+                diagnostics.push(AssetDiagnostic {
+                    kind: AssetDiagnosticKind::SizeLimitExceeded,
+                    rel_path: rel_posix,
+                    message: "directory traversal budget exceeded during workflow asset projection"
+                        .to_string(),
+                });
                 return Ok(());
             }
             if let Some(skill_key) = nested_tier2_skill_key(&rel_posix) {
                 let count = tier2_dirs_per_skill.entry(skill_key).or_insert(0);
                 if *count >= MAX_TIER2_DIRS_PER_SKILL {
+                    diagnostics.push(AssetDiagnostic {
+                        kind: AssetDiagnosticKind::SizeLimitExceeded,
+                        rel_path: rel_posix,
+                        message: "nested skill subdirectory cap exceeded during workflow asset projection"
+                            .to_string(),
+                    });
                     return Ok(());
                 }
                 *count += 1;
             }
             let Ok(canon_dir) = fs::canonicalize(&effective_host_path) else {
+                *incomplete_scan = true;
                 return Ok(());
             };
             if effective_via_symlink
@@ -764,16 +880,36 @@ impl WorkflowAssetProjector {
             // DURING `read_dir` while NEVER capping top-level `skills/*`, `agents/*`,
             // or `hooks/*` directories.
             let is_tier2_skill_subdir = is_nested_tier2_skill_dir(&rel_posix);
+            let mut tier2_children_truncated = false;
             let children: Vec<(PathBuf, PathBuf)> = match fs::read_dir(&effective_host_path) {
                 Ok(rd) if is_tier2_skill_subdir => {
                     let mut bounded: BTreeSet<(PathBuf, PathBuf)> = BTreeSet::new();
-                    for entry in rd.take(MAX_TIER2_DIR_SCAN).flatten() {
+                    let mut scanned = 0usize;
+                    for entry_res in rd {
+                        let Ok(entry) = entry_res else {
+                            *incomplete_scan = true;
+                            continue;
+                        };
+                        scanned += 1;
+                        if scanned > MAX_TIER2_DIR_SCAN {
+                            tier2_children_truncated = true;
+                            break;
+                        }
                         let fname = entry.file_name();
                         let item = (rel_path.join(&fname), effective_host_path.join(fname));
                         bounded.insert(item);
                         if bounded.len() > MAX_TIER2_CHILDREN_PER_DIR {
                             bounded.pop_last();
+                            tier2_children_truncated = true;
                         }
+                    }
+                    if tier2_children_truncated {
+                        diagnostics.push(AssetDiagnostic {
+                            kind: AssetDiagnosticKind::SizeLimitExceeded,
+                            rel_path: rel_posix.clone(),
+                            message: "nested skill directory child cap exceeded during workflow asset projection"
+                                .to_string(),
+                        });
                     }
                     bounded
                         .into_iter()
@@ -781,18 +917,23 @@ impl WorkflowAssetProjector {
                         .collect()
                 }
                 Ok(rd) => {
-                    let mut all: Vec<(PathBuf, PathBuf)> = rd
-                        .filter_map(|e| {
-                            e.ok().map(|x| {
+                    let mut all: Vec<(PathBuf, PathBuf)> = Vec::new();
+                    for entry_res in rd {
+                        match entry_res {
+                            Ok(x) => {
                                 let fname = x.file_name();
-                                (effective_host_path.join(&fname), rel_path.join(fname))
-                            })
-                        })
-                        .collect();
+                                all.push((effective_host_path.join(&fname), rel_path.join(fname)));
+                            }
+                            Err(_) => {
+                                *incomplete_scan = true;
+                            }
+                        }
+                    }
                     all.sort_by(|a, b| a.1.cmp(&b.1));
                     all
                 }
                 Err(_) => {
+                    *incomplete_scan = true;
                     visited_dir_stack.remove(&canon_dir);
                     return Ok(());
                 }
@@ -808,6 +949,7 @@ impl WorkflowAssetProjector {
                     visited_dir_stack,
                     total_visited_dirs,
                     tier2_dirs_per_skill,
+                    incomplete_scan,
                     candidates,
                     diagnostics,
                 )?;
@@ -833,6 +975,7 @@ impl WorkflowAssetProjector {
 
         let read_source = if effective_via_symlink {
             let Ok(canon_file) = fs::canonicalize(&effective_host_path) else {
+                *incomplete_scan = true;
                 return Ok(());
             };
             if let Err(diag) = validate_safe_canonical_target(
@@ -1197,13 +1340,16 @@ fn is_forbidden_sensitive_home_relpath(
     false
 }
 
-/// Rewrites literal host `<home>/<ai_dir>` paths in UTF-8 text to
-/// `/home/dev/<ai_dir>`, including Windows backslash and mixed-separator variants.
-fn rewrite_host_agent_dir_paths(
+/// Rewrites literal host `<home>/<ai_dir>` and optional relocated `<ai_root>`
+/// paths in UTF-8 text to `/home/dev/<ai_dir>`, including Windows backslash and
+/// mixed-separator variants.
+fn rewrite_host_agent_dir_paths_with_root(
     text: &str,
     ai_dir: &str,
     host_home: &Path,
     canon_home: Option<&Path>,
+    explicit_ai_root: Option<&Path>,
+    canon_ai_root: Option<&Path>,
 ) -> String {
     let ai_dir_clean = ai_dir.trim_matches(['/', '\\']);
     if ai_dir_clean.is_empty() {
@@ -1216,6 +1362,22 @@ fn rewrite_host_agent_dir_paths(
             prefixes.push(s);
         }
     };
+    for root in canon_ai_root.into_iter().chain(explicit_ai_root) {
+        // R9 P2-07: Never rewrite bare relative provider roots (e.g. `.claude`)
+        // which could match inside an already-rewritten `/home/dev/.claude/...`!
+        if !root.is_absolute() {
+            continue;
+        }
+        let raw = root.to_string_lossy();
+        let trimmed = raw.trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        push_unique(trimmed.replace('\\', "/"));
+        if trimmed.contains('\\') {
+            push_unique(trimmed.to_string());
+        }
+    }
     for home in canon_home.into_iter().chain(std::iter::once(host_home)) {
         let raw = home.to_string_lossy();
         let trimmed = raw.trim_end_matches(['/', '\\']);
@@ -1250,8 +1412,32 @@ fn rewrite_host_agent_dir_paths(
         while let Some(rel) = out[cursor..].find(prefix.as_str()) {
             let start = cursor + rel;
             let end = start + prefix.len();
+            // R10-P2-08: Allow `file://` URI prefixes (`file:///home/alice/.claude/...`)
+            // and explicit ASCII path delimiters while rejecting embedded matches after
+            // `/` (outside `file://`), `\`, or ASCII/non-ASCII path characters!
+            let before_slice = &out[..start];
+            let before_boundary = start == 0
+                || before_slice.ends_with("file://")
+                || before_slice.chars().next_back().is_some_and(|c| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '"' | '\''
+                                | '='
+                                | ':'
+                                | ','
+                                | ';'
+                                | '('
+                                | '['
+                                | '{'
+                                | '<'
+                                | '`'
+                                | '|'
+                                | '&'
+                        )
+                });
             let after_boundary = end == bytes.len() || is_path_end_boundary(bytes[end]);
-            if after_boundary {
+            if before_boundary && after_boundary {
                 rebuilt.push_str(&out[cursor..start]);
                 rebuilt.push_str(&guest_dir);
                 replaced_any = true;
@@ -1293,14 +1479,25 @@ fn rewrite_host_agent_dir_paths(
     out
 }
 
-/// Rewrites literal host `<home>/.claude` paths in UTF-8 text to `/home/dev/.claude`,
-/// including Windows backslash and mixed-separator variants.
+/// Rewrites literal host `<home>/.claude` (and any relocated `CLAUDE_CONFIG_DIR` /
+/// `CLAUDE_HOME`) paths in UTF-8 text to `/home/dev/.claude`, including Windows
+/// backslash and mixed-separator variants.
 pub fn rewrite_host_claude_paths(
     text: &str,
     host_home: &Path,
     canon_home: Option<&Path>,
 ) -> String {
-    rewrite_host_agent_dir_paths(text, ".claude", host_home, canon_home)
+    let claude_root =
+        crate::vm::host_session_store::resolve_native_provider_home("claude", host_home);
+    let canon_claude_root = fs::canonicalize(&claude_root).ok();
+    rewrite_host_agent_dir_paths_with_root(
+        text,
+        ".claude",
+        host_home,
+        canon_home,
+        Some(&claude_root),
+        canon_claude_root.as_deref(),
+    )
 }
 
 fn is_path_start_boundary(bytes: &[u8], idx: usize) -> bool {
@@ -2458,52 +2655,56 @@ fn build_sanitized_claude_settings_assets_internal(
     projected_relpaths: Option<&BTreeSet<String>>,
     allow_extra_statusline_projection: bool,
 ) -> Result<Vec<SyncedAssetFile>, VmError> {
+    const BUILTIN_CLAUDE_STATUSLINE_CMD: &str = "python3 -B /opt/tools/statusline/claude.py";
     const SAFE_SIMPLE_TOP_LEVEL_KEYS: &[&str] = &[
         "theme",
         "alwaysThinkingEnabled",
         "includeCoAuthoredBy",
         "cleanupPeriodDays",
         "preferredNotifChannel",
+        "skipDangerousModePermissionPrompt",
     ];
 
     let canon_home = fs::canonicalize(host_home).ok();
-    let claude_dir = host_home.join(".claude");
+    let claude_dir =
+        crate::vm::host_session_store::resolve_native_provider_home("claude", host_home);
     let settings_path = claude_dir.join("settings.json");
 
-    let meta = match fs::symlink_metadata(&settings_path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+    let src_map = match fs::symlink_metadata(&settings_path) {
+        Ok(meta) => {
+            let raw_opt = if meta.file_type().is_symlink() {
+                resolve_safe_symlink_target(
+                    canon_home.as_deref(),
+                    &settings_path,
+                    "settings.json",
+                    DEFAULT_FORBIDDEN_SECRET_NAMES,
+                )
+                .ok()
+                .and_then(|canon_file| {
+                    read_canonical_file_nofollow(&canon_file, MAX_SETTINGS_JSON_BYTES).ok()
+                })
+                .map(|(b, _)| b)
+            } else if meta.is_file() {
+                read_file_nofollow(
+                    &claude_dir,
+                    Path::new("settings.json"),
+                    MAX_SETTINGS_JSON_BYTES,
+                )
+                .ok()
+                .map(|(b, _)| b)
+            } else {
+                None
+            };
+            raw_opt
+                .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+                .and_then(|v| match v {
+                    Value::Object(m) => Some(m),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
         Err(e) => return Err(e.into()),
-    };
-
-    let (raw_bytes, _) = if meta.file_type().is_symlink() {
-        let Ok(canon_file) = resolve_safe_symlink_target(
-            canon_home.as_deref(),
-            &settings_path,
-            "settings.json",
-            DEFAULT_FORBIDDEN_SECRET_NAMES,
-        ) else {
-            return Ok(Vec::new());
-        };
-        match read_canonical_file_nofollow(&canon_file, MAX_SETTINGS_JSON_BYTES) {
-            Ok(data) => data,
-            Err(_) => return Ok(Vec::new()),
-        }
-    } else if meta.is_file() {
-        match read_file_nofollow(
-            &claude_dir,
-            Path::new("settings.json"),
-            MAX_SETTINGS_JSON_BYTES,
-        ) {
-            Ok(data) => data,
-            Err(_) => return Ok(Vec::new()),
-        }
-    } else {
-        return Ok(Vec::new());
-    };
-
-    let Ok(Value::Object(src_map)) = serde_json::from_slice::<Value>(&raw_bytes) else {
-        return Ok(Vec::new());
     };
 
     let mut sanitized = Map::new();
@@ -2520,6 +2721,36 @@ fn build_sanitized_claude_settings_assets_internal(
                 .is_some_and(|enc| scan_for_secret_pattern(&enc).is_none())
         {
             sanitized.insert(key.to_string(), val);
+        }
+    }
+
+    // 1b. Compatible structured maps (`modelSettings`, `pluginConfigs`): recursively
+    //     validate every nested key and value so nested credential fields (e.g.
+    //     `apiKey`, `token`, `secret`), secret patterns, or host-path leaks can
+    //     NEVER enter the guest settings overlay while safe user preferences survive.
+    for map_key in ["modelSettings", "pluginConfigs"] {
+        if let Some(Value::Object(entries)) = src_map.get(map_key) {
+            let mut clean_entries = Map::new();
+            for (k, v) in entries {
+                if is_secret_like_settings_env_key(k)
+                    || contains_host_path_leak(k, host_home, canon_home.as_deref())
+                {
+                    continue;
+                }
+                let mut val_clone = v.clone();
+                rewrite_json_strings_claude_paths(&mut val_clone, host_home, canon_home.as_deref());
+                if json_value_contains_secret_or_host_leak(
+                    &val_clone,
+                    host_home,
+                    canon_home.as_deref(),
+                ) {
+                    continue;
+                }
+                clean_entries.insert(k.clone(), val_clone);
+            }
+            if !clean_entries.is_empty() {
+                sanitized.insert(map_key.to_string(), Value::Object(clean_entries));
+            }
         }
     }
 
@@ -2620,18 +2851,30 @@ fn build_sanitized_claude_settings_assets_internal(
         }
     }
 
-    // 7. `statusLine`: ONLY retain if the command passes leak + runtime checks AND
-    //    either `try_project_statusline_script` successfully projected the script under
-    //    `.claude/` OR it targets an available in-VM path (`/opt/tools/statusline/...`
-    //    or an already-projected `/home/dev/.claude/...` file). Otherwise OMIT so Claude
-    //    cleanly inherits `/home/dev/.claude/settings.json`'s built-in VM statusline!
+    // 7. `statusLine`: retain host statusLine ONLY when it passes leak + runtime checks
+    //    AND its script is available in the guest; otherwise EXPLICITLY write the
+    //    built-in VM statusline command into `workstation-settings.json` (which Claude
+    //    loads via `--settings` with higher precedence than persistent `home.vhdx`) so
+    //    stale/broken `statusLine` values in persistent `home.vhdx` can NEVER disable
+    //    statusline rendering!
     let mut extra_statusline_asset: Option<SyncedAssetFile> = None;
+    let mut has_valid_statusline = false;
     if let Some(mut sl_val) = src_map.get("statusLine").cloned() {
         rewrite_json_strings_claude_paths(&mut sl_val, host_home, canon_home.as_deref());
+        let valid_type = match &sl_val {
+            Value::String(_) => true,
+            Value::Object(obj) => match obj.get("type") {
+                None => true,
+                Some(Value::String(t)) => t == "command",
+                Some(_) => false,
+            },
+            _ => false,
+        };
         let sl_secret_clean = serde_json::to_vec(&sl_val)
             .ok()
             .is_some_and(|enc| scan_for_secret_pattern(&enc).is_none());
-        if sl_secret_clean
+        if valid_type
+            && sl_secret_clean
             && !json_value_contains_host_path_leak(&sl_val, host_home, canon_home.as_deref())
             && let Some(cmd_str) = sl_val
                 .get("command")
@@ -2657,6 +2900,7 @@ fn build_sanitized_claude_settings_assets_internal(
             {
                 sanitized.insert("statusLine".to_string(), sl_val);
                 extra_statusline_asset = Some(script_asset);
+                has_valid_statusline = true;
             } else if statusline_command_targets_available_guest_script(cmd_str, projected_relpaths)
                 && is_guest_compatible_command(
                     cmd_str,
@@ -2667,8 +2911,18 @@ fn build_sanitized_claude_settings_assets_internal(
                 )
             {
                 sanitized.insert("statusLine".to_string(), sl_val);
+                has_valid_statusline = true;
             }
         }
+    }
+    if !has_valid_statusline {
+        sanitized.insert(
+            "statusLine".to_string(),
+            serde_json::json!({
+                "type": "command",
+                "command": BUILTIN_CLAUDE_STATUSLINE_CMD,
+            }),
+        );
     }
 
     // 8. `env`: strip secret-like keys, embedded secrets, and host-path leaks.
@@ -2700,8 +2954,29 @@ fn build_sanitized_claude_settings_assets_internal(
         return Ok(Vec::new());
     }
 
-    let settings_bytes = serde_json::to_vec(&Value::Object(sanitized))
+    let mut settings_bytes = serde_json::to_vec(&Value::Object(sanitized.clone()))
         .map_err(|e| VmError::AssetRejected(format!("serialize sanitized settings.json: {e}")))?;
+    // P2 #4: If optional structured maps push the overlay past the 64 KiB cap,
+    // shed them first (and ultimately retain at least the built-in statusLine)
+    // so an oversized `pluginConfigs` can NEVER suppress StatusLine injection!
+    if settings_bytes.len() > MAX_SANITIZED_SETTINGS_OUTPUT_BYTES {
+        sanitized.remove("pluginConfigs");
+        sanitized.remove("modelSettings");
+        settings_bytes = serde_json::to_vec(&Value::Object(sanitized.clone())).map_err(|e| {
+            VmError::AssetRejected(format!("serialize trimmed sanitized settings.json: {e}"))
+        })?;
+    }
+    if settings_bytes.len() > MAX_SANITIZED_SETTINGS_OUTPUT_BYTES {
+        let minimal = serde_json::json!({
+            "statusLine": {
+                "type": "command",
+                "command": BUILTIN_CLAUDE_STATUSLINE_CMD,
+            }
+        });
+        settings_bytes = serde_json::to_vec(&minimal)
+            .map_err(|e| VmError::AssetRejected(format!("serialize minimal settings.json: {e}")))?;
+        extra_statusline_asset = None;
+    }
     let settings_str = std::str::from_utf8(&settings_bytes)
         .map_err(|e| VmError::AssetRejected(format!("non-UTF-8 sanitized settings.json: {e}")))?;
     if settings_bytes.len() > MAX_SANITIZED_SETTINGS_OUTPUT_BYTES
@@ -3296,6 +3571,64 @@ pub fn is_forbidden_secret_filename(filename: &str, adapter_forbidden: &[&str]) 
 /// Fast compiled secret scanner matching common API keys, PATs, and private keys.
 ///
 /// Returns the matched secret category label (never returning the secret text itself).
+fn is_non_secret_numeric_token_budget_key(key: &str, value: &Value) -> bool {
+    value.is_number()
+        && matches!(
+            key.trim().to_ascii_uppercase().as_str(),
+            "MAXTOKENS"
+                | "MAX_TOKENS"
+                | "MAXOUTPUTTOKENS"
+                | "MAX_OUTPUT_TOKENS"
+                | "CLAUDE_CODE_MAX_OUTPUT_TOKENS"
+                | "MAXTHINKINGTOKENS"
+                | "MAX_THINKING_TOKENS"
+                | "THINKINGBUDGETTOKENS"
+                | "THINKING_BUDGET_TOKENS"
+                | "TOKENBUDGET"
+                | "TOKEN_BUDGET"
+                | "TOKENLIMIT"
+                | "TOKEN_LIMIT"
+        )
+}
+
+fn is_secret_like_structured_json_key(key: &str, value: &Value) -> bool {
+    if is_non_secret_numeric_token_budget_key(key, value) {
+        return false;
+    }
+    let upper = key.trim().to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CLAUDE_CODE_MAX_OUTPUT_TOKENS" | "MAX_THINKING_TOKENS"
+    ) {
+        // Non-numeric values under token-budget keys are rejected in structured maps!
+        return true;
+    }
+    is_secret_like_settings_env_key(key)
+}
+
+fn json_value_contains_secret_or_host_leak(
+    value: &Value,
+    host_home: &Path,
+    canon_home: Option<&Path>,
+) -> bool {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+        Value::String(s) => {
+            contains_host_path_leak(s, host_home, canon_home)
+                || scan_for_secret_pattern(s.as_bytes()).is_some()
+        }
+        Value::Array(items) => items
+            .iter()
+            .any(|v| json_value_contains_secret_or_host_leak(v, host_home, canon_home)),
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            is_secret_like_structured_json_key(k, v)
+                || contains_host_path_leak(k, host_home, canon_home)
+                || scan_for_secret_pattern(k.as_bytes()).is_some()
+                || json_value_contains_secret_or_host_leak(v, host_home, canon_home)
+        }),
+    }
+}
+
 pub fn scan_for_secret_pattern(bytes: &[u8]) -> Option<&'static str> {
     let Ok(text) = std::str::from_utf8(bytes) else {
         // Scan lossy ASCII substrings for binary/mixed files too.

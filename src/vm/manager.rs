@@ -1513,6 +1513,26 @@ impl VmManager {
                                 pid: None,
                                 created_at_unix: warm.last_used_unix,
                             };
+                            // R7 P1-02: Preflight host-side shutdown capability (e.g. HCS
+                            // `runtime_bound_shutdown`) BEFORE opening transport or sending
+                            // irreversible guest `Shutdown`, so a legacy `87434fb` VM host
+                            // never leaves a half-stopped guest!
+                            let pb = Arc::clone(&backend);
+                            let ph = old_handle.clone();
+                            let preflight_res = tokio::task::spawn_blocking(move || {
+                                pb.preflight_shutdown_capability(&ph, false)
+                            })
+                            .await
+                            .map_err(|e| VmError::Backend {
+                                backend: backend.name(),
+                                message: format!("recycle shutdown preflight task failed: {e}"),
+                            })
+                            .and_then(|r| r);
+                            if let Err(err) = preflight_res {
+                                drop(home_lock);
+                                let _ = reply_tx.send(Err(err));
+                                return;
+                            }
                             // Send graceful guest Shutdown (with fstrim) and wait strictly
                             // beyond guestd's 13s refusal window before recycling!
                             if backend.name() == "hcs"
@@ -1545,6 +1565,24 @@ impl VmManager {
                                         return;
                                     }
                                 };
+                                // R9 P1-05: Verify `runtime_bound_shutdown` directly from
+                                // this opened transport's `StreamReady` frame BEFORE sending
+                                // irreversible guest `Shutdown`, closing the race where a
+                                // legacy daemon took over after a modern `Pong` probe!
+                                if !old_handle.runtime_id.trim().is_empty()
+                                    && !old_tr.supports_runtime_bound_shutdown()
+                                {
+                                    old_tr.close().await;
+                                    drop(home_lock);
+                                    let _ = reply_tx.send(Err(VmError::Backend {
+                                        backend: backend.name(),
+                                        message: format!(
+                                            "refusing to recycle warm VM '{}': connected vmhost relay did not advertise `runtime_bound_shutdown` in StreamReady; upgrade berth-vmhost first",
+                                            spec_owned.vm_id
+                                        ),
+                                    }));
+                                    return;
+                                }
                                 let send_res = tokio::time::timeout(
                                     Duration::from_secs(3),
                                     old_tr.send_control(ControlMessage::Shutdown {
@@ -3135,10 +3173,35 @@ async fn terminate_vm_confirmed(
             )));
         }
     }
+    // R7 P1-02: Preflight host-side shutdown capability BEFORE sending guest
+    // `ControlMessage::Shutdown` so a legacy VM host lacking runtime-bound
+    // shutdown never leaves a partially stopped guest!
+    {
+        let pb = Arc::clone(backend);
+        let ph = handle.clone();
+        tokio::task::spawn_blocking(move || pb.preflight_shutdown_capability(&ph, force_only))
+            .await
+            .map_err(|e| VmError::Backend {
+                backend: backend.name(),
+                message: format!("shutdown capability preflight task failed: {e}"),
+            })??;
+    }
     if let Some(tr) = transport
         && !tr.is_closed()
     {
         if !force_only {
+            // R10-P2-02: Apply the same StreamReady-bound shutdown authorization
+            // guard used by warm recycling and `berth vm stop` before sending
+            // irreversible guest `ControlMessage::Shutdown`!
+            if !handle.runtime_id.trim().is_empty() && !tr.supports_runtime_bound_shutdown() {
+                return Err(VmError::Backend {
+                    backend: backend.name(),
+                    message: format!(
+                        "refusing to shut down VM '{}': connected vmhost relay did not advertise `runtime_bound_shutdown` in StreamReady; upgrade berth-vmhost first",
+                        handle.vm_id
+                    ),
+                });
+            }
             // Coordinate deadlines so host wait ALWAYS outlasts guest session
             // draining (6s) + phantom reaper barrier (13s) + recovery I/O
             // + fstrim + /home/dev unmount + explicit `__shutdown_ready__`.

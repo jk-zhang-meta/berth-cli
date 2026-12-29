@@ -330,6 +330,7 @@ fn prepend_enrichment_messages(
     source_provider: &str,
     target_provider: &str,
     source_session_id: &str,
+    original_message_count: usize,
 ) -> usize {
     let first_timestamp = session.messages.iter().filter_map(|m| m.timestamp).min();
     let notice_timestamp = first_timestamp.map(|ts| ts.saturating_sub(2));
@@ -342,7 +343,7 @@ fn prepend_enrichment_messages(
         ),
         format!("Original session ID: {source_session_id}."),
         "Some provider-specific context may have been lost in conversion.".to_string(),
-        format!("Original message count: {}.", session.messages.len()),
+        format!("Original message count: {original_message_count}."),
     ];
     if let Some(workspace) = &session.workspace {
         notice_lines.push(format!("Workspace: {}", workspace.display()));
@@ -395,6 +396,81 @@ fn prepend_enrichment_messages(
     session.messages.insert(0, notice);
     reindex_messages(&mut session.messages);
     inserted
+}
+
+/// Prepends synthetic `--enrich` messages while strictly respecting an explicit
+/// `max_context_tokens` budget (when > 0). Under tight budgets, omits the
+/// redundant recent-summary message first and truncates/skips the notice if
+/// needed so total estimated tokens never exceed `max_context_tokens`.
+fn prepend_enrichment_messages_bounded(
+    session: &mut CanonicalSession,
+    source_provider: &str,
+    target_provider: &str,
+    source_session_id: &str,
+    original_message_count: usize,
+    max_context_tokens: usize,
+) -> usize {
+    if max_context_tokens == 0 {
+        return prepend_enrichment_messages(
+            session,
+            source_provider,
+            target_provider,
+            source_session_id,
+            original_message_count,
+        );
+    }
+
+    let base_tokens: usize = session.messages.iter().map(estimate_message_tokens).sum();
+    let remaining = max_context_tokens.saturating_sub(base_tokens);
+    if remaining == 0 {
+        return 0;
+    }
+
+    // Build candidate synthetic messages on a clone of the filtered session so we
+    // can measure exact estimated tokens before mutating `session`.
+    let mut probe = session.clone();
+    let _ = prepend_enrichment_messages(
+        &mut probe,
+        source_provider,
+        target_provider,
+        source_session_id,
+        original_message_count,
+    );
+    let mut notice = probe.messages.remove(0);
+    let summary = probe.messages.remove(0);
+
+    let notice_tokens = estimate_message_tokens(&notice);
+    let summary_tokens = estimate_message_tokens(&summary);
+    if notice_tokens + summary_tokens <= remaining {
+        session.messages.insert(0, summary);
+        session.messages.insert(0, notice);
+        reindex_messages(&mut session.messages);
+        return 2;
+    }
+    if notice_tokens <= remaining {
+        session.messages.insert(0, notice);
+        reindex_messages(&mut session.messages);
+        return 1;
+    }
+    // R6 P2-08: `estimate_message_tokens` computes `content.len() / 4 + 1`, so
+    // fitting strictly within `remaining` tokens requires a final UTF-8 byte
+    // length `<= remaining * 4 - 1`. Clip at a valid UTF-8 boundary so the
+    // completed notice (`prefix + "..."`) ALWAYS fits!
+    if remaining >= 12 {
+        let max_total_bytes = remaining.saturating_mul(4).saturating_sub(1);
+        let max_prefix_bytes = max_total_bytes.saturating_sub(3);
+        let mut end = notice.content.len().min(max_prefix_bytes);
+        while end > 0 && !notice.content.is_char_boundary(end) {
+            end -= 1;
+        }
+        notice.content = format!("{}...", &notice.content[..end]);
+        if estimate_message_tokens(&notice) <= remaining {
+            session.messages.insert(0, notice);
+            reindex_messages(&mut session.messages);
+            return 1;
+        }
+    }
+    0
 }
 
 fn build_recent_summary(
@@ -558,21 +634,6 @@ but resume may fail until the CLI is installed.",
 
         for note in &validation.info {
             debug!(note, "validation info");
-        }
-
-        // 5. Optional synthetic context enrichment.
-        if opts.enrich {
-            let source_session_id = canonical.session_id.clone();
-            let inserted = prepend_enrichment_messages(
-                &mut canonical,
-                resolved.provider.slug(),
-                target_provider.slug(),
-                &source_session_id,
-            );
-            info!(inserted, "applied ags enrichment");
-            all_warnings.push(format!(
-                "Added {inserted} synthetic context message(s) via --enrich."
-            ));
         }
 
         // 6. Same-provider short-circuit.
@@ -794,8 +855,38 @@ but resume may fail until the CLI is installed.",
         // The same `budget` the structured branch above hands its writer, so the
         // two tracks cannot answer "was a budget asked for?" differently. When
         // none was, it is `UNLIMITED` and this step removes nothing.
+        let original_message_count = canonical.messages.len();
         let (budget_warnings, budget_losses) = apply_context_budget(&mut canonical, &budget);
         all_warnings.extend(budget_warnings);
+
+        // Apply optional synthetic context enrichment AFTER exclusion/budget filtering
+        // so `--drop-reasoning` and context caps never leak excluded reasoning content
+        // into the recent-conversation summary and never displace the first real task.
+        // R5 P2-08: Honor `budget.max_context_tokens` when `--enrich` is combined with
+        // an explicit token budget so synthetic messages never push total tokens over
+        // the requested cap!
+        if opts.enrich {
+            let source_session_id = canonical.session_id.clone();
+            let inserted = prepend_enrichment_messages_bounded(
+                &mut canonical,
+                resolved.provider.slug(),
+                target_provider.slug(),
+                &source_session_id,
+                original_message_count,
+                budget.max_context_tokens,
+            );
+            info!(inserted, "applied ags enrichment");
+            if inserted > 0 {
+                all_warnings.push(format!(
+                    "Added {inserted} synthetic context message(s) via --enrich."
+                ));
+            } else {
+                all_warnings.push(
+                    "Skipped synthetic --enrich context message(s) to stay within --max-context-tokens."
+                        .to_string(),
+                );
+            }
+        }
 
         // The projection's own grade, then everything the budget removed on top
         // of it. Settled here rather than after the write because nothing below
@@ -2404,6 +2495,44 @@ fn maybe_inject_atomic_write_failure(stage: AtomicWriteFailStage) -> std::io::Re
 /// file or the new one and never neither. The directory is fsynced afterwards
 /// so the replacement survives the crash the temp file's own `sync_all` was
 /// already guarding against.
+/// Creates `dir` and any missing parents, applying `0o700` on newly created
+/// directories on Unix so private session transcripts never land inside
+/// world-readable directories created under a `022` umask.
+pub(crate) fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    if dir.as_os_str().is_empty() || dir.is_dir() {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut cur = Some(dir);
+    while let Some(p) = cur {
+        if p.as_os_str().is_empty() || p.exists() {
+            break;
+        }
+        missing.push(p.to_path_buf());
+        cur = p.parent();
+    }
+    for p in missing.into_iter().rev() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            match std::fs::DirBuilder::new().mode(0o700).create(&p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && p.is_dir() => {}
+                Err(e) => return Err(e),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match std::fs::create_dir(&p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && p.is_dir() => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn atomic_write(
     target_path: &Path,
     content: &[u8],
@@ -2412,9 +2541,9 @@ pub fn atomic_write(
 ) -> Result<AtomicWriteOutcome, AgsError> {
     use std::io::Write;
 
-    // 1. Create parent directories.
+    // 1. Create parent directories with private `0o700` permissions on newly created dirs.
     if let Some(parent) = target_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| AgsError::SessionWriteError {
+        create_private_dir_all(parent).map_err(|e| AgsError::SessionWriteError {
             path: target_path.to_path_buf(),
             provider: provider_slug.to_string(),
             detail: format!("failed to create parent directories: {e}"),
@@ -2431,7 +2560,7 @@ pub fn atomic_write(
         });
     }
 
-    // 3. Write to temp file in the same directory.
+    // 3. Write to temp file in the same directory with private `0o600` creation mode.
     let temp_name = format!(".ags-tmp-{}", uuid::Uuid::new_v4().as_hyphenated());
     let temp_path = target_path
         .parent()
@@ -2441,7 +2570,14 @@ pub fn atomic_write(
     let write_result = (|| -> Result<(), std::io::Error> {
         #[cfg(test)]
         maybe_inject_atomic_write_failure(AtomicWriteFailStage::TempFileCreate)?;
-        let mut file = std::fs::File::create(&temp_path)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&temp_path)?;
         #[cfg(test)]
         maybe_inject_atomic_write_failure(AtomicWriteFailStage::WriteAll)?;
         file.write_all(content)?;
@@ -2658,6 +2794,57 @@ mod tests {
         }
     }
 
+    #[test]
+    fn r5_p2_08_enrich_honors_explicit_max_context_tokens_budget() {
+        let mut session = sample_session();
+        session.session_id = "sess-budget-enrich".into();
+        session.messages = vec![
+            sample_message(0, MessageRole::User, &"a".repeat(200)),
+            sample_message(1, MessageRole::Assistant, &"b".repeat(160)),
+        ];
+        let max_tokens = 100usize;
+        let budget = ContextBudget {
+            max_context_tokens: max_tokens,
+            max_tool_output: 0,
+            keep_reasoning: true,
+        };
+        let _ = apply_context_budget(&mut session, &budget);
+        let inserted = prepend_enrichment_messages_bounded(
+            &mut session,
+            "codex",
+            "claude",
+            "sess-budget-enrich",
+            2,
+            max_tokens,
+        );
+        let total_tokens: usize = session.messages.iter().map(estimate_message_tokens).sum();
+        assert!(
+            total_tokens <= max_tokens,
+            "bounded --enrich (inserted={inserted}) MUST NOT exceed max_context_tokens={max_tokens}, got {total_tokens}"
+        );
+
+        // R6 P2-08: With exactly 20 tokens remaining (100 - 80), truncated notice
+        // MUST fit inside 79 bytes (`79/4 + 1 == 20`) instead of being discarded!
+        let mut tight = sample_session();
+        tight.session_id = "sess-20-rem".into();
+        tight.messages = vec![sample_message(0, MessageRole::User, &"x".repeat(316))];
+        assert_eq!(estimate_message_tokens(&tight.messages[0]), 80);
+        let inserted_tight = prepend_enrichment_messages_bounded(
+            &mut tight,
+            "codex",
+            "claude",
+            "sess-20-rem",
+            1,
+            100,
+        );
+        assert_eq!(
+            inserted_tight, 1,
+            "20 remaining tokens must keep a truncated conversion notice instead of discarding it"
+        );
+        let tight_total: usize = tight.messages.iter().map(estimate_message_tokens).sum();
+        assert!(tight_total <= 100, "got {tight_total} tokens > 100");
+    }
+
     fn sample_session() -> CanonicalSession {
         CanonicalSession {
             session_id: "src-123".to_string(),
@@ -2694,7 +2881,13 @@ mod tests {
         let mut session = sample_session();
         let original_len = session.messages.len();
 
-        let inserted = prepend_enrichment_messages(&mut session, "codex", "claude-code", "src-123");
+        let inserted = prepend_enrichment_messages(
+            &mut session,
+            "codex",
+            "claude-code",
+            "src-123",
+            original_len,
+        );
 
         assert_eq!(inserted, 2);
         assert_eq!(session.messages.len(), original_len + 2);
@@ -3267,5 +3460,47 @@ mod tests {
                 && loss.grade == Fidelity::ContextNoReasoning),
             "and dropped reasoning is still counted: {losses:?}"
         );
+    }
+
+    #[test]
+    fn p1_62_enrich_with_drop_reasoning_excludes_reasoning_from_summary() {
+        let mut reasoning = budget_msg(MessageRole::Assistant, "SECRET_THOUGHT_TOKEN_42");
+        reasoning.author = Some("reasoning".into());
+        let mut session = budget_session(vec![
+            budget_msg(MessageRole::User, "Fix the parser"),
+            reasoning,
+            budget_msg(MessageRole::Assistant, "Updated parser cleanly."),
+        ]);
+
+        // Pipeline applies context budget (dropping reasoning) BEFORE enrichment!
+        let budget = ContextBudget {
+            max_context_tokens: usize::MAX,
+            max_tool_output: usize::MAX,
+            keep_reasoning: false,
+        };
+        let original_count = session.messages.len();
+        let _ = apply_context_budget(&mut session, &budget);
+        let inserted = prepend_enrichment_messages(
+            &mut session,
+            "codex",
+            "claude-code",
+            "s-1",
+            original_count,
+        );
+        assert_eq!(inserted, 2);
+        assert!(
+            session.messages[0]
+                .content
+                .contains("Original message count: 3."),
+            "enrichment notice MUST report pre-budget original message count: {}",
+            session.messages[0].content
+        );
+        for msg in &session.messages {
+            assert!(
+                !msg.content.contains("SECRET_THOUGHT_TOKEN_42"),
+                "dropped reasoning MUST NOT leak into enriched summary: {}",
+                msg.content
+            );
+        }
     }
 }

@@ -55,12 +55,15 @@ impl AgentAdapter for GrokAdapter {
     }
 
     fn gateway_binding(&self, ctx: &GatewayContext) -> GatewayBinding {
-        let base_v1 = format!("{}/v1", ctx.normalized_base_url());
+        let gateway_api_base = format!("{}/v1", ctx.normalized_base_url());
         let mut set_env = base_gateway_env(ctx);
         // Official `grok 1.0.97+` reads `GROK_XAI_API_BASE_URL` (NOT `GROK_BASE_URL` alone).
-        set_env.insert("GROK_XAI_API_BASE_URL".to_string(), base_v1.clone());
-        set_env.insert("XAI_BASE_URL".to_string(), base_v1.clone());
-        set_env.insert("GROK_BASE_URL".to_string(), base_v1);
+        set_env.insert(
+            "GROK_XAI_API_BASE_URL".to_string(),
+            gateway_api_base.clone(),
+        );
+        set_env.insert("XAI_BASE_URL".to_string(), gateway_api_base.clone());
+        set_env.insert("GROK_BASE_URL".to_string(), gateway_api_base);
         set_env.insert("XAI_API_KEY".to_string(), ctx.session_token.clone());
         set_env.insert("GROK_API_KEY".to_string(), ctx.session_token.clone());
 
@@ -130,7 +133,7 @@ impl AgentAdapter for GrokAdapter {
         }
     }
 
-    fn parse_exec_output(&self, stdout: &str, _stderr: &str, exit_code: i32) -> ExecResult {
+    fn parse_exec_output(&self, stdout: &str, stderr: &str, exit_code: i32) -> ExecResult {
         let raw_events = parse_json_events(stdout);
 
         let mut session_id: Option<String> = None;
@@ -219,6 +222,7 @@ impl AgentAdapter for GrokAdapter {
             exit_code,
             usage,
             raw_events,
+            stderr: crate::agent_adapter::bounded_exec_stderr(stderr),
         }
     }
 

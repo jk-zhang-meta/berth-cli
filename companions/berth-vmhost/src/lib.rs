@@ -30,6 +30,8 @@ pub const VMHOST_PROTOCOL_FEATURES: &[&str] = &[
     "recycle_idle",
     "prewarm_registry",
     "multi_session",
+    "runtime_bound_shutdown",
+    "workflow_sync_truncated",
 ];
 
 /// Schema version of the persisted `warm-vms.json` pre-warm registry.
@@ -77,6 +79,21 @@ pub enum ControlRequest {
         /// (used to cancel `Persisted` entries without racing a concurrent pre-warm).
         #[serde(default)]
         persisted_only: bool,
+        /// Optional expected live HCS runtime ID; if provided and the currently
+        /// managed runtime differs, the daemon refuses to terminate the replacement.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_runtime_id: Option<String>,
+    },
+    /// Runtime-identity-bound shutdown operation that older daemons lacking
+    /// `runtime_bound_shutdown` reject fail-closed during JSON deserialization
+    /// instead of silently discarding `expected_runtime_id`!
+    ShutdownVmBound {
+        vm_id: String,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        persisted_only: bool,
+        expected_runtime_id: String,
     },
     ListVms,
     /// Atomically quiesces new VM admissions (for non-forced service uninstall)
@@ -122,6 +139,8 @@ pub enum ControlResponse {
         runtime_id: String,
         port: u32,
         service_guid: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        features: Vec<String>,
     },
     VmStopped {
         vm_id: String,
@@ -197,6 +216,7 @@ pub fn is_hcs_terminal_state(state: &str) -> bool {
         || state.eq_ignore_ascii_case("Off")
         || state.eq_ignore_ascii_case("Terminated")
         || state.eq_ignore_ascii_case("Exited")
+        || state.eq_ignore_ascii_case("Aborted")
 }
 
 /// Returns true when live `HcsEnumerateComputeSystems` results confirm that
@@ -1732,5 +1752,47 @@ mod tests {
         let _lock2 = VmLifetimeDiskLock::acquire_lock_path(&lock_path)
             .expect("lock must succeed after drop");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r4_p1_12_shutdown_vm_bound_fails_closed_against_legacy_87434fb_decoder() {
+        assert!(
+            VMHOST_PROTOCOL_FEATURES.contains(&"runtime_bound_shutdown"),
+            "berth-vmhost must advertise runtime_bound_shutdown capability"
+        );
+
+        #[derive(Debug, Deserialize)]
+        #[serde(tag = "op", rename_all = "snake_case")]
+        #[allow(dead_code)]
+        enum Legacy87434fbControlRequest {
+            Probe,
+            Ping {
+                nonce: String,
+            },
+            ShutdownVm {
+                vm_id: String,
+                force: bool,
+                persisted_only: bool,
+            },
+            ListVms,
+            Quiesce {
+                enable: bool,
+            },
+        }
+
+        let bound_req = ControlRequest::ShutdownVmBound {
+            vm_id: "vm-acct-1".into(),
+            force: true,
+            persisted_only: false,
+            expected_runtime_id: "rt-live-1".into(),
+        };
+        let wire = serde_json::to_string(&bound_req).unwrap();
+        let legacy_decode = serde_json::from_str::<Legacy87434fbControlRequest>(&wire);
+        assert!(
+            legacy_decode.is_err(),
+            "legacy 87434fb daemon decoder MUST fail closed on ShutdownVmBound instead of ignoring expected_runtime_id"
+        );
+        let roundtrip: ControlRequest = serde_json::from_str(&wire).unwrap();
+        assert_eq!(roundtrip, bound_req);
     }
 }

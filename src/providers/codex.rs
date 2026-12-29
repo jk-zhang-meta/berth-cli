@@ -115,9 +115,11 @@ pub fn rollout_path(
 impl Codex {
     /// Root directory for Codex data.
     /// Respects `CODEX_HOME` env var override.
-    fn home_dir() -> Option<PathBuf> {
-        if let Ok(home) = std::env::var("CODEX_HOME") {
-            return Some(PathBuf::from(home));
+    pub fn home_dir() -> Option<PathBuf> {
+        if let Some(home) = std::env::var_os("CODEX_HOME")
+            && let Some(resolved) = crate::vm::host_session_store::resolve_provider_env_path(home)
+        {
+            return Some(resolved);
         }
         dirs::home_dir().map(|h| h.join(".codex"))
     }
@@ -223,7 +225,9 @@ impl Codex {
     }
 
     /// Reads native thread title & preview metadata from `codex_home/state_*.sqlite` if present.
-    pub fn read_thread_titles_in_home(codex_home: &Path) -> HashMap<String, (String, String, bool)> {
+    pub fn read_thread_titles_in_home(
+        codex_home: &Path,
+    ) -> HashMap<String, (String, String, bool)> {
         let mut out = HashMap::new();
         let Some(db_path) = Self::latest_state_db_in_home(codex_home) else {
             return out;
@@ -236,7 +240,9 @@ impl Codex {
         };
         let query = "SELECT id, COALESCE(NULLIF(name, ''), title, ''), COALESCE(cwd, ''), COALESCE(is_pinned, 0) FROM threads";
         let fallback_query = "SELECT id, COALESCE(title, ''), COALESCE(cwd, ''), 0 FROM threads";
-        let stmt_res = conn.prepare(query).or_else(|_| conn.prepare(fallback_query));
+        let stmt_res = conn
+            .prepare(query)
+            .or_else(|_| conn.prepare(fallback_query));
         if let Ok(mut stmt) = stmt_res {
             if let Ok(rows) = stmt.query_map([], |r| {
                 Ok((
@@ -264,7 +270,13 @@ impl Codex {
         session: &CanonicalSession,
         opts: &WriteOptions,
     ) -> anyhow::Result<WrittenSession> {
-        self.write_session_to_home_with_provider(codex_home, visible_codex_home, session, opts, "openai")
+        self.write_session_to_home_with_provider(
+            codex_home,
+            visible_codex_home,
+            session,
+            opts,
+            "openai",
+        )
     }
 
     /// Writes a canonical session strictly inside a Berth Sandbox cage home using kernel-pinned
@@ -371,12 +383,23 @@ impl Codex {
                     codex_home.display()
                 );
             }
+        } else {
+            crate::pipeline::create_private_dir_all(codex_home)?;
         }
         let target_session_id = uuid::Uuid::new_v4().to_string();
         let now = chrono::Utc::now();
+        let year = now.format("%Y").to_string();
+        let month = now.format("%m").to_string();
+        let day = now.format("%d").to_string();
+        let ts_slug = now.format("%Y-%m-%dT%H-%M-%S").to_string();
+        let filename = format!("rollout-{ts_slug}-{target_session_id}.jsonl");
         let sessions_dir = codex_home.join(SESSIONS_DIR);
         let target_path = rollout_path(&sessions_dir, &target_session_id, &now);
-        let visible_path = rollout_path(&visible_codex_home.join(SESSIONS_DIR), &target_session_id, &now);
+        let visible_path = rollout_path(
+            &visible_codex_home.join(SESSIONS_DIR),
+            &target_session_id,
+            &now,
+        );
 
         let cwd = session
             .workspace
@@ -420,8 +443,26 @@ impl Codex {
         let mut content = lines.join("\n");
         content.push('\n');
 
-        let outcome =
-            crate::pipeline::atomic_write(&target_path, content.as_bytes(), opts.force, self.slug())?;
+        let (written_path, backups) = if !opts.force {
+            let anchored = crate::cage_fs::write_new_file_under_cage_dir(
+                codex_home,
+                &[SESSIONS_DIR, &year, &month, &day],
+                &filename,
+                content.as_bytes(),
+            )?;
+            (anchored, Vec::new())
+        } else {
+            let outcome = crate::pipeline::atomic_write(
+                &target_path,
+                content.as_bytes(),
+                opts.force,
+                self.slug(),
+            )?;
+            (
+                outcome.target_path.clone(),
+                outcome.displaced().into_iter().collect(),
+            )
+        };
 
         let first_user = session
             .messages
@@ -465,10 +506,10 @@ impl Codex {
         }
 
         Ok(WrittenSession {
-            paths: vec![outcome.target_path.clone()],
+            paths: vec![written_path],
             session_id: target_session_id.clone(),
             resume_command: self.resume_command(&target_session_id),
-            backups: outcome.displaced().into_iter().collect(),
+            backups,
             warnings,
         })
     }
@@ -629,88 +670,17 @@ impl Provider for Codex {
     /// resolved-and-then-refused, by the reader rather than here, so that the
     /// refusal names the file.
     fn owns_session(&self, session_id: &str) -> Option<PathBuf> {
+        let candidates = self.owns_session_candidates(session_id);
+        if candidates.len() == 1 {
+            candidates.into_iter().next()
+        } else {
+            None
+        }
+    }
+
+    fn owns_session_candidates(&self, session_id: &str) -> Vec<PathBuf> {
         let roots = Self::rollout_roots();
-        if roots.is_empty() {
-            return None;
-        }
-
-        // Codex session IDs can be:
-        // 1. A UUID embedded in the file content
-        // 2. A relative path like "2026/02/06/rollout-1"
-        //
-        // Strategy: check if session_id is a relative path first,
-        // then scan files for matching UUIDs.
-
-        // Try as relative path (with or without extension).
-        //
-        // `is_relative` is load-bearing, not a formality. `join` discards the
-        // receiver when handed an absolute path, so without it any absolute
-        // path at all came back out of here as a "Codex session" — including
-        // Claude Code transcripts, which then got parsed by the Codex reader.
-        // The registry refuses such an argument before this is reached; the
-        // check is repeated because this is the branch that deliberately reads
-        // the identifier as a path, and it should say which paths it means.
-        if Path::new(session_id).is_relative() {
-            for root in &roots {
-                let as_path = root.join(session_id);
-                for suffix in ["", ".jsonl", ROLLOUT_ZST_SUFFIX, ".json"] {
-                    // Appended, not `with_extension`: the compressed form has
-                    // two extensions and `with_extension` would replace the
-                    // first rather than add the second.
-                    let mut name = as_path.clone().into_os_string();
-                    name.push(suffix);
-                    let candidate = PathBuf::from(name);
-                    if candidate.is_file() {
-                        debug!(path = %candidate.display(), "found Codex session by path");
-                        return Some(candidate);
-                    }
-                }
-            }
-        }
-
-        // Scan rollout files recursively.
-        for root in &roots {
-            for entry in WalkDir::new(root).max_depth(4).into_iter().flatten() {
-                let path = entry.path();
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                // Wider than `is_session_path` on purpose: the legacy
-                // whole-file `.json` form is not something Codex lists any
-                // more, but a user who still has one can still name it.
-                if !name.starts_with("rollout-")
-                    || !(name.ends_with(".jsonl")
-                        || name.ends_with(ROLLOUT_ZST_SUFFIX)
-                        || name.ends_with(".json"))
-                    || !path.is_file()
-                {
-                    continue;
-                }
-
-                // Check if the relative path (minus extension) matches session_id.
-                if let Ok(rel) = path.strip_prefix(root)
-                    && let Some(parent) = rel.parent()
-                    && parent.join(rollout_stem(name)).to_string_lossy() == session_id
-                {
-                    debug!(path = %path.display(), "found Codex session");
-                    return Some(path.to_path_buf());
-                }
-
-                // Match by UUID suffix embedded in rollout filename:
-                // rollout-YYYY-MM-DDThh-mm-ss-<session-id>.jsonl
-                if rollout_stem(name).ends_with(session_id) {
-                    debug!(path = %path.display(), "found Codex session by filename suffix");
-                    return Some(path.to_path_buf());
-                }
-
-                // Fallback: inspect `session_meta.payload.id` in file body.
-                if session_meta_id(path).as_deref() == Some(session_id) {
-                    debug!(path = %path.display(), "found Codex session by session_meta payload.id");
-                    return Some(path.to_path_buf());
-                }
-            }
-        }
-        None
+        find_rollout_candidates_in_roots(&roots, session_id)
     }
 
     fn read_session(&self, path: &Path) -> anyhow::Result<CanonicalSession> {
@@ -799,7 +769,11 @@ impl Provider for Codex {
             }
         }
 
-        let content_bytes = lines.join("\n").into_bytes();
+        let mut content = lines.join("\n");
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        let content_bytes = content.into_bytes();
 
         let outcome =
             crate::pipeline::atomic_write(&target_path, &content_bytes, opts.force, self.slug())?;
@@ -1161,8 +1135,23 @@ pub fn register_host_thread_if_missing(
     rollout_path: &Path,
     cwd: &Path,
 ) -> anyhow::Result<bool> {
-    let codex_home = host_home.join(".codex");
-    let Some(db_path) = Codex::latest_state_db_in_home(&codex_home) else {
+    register_host_thread_if_missing_in_codex_home(
+        &host_home.join(".codex"),
+        session_id,
+        rollout_path,
+        cwd,
+    )
+}
+
+/// Variant of [`register_host_thread_if_missing`] targeting an explicit
+/// `codex_home` directory (honoring relocated `CODEX_HOME`).
+pub fn register_host_thread_if_missing_in_codex_home(
+    codex_home: &Path,
+    session_id: &str,
+    rollout_path: &Path,
+    cwd: &Path,
+) -> anyhow::Result<bool> {
+    let Some(db_path) = Codex::latest_state_db_in_home(codex_home) else {
         return Ok(false);
     };
     let sessions_dir = codex_home.join("sessions");
@@ -2599,6 +2588,98 @@ fn reject_compressed_rollout(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn find_rollout_candidates_in_roots(roots: &[PathBuf], session_id: &str) -> Vec<PathBuf> {
+    if roots.is_empty() {
+        return Vec::new();
+    }
+
+    // Codex session IDs can be:
+    // 1. A UUID embedded in the file content
+    // 2. A relative path like "2026/02/06/rollout-1"
+    //
+    // Strategy: check if session_id is a relative path first,
+    // then scan files preferring authoritative exact IDs over suffix matches,
+    // and returning all matches when a short suffix is ambiguous.
+    if Path::new(session_id).is_relative() {
+        for root in roots {
+            let as_path = root.join(session_id);
+            for suffix in ["", ".jsonl", ROLLOUT_ZST_SUFFIX, ".json"] {
+                // Appended, not `with_extension`: the compressed form has
+                // two extensions and `with_extension` would replace the
+                // first rather than add the second.
+                let mut name = as_path.clone().into_os_string();
+                name.push(suffix);
+                let candidate = PathBuf::from(name);
+                if candidate.is_file() {
+                    debug!(path = %candidate.display(), "found Codex session by path");
+                    return vec![candidate];
+                }
+            }
+        }
+    }
+
+    let mut exact_matches: Vec<PathBuf> = Vec::new();
+    let mut suffix_matches: Vec<PathBuf> = Vec::new();
+    let mut seen: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+
+    // Scan rollout files recursively.
+    for root in roots {
+        for entry in WalkDir::new(root).max_depth(4).into_iter().flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            // Wider than `is_session_path` on purpose: the legacy
+            // whole-file `.json` form is not something Codex lists any
+            // more, but a user who still has one can still name it.
+            if !name.starts_with("rollout-")
+                || !(name.ends_with(".jsonl")
+                    || name.ends_with(ROLLOUT_ZST_SUFFIX)
+                    || name.ends_with(".json"))
+                || !path.is_file()
+            {
+                continue;
+            }
+
+            let dedup_key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            if !seen.insert(dedup_key) {
+                continue;
+            }
+
+            // 1. Authoritative exact match: relative path (minus extension) == session_id.
+            if let Ok(rel) = path.strip_prefix(root)
+                && let Some(parent) = rel.parent()
+                && parent.join(rollout_stem(name)).to_string_lossy() == session_id
+            {
+                debug!(path = %path.display(), "found Codex session by exact relative path");
+                exact_matches.push(path.to_path_buf());
+                continue;
+            }
+
+            // 2. Authoritative exact match: `session_meta.payload.id` == session_id.
+            if session_meta_id(path).as_deref() == Some(session_id) {
+                debug!(path = %path.display(), "found Codex session by session_meta payload.id");
+                exact_matches.push(path.to_path_buf());
+                continue;
+            }
+
+            // 3. Suffix match on rollout filename stem:
+            // rollout-YYYY-MM-DDThh-mm-ss-<session-id>.jsonl
+            if rollout_stem(name).ends_with(session_id) {
+                debug!(path = %path.display(), "found Codex session candidate by filename suffix");
+                suffix_matches.push(path.to_path_buf());
+            }
+        }
+    }
+
+    if !exact_matches.is_empty() {
+        exact_matches.sort();
+        return exact_matches;
+    }
+    suffix_matches.sort();
+    suffix_matches
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Codex, codex_events_for_message, rollout_path};
@@ -3246,7 +3327,11 @@ not json
         // 1. Missing both started_at and ended_at -> fallback <= now - 5s (max_ts, NOT now)
         let before = chrono::Utc::now();
         let w_missing = Codex
-            .write_session_to_cage_home_with_provider(&cage_home, &make_session(None, None), "berth")
+            .write_session_to_cage_home_with_provider(
+                &cage_home,
+                &make_session(None, None),
+                "berth",
+            )
             .unwrap();
         let after = chrono::Utc::now();
         let ts_missing = parse_meta_ts(&w_missing);
@@ -3309,5 +3394,36 @@ not json
             ts_future <= after_future - chrono::Duration::seconds(4),
             "future timestamp must clamp to max_ts (now - 5s), got {ts_future}"
         );
+    }
+
+    #[test]
+    fn p1_63_ambiguous_short_suffix_returns_all_candidates_and_exact_id_wins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let day_dir = tmp.path().join("2026/12/30");
+        std::fs::create_dir_all(&day_dir).unwrap();
+
+        let p1 = day_dir.join("rollout-2026-12-30T01-00-00-aaaa-shared1234.jsonl");
+        let p2 = day_dir.join("rollout-2026-12-30T02-00-00-bbbb-shared1234.jsonl");
+        std::fs::write(
+            &p1,
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"aaaa-shared1234\"}}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &p2,
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"bbbb-shared1234\"}}\n",
+        )
+        .unwrap();
+
+        let roots = vec![tmp.path().to_path_buf()];
+        let ambig = super::find_rollout_candidates_in_roots(&roots, "shared1234");
+        assert_eq!(
+            ambig.len(),
+            2,
+            "ambiguous suffix MUST return both candidates so caller rejects ambiguity"
+        );
+
+        let exact = super::find_rollout_candidates_in_roots(&roots, "bbbb-shared1234");
+        assert_eq!(exact, vec![p2]);
     }
 }

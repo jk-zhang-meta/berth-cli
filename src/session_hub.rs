@@ -460,7 +460,11 @@ fn collect_provider_homes(
 
     // Claude Code
     if provider_filter.is_none_or(|f| matches_provider_filter("claude-code", f)) {
-        let claude_dir = home_root.join(".claude");
+        let claude_dir = if is_cage {
+            home_root.join(".claude")
+        } else {
+            crate::vm::host_session_store::resolve_native_provider_home("claude", home_root)
+        };
         if (!is_cage && claude_dir.is_dir()) || (is_cage && is_real_dir_no_symlink(&claude_dir)) {
             let listing = ClaudeCode::list_sessions_in_home(&claude_dir);
             for (sid, path) in listing.sessions {
@@ -476,7 +480,11 @@ fn collect_provider_homes(
 
     // Codex
     if provider_filter.is_none_or(|f| matches_provider_filter("codex", f)) {
-        let codex_dir = home_root.join(".codex");
+        let codex_dir = if is_cage {
+            home_root.join(".codex")
+        } else {
+            crate::vm::host_session_store::resolve_native_provider_home("codex", home_root)
+        };
         if (!is_cage && codex_dir.is_dir()) || (is_cage && is_real_dir_no_symlink(&codex_dir)) {
             // NEVER open SQLite by host pathname inside a writable cage home (rollout JSONL
             // already provides title/cwd/git_branch under kernel-pinned dir_fd!).
@@ -503,7 +511,11 @@ fn collect_provider_homes(
 
     // Grok
     if provider_filter.is_none_or(|f| matches_provider_filter("grok", f)) {
-        let grok_dir = home_root.join(".grok");
+        let grok_dir = if is_cage {
+            home_root.join(".grok")
+        } else {
+            crate::vm::host_session_store::resolve_native_provider_home("grok", home_root)
+        };
         let grok_sessions = grok_dir.join("sessions");
         let ok_dir = if is_cage {
             is_real_dir_no_symlink(&grok_dir) && is_real_dir_no_symlink(&grok_sessions)
@@ -1623,7 +1635,7 @@ pub struct PreparedResume {
     pub warnings: Vec<String>,
 }
 
-fn native_resume_args_for(agent: &str, sid: &str) -> Vec<String> {
+pub fn native_resume_args_for(agent: &str, sid: &str) -> Vec<String> {
     match agent {
         "claude" => vec!["--resume".to_string(), sid.to_string()],
         "codex" => vec!["resume".to_string(), sid.to_string()],
@@ -1746,8 +1758,8 @@ pub fn materialize_session_into_host(
         && src.is_file()
     {
         let same_ws = !row.workspace.trim().is_empty() && {
-            let row_ws = fs::canonicalize(&row.workspace)
-                .unwrap_or_else(|_| PathBuf::from(&row.workspace));
+            let row_ws =
+                fs::canonicalize(&row.workspace).unwrap_or_else(|_| PathBuf::from(&row.workspace));
             row_ws == target_canon
         };
         if same_ws {
@@ -1775,18 +1787,28 @@ pub fn materialize_session_into_host(
 
     let opts = WriteOptions { force: false };
     let written = match target_agent {
-        "claude" => ClaudeCode.write_session_to_cage_home(real_home, &canonical, &opts)?,
+        "claude" => {
+            let claude_home =
+                crate::vm::host_session_store::resolve_native_provider_home("claude", real_home);
+            ClaudeCode.write_session_to_home(&claude_home, &canonical, &opts)?
+        }
         "codex" => {
+            let codex_home =
+                crate::vm::host_session_store::resolve_native_provider_home("codex", real_home);
             let host_provider =
-                crate::vm::host_session_store::detect_host_codex_model_provider(real_home);
-            let w = Codex.write_session_to_cage_home_with_provider(
-                real_home,
+                crate::vm::host_session_store::detect_host_codex_model_provider_in_codex_home(
+                    &codex_home,
+                );
+            let w = Codex.write_session_to_home_with_provider(
+                &codex_home,
+                &codex_home,
                 &canonical,
+                &opts,
                 &host_provider,
             )?;
             if let Some(rollout) = w.paths.first() {
-                let _ = crate::providers::codex::register_host_thread_if_missing(
-                    real_home,
+                let _ = crate::providers::codex::register_host_thread_if_missing_in_codex_home(
+                    &codex_home,
                     &w.session_id,
                     rollout,
                     &target_canon,
@@ -1794,7 +1816,11 @@ pub fn materialize_session_into_host(
             }
             w
         }
-        "grok" => Grok.write_session_to_cage_home(real_home, &canonical, &opts)?,
+        "grok" => {
+            let grok_home =
+                crate::vm::host_session_store::resolve_native_provider_home("grok", real_home);
+            Grok.write_session_to_home(&grok_home, &canonical, &opts)?
+        }
         other => {
             bail!(
                 "host-authoritative session materialization is not supported for target agent `{other}`"
@@ -1955,6 +1981,63 @@ fn host_sync_ledger_entry_key(
 ) -> String {
     let target_ws_key = target_workspace_ledger_key(target_workspace);
     format!("{target_agent}:{target_ws_key}:{host_session_id}")
+}
+
+fn host_sync_ledger_entry_key_for_provider_root(
+    target_agent: &str,
+    target_workspace: &Path,
+    host_session_id: &str,
+    real_home: &Path,
+    provider_root: &Path,
+) -> String {
+    let base = host_sync_ledger_entry_key(target_agent, target_workspace, host_session_id);
+    let default_root = match target_agent {
+        "claude" => real_home.join(".claude"),
+        "codex" => real_home.join(".codex"),
+        "grok" => real_home.join(".grok"),
+        _ => return base,
+    };
+    let is_default = provider_root == default_root
+        || match (
+            fs::canonicalize(provider_root),
+            fs::canonicalize(&default_root),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+    if is_default {
+        base
+    } else {
+        let root_key = normalize_exact_workspace_lexical(&provider_root.to_string_lossy());
+        format!("{base}@{root_key}")
+    }
+}
+
+fn host_source_path_belongs_to_provider_root(
+    agent: &str,
+    source_path: &str,
+    provider_root: &Path,
+) -> bool {
+    if source_path.trim().is_empty() {
+        return true;
+    }
+    // R5 P2-03: Check the provider's actual transcript store subdirectory
+    // (`<provider_root>/projects` for Claude, `<provider_root>/sessions` for
+    // Codex/Grok) so a relocated profile nested inside the default home (e.g.
+    // `CODEX_HOME=~/.codex/profiles/work`) NEVER contaminates `~/.codex`!
+    let expected_sub = match agent {
+        "claude" => provider_root.join("projects"),
+        "codex" | "grok" => provider_root.join("sessions"),
+        _ => provider_root.to_path_buf(),
+    };
+    let src = Path::new(source_path);
+    if src.starts_with(&expected_sub) {
+        return true;
+    }
+    match (fs::canonicalize(src), fs::canonicalize(&expected_sub)) {
+        (Ok(a), Ok(b)) => a.starts_with(b),
+        _ => false,
+    }
 }
 
 struct HostWorkspaceMatcher {
@@ -2199,7 +2282,8 @@ pub fn discover_host_workspace_sessions(
 
     match agent {
         "claude" => {
-            let claude_dir = real_home.join(".claude");
+            let claude_dir =
+                crate::vm::host_session_store::resolve_native_provider_home("claude", real_home);
             let projects_dir = claude_dir.join("projects");
             if !is_real_dir_no_symlink(&claude_dir) || !is_real_dir_no_symlink(&projects_dir) {
                 return rows;
@@ -2263,7 +2347,8 @@ pub fn discover_host_workspace_sessions(
             }
         }
         "grok" => {
-            let grok_dir = real_home.join(".grok");
+            let grok_dir =
+                crate::vm::host_session_store::resolve_native_provider_home("grok", real_home);
             let sessions_root = grok_dir.join("sessions");
             if !is_real_dir_no_symlink(&grok_dir) || !is_real_dir_no_symlink(&sessions_root) {
                 return rows;
@@ -2318,7 +2403,8 @@ pub fn discover_host_workspace_sessions(
             }
         }
         "codex" => {
-            let codex_dir = real_home.join(".codex");
+            let codex_dir =
+                crate::vm::host_session_store::resolve_native_provider_home("codex", real_home);
             let sessions_root = codex_dir.join("sessions");
             if !is_real_dir_no_symlink(&codex_dir) || !is_real_dir_no_symlink(&sessions_root) {
                 return rows;
@@ -2837,6 +2923,8 @@ fn sync_workspace_host_sessions_into_cage_impl(
     };
     let mut ledger_dirty = false;
     let target_ws_key = target_workspace_ledger_key(target_workspace);
+    let provider_root =
+        crate::vm::host_session_store::resolve_native_provider_home(target_agent, real_home);
     let candidates =
         discover_host_workspace_sessions(real_home, target_agent, host_workspace, effective_limit);
 
@@ -2855,7 +2943,13 @@ fn sync_workspace_host_sessions_into_cage_impl(
             host_aux_file_stat(target_agent, src_path);
         let effective_host_mtime = host_aux_mtime.map_or(host_mtime, |aux| host_mtime.max(aux));
 
-        let entry_key = host_sync_ledger_entry_key(target_agent, target_workspace, &row.session_id);
+        let entry_key = host_sync_ledger_entry_key_for_provider_root(
+            target_agent,
+            target_workspace,
+            &row.session_id,
+            real_home,
+            &provider_root,
+        );
         let mut old_unmodified_paths: Option<Vec<String>> = None;
 
         if let Some(existing) = ledger.entries.get(&entry_key).cloned() {
@@ -3286,6 +3380,51 @@ pub fn resolve_cage_session_id(
     resolve_cage_session_id_in_rows(&rows, requested_id)
 }
 
+/// Checks whether `requested_id` is a verified guest-resident session recorded
+/// in `<state_dir>/cages/<account_key>/sessions-mirror/` (exact match first,
+/// then unique or ambiguous >=8-char prefix match, refusing symlinks at every
+/// directory/file level) (R9 P1-07).
+pub fn resolve_mirrored_cage_session_id(
+    state_dir: &Path,
+    account_key: &str,
+    canonical_agent: &str,
+    requested_id: &str,
+) -> CageSessionLookup {
+    // R10-P2-03: Validate the entire directory chain from `state_dir` (refusing
+    // path separators/traversal in `account_key` and symlinks on `cages/`,
+    // `cages/<account_key>/`, and `sessions-mirror/`) before accepting residency!
+    if account_key.is_empty()
+        || account_key.contains('/')
+        || account_key.contains('\\')
+        || account_key == "."
+        || account_key == ".."
+    {
+        return CageSessionLookup::NotFound;
+    }
+    let cages_dir = state_dir.join("cages");
+    let acct_dir = cages_dir.join(account_key);
+    let mirror_root = acct_dir.join("sessions-mirror");
+    if !is_real_dir_no_symlink(&cages_dir)
+        || !is_real_dir_no_symlink(&acct_dir)
+        || !is_real_dir_no_symlink(&mirror_root)
+    {
+        return CageSessionLookup::NotFound;
+    }
+    let slug = provider_slug_for_agent(canonical_agent);
+    let mut rows = Vec::new();
+    let empty_cloud = std::collections::HashMap::new();
+    let empty_labels = SessionLabelsStore::default();
+    collect_mirrored_cage_sessions(
+        &mirror_root,
+        &SessionOrigin::Cage(format!("{account_key}/vm-mirror")),
+        Some(slug),
+        &empty_cloud,
+        &empty_labels,
+        &mut rows,
+    );
+    resolve_cage_session_id_in_rows(&rows, requested_id)
+}
+
 #[derive(Debug)]
 pub enum HostSessionMatch<'a> {
     NotFound,
@@ -3363,14 +3502,16 @@ pub enum AutoHostResumeOutcome {
     },
 }
 
-/// O(1) exact-ID lookup in the cage's host-session sync ledger. Stats ONLY the single
-/// matching entry's files (never iterating other ledger entries and never short-circuiting
-/// prefix lookups).
+/// O(1) exact-ID lookup in the cage's host-session sync ledger, strictly bound
+/// to the currently active native provider root (`CLAUDE_CONFIG_DIR`/`CLAUDE_HOME`/
+/// `CODEX_HOME`/`GROK_HOME` or default) so a relocated profile can NEVER reuse a
+/// synced entry from the default profile (or vice versa).
 fn lookup_exact_synced_host_session_in_ledger(
     account_home: &AccountCageHome,
     target_agent: &str,
     target_workspace: &Path,
     requested_id: &str,
+    real_home: &Path,
 ) -> Option<(String, String)> {
     let _lock = crate::cage_fs::acquire_cage_named_exclusive_lock(
         &account_home.root_dir,
@@ -3378,8 +3519,23 @@ fn lookup_exact_synced_host_session_in_ledger(
     )
     .ok()?;
     let ledger = load_host_session_sync_ledger(&account_home.root_dir).ok()?;
-    let exact_key = host_sync_ledger_entry_key(target_agent, target_workspace, requested_id);
+    let provider_root =
+        crate::vm::host_session_store::resolve_native_provider_home(target_agent, real_home);
+    let exact_key = host_sync_ledger_entry_key_for_provider_root(
+        target_agent,
+        target_workspace,
+        requested_id,
+        real_home,
+        &provider_root,
+    );
     let entry = ledger.entries.get(&exact_key)?;
+    if !host_source_path_belongs_to_provider_root(
+        target_agent,
+        &entry.host_source_path,
+        &provider_root,
+    ) {
+        return None;
+    }
     if cage_files_still_exist(&account_home.home_dir, &entry.cage_rel_paths) {
         Some((entry.host_session_id.clone(), entry.cage_session_id.clone()))
     } else {
@@ -3434,10 +3590,24 @@ fn auto_import_host_resume_with_rows(
         }
     };
     let target_ws_key = target_workspace_ledger_key(guest_cwd);
+    let provider_root =
+        crate::vm::host_session_store::resolve_native_provider_home(target_agent, real_home);
 
-    // 1. Re-check exact match in ledger under lock (O(1) lookup, deduplicates concurrent H1 calls).
-    let exact_key = host_sync_ledger_entry_key(target_agent, guest_cwd, requested_id);
+    // 1. Re-check exact match in ledger under lock (O(1) lookup bound to `provider_root`,
+    //    deduplicating concurrent H1 calls without crossing profiles!).
+    let exact_key = host_sync_ledger_entry_key_for_provider_root(
+        target_agent,
+        guest_cwd,
+        requested_id,
+        real_home,
+        &provider_root,
+    );
     if let Some(entry) = ledger.entries.get(&exact_key)
+        && host_source_path_belongs_to_provider_root(
+            target_agent,
+            &entry.host_source_path,
+            &provider_root,
+        )
         && cage_files_still_exist(&account_home.home_dir, &entry.cage_rel_paths)
     {
         let rewritten_args =
@@ -3464,13 +3634,26 @@ fn auto_import_host_resume_with_rows(
         exact_host[0]
     } else if requested_id.len() >= 8 {
         // 3. Combined host + live-ledger prefix check for this `(target_agent, target_ws_key)`
-        //    so a synced entry NEVER masks a collision with an unsynced host session!
+        //    bound strictly to the active `provider_root`!
         let mut distinct_host_ids: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
-        for entry in ledger.entries.values() {
-            if entry.agent == target_agent
+        for (entry_key, entry) in &ledger.entries {
+            let expected_entry_key = host_sync_ledger_entry_key_for_provider_root(
+                target_agent,
+                guest_cwd,
+                &entry.host_session_id,
+                real_home,
+                &provider_root,
+            );
+            if entry_key == &expected_entry_key
+                && entry.agent == target_agent
                 && entry.target_workspace == target_ws_key
                 && entry.host_session_id.starts_with(requested_id)
+                && host_source_path_belongs_to_provider_root(
+                    target_agent,
+                    &entry.host_source_path,
+                    &provider_root,
+                )
                 && cage_files_still_exist(&account_home.home_dir, &entry.cage_rel_paths)
             {
                 distinct_host_ids.insert(entry.host_session_id.clone());
@@ -3494,9 +3677,19 @@ fn auto_import_host_resume_with_rows(
             }
             _ => {
                 let unique_host_id = distinct_host_ids.into_iter().next().unwrap_or_default();
-                let unique_key =
-                    host_sync_ledger_entry_key(target_agent, guest_cwd, &unique_host_id);
+                let unique_key = host_sync_ledger_entry_key_for_provider_root(
+                    target_agent,
+                    guest_cwd,
+                    &unique_host_id,
+                    real_home,
+                    &provider_root,
+                );
                 if let Some(entry) = ledger.entries.get(&unique_key)
+                    && host_source_path_belongs_to_provider_root(
+                        target_agent,
+                        &entry.host_source_path,
+                        &provider_root,
+                    )
                     && cage_files_still_exist(&account_home.home_dir, &entry.cage_rel_paths)
                 {
                     let rewritten_args =
@@ -3606,7 +3799,13 @@ fn auto_import_host_resume_with_rows(
         }
     };
 
-    let entry_key = host_sync_ledger_entry_key(target_agent, guest_cwd, &matched_row.session_id);
+    let entry_key = host_sync_ledger_entry_key_for_provider_root(
+        target_agent,
+        guest_cwd,
+        &matched_row.session_id,
+        real_home,
+        &provider_root,
+    );
     ledger.entries.insert(
         entry_key,
         SyncedHostSessionEntry {
@@ -3687,6 +3886,7 @@ pub fn auto_import_host_resume_if_needed(
             target_agent,
             guest_cwd,
             &found.session_id,
+            real_home,
         )
     {
         let rewritten_args = rewrite_explicit_resume_arg(current_args, &found, &cage_session_id);
@@ -3827,6 +4027,16 @@ pub fn load_canonical_session(
 ) -> Result<CanonicalSession> {
     if let Some(sess) = read_local_row_canonical(row)? {
         return Ok(sess);
+    }
+    // P1 #26: Never silently fall back to a Cloud/Local vault backup when the
+    // user explicitly selected a live Host or Cage session whose file vanished!
+    if matches!(row.origin, SessionOrigin::Host | SessionOrigin::Cage(_)) {
+        anyhow::bail!(
+            "live {} session `{}/{}` is no longer present on disk; refusing silent fallback to backup snapshot (select the cloud/local snapshot row explicitly if desired)",
+            row.origin.short_tag(),
+            row.provider,
+            row.session_id
+        );
     }
     // Download from Berth Cloud Vault or read strictly from the matching local store partition.
     let vid = row.vault_id.as_deref().unwrap_or(&row.session_id);
@@ -4373,7 +4583,11 @@ fn run_interactive_tui(
             TuiInputMode::ConfirmDelete => match code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     if let Some(row) = filtered.get(selected) {
-                        if let Some(ref vid) = row.vault_id {
+                        let is_snapshot_row = matches!(
+                            row.origin,
+                            SessionOrigin::CloudVault(_) | SessionOrigin::LocalStore(_)
+                        );
+                        if is_snapshot_row && let Some(ref vid) = row.vault_id {
                             let res = match &row.origin {
                                 SessionOrigin::LocalStore(store_label) => {
                                     match row.local_store_cache_dir.as_deref() {
@@ -4383,8 +4597,11 @@ fn run_interactive_tui(
                                         )),
                                     }
                                 }
-                                _ => crate::vault_sync::berth_vault_delete_and_purge(paths, vid)
-                                    .map(Some),
+                                SessionOrigin::CloudVault(_) => {
+                                    crate::vault_sync::berth_vault_delete_and_purge(paths, vid)
+                                        .map(Some)
+                                }
+                                _ => unreachable!(),
                             };
                             match res {
                                 Ok(new_q) => {
@@ -4392,13 +4609,18 @@ fn run_interactive_tui(
                                         discovery.quota = Some(q);
                                     }
                                     discovery = discover_unified_sessions(paths, true, None);
-                                    status_msg = format!("Tombstoned cloud session {vid}");
+                                    status_msg = format!(
+                                        "Tombstoned snapshot {} ({})",
+                                        vid,
+                                        row.origin.short_tag()
+                                    );
                                 }
                                 Err(e) => status_msg = format!("Delete failed: {e}"),
                             }
                         } else {
                             status_msg =
-                                "Selected session is local-only (not in cloud vault)".into();
+                                "Select an explicit cloud/store snapshot row (press `v`) to delete"
+                                    .into();
                         }
                     }
                     mode = TuiInputMode::Normal;
@@ -4514,11 +4736,16 @@ fn run_interactive_tui(
                 }
                 KeyCode::Char('d') => {
                     if let Some(row) = filtered.get(selected) {
-                        if row.vault_id.is_some() {
+                        if matches!(
+                            row.origin,
+                            SessionOrigin::CloudVault(_) | SessionOrigin::LocalStore(_)
+                        ) && row.vault_id.is_some()
+                        {
                             mode = TuiInputMode::ConfirmDelete;
                         } else {
                             status_msg =
-                                "Only cloud/store snapshots can be deleted with `d`".into();
+                                "Only explicit cloud/store snapshot rows can be deleted with `d` (press `v`)"
+                                    .into();
                         }
                     }
                 }
@@ -4656,10 +4883,20 @@ fn render_tui_frame(
             )?;
         }
         TuiInputMode::ConfirmDelete => {
-            write!(
-                stdout,
-                " Tombstone delete from Cloud Vault? [y] Yes / [n] Cancel\r\n"
-            )?;
+            if let Some(row) = rows.get(selected) {
+                let vid = row.vault_id.as_deref().unwrap_or(&row.session_id);
+                write!(
+                    stdout,
+                    " Tombstone delete snapshot {} [{}]? [y] Yes / [n] Cancel\r\n",
+                    vid,
+                    row.origin.short_tag()
+                )?;
+            } else {
+                write!(
+                    stdout,
+                    " Tombstone delete snapshot? [y] Yes / [n] Cancel\r\n"
+                )?;
+            }
         }
         TuiInputMode::Normal => {
             let search_hint = if search_query.is_empty() {
@@ -7839,5 +8076,67 @@ mod tests {
             r_codex2.source_path.as_deref(),
             Some(valid_codex_corrupt_path.as_path())
         );
+    }
+
+    #[test]
+    fn r4_p1_06_ledger_keys_and_lookup_isolate_default_and_relocated_provider_profiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_home = tmp.path().join("home");
+        let default_codex = real_home.join(".codex");
+        let relocated_codex = tmp.path().join("relocated-codex");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&default_codex).unwrap();
+        fs::create_dir_all(&relocated_codex).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+
+        let shared_sid = "66666666-6666-4666-8666-666666666666";
+        let key_default = host_sync_ledger_entry_key_for_provider_root(
+            "codex",
+            &ws,
+            shared_sid,
+            &real_home,
+            &default_codex,
+        );
+        let key_relocated = host_sync_ledger_entry_key_for_provider_root(
+            "codex",
+            &ws,
+            shared_sid,
+            &real_home,
+            &relocated_codex,
+        );
+        assert_ne!(
+            key_default, key_relocated,
+            "default and relocated provider profiles with identical SID MUST map to distinct ledger keys"
+        );
+        assert!(host_source_path_belongs_to_provider_root(
+            "codex",
+            &relocated_codex
+                .join("sessions/2026/12/30/rollout-1.jsonl")
+                .to_string_lossy(),
+            &relocated_codex,
+        ));
+        assert!(!host_source_path_belongs_to_provider_root(
+            "codex",
+            &default_codex
+                .join("sessions/2026/12/30/rollout-1.jsonl")
+                .to_string_lossy(),
+            &relocated_codex,
+        ));
+        // Nested relocated profile under `~/.codex/profiles/work` MUST NOT match default `~/.codex`!
+        let nested_relocated = default_codex.join("profiles/work");
+        assert!(!host_source_path_belongs_to_provider_root(
+            "codex",
+            &nested_relocated
+                .join("sessions/2026/12/30/rollout-2.jsonl")
+                .to_string_lossy(),
+            &default_codex,
+        ));
+        assert!(host_source_path_belongs_to_provider_root(
+            "codex",
+            &nested_relocated
+                .join("sessions/2026/12/30/rollout-2.jsonl")
+                .to_string_lossy(),
+            &nested_relocated,
+        ));
     }
 }

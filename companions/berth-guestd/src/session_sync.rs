@@ -2013,10 +2013,19 @@ fn discover_phantom_files(
                 continue;
             }
             let rel_path = format!("{prefix}/{sub_posix}");
-            let kind = if name_str.ends_with(".jsonl") {
+            let kind = if prefix == ".grok/sessions" {
+                let parts: Vec<&str> = sub_posix.split('/').collect();
+                if parts.len() == 3 && matches!(parts[2], "updates.jsonl" | "chat_history.jsonl") {
+                    PhantomFileKind::Jsonl
+                } else if parts.len() == 3 && parts[2] == "summary.json" {
+                    PhantomFileKind::MetadataSnapshot
+                } else {
+                    // Explicitly skip non-session files such as group-level
+                    // `prompt_history.jsonl` so they never cause infinite sync retries.
+                    continue;
+                }
+            } else if name_str.ends_with(".jsonl") {
                 PhantomFileKind::Jsonl
-            } else if name_str == "summary.json" && prefix == ".grok/sessions" {
-                PhantomFileKind::MetadataSnapshot
             } else if prefix == ".claude/projects" && sub_posix.contains("/tool-results/") {
                 PhantomFileKind::AttachmentSnapshot
             } else {
@@ -2029,7 +2038,20 @@ fn discover_phantom_files(
             });
         }
     }
-    out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    // Sort transcripts before attachments and metadata snapshots (`summary.json`)
+    // so collision/fork detection on transcripts always precedes metadata updates.
+    out.sort_by(|a, b| {
+        let rank = |k: PhantomFileKind| -> u8 {
+            match k {
+                PhantomFileKind::Jsonl => 0,
+                PhantomFileKind::AttachmentSnapshot => 1,
+                PhantomFileKind::MetadataSnapshot => 2,
+            }
+        };
+        rank(a.kind)
+            .cmp(&rank(b.kind))
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
     Ok(out)
 }
 

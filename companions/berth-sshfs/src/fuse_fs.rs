@@ -365,7 +365,7 @@ enum DirEntryKind {
 #[derive(Debug, Clone)]
 struct OpenDir {
     parent_ino: u64,
-    entries: Vec<DirEntryKind>,
+    entries: Arc<[DirEntryKind]>,
 }
 
 /// Low-level Linux FUSE filesystem backed by [`SftpClient`] and [`InodeTable`].
@@ -1315,7 +1315,7 @@ impl FuseFilesystem {
                 fh,
                 OpenDir {
                     parent_ino: ino,
-                    entries,
+                    entries: Arc::from(entries),
                 },
             );
         }

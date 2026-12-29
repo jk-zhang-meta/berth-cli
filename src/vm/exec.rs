@@ -118,6 +118,22 @@ impl CompiledExecInvocation {
             }
         };
         let mut argv = self.plan.argv.clone();
+        // Pin Codex's per-session loopback gateway port on argv (`-c`) so
+        // concurrent exec/interactive Codex sessions sharing `/home/dev/.codex/config.toml`
+        // inside one VM never redirect each other's API traffic!
+        if self.agent_id == "codex"
+            && !argv.is_empty()
+            && self.gateway_loopback_port > 0
+            && !has_codex_base_url_config_override(&argv)
+        {
+            let tail = argv.split_off(1);
+            argv.push("-c".to_string());
+            argv.push(format!(
+                "model_providers.local.base_url=\"http://127.0.0.1:{}/v1\"",
+                self.gateway_loopback_port
+            ));
+            argv.extend(tail);
+        }
         if !self.prompt_injection.cli_args.is_empty() && !argv.is_empty() {
             let tail = argv.split_off(1);
             argv.extend(
@@ -193,12 +209,50 @@ impl CompiledExecInvocation {
         if files.is_empty() {
             return None;
         }
+        // Config-only session patch message (contains no host workflow asset tree):
+        // mark `truncated: true` so guestd NEVER prunes previously managed host skills!
         Some(ControlMessage::WorkflowAssetSync {
             session_id: self.session_id.clone(),
             generation: 1,
             files,
+            truncated: Some(true),
         })
     }
+}
+
+/// Returns `true` when `argv` already contains an explicit Codex `-c`/`--config`
+/// override for `model_providers.local.base_url`.
+pub fn has_codex_base_url_config_override(argv: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < argv.len() {
+        let arg = argv[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "-c" | "--config") {
+            if let Some(val) = argv.get(i + 1)
+                && val
+                    .trim_start()
+                    .starts_with("model_providers.local.base_url=")
+            {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg
+            .strip_prefix("--config=")
+            .or_else(|| arg.strip_prefix("-c="))
+            .or_else(|| arg.strip_prefix("-c"))
+            && val
+                .trim_start()
+                .starts_with("model_providers.local.base_url=")
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn guest_config_file_to_synced_asset(file: &GuestConfigFile) -> SyncedAssetFile {
@@ -256,65 +310,261 @@ impl ExecSessionDriver for GuestTransportExecDriver {
                     .subscribe_session_control(&invocation.session_id)
                     .await?;
 
+                let files_sync_msg = invocation.build_session_files_sync_message();
+
+                // P1-17: If we must send a config-only partial `WorkflowAssetSync`
+                // (`truncated: true`), probe guest capabilities first (when unknown)
+                // and fail closed on legacy guests lacking `workflow-sync-truncated`
+                // so we NEVER prune previously projected host skills/hooks!
+                if files_sync_msg.is_some() {
+                    if !lease.transport.capabilities_known() {
+                        let probe_id = control_sub
+                            .send_control(ControlMessage::Hello {
+                                protocol_version: berth_protocol::PROTOCOL_VERSION,
+                                vm_epoch: 0,
+                                account_key: String::new(),
+                                client_nonce: format!("exec-cap-{}", invocation.session_id),
+                            })
+                            .await?;
+                        let mut probed = false;
+                        while let Some(env) = control_sub.recv().await? {
+                            match env.payload {
+                                ControlMessage::HelloAck { .. } if env.id == probe_id => {
+                                    probed = true;
+                                    break;
+                                }
+                                ControlMessage::Error { code, message } if env.id == probe_id => {
+                                    return Err(VmError::Exec(format!(
+                                        "guest rejected capability probe ({code}: {message})"
+                                    )));
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !probed {
+                            return Err(VmError::Backend {
+                                backend: "transport",
+                                message: format!(
+                                    "control stream reached EOF awaiting capability HelloAck for session '{}'",
+                                    invocation.session_id
+                                ),
+                            });
+                        }
+                    }
+                    if !lease.transport.supports_workflow_sync_truncated() {
+                        return Err(VmError::Exec(format!(
+                            "cannot safely send config-only partial WorkflowAssetSync for '{}' without end-to-end `workflow-sync-truncated` support (legacy VM image or legacy VM-host relay would prune previously projected guest assets); update VM image/host with `berth vm update`",
+                            invocation.session_id
+                        )));
+                    }
+                }
+
                 let start_msg = invocation.build_start_session_message();
                 control_sub.send_control(start_msg).await?;
 
-                if let Some(files_sync_msg) = invocation.build_session_files_sync_message() {
-                    control_sub.send_control(files_sync_msg).await?;
-                }
-
-                let exec_stream = lease.transport.open_channel(ChannelKind::Exec).await?;
-                if let Some(ref stdin_payload) = invocation.plan.stdin_payload {
-                    exec_stream
-                        .send(Bytes::copy_from_slice(stdin_payload.as_bytes()))
-                        .await?;
-                }
-                exec_stream.finish().await?;
-
-                let mut stdout_buf = Vec::new();
-                while let Some(chunk) = exec_stream.recv().await? {
-                    stdout_buf.extend_from_slice(&chunk);
-                }
-
-                let mut exit_code: Option<i32> = None;
+                // P1-23 / P1-18: Require an explicitly observed matching `SessionStarted`
+                // BEFORE opening `ChannelKind::Exec` and sending `StreamBind`; fail as a
+                // transport error on control EOF rather than proceeding unready!
+                let mut session_started = false;
+                let mut early_exit_code: Option<i32> = None;
                 let mut stderr_msg = String::new();
                 while let Some(env) = control_sub.recv().await? {
                     match env.payload {
-                        ControlMessage::SessionStarted { .. } => {}
+                        ControlMessage::SessionStarted { session_id, .. }
+                            if session_id == invocation.session_id =>
+                        {
+                            session_started = true;
+                            break;
+                        }
                         ControlMessage::SessionExited {
                             session_id,
                             exit_code: code,
+                            stderr,
                             ..
                         } if session_id == invocation.session_id => {
-                            exit_code = Some(code);
+                            if let Some(err_text) = stderr
+                                && !err_text.trim().is_empty()
+                                && stderr_msg.is_empty()
+                            {
+                                stderr_msg = err_text;
+                            }
+                            early_exit_code = Some(code);
                             break;
                         }
                         ControlMessage::Error { code, message } => {
                             stderr_msg = format!("{code}: {message}");
-                            exit_code = Some(1);
+                            early_exit_code = Some(1);
                             break;
                         }
                         _ => {}
                     }
                 }
-
-                // Treat control EOF without an explicit SessionExited (or Error)
-                // as a transport error — NEVER fabricate exit code 0!
-                let Some(exit_code) = exit_code else {
+                if let Some(code) = early_exit_code {
+                    return Ok(RawExecOutput {
+                        stdout: String::new(),
+                        stderr: stderr_msg,
+                        exit_code: code,
+                    });
+                }
+                if !session_started {
                     return Err(VmError::Backend {
                         backend: "transport",
                         message: format!(
-                            "control stream reached EOF before receiving SessionExited for session '{}'",
+                            "control stream reached EOF before SessionStarted for session '{}'",
                             invocation.session_id
                         ),
                     });
-                };
+                }
 
-                Ok(RawExecOutput {
-                    stdout: String::from_utf8_lossy(&stdout_buf).into_owned(),
-                    stderr: stderr_msg,
-                    exit_code,
-                })
+                // R4 P1-14: Once `SessionStarted` has been observed, arm bounded
+                // cancellation (`CancelSession`) so ANY post-start failure
+                // (e.g. `E_WORKFLOW_ASSET`, workflow fence EOF, `open_channel(Exec)`
+                // failure, or missing `SessionExited`) cleans up the started guest
+                // session instead of stranding its trampoline on a shared transport!
+                let mut session_exited = false;
+                let post_start_res: Result<RawExecOutput, VmError> = async {
+                    // P1-18: Send `WorkflowAssetSync` and await a correlated FIFO `Hello` ->
+                    // `HelloAck` completion fence BEFORE opening `ChannelKind::Exec` so the
+                    // guest cannot release the start gate before required configuration is
+                    // applied or rejected!
+                    if let Some(sync_msg) = files_sync_msg {
+                        let wf_req_id = control_sub.send_control(sync_msg).await?;
+                        let fence_id = control_sub
+                            .send_control(ControlMessage::Hello {
+                                protocol_version: berth_protocol::PROTOCOL_VERSION,
+                                vm_epoch: 0,
+                                account_key: String::new(),
+                                client_nonce: format!("wf-fence-{}", invocation.session_id),
+                            })
+                            .await?;
+                        let mut fenced = false;
+                        while let Some(env) = control_sub.recv().await? {
+                            match env.payload {
+                                ControlMessage::HelloAck { .. } if env.id == fence_id => {
+                                    fenced = true;
+                                    break;
+                                }
+                                ControlMessage::Error { code, message }
+                                    if env.id == wf_req_id || env.id == fence_id =>
+                                {
+                                    return Err(VmError::Exec(format!(
+                                        "guest rejected WorkflowAssetSync ({code}: {message})"
+                                    )));
+                                }
+                                ControlMessage::SessionExited {
+                                    session_id,
+                                    exit_code: code,
+                                    stderr,
+                                    ..
+                                } if session_id == invocation.session_id => {
+                                    session_exited = true;
+                                    return Ok(RawExecOutput {
+                                        stdout: String::new(),
+                                        stderr: stderr.unwrap_or_default(),
+                                        exit_code: code,
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !fenced {
+                            return Err(VmError::Backend {
+                                backend: "transport",
+                                message: format!(
+                                    "control stream reached EOF awaiting WorkflowAssetSync completion fence for session '{}'",
+                                    invocation.session_id
+                                ),
+                            });
+                        }
+                    }
+
+                    let exec_stream = lease.transport.open_channel(ChannelKind::Exec).await?;
+                    // Send explicit StreamBind JSON header matching `berth-guestd::handle_exec_stream`
+                    // BEFORE streaming stdin payload!
+                    let bind_bytes = serde_json::to_vec(&serde_json::json!({
+                        "session_id": invocation.session_id,
+                    }))
+                    .map_err(|e| VmError::InvalidConfig(e.to_string()))?;
+                    exec_stream.send_message(Bytes::from(bind_bytes)).await?;
+                    let (exec_rd, exec_wr) = exec_stream.split();
+                    let stdin_payload = invocation.plan.stdin_payload.clone();
+                    let write_fut = async move {
+                        if let Some(payload) = stdin_payload {
+                            exec_wr
+                                .send(Bytes::copy_from_slice(payload.as_bytes()))
+                                .await?;
+                        }
+                        exec_wr.finish().await?;
+                        Ok::<(), VmError>(())
+                    };
+                    let read_fut = async move {
+                        let mut stdout_buf = Vec::new();
+                        while let Some(chunk) = exec_rd.recv().await? {
+                            stdout_buf.extend_from_slice(&chunk);
+                        }
+                        Ok::<Vec<u8>, VmError>(stdout_buf)
+                    };
+                    let ((), stdout_buf) = tokio::try_join!(write_fut, read_fut)?;
+
+                    let mut exit_code: Option<i32> = None;
+                    while let Some(env) = control_sub.recv().await? {
+                        match env.payload {
+                            ControlMessage::SessionStarted { .. } => {}
+                            ControlMessage::SessionExited {
+                                session_id,
+                                exit_code: code,
+                                stderr,
+                                ..
+                            } if session_id == invocation.session_id => {
+                                if let Some(err_text) = stderr
+                                    && !err_text.trim().is_empty()
+                                    && stderr_msg.is_empty()
+                                {
+                                    stderr_msg = err_text;
+                                }
+                                exit_code = Some(code);
+                                session_exited = true;
+                                break;
+                            }
+                            ControlMessage::Error { code, message } => {
+                                stderr_msg = format!("{code}: {message}");
+                                exit_code = Some(1);
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    // Treat control EOF without an explicit SessionExited (or Error)
+                    // as a transport error — NEVER fabricate exit code 0!
+                    let Some(exit_code) = exit_code else {
+                        return Err(VmError::Backend {
+                            backend: "transport",
+                            message: format!(
+                                "control stream reached EOF before receiving SessionExited for session '{}'",
+                                invocation.session_id
+                            ),
+                        });
+                    };
+
+                    Ok(RawExecOutput {
+                        stdout: String::from_utf8_lossy(&stdout_buf).into_owned(),
+                        stderr: stderr_msg,
+                        exit_code,
+                    })
+                }
+                .await;
+
+                if !session_exited && !lease.transport.is_closed() {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        lease.transport.send_control(ControlMessage::CancelSession {
+                            session_id: invocation.session_id.clone(),
+                        }),
+                    )
+                    .await;
+                }
+                post_start_res
             };
 
             match tokio::time::timeout(timeout, fut).await {
@@ -651,6 +901,34 @@ impl ExecOrchestrator {
         lease_guard.release().await;
 
         let raw = exec_res?;
-        Ok(adapter.parse_exec_output(&raw.stdout, &raw.stderr, raw.exit_code))
+        let expects_json =
+            params.request.json_output || raw_args_request_json_output(&params.request.raw_args);
+        Ok(adapter.parse_exec_output_for_mode(
+            &raw.stdout,
+            &raw.stderr,
+            raw.exit_code,
+            expects_json,
+        ))
     }
+}
+
+fn raw_args_request_json_output(raw_args: &[String]) -> bool {
+    let mut iter = raw_args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--json" {
+            return true;
+        }
+        if let Some(val) = arg.strip_prefix("--output-format=")
+            && val.to_ascii_lowercase().contains("json")
+        {
+            return true;
+        }
+        if arg == "--output-format"
+            && let Some(next) = iter.next()
+            && next.to_ascii_lowercase().contains("json")
+        {
+            return true;
+        }
+    }
+    false
 }

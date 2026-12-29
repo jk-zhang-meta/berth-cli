@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -227,6 +227,8 @@ struct LiveStatusState {
 struct LiveStatusCoordinator {
     inner: Mutex<LiveStatusState>,
     notify_cv: Condvar,
+    status_revision: AtomicU64,
+    status_notify: tokio::sync::Notify,
 }
 
 impl LiveStatusCoordinator {
@@ -246,6 +248,30 @@ impl LiveStatusCoordinator {
                 header_updated_at: BTreeMap::new(),
             }),
             notify_cv: Condvar::new(),
+            status_revision: AtomicU64::new(0),
+            status_notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn bump_status_revision(&self) {
+        self.status_revision.fetch_add(1, Ordering::Release);
+        self.status_notify.notify_waiters();
+    }
+
+    fn status_revision(&self) -> u64 {
+        self.status_revision.load(Ordering::Acquire)
+    }
+
+    async fn wait_for_status_update(&self, since_rev: u64) {
+        loop {
+            let notified = self.status_notify.notified();
+            if self.status_revision.load(Ordering::Acquire) != since_rev {
+                return;
+            }
+            notified.await;
+            if self.status_revision.load(Ordering::Acquire) != since_rev {
+                return;
+            }
         }
     }
 
@@ -263,6 +289,7 @@ impl LiveStatusCoordinator {
     fn notify_all_waiters(&self) {
         let _guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.notify_cv.notify_all();
+        self.status_notify.notify_waiters();
     }
 
     fn on_lease_updated(&self, new_lease_id: String, new_account_id: Option<i64>) {
@@ -284,6 +311,8 @@ impl LiveStatusCoordinator {
             }
             Self::reset_account_cached_state(&mut guard);
             self.notify_cv.notify_all();
+            drop(guard);
+            self.bump_status_revision();
         }
     }
 
@@ -302,6 +331,7 @@ impl LiveStatusCoordinator {
         if parsed_acct.is_none() && parsed_windows.is_empty() {
             return;
         }
+        let mut changed = false;
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !dispatch_lease_id.is_empty()
             && !guard.lease_id.is_empty()
@@ -321,6 +351,7 @@ impl LiveStatusCoordinator {
                 guard.account_id = Some(resp_acct);
                 Self::reset_account_cached_state(&mut guard);
                 self.notify_cv.notify_all();
+                changed = true;
             }
         } else if let Some(new_id) = parsed_acct
             && guard.account_id != Some(new_id)
@@ -328,10 +359,18 @@ impl LiveStatusCoordinator {
             guard.account_id = Some(new_id);
             Self::reset_account_cached_state(&mut guard);
             self.notify_cv.notify_all();
+            changed = true;
         }
-        for (key, win) in parsed_windows {
-            guard.header_windows.insert(key.clone(), win);
-            guard.header_updated_at.insert(key, now_unix);
+        if !parsed_windows.is_empty() {
+            for (key, win) in parsed_windows {
+                guard.header_windows.insert(key.clone(), win);
+                guard.header_updated_at.insert(key, now_unix);
+            }
+            changed = true;
+        }
+        drop(guard);
+        if changed {
+            self.bump_status_revision();
         }
     }
 
@@ -376,6 +415,8 @@ impl LiveStatusCoordinator {
         guard.central_fetched_at = Some(fetched_ts);
         guard.central_received_at = Some(now_unix);
         guard.central_snapshot = Some(snapshot);
+        drop(guard);
+        self.bump_status_revision();
     }
 
     fn merged_status(&self, now_unix: i64) -> BerthLeaseStatus {
@@ -445,7 +486,10 @@ impl LiveStatusCoordinator {
                 merged.windows.insert(key.clone(), combined);
             }
         }
-        merged.fetched_at = if latest_ts > 0 { latest_ts } else { now_unix };
+        // Keep `fetched_at = 0` when no Central snapshot or passive rate-limit
+        // observation has ever been received so callers see an explicit unknown
+        // state (`stale: true`) instead of fabricating a fresh timestamp.
+        merged.fetched_at = latest_ts;
         merged
     }
 
@@ -1168,6 +1212,17 @@ impl LiveStatusHandle {
 
     pub fn account_change_generation(&self) -> u64 {
         self.state.live_status.account_change_generation()
+    }
+
+    pub fn status_revision(&self) -> u64 {
+        self.state.live_status.status_revision()
+    }
+
+    pub async fn wait_for_status_update(&self, since_rev: u64) {
+        self.state
+            .live_status
+            .wait_for_status_update(since_rev)
+            .await;
     }
 
     pub fn current_lease_id(&self) -> String {
@@ -2751,116 +2806,373 @@ fn run_counted_tunnel(
             Ok(())
         }
         ClientTransport::Tls(stream_owned) => {
-            let (mut tls_conn, mut upstream_tcp) = stream_owned.into_parts();
-            let mut client_tcp = client;
+            const TLS_TUNNEL_DEFAULT_WRITE_STALL_CAP: Duration = Duration::from_secs(30);
+            let (tls_conn, upstream_tcp) = stream_owned.into_parts();
+            let client_tcp = client;
             client_tcp.set_nonblocking(true)?;
             upstream_tcp.set_nonblocking(true)?;
-
-            let mut c_buf = [0u8; 8192];
-            let mut u_buf = [0u8; 8192];
-            let mut pending_to_client: Vec<u8> = Vec::new();
-            let mut pending_to_client_off = 0usize;
-            let mut idle_polls = 0u32;
-
-            while !shutdown.load(Ordering::Relaxed) {
-                let mut progressed = false;
-
-                // 1. Drain pending decrypted bytes to client.
-                if pending_to_client_off < pending_to_client.len() {
-                    match client_tcp.write(&pending_to_client[pending_to_client_off..]) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            pending_to_client_off += n;
-                            if let Some(rx) = rx_counter {
-                                rx.fetch_add(n as u64, Ordering::Relaxed);
-                            }
-                            if pending_to_client_off == pending_to_client.len() {
-                                pending_to_client.clear();
-                                pending_to_client_off = 0;
-                            }
-                            progressed = true;
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                        Err(_) => break,
-                    }
-                }
-
-                // 2. Read plaintext from client -> encrypt into rustls.
-                match client_tcp.read(&mut c_buf) {
-                    Ok(0) => {
-                        tls_conn.send_close_notify();
-                        let _ = flush_tls_writes(&mut tls_conn, &mut upstream_tcp);
-                        break;
-                    }
-                    Ok(n) => {
-                        if tls_conn.writer().write_all(&c_buf[..n]).is_err() {
-                            break;
-                        }
-                        if let Some(tx) = tx_counter {
-                            tx.fetch_add(n as u64, Ordering::Relaxed);
-                        }
-                        progressed = true;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(_) => break,
-                }
-
-                // 3. Flush encrypted TLS records to upstream.
-                match flush_tls_writes(&mut tls_conn, &mut upstream_tcp) {
-                    Ok(wrote) if wrote > 0 => progressed = true,
-                    Ok(_) => {}
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(_) => break,
-                }
-
-                // 4. Read TLS ciphertext from upstream -> decrypt -> buffer for client.
-                match tls_conn.read_tls(&mut upstream_tcp) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        progressed = true;
-                        if tls_conn.process_new_packets().is_err() {
-                            break;
-                        }
-                        loop {
-                            match tls_conn.reader().read(&mut u_buf) {
-                                Ok(0) => break,
-                                Ok(n) => pending_to_client.extend_from_slice(&u_buf[..n]),
-                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                                Err(_) => break,
-                            }
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(_) => break,
-                }
-
-                if progressed {
-                    idle_polls = 0;
-                } else {
-                    idle_polls = idle_polls.saturating_add(1);
-                    let delay_ms = if idle_polls < 10 { 1 } else { 5 };
-                    thread::sleep(Duration::from_millis(delay_ms));
-                }
-            }
-
-            let _ = client_tcp.shutdown(Shutdown::Both);
-            let _ = upstream_tcp.shutdown(Shutdown::Both);
-            Ok(())
+            run_tls_tunnel_loop(
+                client_tcp,
+                tls_conn,
+                upstream_tcp,
+                shutdown,
+                tx_counter,
+                rx_counter,
+                TLS_TUNNEL_DEFAULT_WRITE_STALL_CAP,
+            )
         }
     }
 }
 
-fn flush_tls_writes(
+trait TunnelIo: Read + Write {
+    fn shutdown_write(&self) {}
+    fn shutdown_both(&self) {}
+}
+
+impl TunnelIo for TcpStream {
+    fn shutdown_write(&self) {
+        let _ = self.shutdown(Shutdown::Write);
+    }
+
+    fn shutdown_both(&self) {
+        let _ = self.shutdown(Shutdown::Both);
+    }
+}
+
+fn run_tls_tunnel_loop<C: TunnelIo, U: TunnelIo>(
+    mut client_tcp: C,
+    mut tls_conn: rustls::ClientConnection,
+    mut upstream_tcp: U,
+    shutdown: &AtomicBool,
+    tx_counter: Option<&AtomicU64>,
+    rx_counter: Option<&AtomicU64>,
+    write_stall_cap: Duration,
+) -> io::Result<()> {
+    const TLS_TUNNEL_PENDING_HIGH_WATER: usize = 256 * 1024;
+    const TLS_TUNNEL_EOF_DRAIN_CAP: Duration = Duration::from_secs(5);
+    const TLS_TUNNEL_CLIENT_EOF_IDLE_CAP: Duration = Duration::from_secs(30);
+
+    let mut c_buf = [0u8; 8192];
+    let mut u_buf = [0u8; 8192];
+    let mut pending_to_client: Vec<u8> = Vec::new();
+    let mut pending_to_client_off = 0usize;
+    let mut idle_polls = 0u32;
+    let mut upstream_eof = false;
+    let mut client_eof = false;
+    let mut client_close_notify_queued = false;
+    let mut upstream_write_shutdown = false;
+    let mut client_eof_idle_since: Option<Instant> = None;
+    let mut write_stall_since: Option<Instant> = None;
+    let mut eof_drain_started: Option<Instant> = None;
+    let mut terminal_err: Option<io::Error> = None;
+
+    while !shutdown.load(Ordering::Relaxed) {
+        let mut progressed = false;
+
+        // 1. Drain pending decrypted bytes to client.
+        if pending_to_client_off < pending_to_client.len() {
+            match client_tcp.write(&pending_to_client[pending_to_client_off..]) {
+                Ok(0) => {
+                    terminal_err = Some(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "client closed connection while draining TLS tunnel",
+                    ));
+                    break;
+                }
+                Ok(n) => {
+                    pending_to_client_off += n;
+                    if let Some(rx) = rx_counter {
+                        rx.fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    if pending_to_client_off == pending_to_client.len() {
+                        pending_to_client.clear();
+                        pending_to_client_off = 0;
+                    } else if pending_to_client_off >= 64 * 1024
+                        && pending_to_client_off >= pending_to_client.len() / 2
+                    {
+                        pending_to_client.drain(..pending_to_client_off);
+                        pending_to_client_off = 0;
+                    }
+                    progressed = true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => {
+                    terminal_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        // 1b. P1-21: Always drain any already-decrypted plaintext sitting inside
+        //     rustls BEFORE checking upstream EOF or attempting another `read_tls`
+        //     so hitting the 256 KiB high-water mark partway through a TLS record
+        //     can NEVER strand trailing decrypted bytes!
+        while pending_to_client
+            .len()
+            .saturating_sub(pending_to_client_off)
+            < TLS_TUNNEL_PENDING_HIGH_WATER
+        {
+            match tls_conn.reader().read(&mut u_buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    pending_to_client.extend_from_slice(&u_buf[..n]);
+                    progressed = true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    if terminal_err.is_none() {
+                        terminal_err = Some(e);
+                    }
+                    upstream_eof = true;
+                    if eof_drain_started.is_none() {
+                        eof_drain_started = Some(Instant::now());
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Exit cleanly ONLY once upstream closed AND all buffered plaintext
+        // has drained to the client (do NOT kill an open upstream response
+        // just because the client half-closed its write side!).
+        if upstream_eof && pending_to_client_off == pending_to_client.len() {
+            break;
+        }
+        if let Some(started) = eof_drain_started
+            && started.elapsed() >= TLS_TUNNEL_EOF_DRAIN_CAP
+        {
+            if pending_to_client_off < pending_to_client.len() {
+                terminal_err = Some(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "TLS tunnel timed out draining buffered downstream bytes after EOF",
+                ));
+            }
+            break;
+        }
+
+        // 2. Read plaintext from client -> encrypt into rustls ONLY while
+        //    rustls has no backlogged ciphertext waiting to flush upstream!
+        if !client_eof && !upstream_eof && !tls_conn.wants_write() {
+            match client_tcp.read(&mut c_buf) {
+                Ok(0) => {
+                    client_eof = true;
+                    if client_eof_idle_since.is_none() {
+                        client_eof_idle_since = Some(Instant::now());
+                    }
+                    progressed = true;
+                }
+                Ok(n) => {
+                    if let Err(e) = tls_conn.writer().write_all(&c_buf[..n]) {
+                        terminal_err = Some(e);
+                        break;
+                    }
+                    if let Some(tx) = tx_counter {
+                        tx.fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    progressed = true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => {
+                    terminal_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        // 2b. Forward client half-close to upstream cleanly AFTER all queued
+        //     client ciphertext has flushed: emit TLS `close_notify`, flush it,
+        //     then half-close the upstream TCP write direction while keeping
+        //     upstream response reads open!
+        if client_eof && !upstream_eof && !client_close_notify_queued && !tls_conn.wants_write() {
+            tls_conn.send_close_notify();
+            client_close_notify_queued = true;
+            progressed = true;
+        }
+
+        // 3. Flush encrypted TLS records to upstream.
+        if !upstream_eof {
+            match flush_tls_writes(&mut tls_conn, &mut upstream_tcp) {
+                Ok(wrote) if wrote > 0 => {
+                    progressed = true;
+                    write_stall_since = None;
+                }
+                Ok(_) => {
+                    if !tls_conn.wants_write() {
+                        write_stall_since = None;
+                    } else if write_stall_since.is_none() {
+                        write_stall_since = Some(Instant::now());
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if tls_conn.wants_write() && write_stall_since.is_none() {
+                        write_stall_since = Some(Instant::now());
+                    }
+                }
+                Err(e) => {
+                    if terminal_err.is_none() {
+                        terminal_err = Some(e);
+                    }
+                    upstream_eof = true;
+                    if eof_drain_started.is_none() {
+                        eof_drain_started = Some(Instant::now());
+                    }
+                    if pending_to_client_off == pending_to_client.len() {
+                        break;
+                    }
+                }
+            }
+            // R4 P1-10: Enforce a bounded no-progress interval while
+            // pending outbound ciphertext cannot drain (even BEFORE
+            // client EOF is read!) so a stalled upstream can NEVER pin
+            // a tunnel worker forever!
+            if let Some(stalled_at) = write_stall_since
+                && tls_conn.wants_write()
+                && stalled_at.elapsed() >= write_stall_cap
+            {
+                terminal_err = Some(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "TLS tunnel timed out flushing outbound ciphertext to stalled upstream",
+                ));
+                break;
+            }
+        }
+        if client_close_notify_queued
+            && !upstream_write_shutdown
+            && !upstream_eof
+            && !tls_conn.wants_write()
+        {
+            upstream_tcp.shutdown_write();
+            upstream_write_shutdown = true;
+            progressed = true;
+        }
+
+        // 4. Read TLS ciphertext from upstream ONLY while pending downstream
+        //    buffer is below the bounded high-water mark (backpressure!).
+        let pending_len = pending_to_client
+            .len()
+            .saturating_sub(pending_to_client_off);
+        if !upstream_eof && pending_len < TLS_TUNNEL_PENDING_HIGH_WATER {
+            match tls_conn.read_tls(&mut upstream_tcp) {
+                Ok(0) => {
+                    let _ = tls_conn.process_new_packets();
+                    loop {
+                        match tls_conn.reader().read(&mut u_buf) {
+                            Ok(0) => break,
+                            Ok(n) => pending_to_client.extend_from_slice(&u_buf[..n]),
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(_) => break,
+                        }
+                    }
+                    upstream_eof = true;
+                    if eof_drain_started.is_none() {
+                        eof_drain_started = Some(Instant::now());
+                    }
+                    if pending_to_client_off == pending_to_client.len() {
+                        break;
+                    }
+                }
+                Ok(_) => {
+                    progressed = true;
+                    if let Err(e) = tls_conn.process_new_packets() {
+                        if terminal_err.is_none() {
+                            terminal_err = Some(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("TLS packet error: {e}"),
+                            ));
+                        }
+                        upstream_eof = true;
+                        if eof_drain_started.is_none() {
+                            eof_drain_started = Some(Instant::now());
+                        }
+                    } else {
+                        while pending_to_client
+                            .len()
+                            .saturating_sub(pending_to_client_off)
+                            < TLS_TUNNEL_PENDING_HIGH_WATER
+                        {
+                            match tls_conn.reader().read(&mut u_buf) {
+                                Ok(0) => break,
+                                Ok(n) => pending_to_client.extend_from_slice(&u_buf[..n]),
+                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                Err(e) => {
+                                    if terminal_err.is_none() {
+                                        terminal_err = Some(e);
+                                    }
+                                    upstream_eof = true;
+                                    if eof_drain_started.is_none() {
+                                        eof_drain_started = Some(Instant::now());
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => {
+                    if terminal_err.is_none() {
+                        terminal_err = Some(e);
+                    }
+                    upstream_eof = true;
+                    if eof_drain_started.is_none() {
+                        eof_drain_started = Some(Instant::now());
+                    }
+                    if pending_to_client_off == pending_to_client.len() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if progressed {
+            idle_polls = 0;
+            // As long as downstream drain is actively making forward progress,
+            // extend the idle-stall deadline so slow valid readers are never cut off!
+            if eof_drain_started.is_some() {
+                eof_drain_started = Some(Instant::now());
+            }
+            if client_eof_idle_since.is_some() {
+                client_eof_idle_since = Some(Instant::now());
+            }
+        } else {
+            if let Some(idle_since) = client_eof_idle_since
+                && idle_since.elapsed() >= TLS_TUNNEL_CLIENT_EOF_IDLE_CAP
+            {
+                break;
+            }
+            idle_polls = idle_polls.saturating_add(1);
+            let delay_ms = if idle_polls < 10 { 1 } else { 5 };
+            thread::sleep(Duration::from_millis(delay_ms));
+        }
+    }
+
+    if terminal_err.is_none()
+        && tls_conn.wants_write()
+        && let Err(e) = flush_tls_writes(&mut tls_conn, &mut upstream_tcp)
+        && e.kind() != io::ErrorKind::WouldBlock
+    {
+        terminal_err = Some(e);
+    }
+    client_tcp.shutdown_both();
+    upstream_tcp.shutdown_both();
+    if let Some(err) = terminal_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn flush_tls_writes<U: Write>(
     tls_conn: &mut rustls::ClientConnection,
-    upstream_tcp: &mut TcpStream,
+    upstream_tcp: &mut U,
 ) -> io::Result<usize> {
     let mut total = 0usize;
     while tls_conn.wants_write() {
-        let n = tls_conn.write_tls(upstream_tcp)?;
-        if n == 0 {
-            break;
+        match tls_conn.write_tls(upstream_tcp) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && total > 0 => break,
+            Err(e) => return Err(e),
         }
-        total += n;
     }
     Ok(total)
 }
@@ -4404,7 +4716,10 @@ mod tests {
         let status: BerthLeaseStatus = serde_json::from_str(extract_http_body(&resp)).unwrap();
         assert_eq!(status.account_id, Some(26));
         assert_eq!(status.platform, "anthropic");
-        assert!(status.fetched_at > 0);
+        assert_eq!(
+            status.fetched_at, 0,
+            "fresh shim with no Central poll or header sniff must report fetched_at == 0"
+        );
     }
 
     #[test]
@@ -5792,5 +6107,141 @@ mod tests {
         shim.shutdown();
         a_thread.join().unwrap();
         b_thread.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn p1_01_p1_03_unknown_initial_status_and_revision_notify_on_updates() {
+        let coord = Arc::new(LiveStatusCoordinator::new(
+            "lease-rev".into(),
+            Some(42),
+            "anthropic".into(),
+        ));
+        let now = 2_000_000_000i64;
+
+        // P1-01: Empty initial snapshot MUST NOT fabricate `fetched_at = now`!
+        let initial = coord.merged_status(now);
+        assert_eq!(
+            initial.fetched_at, 0,
+            "unknown initial status must keep fetched_at == 0"
+        );
+        assert_eq!(coord.status_revision(), 0);
+
+        // P1-03: Passive rate-limit header sniff increments revision and wakes waiters immediately.
+        let rev0 = coord.status_revision();
+        let waiter_coord = Arc::clone(&coord);
+        let waiter = tokio::spawn(async move {
+            waiter_coord.wait_for_status_update(rev0).await;
+            waiter_coord.status_revision()
+        });
+        tokio::task::yield_now().await;
+
+        let (lease, gen_now, acct) = coord.snapshot_dispatch_context();
+        coord.sniff_response_headers(
+            &[
+                (
+                    "anthropic-ratelimit-unified-5h-utilization".into(),
+                    "0.25".into(),
+                ),
+                (
+                    "anthropic-ratelimit-unified-5h-reset".into(),
+                    (now + 3600).to_string(),
+                ),
+            ],
+            now,
+            &lease,
+            gen_now,
+            acct,
+        );
+
+        let rev1 = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("status revision waiter should wake immediately")
+            .unwrap();
+        assert!(rev1 > rev0);
+        let after_sniff = coord.merged_status(now + 10);
+        assert_eq!(after_sniff.fetched_at, now);
+
+        // Central status update also increments revision cleanly.
+        let central = BerthLeaseStatus {
+            account_id: Some(42),
+            platform: "anthropic".into(),
+            account_type: "oauth".into(),
+            auth_mode: "oauth".into(),
+            fetched_at: now + 5,
+            ..Default::default()
+        };
+        coord.update_central_status("lease-rev", Some(gen_now), central, now + 5);
+        assert!(coord.status_revision() > rev1);
+    }
+
+    #[test]
+    fn r4_p1_10_tls_tunnel_terminates_bounded_on_stalled_upstream_before_client_eof() {
+        struct EofClient {
+            read_called: Arc<AtomicBool>,
+        }
+        impl Read for EofClient {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                self.read_called.store(true, Ordering::SeqCst);
+                Ok(0)
+            }
+        }
+        impl Write for EofClient {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl super::TunnelIo for EofClient {}
+
+        struct StalledUpstream;
+        impl Read for StalledUpstream {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            }
+        }
+        impl Write for StalledUpstream {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            }
+        }
+        impl super::TunnelIo for StalledUpstream {}
+
+        let tls_cfg = crate::berth::build_tls_client_config().unwrap();
+        let sni = rustls_pki_types::ServerName::try_from("example.com").unwrap();
+        let conn = rustls::ClientConnection::new(tls_cfg, sni).unwrap();
+        assert!(conn.wants_write());
+
+        let client_read_called = Arc::new(AtomicBool::new(false));
+        let client = EofClient {
+            read_called: Arc::clone(&client_read_called),
+        };
+        let shutdown = AtomicBool::new(false);
+        let started = Instant::now();
+        let res = super::run_tls_tunnel_loop(
+            client,
+            conn,
+            StalledUpstream,
+            &shutdown,
+            None,
+            None,
+            Duration::from_millis(80),
+        );
+
+        let err = res.expect_err("stalled outbound TLS tunnel must terminate with TimedOut");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            !client_read_called.load(Ordering::SeqCst),
+            "client EOF must stay gated behind tls_conn.wants_write(), proving write_stall_cap fired independently"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stalled TLS tunnel took too long to terminate: {:?}",
+            started.elapsed()
+        );
     }
 }

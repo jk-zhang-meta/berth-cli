@@ -546,6 +546,17 @@ pub trait VmBackend: Send + Sync {
         self.shutdown_graceful(handle, false, Duration::from_secs(2))
     }
 
+    /// Preflights host-side shutdown support BEFORE initiating irreversible guest
+    /// shutdown (for example verifying `berth-vmhost` advertises
+    /// `runtime_bound_shutdown` before shutting down a live warm HCS guest).
+    fn preflight_shutdown_capability(
+        &self,
+        _handle: &VmHandle,
+        _force: bool,
+    ) -> Result<(), VmError> {
+        Ok(())
+    }
+
     /// Immediately terminates the VM and cleans up backend-owned runtime resources.
     fn force_kill(&self, handle: &VmHandle) -> Result<(), VmError>;
 }

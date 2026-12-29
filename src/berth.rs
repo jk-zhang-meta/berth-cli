@@ -753,17 +753,29 @@ pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), BerthE
     Ok(())
 }
 
+fn cleared_config_marker_path(paths: &BerthPaths) -> Option<PathBuf> {
+    paths.config_file.parent().map(|p| p.join(".berth-cleared"))
+}
+
+fn legacy_ags_config_path(paths: &BerthPaths) -> Option<PathBuf> {
+    paths
+        .config_file
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|parent| parent.join("ags").join("berth.json"))
+}
+
 pub fn load_config(paths: &BerthPaths) -> Result<Option<BerthConfig>, BerthError> {
     let target = if paths.config_file.is_file() {
         paths.config_file.clone()
-    } else if let Some(parent) = paths.config_file.parent().and_then(|p| p.parent()) {
-        // Seamless fallback for legacy ~/.config/ags/berth.json installs.
-        let legacy = parent.join("ags").join("berth.json");
-        if legacy.is_file() {
-            legacy
-        } else {
-            return Ok(None);
-        }
+    } else if cleared_config_marker_path(paths).is_some_and(|m| m.is_file()) {
+        // Explicit logout / last-key removal recorded — never resurrect legacy ags/berth.json!
+        return Ok(None);
+    } else if let Some(legacy) = legacy_ags_config_path(paths)
+        && legacy.is_file()
+    {
+        // Seamless fallback for untouched legacy ~/.config/ags/berth.json installs.
+        legacy
     } else {
         return Ok(None);
     };
@@ -773,18 +785,176 @@ pub fn load_config(paths: &BerthPaths) -> Result<Option<BerthConfig>, BerthError
     Ok(Some(config))
 }
 
-pub fn save_config(paths: &BerthPaths, config: &BerthConfig) -> Result<(), BerthError> {
+/// Action returned by [`mutate_config_locked`] to apply atomically under the
+/// per-config-file lock.
+#[derive(Debug, Clone)]
+pub enum ConfigMutation {
+    /// Persist the updated config atomically (clearing any legacy logout marker).
+    Save(Box<BerthConfig>),
+    /// Remove `berth.json` and publish the cleared marker if legacy `ags/berth.json` exists.
+    Clear,
+    /// Leave on-disk configuration unchanged.
+    Keep,
+}
+
+fn save_config_unlocked(paths: &BerthPaths, config: &BerthConfig) -> Result<(), BerthError> {
     config.validate()?;
     let mut encoded = serde_json::to_vec_pretty(config)?;
     encoded.push(b'\n');
-    write_private_file_atomic(&paths.config_file, &encoded)
+    write_private_file_atomic(&paths.config_file, &encoded)?;
+    if let Some(marker) = cleared_config_marker_path(paths)
+        && marker.exists()
+    {
+        let _ = fs::remove_file(&marker);
+    }
+    Ok(())
+}
+
+fn clear_config_unlocked(paths: &BerthPaths) -> Result<bool, BerthError> {
+    let mut cleared = false;
+    let has_legacy = legacy_ags_config_path(paths).is_some_and(|p| p.is_file());
+    // Publish the cleared marker BEFORE deleting `berth.json` so a concurrent
+    // reader or interrupted logout can NEVER fall back to legacy `ags/berth.json`!
+    if has_legacy {
+        if let Some(marker) = cleared_config_marker_path(paths) {
+            write_private_file_atomic(&marker, b"cleared\n")?;
+        }
+        cleared = true;
+    }
+    if paths.config_file.exists() {
+        fs::remove_file(&paths.config_file)?;
+        cleared = true;
+    }
+    Ok(cleared)
+}
+
+fn acquire_auth_config_lock(paths: &BerthPaths) -> Result<fs::File, BerthError> {
+    // Co-locate the lock file with `paths.config_file` (NOT `state_dir`) so every
+    // process sharing `BERTH_CONFIG_DIR` serializes on the exact same lock even
+    // when distinct `BERTH_STATE_DIR` values are configured!
+    let lock_path = paths.config_file.with_extension("lock");
+    if let Some(parent) = lock_path.parent()
+        && !parent.exists()
+    {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+    }
+    lock_file.lock()?;
+    Ok(lock_file)
+}
+
+pub fn save_config(paths: &BerthPaths, config: &BerthConfig) -> Result<(), BerthError> {
+    let _auth_lock = acquire_auth_config_lock(paths)?;
+    save_config_unlocked(paths, config)
 }
 
 pub fn clear_config(paths: &BerthPaths) -> Result<bool, BerthError> {
-    if !paths.config_file.exists() {
+    let _auth_lock = acquire_auth_config_lock(paths)?;
+    clear_config_unlocked(paths)
+}
+
+/// Executes a complete read-modify-write configuration transaction under the
+/// per-config-file lock so concurrent logout, login, refresh, and key commands
+/// can never clobber one another or resurrect a logged-out user session.
+pub fn mutate_config_locked<T, F>(paths: &BerthPaths, f: F) -> Result<T, BerthError>
+where
+    F: FnOnce(Option<BerthConfig>) -> Result<(ConfigMutation, T), BerthError>,
+{
+    let _auth_lock = acquire_auth_config_lock(paths)?;
+    let current = load_config(paths)?;
+    let (mutation, out) = f(current)?;
+    match mutation {
+        ConfigMutation::Save(cfg) => save_config_unlocked(paths, &cfg)?,
+        ConfigMutation::Clear => {
+            let _ = clear_config_unlocked(paths)?;
+        }
+        ConfigMutation::Keep => {}
+    }
+    Ok(out)
+}
+
+/// Atomically persists a logged-out config (with `user_session = None`, retaining
+/// any pinned API keys) under the same config lock used by token refresh so
+/// concurrent refresh can NEVER resurrect the logged-out user session!
+pub fn save_config_locked_logout(
+    paths: &BerthPaths,
+    config: &BerthConfig,
+) -> Result<(), BerthError> {
+    let _auth_lock = acquire_auth_config_lock(paths)?;
+    save_config_unlocked(paths, config)
+}
+
+/// Compares two Berth Central base URLs per RFC 3986: ASCII case-insensitive
+/// scheme and authority (`host[:port]`), strictly case-sensitive path (ignoring
+/// leading/trailing whitespace and trailing `/`).
+pub fn central_urls_match(a: &str, b: &str) -> bool {
+    let a = a.trim().trim_end_matches('/');
+    let b = b.trim().trim_end_matches('/');
+    let (Some((scheme_a, rest_a)), Some((scheme_b, rest_b))) =
+        (a.split_once("://"), b.split_once("://"))
+    else {
+        return a == b;
+    };
+    let (auth_a, path_a) = rest_a
+        .split_once('/')
+        .map_or((rest_a, ""), |(auth, path)| (auth, path));
+    let (auth_b, path_b) = rest_b
+        .split_once('/')
+        .map_or((rest_b, ""), |(auth, path)| (auth, path));
+    scheme_a.eq_ignore_ascii_case(scheme_b)
+        && auth_a.eq_ignore_ascii_case(auth_b)
+        && path_a == path_b
+}
+
+/// Persists a refreshed `UserAuthSession` ONLY if on-disk config STILL belongs to
+/// the EXACT same Central origin, user identity (`user_id` + `email`), and
+/// initiating `refresh_token` under the per-config-file lock. This prevents a
+/// delayed refresh for account A from ever resurrecting a logged-out session or
+/// overwriting a newly logged-in account B!
+fn persist_refreshed_user_session_if_logged_in(
+    paths: &BerthPaths,
+    expected_central_url: &str,
+    expected_session: &UserAuthSession,
+    refreshed: &UserAuthSession,
+) -> Result<bool, BerthError> {
+    let _auth_lock = acquire_auth_config_lock(paths)?;
+    if cleared_config_marker_path(paths).is_some_and(|m| m.is_file()) {
         return Ok(false);
     }
-    fs::remove_file(&paths.config_file)?;
+    let Some(mut on_disk) = load_config(paths)? else {
+        return Ok(false);
+    };
+    if !central_urls_match(&on_disk.central_url, expected_central_url) {
+        return Ok(false);
+    }
+    let Some(ref cur) = on_disk.user_session else {
+        // User logged out while retaining pinned API keys — NEVER resurrect session!
+        return Ok(false);
+    };
+    if cur.user_id != expected_session.user_id
+        || !cur.email.eq_ignore_ascii_case(&expected_session.email)
+        || cur.refresh_token != expected_session.refresh_token
+    {
+        // Account changed or tokens already rotated concurrently — NEVER overwrite!
+        return Ok(false);
+    }
+    on_disk.user_session = Some(refreshed.clone());
+    save_config_unlocked(paths, &on_disk)?;
     Ok(true)
 }
 
@@ -1339,20 +1509,32 @@ impl ClientTransport {
     }
 
     pub(crate) fn connect_direct(url: &ParsedUrl, timeout: Duration) -> Result<Self, BerthError> {
-        let tcp = connect_tcp_with_timeout(&url.connect_addr(), timeout)?;
-        Self::wrap_for_url(tcp, url)
+        let deadline = Instant::now() + timeout;
+        Self::connect_direct_with_deadline(url, deadline)
     }
 
-    pub(crate) fn connect_via_entry(
+    pub(crate) fn connect_direct_with_deadline(
+        url: &ParsedUrl,
+        deadline: Instant,
+    ) -> Result<Self, BerthError> {
+        let tcp = connect_tcp_with_deadline(&url.connect_addr(), deadline)?;
+        Self::wrap_for_url_with_deadline(tcp, url, deadline)
+    }
+
+    pub(crate) fn connect_via_entry_with_deadline(
         entry_addr: &str,
         central_url: &ParsedUrl,
-        timeout: Duration,
+        deadline: Instant,
     ) -> Result<Self, BerthError> {
-        let tcp = connect_tcp_with_timeout(entry_addr, timeout)?;
-        Self::wrap_for_url(tcp, central_url)
+        let tcp = connect_tcp_with_deadline(entry_addr, deadline)?;
+        Self::wrap_for_url_with_deadline(tcp, central_url, deadline)
     }
 
-    fn wrap_for_url(tcp: TcpStream, url: &ParsedUrl) -> Result<Self, BerthError> {
+    fn wrap_for_url_with_deadline(
+        tcp: TcpStream,
+        url: &ParsedUrl,
+        deadline: Instant,
+    ) -> Result<Self, BerthError> {
         if !url.is_https {
             return Ok(Self::Plain(tcp));
         }
@@ -1367,38 +1549,227 @@ impl ClientTransport {
         let conn = ClientConnection::new(tls_config, server_name)
             .map_err(|e| BerthError::Transport(format!("TLS init error: {e}")))?;
         let mut stream = StreamOwned::new(conn, tcp);
-        // Complete the TLS handshake eagerly before returning so handshake failures
-        // occur strictly pre-write (allowing transparent ingress failover before any
-        // HTTP request bytes are sent).
-        while stream.conn.is_handshaking() {
-            stream
-                .conn
-                .complete_io(&mut stream.sock)
-                .map_err(|e| BerthError::Transport(format!("TLS handshake error: {e}")))?;
+        // Complete the TLS handshake eagerly before returning, refreshing the
+        // remaining end-to-end deadline before EVERY underlying `write_tls` and
+        // `read_tls` syscall AND draining any final queued handshake packets
+        // (`wants_write()`) even after `is_handshaking()` transitions to false!
+        while stream.conn.is_handshaking() || stream.conn.wants_write() {
+            while stream.conn.wants_write() {
+                let rem = remaining_until(deadline).map_err(|_| {
+                    BerthError::Transport("TLS handshake exceeded end-to-end deadline".into())
+                })?;
+                let _ = stream.sock.set_write_timeout(Some(rem));
+                let w = stream.conn.write_tls(&mut stream.sock).map_err(|e| {
+                    BerthError::Transport(format!("TLS handshake write error: {e}"))
+                })?;
+                if w == 0 {
+                    return Err(BerthError::Transport(
+                        "TLS handshake closed unexpectedly during write".into(),
+                    ));
+                }
+            }
+            if !stream.conn.is_handshaking() {
+                break;
+            }
+            if stream.conn.wants_read() {
+                let rem = remaining_until(deadline).map_err(|_| {
+                    BerthError::Transport("TLS handshake exceeded end-to-end deadline".into())
+                })?;
+                let _ = stream.sock.set_read_timeout(Some(rem));
+                let n = stream
+                    .conn
+                    .read_tls(&mut stream.sock)
+                    .map_err(|e| BerthError::Transport(format!("TLS handshake read error: {e}")))?;
+                if n == 0 {
+                    return Err(BerthError::Transport(
+                        "TLS handshake closed unexpectedly by peer".into(),
+                    ));
+                }
+                stream
+                    .conn
+                    .process_new_packets()
+                    .map_err(|e| BerthError::Transport(format!("TLS handshake error: {e}")))?;
+            }
         }
         Ok(Self::Tls(Box::new(stream)))
     }
 }
 
-pub(crate) fn connect_tcp_with_timeout(
-    addr: &str,
-    timeout: Duration,
-) -> Result<TcpStream, BerthError> {
-    let resolved: Vec<SocketAddr> = addr
-        .to_socket_addrs()
-        .map_err(|e| BerthError::Transport(format!("failed to resolve `{addr}`: {e}")))?
-        .collect();
-    if resolved.is_empty() {
-        return Err(BerthError::Transport(format!(
-            "no socket addresses resolved for `{addr}`"
-        )));
+struct DeadlineTransport {
+    inner: ClientTransport,
+    deadline: Instant,
+}
+
+impl DeadlineTransport {
+    fn new(inner: ClientTransport, deadline: Instant) -> Self {
+        Self { inner, deadline }
     }
+}
+
+fn remaining_until(deadline: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "HTTP request exceeded deadline"))
+}
+
+impl Read for DeadlineTransport {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let deadline = self.deadline;
+        match &mut self.inner {
+            ClientTransport::Plain(sock) => {
+                let rem = remaining_until(deadline)?;
+                sock.set_read_timeout(Some(rem))?;
+                sock.read(buf)
+            }
+            ClientTransport::Tls(stream) => loop {
+                match stream.conn.reader().read(buf) {
+                    Ok(n) => return Ok(n),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
+                while stream.conn.wants_write() {
+                    let rem = remaining_until(deadline)?;
+                    stream.sock.set_write_timeout(Some(rem))?;
+                    let w = stream.conn.write_tls(&mut stream.sock)?;
+                    if w == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "TLS upstream closed during handshake/write",
+                        ));
+                    }
+                }
+                let rem = remaining_until(deadline)?;
+                stream.sock.set_read_timeout(Some(rem))?;
+                let n = stream.conn.read_tls(&mut stream.sock)?;
+                if n == 0 {
+                    return match stream.conn.reader().read(buf) {
+                        Ok(k) => Ok(k),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "peer closed connection without sending TLS close_notify",
+                        )),
+                        Err(e) => Err(e),
+                    };
+                }
+                stream.conn.process_new_packets().map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("TLS read error: {e}"))
+                })?;
+            },
+        }
+    }
+}
+
+impl Write for DeadlineTransport {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let deadline = self.deadline;
+        match &mut self.inner {
+            ClientTransport::Plain(sock) => {
+                let rem = remaining_until(deadline)?;
+                sock.set_write_timeout(Some(rem))?;
+                sock.write(buf)
+            }
+            ClientTransport::Tls(stream) => {
+                let n = stream.conn.writer().write(buf)?;
+                while stream.conn.wants_write() {
+                    let rem = remaining_until(deadline)?;
+                    stream.sock.set_write_timeout(Some(rem))?;
+                    let w = stream.conn.write_tls(&mut stream.sock)?;
+                    if w == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "TLS upstream closed during write",
+                        ));
+                    }
+                }
+                Ok(n)
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let deadline = self.deadline;
+        match &mut self.inner {
+            ClientTransport::Plain(sock) => {
+                let rem = remaining_until(deadline)?;
+                sock.set_write_timeout(Some(rem))?;
+                sock.flush()
+            }
+            ClientTransport::Tls(stream) => {
+                while stream.conn.wants_write() {
+                    let rem = remaining_until(deadline)?;
+                    stream.sock.set_write_timeout(Some(rem))?;
+                    let w = stream.conn.write_tls(&mut stream.sock)?;
+                    if w == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "TLS upstream closed during flush",
+                        ));
+                    }
+                }
+                stream.sock.flush()
+            }
+        }
+    }
+}
+
+fn resolve_socket_addrs_with_deadline(
+    addr: &str,
+    deadline: Instant,
+) -> Result<Vec<SocketAddr>, BerthError> {
+    if let Ok(sock_addr) = addr.parse::<SocketAddr>() {
+        return Ok(vec![sock_addr]);
+    }
+    let rem = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| BerthError::Transport(format!("DNS resolution timed out for `{addr}`")))?;
+    let addr_owned = addr.to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let res = addr_owned
+            .to_socket_addrs()
+            .map(|iter| iter.collect::<Vec<_>>());
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(rem) {
+        Ok(Ok(addrs)) if !addrs.is_empty() => Ok(addrs),
+        Ok(Ok(_)) => Err(BerthError::Transport(format!(
+            "no socket addresses resolved for `{addr}`"
+        ))),
+        Ok(Err(e)) => Err(BerthError::Transport(format!(
+            "failed to resolve `{addr}`: {e}"
+        ))),
+        Err(_) => Err(BerthError::Transport(format!(
+            "DNS resolution exceeded deadline for `{addr}`"
+        ))),
+    }
+}
+
+pub(crate) fn connect_tcp_with_deadline(
+    addr: &str,
+    deadline: Instant,
+) -> Result<TcpStream, BerthError> {
+    let resolved = resolve_socket_addrs_with_deadline(addr, deadline)?;
     let mut last_err = None;
     for sock_addr in resolved {
-        match TcpStream::connect_timeout(&sock_addr, timeout) {
+        let Some(rem) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            last_err = Some(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "connection exceeded end-to-end deadline",
+            ));
+            break;
+        };
+        match TcpStream::connect_timeout(&sock_addr, rem) {
             Ok(stream) => {
-                let _ = stream.set_read_timeout(Some(timeout));
-                let _ = stream.set_write_timeout(Some(timeout));
+                let io_rem = deadline
+                    .checked_duration_since(Instant::now())
+                    .unwrap_or(Duration::from_millis(1));
+                let _ = stream.set_read_timeout(Some(io_rem));
+                let _ = stream.set_write_timeout(Some(io_rem));
                 let _ = stream.set_nodelay(true);
                 return Ok(stream);
             }
@@ -1469,7 +1840,9 @@ pub fn bhe1_attest(entry_addr: &str, timeout: Duration) -> Result<String, BerthE
     validate_host_port(entry_addr)?;
     let nonce = generate_bhe1_nonce();
     let request_line = format_bhe1_attest_line(&nonce)?;
-    let mut stream = connect_tcp_with_timeout(entry_addr, timeout)?;
+    let deadline = Instant::now() + timeout;
+    let tcp = connect_tcp_with_deadline(entry_addr, deadline)?;
+    let mut stream = DeadlineTransport::new(ClientTransport::Plain(tcp), deadline);
     stream
         .write_all(request_line.as_bytes())
         .map_err(|e| BerthError::Transport(format!("BHE1 write error to `{entry_addr}`: {e}")))?;
@@ -1683,14 +2056,16 @@ pub fn vault_http_request(
     })
 }
 
-fn execute_http_once(
-    mut stream: ClientTransport,
+fn execute_http_once_with_deadline(
+    stream: ClientTransport,
     method: &str,
     host_header: &str,
     path_and_query: &str,
     headers: &[(&str, String)],
     body: Option<&[u8]>,
+    deadline: Instant,
 ) -> Result<HttpResponse, BerthError> {
+    let mut stream = DeadlineTransport::new(stream, deadline);
     let mut req = Vec::with_capacity(512);
     let _ = write!(
         &mut req,
@@ -1914,22 +2289,40 @@ fn central_http_request_with_token_timeout(
         base_headers.push(("Content-Type", "application/json".to_string()));
     }
 
+    let deadline = Instant::now() + timeout;
+    let remaining_budget = |dl: Instant| -> Result<Duration, BerthError> {
+        dl.checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| {
+                BerthError::Transport(format!(
+                    "request `{method} {api_path}` exceeded end-to-end deadline ({:.1}s)",
+                    timeout.as_secs_f64()
+                ))
+            })
+    };
+
     let entries_enabled = std::env::var("BERTH_MANAGEMENT_ENTRIES").as_deref() != Ok("0");
     if entries_enabled && !config.mgmt_entries.is_empty() {
-        let attest_timeout = timeout.min(Duration::from_secs(5));
         for entry in &config.mgmt_entries {
+            let Ok(rem) = remaining_budget(deadline) else {
+                break;
+            };
+            let attest_timeout = rem.min(Duration::from_secs(5));
             if let Ok(attestation) = bhe1_attest(entry, attest_timeout)
-                && let Ok(stream) = ClientTransport::connect_via_entry(entry, &central_url, timeout)
+                && remaining_budget(deadline).is_ok()
+                && let Ok(stream) =
+                    ClientTransport::connect_via_entry_with_deadline(entry, &central_url, deadline)
             {
                 let mut entry_headers = base_headers.clone();
                 entry_headers.push(("X-Berth-Entry-Attestation", attestation));
-                if let Ok(resp) = execute_http_once(
+                if let Ok(resp) = execute_http_once_with_deadline(
                     stream,
                     method,
                     &host_header,
                     &full_path,
                     &entry_headers,
                     body,
+                    deadline,
                 ) {
                     return Ok(resp);
                 }
@@ -1937,14 +2330,16 @@ fn central_http_request_with_token_timeout(
         }
     }
 
-    let direct_stream = ClientTransport::connect_direct(&central_url, timeout)?;
-    execute_http_once(
+    let _ = remaining_budget(deadline)?;
+    let direct_stream = ClientTransport::connect_direct_with_deadline(&central_url, deadline)?;
+    execute_http_once_with_deadline(
         direct_stream,
         method,
         &host_header,
         &full_path,
         &base_headers,
         body,
+        deadline,
     )
 }
 
@@ -2234,8 +2629,16 @@ pub fn ensure_fresh_user_session(
     };
     if current.is_expiring_within(60) && current.refresh_token.is_some() {
         let refreshed = refresh_user_session(config, &current)?;
+        if !persist_refreshed_user_session_if_logged_in(
+            paths,
+            &config.central_url,
+            &current,
+            &refreshed,
+        )? {
+            config.user_session = None;
+            return Ok(None);
+        }
         config.user_session = Some(refreshed.clone());
-        let _ = save_config(paths, config);
         return Ok(Some(refreshed));
     }
     Ok(Some(current))
@@ -2447,9 +2850,12 @@ pub fn probe_ingress_ping(base_url: &str, timeout: Duration) -> Result<u64, Stri
     let host_header = parsed.host_header();
     let path = parsed.join_path("/edge/v1/probe/ping");
     let start = Instant::now();
-    let stream = ClientTransport::connect_direct(&parsed, timeout).map_err(|e| e.to_string())?;
-    let resp = execute_http_once(stream, "GET", &host_header, &path, &[], None)
+    let deadline = start + timeout;
+    let stream = ClientTransport::connect_direct_with_deadline(&parsed, deadline)
         .map_err(|e| e.to_string())?;
+    let resp =
+        execute_http_once_with_deadline(stream, "GET", &host_header, &path, &[], None, deadline)
+            .map_err(|e| e.to_string())?;
     let elapsed = (start.elapsed().as_millis() as u64).max(1);
     if resp.status == 204 || (200..300).contains(&resp.status) {
         Ok(elapsed)
@@ -2500,7 +2906,8 @@ pub fn execute_edge_probe_204(
     ];
 
     let start = Instant::now();
-    let stream = match ClientTransport::connect_direct(&parsed, timeout) {
+    let deadline = start + timeout;
+    let stream = match ClientTransport::connect_direct_with_deadline(&parsed, deadline) {
         Ok(s) => s,
         Err(e) => {
             base_result.total_ms = (start.elapsed().as_millis() as u64).max(1);
@@ -2508,7 +2915,15 @@ pub fn execute_edge_probe_204(
             return base_result;
         }
     };
-    let resp = match execute_http_once(stream, "GET", &host_header, &path, &headers, None) {
+    let resp = match execute_http_once_with_deadline(
+        stream,
+        "GET",
+        &host_header,
+        &path,
+        &headers,
+        None,
+        deadline,
+    ) {
         Ok(r) => r,
         Err(e) => {
             base_result.total_ms = (start.elapsed().as_millis() as u64).max(1);
@@ -2871,9 +3286,15 @@ pub fn resolve_auth_for_agent(
         if let Err(BerthError::ApiStatus { status: 401, .. }) = &keys_result
             && active_session.refresh_token.is_some()
             && let Ok(refreshed) = refresh_user_session(config, &active_session)
+            && persist_refreshed_user_session_if_logged_in(
+                paths,
+                &config.central_url,
+                &active_session,
+                &refreshed,
+            )
+            .unwrap_or(false)
         {
             config.user_session = Some(refreshed.clone());
-            let _ = save_config(paths, config);
             active_session = refreshed;
             keys_result = list_user_api_keys(config, &active_session.access_token);
         }
@@ -3081,7 +3502,7 @@ fn decode_lease_status_response(body: &[u8]) -> Result<BerthLeaseStatus, BerthEr
 }
 
 /// Fetches live quota, reset-card inventory, and account status for an active lease via
-/// `GET /api/v1/ags/leases/{lease_id}/status` using a short bounded timeout (4s).
+/// `GET /api/v1/ags/leases/{lease_id}/status` using a single end-to-end deadline (6s).
 pub fn fetch_lease_status_with_token(
     config: &BerthConfig,
     bearer_token: &str,
@@ -3095,7 +3516,7 @@ pub fn fetch_lease_status_with_token(
         "GET",
         &path,
         None,
-        DEFAULT_STATUS_HTTP_TIMEOUT,
+        Duration::from_secs(6).max(DEFAULT_STATUS_HTTP_TIMEOUT),
     )?;
     if !(200..300).contains(&resp.status) {
         return Err(BerthError::ApiStatus {
@@ -3109,14 +3530,16 @@ pub fn fetch_lease_status_with_token(
 fn probe_ingress_once(probe_url: &str, timeout: Duration) -> Option<Duration> {
     let parsed = ParsedUrl::parse(probe_url).ok()?;
     let start = Instant::now();
-    let stream = ClientTransport::connect_direct(&parsed, timeout).ok()?;
-    let resp = execute_http_once(
+    let deadline = start + timeout;
+    let stream = ClientTransport::connect_direct_with_deadline(&parsed, deadline).ok()?;
+    let resp = execute_http_once_with_deadline(
         stream,
         "GET",
         &parsed.host_header(),
         &parsed.path_and_query,
         &[("Accept", "*/*".to_string())],
         None,
+        deadline,
     )
     .ok()?;
     if (200..300).contains(&resp.status) {
@@ -3126,9 +3549,10 @@ fn probe_ingress_once(probe_url: &str, timeout: Duration) -> Option<Duration> {
     }
 }
 
-/// Concurrently probes every ingress candidate's `probe_url` (1500ms timeout),
-/// choosing the lowest RTT (tie-breaking by highest `weight`), and falling back
-/// gracefully to `candidates[0]` if all probes fail in offline/mock setups.
+/// Concurrently probes every ingress candidate's `probe_url` under a tight shared
+/// deadline, choosing the lowest RTT (tie-breaking by highest `weight`), skipping
+/// thread spawn overhead for single-candidate leases and stopping early instead of
+/// blocking on slow/blackholed stragglers once fast healthy candidates finish.
 pub fn select_best_ingress(candidates: &[IngressCandidate]) -> Result<SelectedIngress, BerthError> {
     if candidates.is_empty() {
         return Err(BerthError::InvalidConfig(
@@ -3136,25 +3560,71 @@ pub fn select_best_ingress(candidates: &[IngressCandidate]) -> Result<SelectedIn
         ));
     }
 
-    let results: Vec<(usize, Option<Duration>)> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(candidates.len());
-        for (idx, candidate) in candidates.iter().enumerate() {
-            let probe_url = candidate.effective_probe_url();
-            handles.push(scope.spawn(move || {
-                let elapsed = probe_ingress_once(&probe_url, DEFAULT_PROBE_TIMEOUT);
-                (idx, elapsed)
-            }));
-        }
-        handles
-            .into_iter()
-            .filter_map(|handle| handle.join().ok())
-            .collect()
-    });
+    // Single-candidate fast path: probe directly without spawning threads.
+    if candidates.len() == 1 {
+        let probe_url = candidates[0].effective_probe_url();
+        return match probe_ingress_once(&probe_url, DEFAULT_PROBE_TIMEOUT) {
+            Some(rtt) => Ok(SelectedIngress {
+                candidate: candidates[0].clone(),
+                rtt_ms: Some(rtt.as_millis() as u64),
+                probed: true,
+            }),
+            None => Ok(SelectedIngress {
+                candidate: candidates[0].clone(),
+                rtt_ms: None,
+                probed: false,
+            }),
+        };
+    }
 
-    let mut healthy: Vec<(usize, Duration, u32)> = results
-        .into_iter()
-        .filter_map(|(idx, rtt)| rtt.map(|d| (idx, d, candidates[idx].weight)))
-        .collect();
+    // Multi-candidate concurrent probe with a shared deadline and fast early exit
+    // once a healthy candidate has responded and a short tie-break window elapses
+    // (so one dead/blackholed candidate never adds 1.5s to warm launch).
+    const STRAGGLER_GRACE_AFTER_FIRST_HEALTHY: Duration = Duration::from_millis(180);
+    let total = candidates.len();
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Option<Duration>)>();
+    for (idx, candidate) in candidates.iter().enumerate() {
+        let probe_url = candidate.effective_probe_url();
+        let tx = tx.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("berth-ingress-probe-{idx}"))
+            .spawn(move || {
+                let elapsed = probe_ingress_once(&probe_url, DEFAULT_PROBE_TIMEOUT);
+                let _ = tx.send((idx, elapsed));
+            });
+    }
+    drop(tx);
+
+    let overall_deadline = Instant::now() + DEFAULT_PROBE_TIMEOUT;
+    let mut active_deadline = overall_deadline;
+    let mut received = 0usize;
+    let mut healthy: Vec<(usize, Duration, u32)> = Vec::new();
+
+    while received < total {
+        let Some(wait) = active_deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if wait.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(wait) {
+            Ok((idx, rtt_opt)) => {
+                received += 1;
+                if let Some(rtt) = rtt_opt {
+                    let was_empty = healthy.is_empty();
+                    healthy.push((idx, rtt, candidates[idx].weight));
+                    if was_empty {
+                        let early_cutoff = Instant::now() + STRAGGLER_GRACE_AFTER_FIRST_HEALTHY;
+                        if early_cutoff < active_deadline {
+                            active_deadline = early_cutoff;
+                        }
+                    }
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
 
     if healthy.is_empty() {
         return Ok(SelectedIngress {
@@ -3630,10 +4100,10 @@ pub const CODEX_ANALYTICS_DISABLE_ARGS: &[&str] = &["-c", "analytics.enabled=fal
 /// Responses WebSockets that bypass HTTP proxy/SSE rewriting), disables built-in product
 /// analytics / Statsig metrics (`[analytics] enabled = false`), and retains Cage TZ/locale.
 pub fn build_codex_shell_env_policy_toml(cage: &LeaseCageProfile, shim_base_url: &str) -> String {
-    let base_v1 = format!("{}/v1", shim_base_url.trim_end_matches('/'));
+    let gateway_api_base = format!("{}/v1", shim_base_url.trim_end_matches('/'));
     format!(
         "model_provider = \"berth\"\n\n[analytics]\nenabled = false\n\n[model_providers.berth]\nname = \"Berth\"\nbase_url = {}\nenv_key = \"OPENAI_API_KEY\"\nwire_api = \"responses\"\nsupports_websockets = false\n\n[shell_environment_policy]\ninherit = \"core\"\n\n[shell_environment_policy.set]\nTZ = {}\nLANG = {}\nLC_ALL = {}\nLC_TIME = {}\n",
-        toml_quote(&base_v1),
+        toml_quote(&gateway_api_base),
         toml_quote(&cage.timezone),
         toml_quote(&cage.locale),
         toml_quote(&cage.locale),
@@ -3676,7 +4146,7 @@ impl CliLaunchEnv {
 
     pub fn to_shell(&self) -> String {
         let mut lines = vec![
-            "# ags-berth-v2-env".to_string(),
+            "# berth-environment".to_string(),
             format!("# agent={} mode={}", self.agent, self.isolation.mode),
         ];
         for key in &self.unset_env {
@@ -5469,5 +5939,138 @@ mod tests {
         fast_stop.store(true, std::sync::atomic::Ordering::SeqCst);
         central_thread.join().unwrap();
         fast_thread.join().unwrap();
+    }
+
+    #[test]
+    fn p1_40_clear_config_prevents_legacy_ags_resurrection_until_saved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_root = tmp.path().join(".config");
+        let berth_dir = cfg_root.join("berth");
+        let legacy_dir = cfg_root.join("ags");
+        fs::create_dir_all(&berth_dir).unwrap();
+        fs::create_dir_all(&legacy_dir).unwrap();
+
+        let legacy_cfg = BerthConfig {
+            schema: BERTH_CONFIG_SCHEMA.into(),
+            central_url: "https://legacy.example.com".into(),
+            api_key: "sk-legacy-secret".into(),
+            platform_keys: BTreeMap::new(),
+            user_session: None,
+            mgmt_entries: vec![],
+            zone_preference: "auto".into(),
+            allow_insecure_http_for_tests: false,
+        };
+        fs::write(
+            legacy_dir.join("berth.json"),
+            serde_json::to_vec_pretty(&legacy_cfg).unwrap(),
+        )
+        .unwrap();
+
+        let paths = BerthPaths::new(berth_dir.join("berth.json"), tmp.path().join("state"));
+
+        // Untouched legacy install still migrates seamlessly before logout.
+        let loaded_before = load_config(&paths).unwrap().expect("legacy fallback");
+        assert_eq!(loaded_before.central_url, "https://legacy.example.com");
+
+        // Explicit clear_config MUST prevent resurrecting legacy ags/berth.json.
+        assert!(clear_config(&paths).unwrap());
+        assert!(
+            load_config(&paths).unwrap().is_none(),
+            "cleared config MUST NOT resurrect legacy ags/berth.json"
+        );
+
+        // Fresh login / save_config removes the cleared marker and loads cleanly.
+        let fresh_cfg = BerthConfig {
+            schema: BERTH_CONFIG_SCHEMA.into(),
+            central_url: "https://fresh.example.com".into(),
+            api_key: "sk-fresh-secret".into(),
+            platform_keys: BTreeMap::new(),
+            user_session: None,
+            mgmt_entries: vec![],
+            zone_preference: "auto".into(),
+            allow_insecure_http_for_tests: false,
+        };
+        save_config(&paths, &fresh_cfg).unwrap();
+        let loaded_after = load_config(&paths).unwrap().expect("fresh config");
+        assert_eq!(loaded_after.central_url, "https://fresh.example.com");
+
+        // P1-11: A delayed refresh for account A MUST NOT overwrite newly logged-in account B!
+        let sess_a = UserAuthSession {
+            email: "a@example.com".into(),
+            user_id: 1,
+            role: "user".into(),
+            access_token: "acc-a-old".into(),
+            refresh_token: Some("ref-a".into()),
+            expires_at_unix: Some(100),
+        };
+        let sess_a_refreshed = UserAuthSession {
+            access_token: "acc-a-new".into(),
+            refresh_token: Some("ref-a-new".into()),
+            expires_at_unix: Some(9_999_999_999),
+            ..sess_a.clone()
+        };
+        let sess_b = UserAuthSession {
+            email: "b@example.com".into(),
+            user_id: 2,
+            role: "user".into(),
+            access_token: "acc-b".into(),
+            refresh_token: Some("ref-b".into()),
+            expires_at_unix: Some(9_999_999_999),
+        };
+        let mut cfg_b = fresh_cfg.clone();
+        cfg_b.user_session = Some(sess_b.clone());
+        save_config(&paths, &cfg_b).unwrap();
+        assert!(
+            !persist_refreshed_user_session_if_logged_in(
+                &paths,
+                &cfg_b.central_url,
+                &sess_a,
+                &sess_a_refreshed
+            )
+            .unwrap(),
+            "stale refresh for account A MUST NOT overwrite account B"
+        );
+        let after_attempt = load_config(&paths).unwrap().unwrap();
+        assert_eq!(
+            after_attempt
+                .user_session
+                .as_ref()
+                .map(|s| s.email.as_str()),
+            Some("b@example.com")
+        );
+
+        // R4 P1-08: Atomically capturing & clearing session B before remote HTTP
+        // logout preserves a newer login C written via a different BERTH_STATE_DIR
+        // sharing the same BERTH_CONFIG_DIR!
+        let paths_other_state =
+            BerthPaths::new(berth_dir.join("berth.json"), tmp.path().join("state-other"));
+        let captured = mutate_config_locked(&paths, |existing| {
+            let mut cur = existing.expect("config exists");
+            let old = cur.user_session.take();
+            Ok((ConfigMutation::Save(Box::new(cur)), old))
+        })
+        .unwrap();
+        assert_eq!(captured.unwrap().email, "b@example.com");
+
+        let sess_c = UserAuthSession {
+            email: "c@example.com".into(),
+            user_id: 3,
+            role: "user".into(),
+            access_token: "acc-c".into(),
+            refresh_token: Some("ref-c".into()),
+            expires_at_unix: Some(9_999_999_999),
+        };
+        mutate_config_locked(&paths_other_state, |existing| {
+            let mut cur = existing.expect("config exists");
+            cur.user_session = Some(sess_c.clone());
+            Ok((ConfigMutation::Save(Box::new(cur)), ()))
+        })
+        .unwrap();
+        let final_cfg = load_config(&paths).unwrap().unwrap();
+        assert_eq!(
+            final_cfg.user_session.as_ref().map(|s| s.email.as_str()),
+            Some("c@example.com"),
+            "newer login C MUST survive after prior logout captured & cleared B"
+        );
     }
 }
