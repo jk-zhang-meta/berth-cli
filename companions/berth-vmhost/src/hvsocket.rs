@@ -148,7 +148,13 @@ mod imp {
         fn WSAStartup(w_version_requested: u16, lp_wsa_data: *mut WsaData) -> i32;
         fn WSAGetLastError() -> i32;
         fn socket(af: i32, sock_type: i32, protocol: i32) -> Socket;
-        fn setsockopt(s: Socket, level: i32, optname: i32, optval: *const c_void, optlen: i32) -> i32;
+        fn setsockopt(
+            s: Socket,
+            level: i32,
+            optname: i32,
+            optval: *const c_void,
+            optlen: i32,
+        ) -> i32;
         fn connect(s: Socket, name: *const c_void, namelen: i32) -> i32;
         fn recv(s: Socket, buf: *mut u8, len: i32, flags: i32) -> i32;
         fn send(s: Socket, buf: *const u8, len: i32, flags: i32) -> i32;
@@ -252,10 +258,8 @@ mod imp {
                         // Retry transient boot-race Winsock errors (WSAETIMEDOUT=10060,
                         // WSAECONNREFUSED=10061, WSAEHOSTUNREACH=10065, WSAENETUNREACH=10051,
                         // WSAEADDRNOTAVAIL=10049, WSAECONNRESET=10054).
-                        let retryable = matches!(
-                            code,
-                            Some(10060 | 10061 | 10065 | 10051 | 10049 | 10054)
-                        );
+                        let retryable =
+                            matches!(code, Some(10060 | 10061 | 10065 | 10051 | 10049 | 10054));
                         if !retryable || std::time::Instant::now() >= deadline {
                             return Err(err);
                         }

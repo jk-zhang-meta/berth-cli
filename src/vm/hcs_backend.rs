@@ -2,7 +2,7 @@
 //!
 //! Speaks the exact Wave-1 `berth-vmhost` wire protocol:
 //! - Mutual HMAC-SHA256 challenge-response handshake (`BRTHAUTH` preamble,
-//!   `berth-vmhost-server-v1` / `berth-vmhost-client-v1` domain separators).
+//!   `berth-vmhost-server` / `berth-vmhost-client` domain separators).
 //! - 4-byte big-endian length-prefixed JSON control frames (`MAX_CONTROL_FRAME_BYTES = 1 MiB`)
 //!   covering `Ping`, `Probe`, `EnsureVm`, `OpenHvSocket`, `ShutdownVm`, and `ListVms`.
 //! - Local Named Pipe enforcement (`\\.\pipe\...` strictly; remote SMB pipes rejected).
@@ -33,8 +33,8 @@ const BACKEND_NAME: &str = "hcs";
 
 /// Exact 8-byte mutual auth preamble shared with `berth-vmhost` and `berth-bridge`.
 pub const HCS_AUTH_MAGIC: [u8; 8] = *b"BRTHAUTH";
-const SERVER_DOMAIN_SEP: &[u8] = b"berth-vmhost-server-v1";
-const CLIENT_DOMAIN_SEP: &[u8] = b"berth-vmhost-client-v1";
+const SERVER_DOMAIN_SEP: &[u8] = b"berth-vmhost-server";
+const CLIENT_DOMAIN_SEP: &[u8] = b"berth-vmhost-client";
 
 /// Maximum 4-byte BE length-prefixed JSON control frame size (1 MiB).
 pub const MAX_HCS_CONTROL_FRAME_BYTES: usize = 1024 * 1024;
@@ -1229,8 +1229,8 @@ where
 
 #[derive(Debug, Clone)]
 struct VmHostProbeCache {
-    warm_vm_v1: bool,
-    multi_session_v1: bool,
+    warm_vm: bool,
+    multi_session: bool,
     owner_sid: String,
 }
 
@@ -1282,8 +1282,8 @@ impl HcsBackend {
             return None;
         }
         let cache = VmHostProbeCache {
-            warm_vm_v1: features.iter().any(|f| f == "warm_vm_v1"),
-            multi_session_v1: features.iter().any(|f| f == "multi_session_v1"),
+            warm_vm: features.iter().any(|f| f == "warm_vm"),
+            multi_session: features.iter().any(|f| f == "multi_session"),
             owner_sid,
         };
         if let Ok(mut guard) = self.vmhost_probe_cache.lock() {
@@ -1675,8 +1675,7 @@ impl VmBackend for HcsBackend {
         if warm_vm_disabled_by_env() {
             return false;
         }
-        self.probe_vmhost_capabilities()
-            .is_some_and(|c| c.warm_vm_v1)
+        self.probe_vmhost_capabilities().is_some_and(|c| c.warm_vm)
     }
 
     fn supports_multi_session_vmhost(&self) -> bool {
@@ -1684,7 +1683,7 @@ impl VmBackend for HcsBackend {
             return false;
         }
         self.probe_vmhost_capabilities()
-            .is_some_and(|c| c.multi_session_v1)
+            .is_some_and(|c| c.multi_session)
     }
 
     fn acquisition_strategy_snapshot(&self) -> Result<crate::vm::VmHostStrategySnapshot, VmError> {
@@ -1698,12 +1697,12 @@ impl VmBackend for HcsBackend {
                 message: "HCS vmhost capability probe failed before acquisition; aborting cleanly without mutating locks or pins".into(),
             })?;
         let no_warm = warm_vm_disabled_by_env();
-        let persistent_warm = !no_warm && caps.warm_vm_v1;
-        let multi_session_vmhost = persistent_warm && caps.multi_session_v1;
+        let persistent_warm = !no_warm && caps.warm_vm;
+        let multi_session_vmhost = persistent_warm && caps.multi_session;
         Ok(crate::vm::VmHostStrategySnapshot {
             persistent_warm,
             multi_session_vmhost,
-            owns_vm_lifetime_disk_lock: caps.multi_session_v1,
+            owns_vm_lifetime_disk_lock: caps.multi_session,
             manages_writable_root_clone: persistent_warm,
         })
     }
@@ -1712,17 +1711,17 @@ impl VmBackend for HcsBackend {
         // Round 12 P1-2: Always revalidate live capabilities before destructive
         // paths so a cached legacy capability can never survive a daemon upgrade.
         self.probe_vmhost_capabilities_fresh()
-            .is_some_and(|c| !c.multi_session_v1)
+            .is_some_and(|c| !c.multi_session)
     }
 
     fn owns_vm_lifetime_disk_lock(&self) -> bool {
-        // `berth-vmhost` advertising `multi_session_v1` ALWAYS acquires and holds
+        // `berth-vmhost` advertising `multi_session` ALWAYS acquires and holds
         // `<home.vhdx>.lock` for every VM's full lifetime (both warm and
         // `BERTH_VM_NO_WARM=1` direct-mode launches), so all CLI clients MUST
         // use `.session.lock` + daemon preflight consistently rather than
         // self-conflicting on `<home.vhdx>.lock` or bypassing warm-VM protection.
         self.probe_vmhost_capabilities()
-            .is_some_and(|c| c.multi_session_v1)
+            .is_some_and(|c| c.multi_session)
     }
 
     fn manages_writable_root_clone(&self) -> bool {
@@ -1733,9 +1732,7 @@ impl VmBackend for HcsBackend {
         if self.execution_mode() == HcsExecutionMode::Unsupported {
             return Ok(Vec::new());
         }
-        let activity_known = self
-            .probe_vmhost_capabilities()
-            .is_some_and(|c| c.warm_vm_v1);
+        let activity_known = self.probe_vmhost_capabilities().is_some_and(|c| c.warm_vm);
         let (managed, hcs_systems) = self.list_warm_vms()?;
         let mut out = Vec::new();
         for entry in managed {
@@ -2457,7 +2454,9 @@ pub struct VmHostServiceStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_task_result: Option<i64>,
     pub vmhost_reachable: bool,
-    pub warm_vm_v1: bool,
+    pub warm_vm: bool,
+    #[serde(default)]
+    pub multi_session: bool,
     #[serde(default)]
     pub vm_list_ok: bool,
     pub running_warm_vms: usize,
@@ -2476,7 +2475,9 @@ pub struct VmHostServiceInstallReport {
     pub started: bool,
     pub already_running: bool,
     pub vmhost_reachable: bool,
-    pub warm_vm_v1: bool,
+    pub warm_vm: bool,
+    #[serde(default)]
+    pub multi_session: bool,
     pub vmhost_exe: String,
     pub owner_sid: String,
     pub pipe_path: String,
@@ -2810,11 +2811,11 @@ pub fn install_vmhost_scheduled_task(
 
         if has_staged_vmhost
             && already_running
-            && !initial_probe.as_ref().is_some_and(|p| p.warm_vm_v1)
+            && !initial_probe.as_ref().is_some_and(|p| p.warm_vm)
         {
             let _ = std::fs::remove_file(&tmp_xml_host_path);
             return Err(VmError::LockConflict(format!(
-                "a legacy berth-vmhost.exe (without warm_vm_v1) is still running and locks '{}', while '{}' is staged; close active sessions, stop the legacy berth-vmhost.exe, and re-run `berth vm service install` to auto-promote and register {VMHOST_TASK_NAME}",
+                "a legacy berth-vmhost.exe (without warm_vm) is still running and locks '{}', while '{}' is staged; close active sessions, stop the legacy berth-vmhost.exe, and re-run `berth vm service install` to auto-promote and register {VMHOST_TASK_NAME}",
                 exe_path.display(),
                 staged_new.display()
             )));
@@ -3129,7 +3130,8 @@ pub fn install_vmhost_scheduled_task(
         started,
         already_running,
         vmhost_reachable: final_probe.is_some(),
-        warm_vm_v1: final_probe.as_ref().is_some_and(|p| p.warm_vm_v1),
+        warm_vm: final_probe.as_ref().is_some_and(|p| p.warm_vm),
+        multi_session: final_probe.as_ref().is_some_and(|p| p.multi_session),
         vmhost_exe: cfg.vmhost_exe_win.clone(),
         owner_sid: cfg.owner_sid.clone(),
         pipe_path: cfg.pipe_path.clone(),
@@ -3166,9 +3168,9 @@ pub fn uninstall_vmhost_scheduled_task(
             )));
         }
         if svc_status.vmhost_reachable {
-            if !svc_status.warm_vm_v1 {
+            if !svc_status.warm_vm {
                 return Err(VmError::LockConflict(format!(
-                    "refusing to uninstall {VMHOST_TASK_NAME}: running berth-vmhost does not advertise warm_vm_v1 so zero active sessions cannot be confirmed; close sessions or pass --force"
+                    "refusing to uninstall {VMHOST_TASK_NAME}: running berth-vmhost does not advertise warm_vm so zero active sessions cannot be confirmed; close sessions or pass --force"
                 )));
             }
             // Atomically quiesce new admissions and drain in-flight boots
@@ -3357,7 +3359,8 @@ pub fn query_vmhost_service_status(hcs: &HcsBackend) -> VmHostServiceStatus {
             last_run_time: None,
             last_task_result: None,
             vmhost_reachable: false,
-            warm_vm_v1: false,
+            warm_vm: false,
+            multi_session: false,
             vm_list_ok: false,
             running_warm_vms: 0,
             active_sessions: 0,
@@ -3490,7 +3493,8 @@ pub fn query_vmhost_service_status(hcs: &HcsBackend) -> VmHostServiceStatus {
         last_run_time,
         last_task_result,
         vmhost_reachable: probe.is_some(),
-        warm_vm_v1: probe.as_ref().is_some_and(|p| p.warm_vm_v1),
+        warm_vm: probe.as_ref().is_some_and(|p| p.warm_vm),
+        multi_session: probe.as_ref().is_some_and(|p| p.multi_session),
         vm_list_ok,
         running_warm_vms,
         active_sessions,

@@ -26,10 +26,10 @@ pub const MAX_CONTROL_FRAME_BYTES: usize = 1024 * 1024;
 
 /// Protocol feature capabilities advertised in `ControlResponse::Pong.features`.
 pub const VMHOST_PROTOCOL_FEATURES: &[&str] = &[
-    "warm_vm_v1",
-    "recycle_idle_v1",
-    "prewarm_registry_v1",
-    "multi_session_v1",
+    "warm_vm",
+    "recycle_idle",
+    "prewarm_registry",
+    "multi_session",
 ];
 
 /// Schema version of the persisted `warm-vms.json` pre-warm registry.

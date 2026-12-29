@@ -48,8 +48,8 @@ pub struct BridgePingReport {
 
 /// Fixed 8-byte preamble matching `berth-vmhost`.
 pub const AUTH_MAGIC: [u8; 8] = *b"BRTHAUTH";
-const SERVER_DOMAIN_SEP: &[u8] = b"berth-vmhost-server-v1";
-const CLIENT_DOMAIN_SEP: &[u8] = b"berth-vmhost-client-v1";
+const SERVER_DOMAIN_SEP: &[u8] = b"berth-vmhost-server";
+const CLIENT_DOMAIN_SEP: &[u8] = b"berth-vmhost-client";
 
 #[derive(Debug, Error)]
 pub enum BridgeError {

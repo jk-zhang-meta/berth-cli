@@ -55,10 +55,10 @@ pub const MAX_UNIX_VMHOST_FRAME_BYTES: usize = 1024 * 1024;
 
 /// Protocol feature capabilities advertised in `UnixVmHostResponse::Pong`.
 pub const UNIX_VMHOST_FEATURES: &[&str] = &[
-    "warm_vm_v1",
-    "recycle_idle_v1",
-    "prewarm_registry_v1",
-    "multi_session_v1",
+    "warm_vm",
+    "recycle_idle",
+    "prewarm_registry",
+    "multi_session",
 ];
 
 /// Schema version for Unix `warm-vms.json`.
@@ -2443,8 +2443,8 @@ pub fn run_unix_vmhost_daemon(
 pub struct UnixVmHostPingInfo {
     pub backend_name: String,
     pub pid: u32,
-    pub warm_vm_v1: bool,
-    pub multi_session_v1: bool,
+    pub warm_vm: bool,
+    pub multi_session: bool,
 }
 
 /// Probes whether a live Unix warm-VM daemon is listening on `socket_path`.
@@ -2479,8 +2479,8 @@ pub fn probe_unix_vmhost_socket(socket_path: &Path) -> Option<UnixVmHostPingInfo
         } if got == nonce => Some(UnixVmHostPingInfo {
             backend_name,
             pid,
-            warm_vm_v1: features.iter().any(|f| f == "warm_vm_v1"),
-            multi_session_v1: features.iter().any(|f| f == "multi_session_v1"),
+            warm_vm: features.iter().any(|f| f == "warm_vm"),
+            multi_session: features.iter().any(|f| f == "multi_session"),
         }),
         _ => None,
     }
@@ -2623,7 +2623,7 @@ impl VmBackend for UnixVmHostBackend {
 
     fn supports_multi_session_vmhost(&self) -> bool {
         self.supports_persistent_warm_vm()
-            && self.probe_cached_ping().is_some_and(|p| p.multi_session_v1)
+            && self.probe_cached_ping().is_some_and(|p| p.multi_session)
     }
 
     fn acquisition_strategy_snapshot(&self) -> Result<crate::vm::VmHostStrategySnapshot, VmError> {
@@ -2637,7 +2637,7 @@ impl VmBackend for UnixVmHostBackend {
         let persistent_warm = self.supports_persistent_warm_vm();
         Ok(crate::vm::VmHostStrategySnapshot {
             persistent_warm,
-            multi_session_vmhost: persistent_warm && info.multi_session_v1,
+            multi_session_vmhost: persistent_warm && info.multi_session,
             owns_vm_lifetime_disk_lock: true,
             manages_writable_root_clone: persistent_warm,
         })
@@ -2652,7 +2652,7 @@ impl VmBackend for UnixVmHostBackend {
                 if let Ok(mut guard) = self.ping_cache.lock() {
                     *guard = Some(info.clone());
                 }
-                !info.multi_session_v1
+                !info.multi_session
             }
             None => false,
         }
@@ -2792,12 +2792,12 @@ impl VmBackend for UnixVmHostBackend {
             return f(handle);
         }
         // Round 14 P1-1: Distinguish transient capability probe failures (`None`)
-        // from affirmatively confirmed legacy daemons (`multi_session_v1 == false`).
+        // from affirmatively confirmed legacy daemons (`multi_session == false`).
         // Direct hypervisor UDS fallback is ONLY permitted after affirmative legacy
         // confirmation (or when persistent warm mode is explicitly disabled).
         let use_hub = if self.supports_persistent_warm_vm() {
             match self.probe_cached_ping() {
-                Some(info) => info.multi_session_v1,
+                Some(info) => info.multi_session,
                 None => {
                     return Err(VmError::Backend {
                         backend: self.backend_name,
@@ -3201,7 +3201,9 @@ pub struct UnixVmHostServiceStatus {
     pub service_state: String,
     pub socket_path: String,
     pub vmhost_reachable: bool,
-    pub warm_vm_v1: bool,
+    pub warm_vm: bool,
+    #[serde(default)]
+    pub multi_session: bool,
     #[serde(default)]
     pub vm_list_ok: bool,
     pub running_warm_vms: usize,
@@ -3228,7 +3230,9 @@ pub struct UnixVmHostServiceInstallReport {
     pub started: bool,
     pub already_running: bool,
     pub vmhost_reachable: bool,
-    pub warm_vm_v1: bool,
+    pub warm_vm: bool,
+    #[serde(default)]
+    pub multi_session: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
 }
@@ -3656,7 +3660,8 @@ pub fn install_unix_vmhost_service(
             started,
             already_running,
             vmhost_reachable: final_probe.is_some(),
-            warm_vm_v1: final_probe.as_ref().is_some_and(|p| p.warm_vm_v1),
+            warm_vm: final_probe.as_ref().is_some_and(|p| p.warm_vm),
+            multi_session: final_probe.as_ref().is_some_and(|p| p.multi_session),
             warning,
         })
     }
@@ -3794,7 +3799,8 @@ pub fn install_unix_vmhost_service(
             started,
             already_running,
             vmhost_reachable: final_probe.is_some(),
-            warm_vm_v1: final_probe.as_ref().is_some_and(|p| p.warm_vm_v1),
+            warm_vm: final_probe.as_ref().is_some_and(|p| p.warm_vm),
+            multi_session: final_probe.as_ref().is_some_and(|p| p.multi_session),
             warning,
         })
     }
@@ -4037,7 +4043,8 @@ pub fn query_unix_vmhost_service_status(state_dir: &Path) -> UnixVmHostServiceSt
             service_state,
             socket_path: sock_path.display().to_string(),
             vmhost_reachable: ping.is_some(),
-            warm_vm_v1: ping.as_ref().is_some_and(|p| p.warm_vm_v1),
+            warm_vm: ping.as_ref().is_some_and(|p| p.warm_vm),
+            multi_session: ping.as_ref().is_some_and(|p| p.multi_session),
             vm_list_ok,
             running_warm_vms,
             active_sessions,
@@ -4081,7 +4088,8 @@ pub fn query_unix_vmhost_service_status(state_dir: &Path) -> UnixVmHostServiceSt
             service_state,
             socket_path: sock_path.display().to_string(),
             vmhost_reachable: ping.is_some(),
-            warm_vm_v1: ping.as_ref().is_some_and(|p| p.warm_vm_v1),
+            warm_vm: ping.as_ref().is_some_and(|p| p.warm_vm),
+            multi_session: ping.as_ref().is_some_and(|p| p.multi_session),
             vm_list_ok,
             running_warm_vms,
             active_sessions,
@@ -4100,7 +4108,8 @@ pub fn query_unix_vmhost_service_status(state_dir: &Path) -> UnixVmHostServiceSt
             service_state: "Unsupported".to_string(),
             socket_path: sock_path.display().to_string(),
             vmhost_reachable: false,
-            warm_vm_v1: false,
+            warm_vm: false,
+            multi_session: false,
             vm_list_ok: false,
             running_warm_vms: 0,
             active_sessions: 0,

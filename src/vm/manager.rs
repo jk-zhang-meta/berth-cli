@@ -126,7 +126,7 @@ impl HomeDiskLock {
     }
 
     /// Acquires a shared CLI-session lock (`<home_disk>.session.lock`) for
-    /// `multi_session_v1` hosts so multiple concurrent sibling CLI processes on
+    /// `multi_session` hosts so multiple concurrent sibling CLI processes on
     /// the same account coexist cleanly while blocking exclusive `berth vm stop`
     /// and direct-backend launches.
     pub fn acquire_session_shared(home_disk_path: &Path) -> Result<Self, VmError> {
@@ -1228,7 +1228,7 @@ impl VmManager {
             let mut session_owner_token = home_lock.owner_token().map(str::to_string);
             // Persistent warm-VM preflight: inspect any already-running warm VM
             // in the host daemon, allow sibling sessions with matching spec when
-            // `multi_session_v1` is supported, wait/fail-closed on drift or
+            // `multi_session` is supported, wait/fail-closed on drift or
             // single-session contention, cleanly recycle idle VMs whose
             // generation/region/spec drifted, and release stale refs ONLY when
             // absence is affirmatively confirmed.

@@ -8,7 +8,7 @@
 //! [`VmMuxHub`] sits inside the host VM daemon (`berth-vmhost` on Windows HCS
 //! and `unix_vmhost` on macOS/Linux) and multiplexes `N` concurrent Berth CLI
 //! processes onto that single upstream guest [`StreamMux`], speaking the exact
-//! unmodified `BMUX` v1 protocol on every client connection:
+//! unmodified `BMUX` protocol on every client connection:
 //! - Control envelopes are routed by `(upstream_req_id -> (client_id, client_req_id))`
 //!   and `session_id -> SessionOwnership` with strict separation between
 //!   correlated request->reply envelopes and unsolicited guest async events

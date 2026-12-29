@@ -106,14 +106,11 @@ strip = true        # Remove debug symbols
 - For many simple changes: use parallel subagents
 - For subtle/complex changes: do them methodically yourself
 
-### No File Proliferation
+### No File Proliferation & No Version-Evolution Suffixes
 
 If you want to change something or add a feature, **revise existing code files in place**.
 
-**NEVER** create variations like:
-- `mainV2.rs`
-- `main_improved.rs`
-- `main_enhanced.rs`
+**NEVER** create file or identifier variations with version-evolution suffixes (such as `V2`, `_v1`, `-v1`, `_v2`, `_improved`, `_enhanced`) anywhere in identifiers, protocol capability names, CLI output, error messages, or reports. Name capabilities and types directly by their meaning (external third-party API paths such as `/api/v1/...` or `/v1/messages` and existing already-published guest image capabilities excluded).
 
 New files are reserved for **genuinely new functionality** that makes zero sense to include in any existing file. The bar for creating new files is **incredibly high**.
 

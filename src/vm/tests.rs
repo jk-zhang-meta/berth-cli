@@ -7260,7 +7260,7 @@ fn unix_vmhost_daemon_roundtrip_warm_reuse_prewarm_and_singleton_lock() {
         );
         std::thread::sleep(Duration::from_millis(20));
     };
-    assert!(ping.warm_vm_v1);
+    assert!(ping.warm_vm);
     assert_eq!(ping.backend_name, "fake");
 
     // Socket permissions must be owner-only 0600.
@@ -7378,7 +7378,7 @@ fn unix_vmhost_daemon_roundtrip_warm_reuse_prewarm_and_singleton_lock() {
     let deadline2 = Instant::now() + Duration::from_secs(5);
     let prewarmed_runtime_id = loop {
         if let Some(p) = probe_unix_vmhost_socket(&sock_path)
-            && p.warm_vm_v1
+            && p.warm_vm
         {
             let vms = client.list_warm_vms().unwrap_or_default();
             if let Some(v) = vms.iter().find(|v| v.vm_id == "vm-acct-u1" && v.prewarmed) {
@@ -7604,14 +7604,14 @@ async fn vm_manager_with_unix_vmhost_daemon_reattaches_blocks_direct_fallback_an
         "sequential VmManager reattach must reuse exact warm runtime_id"
     );
 
-    // 4. With multi_session_v1, a concurrent sibling Session 3 on the SAME spec
+    // 4. With multi_session, a concurrent sibling Session 3 on the SAME spec
     //    reattaches cleanly while a mismatched generation fails closed with LockConflict!
     let mgr3 = VmManager::new(make_client(), VmManagerConfig::default())
         .with_image_store(Arc::clone(&store));
     let lease3 = mgr3
         .acquire_session(&spec, "s3")
         .await
-        .expect("concurrent same-spec session must share warm VM under multi_session_v1");
+        .expect("concurrent same-spec session must share warm VM under multi_session");
     assert_eq!(
         lease3.handle.runtime_id, rt1,
         "concurrent sibling session must share the exact warm runtime_id"
@@ -9493,8 +9493,8 @@ async fn unix_vmhost_multi_session_shares_vm_mux_hub_across_two_vm_managers() {
         assert!(Instant::now() < deadline, "daemon did not start");
         std::thread::sleep(Duration::from_millis(20));
     };
-    assert!(ping.warm_vm_v1);
-    assert!(ping.multi_session_v1);
+    assert!(ping.warm_vm);
+    assert!(ping.multi_session);
 
     // Real UnixVmHostBackend (NO transport_override!) exercises real OpenTransport + VmMuxHub over UDS.
     let make_real_client =
@@ -9690,7 +9690,7 @@ async fn unix_vmhost_multi_session_shares_vm_mux_hub_across_two_vm_managers() {
 #[tokio::test]
 async fn cold_boot_holds_exclusive_session_lock_through_open_transport_and_rollback() {
     // Regression test for P1-1 & P2-2:
-    // 1. Cold boot on a multi_session_v1 backend MUST hold EXCLUSIVE `.session.lock`
+    // 1. Cold boot on a multi_session backend MUST hold EXCLUSIVE `.session.lock`
     //    across `ensure_vm_for_owner`, `open_transport`, and any cold-boot rollback.
     // 2. Downgrade Exclusive -> Shared happens ONLY after `open_transport` + admission succeed.
     // 3. `force_shutdown_all()` MUST confirm exclusive ownership before calling `force_kill`.
@@ -11567,7 +11567,7 @@ async fn failed_ensure_reconciliation_preserves_replacement_vm_when_runtime_owne
 #[tokio::test]
 async fn unix_vmhost_revalidates_capabilities_across_legacy_to_multi_session_daemon_restart() {
     // Regression test for Round 12 P1-2: a `UnixVmHostBackend` that previously
-    // probed a legacy single-session daemon (`multi_session_v1: false`) MUST
+    // probed a legacy single-session daemon (`multi_session: false`) MUST
     // revalidate live capabilities after a multi-session daemon replaces it at
     // the same socket path, prohibiting unconfirmed automatic termination!
     use std::os::unix::net::UnixListener;
@@ -11580,7 +11580,7 @@ async fn unix_vmhost_revalidates_capabilities_across_legacy_to_multi_session_dae
     let lock_path = state_dir.join("vmhost-r12-p12.lock");
     let reg_path = state_dir.join("warm-r12-p12.json");
 
-    // 1. Start a mock legacy single-session daemon (`multi_session_v1: false`).
+    // 1. Start a mock legacy single-session daemon (`multi_session: false`).
     let legacy_listener = UnixListener::bind(&sock_path).unwrap();
     legacy_listener.set_nonblocking(true).unwrap();
     let stop_legacy = Arc::new(AtomicBool::new(false));
@@ -11599,7 +11599,7 @@ async fn unix_vmhost_revalidates_capabilities_across_legacy_to_multi_session_dae
                             nonce,
                             pid: std::process::id(),
                             backend_name: "fake".to_string(),
-                            features: vec!["warm_vm_v1".to_string()],
+                            features: vec!["warm_vm".to_string()],
                         };
                         let _ = crate::vm::write_unix_vmhost_frame(&mut stream, &pong);
                     }
@@ -11647,7 +11647,7 @@ async fn unix_vmhost_revalidates_capabilities_across_legacy_to_multi_session_dae
 
     // 3. Round 13 P1-1: Reusing the EXACT SAME `UnixVmHostBackend` instance
     //    IMMEDIATELY acquires sessions WITHOUT calling `confirmed_single_session_vmhost()`
-    //    first! It MUST automatically detect `multi_session_v1`, attach TWO
+    //    first! It MUST automatically detect `multi_session`, attach TWO
     //    concurrent sessions via the shared hub, and refuse unconfirmed `force_shutdown_all()`!
     let spec = sample_spec(
         &state_dir,

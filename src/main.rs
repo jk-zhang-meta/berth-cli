@@ -7595,7 +7595,7 @@ fn stop_warm_vms_with_backend(
         {
             if !warm.activity_known {
                 return Err(berth::vm::VmError::LockConflict(format!(
-                    "refusing non-forced stop of '{}' because the host daemon does not advertise warm_vm_v1 (session activity unknown); upgrade berth-vmhost or pass --force",
+                    "refusing non-forced stop of '{}' because the host daemon does not advertise warm_vm (session activity unknown); upgrade berth-vmhost or pass --force",
                     warm.vm_id
                 ))
                 .into());
@@ -7881,8 +7881,12 @@ fn cmd_vm(command: VmCommand, json_mode: bool) -> anyhow::Result<ExitCode> {
                         .get("vmhost_reachable")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    let warm_v1 = svc
-                        .get("warm_vm_v1")
+                    let warm = svc
+                        .get("warm_vm")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let multi_session = svc
+                        .get("multi_session")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
                     let state = svc
@@ -7891,7 +7895,7 @@ fn cmd_vm(command: VmCommand, json_mode: bool) -> anyhow::Result<ExitCode> {
                         .and_then(|v| v.as_str())
                         .unwrap_or("unknown");
                     println!(
-                        "  host_service       installed={installed} state={state} reachable={reachable} warm_vm_v1={warm_v1}"
+                        "  host_service       installed={installed} state={state} reachable={reachable} warm_vm={warm} multi_session={multi_session}"
                     );
                 }
                 println!("  warm_vms           {}", report.warm_vms.len());
@@ -8220,8 +8224,12 @@ fn cmd_vm(command: VmCommand, json_mode: bool) -> anyhow::Result<ExitCode> {
                         .get("vmhost_reachable")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    let warm_v1 = report
-                        .get("warm_vm_v1")
+                    let warm = report
+                        .get("warm_vm")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let multi_session = report
+                        .get("multi_session")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
                     let started = report
@@ -8233,7 +8241,7 @@ fn cmd_vm(command: VmCommand, json_mode: bool) -> anyhow::Result<ExitCode> {
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
                     println!(
-                        "  status             installed={installed} reachable={reachable} warm_vm_v1={warm_v1} started={started} already_running={already}"
+                        "  status             installed={installed} reachable={reachable} warm_vm={warm} multi_session={multi_session} started={started} already_running={already}"
                     );
                     if let Some(w) = report.get("warning").and_then(|v| v.as_str()) {
                         eprintln!("warning: {w}");
@@ -10531,7 +10539,7 @@ async fn wait_for_termination_signal() -> i32 {
 /// Shuts down or cleanly detaches all managed VMs.
 ///
 /// When the active backend supports persistent warm VMs (Windows/WSL2 `berth-vmhost`
-/// with `warm_vm_v1`, or macOS/Linux `berth vm service`), cleanly detaches the CLI
+/// with `warm_vm`, or macOS/Linux `berth vm service`), cleanly detaches the CLI
 /// transport and releases the `home.{vhdx,img}.lock` WITHOUT shutting down the
 /// warm Micro-VM or unpinning its generation ref. Otherwise escalates through
 /// graceful shutdown -> forced teardown while still refusing forced teardown if

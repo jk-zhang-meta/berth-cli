@@ -403,7 +403,7 @@ pub trait VmBackend: Send + Sync {
         false
     }
 
-    /// Returns `true` when the persistent host daemon advertises `multi_session_v1`
+    /// Returns `true` when the persistent host daemon advertises `multi_session`
     /// (`VmMuxHub` session multiplexing), allowing multiple concurrent CLI sessions
     /// on the same account to share one running warm Micro-VM.
     fn supports_multi_session_vmhost(&self) -> bool {
@@ -579,7 +579,7 @@ pub fn select_host_backend() -> Arc<dyn VmBackend> {
         let paths = crate::berth::BerthPaths::from_env();
         let sock = crate::vm::unix_vmhost::resolve_unix_vmhost_socket_path(&paths.state_dir);
         if let Some(ping) = crate::vm::unix_vmhost::probe_unix_vmhost_socket(&sock)
-            && ping.warm_vm_v1
+            && ping.warm_vm
         {
             let backend_name = if cfg!(target_os = "macos") {
                 "apple-vz"
