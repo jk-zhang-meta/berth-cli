@@ -2316,7 +2316,23 @@ fn cli_completions_bash() {
         .args(["completions", "bash"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("ags"));
+        .stdout(predicate::str::contains("_berth()"))
+        .stdout(predicate::str::contains("complete -F _berth"));
+}
+
+#[test]
+fn cli_completions_zsh_and_fish_register_berth() {
+    let tmp = TempDir::new().unwrap();
+    ags_cmd(&tmp)
+        .args(["completions", "zsh"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("#compdef berth"));
+    ags_cmd(&tmp)
+        .args(["completions", "fish"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("__fish_berth_"));
 }
 
 #[test]

@@ -144,6 +144,8 @@ pub enum ControlResponse {
     },
     VmStopped {
         vm_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        forced: Option<bool>,
     },
     VmList {
         managed: Vec<ManagedVmMetadata>,
@@ -180,6 +182,9 @@ pub struct ManagedVmMetadata {
     pub last_used_unix: i64,
     #[serde(default)]
     pub prewarmed: bool,
+    /// Authoritative Windows path to the VM's mutable home VHDX disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_disk_path: Option<String>,
 }
 
 /// Result of a live `HcsGetComputeSystemProperties` probe for an existing managed VM.
@@ -207,6 +212,16 @@ pub enum ReconcileDecision {
         reason: String,
         terminate_existing: bool,
     },
+}
+
+/// Returns true ONLY when an HCS compute-system `State` affirmatively indicates
+/// a clean poweroff (`Stopped` / `Off` / `Exited`) — strictly excluding `Aborted`
+/// and `Terminated` so crashed/aborted/forced compute systems are never reported
+/// as graceful shutdowns.
+pub fn is_hcs_clean_stopped_state(state: &str) -> bool {
+    state.eq_ignore_ascii_case("Stopped")
+        || state.eq_ignore_ascii_case("Off")
+        || state.eq_ignore_ascii_case("Exited")
 }
 
 /// Returns true when an HCS compute-system `State` string explicitly denotes a
@@ -544,6 +559,22 @@ pub fn bridge_relay_endpoint_to_duplex<E: RelayEndpoint>(
 }
 
 /// Computes `<home.vhdx>.lock` for a `LinuxKernelDirectVmSpec`'s mutable home disk.
+/// Extracts the authoritative Windows path to a `LinuxKernelDirectVmSpec`'s
+/// mutable home disk (LUN 2 RW, or first writable non-root SCSI disk).
+pub fn home_disk_path_from_spec(spec: &LinuxKernelDirectVmSpec) -> Option<String> {
+    let home_disk = spec
+        .scsi_attachments
+        .iter()
+        .find(|d| d.lun == 2 && !d.read_only)
+        .or_else(|| {
+            spec.scsi_attachments
+                .iter()
+                .find(|d| !d.read_only && d.lun > 0)
+        })?;
+    let trimmed = home_disk.path.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 pub fn home_disk_lock_path_from_spec(spec: &LinuxKernelDirectVmSpec) -> Option<PathBuf> {
     let home_disk = spec
         .scsi_attachments
@@ -1096,6 +1127,7 @@ mod tests {
             active_connections: 0,
             last_used_unix: 0,
             prewarmed: false,
+            home_disk_path: None,
         });
 
         let (rid, guid) = reg.lookup_hvsocket_target("vm-1", 5000).unwrap();
@@ -1163,6 +1195,7 @@ mod tests {
             active_connections: 0,
             last_used_unix: 100,
             prewarmed: false,
+            home_disk_path: None,
         };
 
         let live_running = HcsComputeSystemInfo {
@@ -1444,6 +1477,7 @@ mod tests {
             active_connections: 0,
             last_used_unix: 100,
             prewarmed: true,
+            home_disk_path: None,
         };
         let live_running = HcsComputeSystemInfo {
             id: "vm-acct-30".into(),
@@ -1539,6 +1573,7 @@ mod tests {
             active_connections: 0,
             last_used_unix: 0,
             prewarmed: true,
+            home_disk_path: None,
         });
 
         let stale_rid = Uuid::new_v4().to_string();

@@ -1808,8 +1808,21 @@ impl Codex {
             match event_type {
                 "session_meta" => {
                     if let Some(p) = payload {
-                        if session_id.is_none() {
-                            session_id = p.get("id").and_then(|v| v.as_str()).map(String::from);
+                        if let Some(id) = p
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            if let Some(ref existing) = session_id {
+                                if existing != id {
+                                    anyhow::bail!(
+                                        "Codex rollout '{}' contains conflicting session_meta IDs ('{existing}' vs '{id}')",
+                                        path.display()
+                                    );
+                                }
+                            } else {
+                                session_id = Some(id.to_string());
+                            }
                         }
                         if workspace.is_none() {
                             workspace = p.get("cwd").and_then(|v| v.as_str()).map(PathBuf::from);

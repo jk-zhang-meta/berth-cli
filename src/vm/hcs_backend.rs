@@ -16,15 +16,15 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::vm::backend::{
-    AccountVmSpec, HostVmCapabilities, MemoryPolicy, RegionalProfile, VmBackend, VmError, VmHandle,
-    WarmVmInfo, build_verity_kernel_cmdline, ct_eq, decode_hex_32, detect_hcs_mode, detect_wsl2,
-    encode_hex, hmac_sha256,
+    AccountVmSpec, HostVmCapabilities, MemoryPolicy, RegionalProfile, ShutdownOutcome, VmBackend,
+    VmError, VmHandle, WarmVmInfo, build_verity_kernel_cmdline, ct_eq, decode_hex_32,
+    detect_hcs_mode, detect_wsl2, encode_hex, hmac_sha256,
 };
 use crate::vm::image_store::GenerationManifest;
 use crate::vm::transport::GuestTransport;
@@ -77,6 +77,9 @@ pub struct HcsConfig {
     pub pipe_path: String,
     pub auth_key_file: Option<PathBuf>,
     pub bridge_exe_path: Option<PathBuf>,
+    /// Optional override for the HCS accounts root (`<store_parent>/accounts`)
+    /// used to inspect per-VM `home.vhdx.unpreserved-projection.json` markers.
+    pub accounts_dir: Option<PathBuf>,
     pub owner: String,
     pub hv_socket_sddl: String,
     pub mode_override: Option<HcsExecutionMode>,
@@ -289,6 +292,7 @@ impl Default for HcsConfig {
             pipe_path,
             auth_key_file: discover_default_hcs_auth_key(),
             bridge_exe_path: None,
+            accounts_dir: None,
             owner: "berth-vmhost".to_string(),
             hv_socket_sddl: DEFAULT_HCS_HVSOCKET_SDDL.to_string(),
             mode_override: None,
@@ -403,6 +407,8 @@ pub struct HcsManagedVmMetadata {
     pub last_used_unix: i64,
     #[serde(default)]
     pub prewarmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_disk_path: Option<String>,
 }
 
 /// Exact Wave-1 `berth-vmhost` Named Pipe control requests.
@@ -488,6 +494,8 @@ pub enum HcsControlResponse {
     },
     VmStopped {
         vm_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        forced: Option<bool>,
     },
     VmList {
         managed: Vec<HcsManagedVmMetadata>,
@@ -543,6 +551,32 @@ pub fn to_windows_path(path: &Path) -> Result<String, VmError> {
         "path '{}' is neither a Windows drive path nor a WSL2 /mnt/<drive>/... path",
         path.display()
     )))
+}
+
+/// Converts a Windows `<DRIVE>:\...` path reported by `berth-vmhost` into a
+/// host-accessible path (`/mnt/<drive>/...` under WSL2; verbatim on Windows).
+fn windows_path_to_host_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if detect_wsl2() {
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            let drive = (bytes[0] as char).to_ascii_lowercase();
+            let tail = trimmed[3..].replace('\\', "/");
+            return Some(PathBuf::from(format!("/mnt/{drive}/{tail}")));
+        }
+        if trimmed.starts_with('/') {
+            return Some(PathBuf::from(trimmed));
+        }
+        return None;
+    }
+    Some(PathBuf::from(trimmed))
 }
 
 /// Summary of applying & verifying read-only Windows VHDX ACLs via `berth-vmhost.exe`.
@@ -1799,6 +1833,166 @@ impl HcsBackend {
         rand::rngs::OsRng.fill_bytes(&mut bytes);
         encode_hex(&bytes)
     }
+
+    fn resolve_accounts_dir(&self) -> Option<PathBuf> {
+        if let Some(ref explicit) = self.config.accounts_dir {
+            return Some(explicit.clone());
+        }
+        let paths = crate::berth::BerthPaths::from_env();
+        let store_dir = crate::berth::resolve_live_vm_store_dir(&paths.state_dir, None);
+        Some(
+            store_dir
+                .parent()
+                .unwrap_or(&paths.state_dir)
+                .join("accounts"),
+        )
+    }
+
+    #[cfg(test)]
+    fn has_unpreserved_projection_for_vm(&self, accounts_dir: Option<&Path>, vm_id: &str) -> bool {
+        has_unpreserved_projection_in_accounts_dir(accounts_dir, vm_id)
+    }
+}
+
+fn has_unpreserved_projection_in_accounts_dir(accounts_dir: Option<&Path>, vm_id: &str) -> bool {
+    let Some(root) = accounts_dir else {
+        return false;
+    };
+    let account_key = vm_id.strip_prefix("vm-").unwrap_or(vm_id);
+    if crate::vm::backend::validate_safe_id(account_key, "account_key").is_err() {
+        return false;
+    }
+    let home_vhdx = root.join(account_key).join("home.vhdx");
+    crate::vm::read_unpreserved_projection_marker_info(&home_vhdx).is_some()
+}
+
+/// Translates raw `berth-vmhost` managed metadata and live HCS compute-system
+/// enumeration into [`WarmVmInfo`] records. Terminal HCS compute systems are
+/// filtered out, while non-terminal untracked Berth VMs (such as `Paused`) are
+/// surfaced with `activity_known = false` and `home_disk_path = None`.
+pub fn translate_hcs_warm_inventory(
+    owner: &str,
+    pipe_path: &str,
+    accounts_dir: Option<&Path>,
+    activity_known: bool,
+    managed: Vec<HcsManagedVmMetadata>,
+    hcs_systems: Vec<HcsComputeSystemInfo>,
+) -> Vec<WarmVmInfo> {
+    let mut out = Vec::new();
+    for entry in managed {
+        let is_non_running_persisted = entry.state.eq_ignore_ascii_case("Prewarming")
+            || entry.state.eq_ignore_ascii_case("Persisted");
+        let matching_hcs = hcs_systems.iter().find(|sys| {
+            sys.id.eq_ignore_ascii_case(&entry.vm_id)
+                && sys.owner.eq_ignore_ascii_case(owner)
+                && sys.system_type.eq_ignore_ascii_case("VirtualMachine")
+        });
+        let live_running =
+            matching_hcs.is_some_and(|sys| sys.state.eq_ignore_ascii_case("Running"));
+        let non_terminal_untracked = is_non_running_persisted
+            && matching_hcs.is_some_and(|sys| {
+                !(sys.state.eq_ignore_ascii_case("Stopped")
+                    || sys.state.eq_ignore_ascii_case("Off")
+                    || sys.state.eq_ignore_ascii_case("Terminated")
+                    || sys.state.eq_ignore_ascii_case("Exited")
+                    || sys.state.eq_ignore_ascii_case("Aborted"))
+            });
+        if !live_running && !is_non_running_persisted {
+            continue;
+        }
+        let regional_profile = match (
+            entry.timezone.clone(),
+            entry.locale.clone(),
+            entry.country_code.clone(),
+        ) {
+            (Some(timezone), Some(locale), Some(country_code)) => Some(RegionalProfile {
+                timezone,
+                locale,
+                country_code,
+            }),
+            _ => None,
+        };
+        let effective_state = if live_running {
+            "Running".to_string()
+        } else if non_terminal_untracked {
+            matching_hcs.map(|s| s.state.clone()).unwrap_or(entry.state)
+        } else {
+            entry.state
+        };
+        // P1-15: Preserve live HCS runtime_id when persisted warm entry has an
+        // empty runtime_id (e.g. after daemon restart) so forced shutdown ALWAYS
+        // verifies `expected_runtime_id` against the exact live HCS instance!
+        let effective_runtime_id = if !entry.runtime_id.trim().is_empty() {
+            entry.runtime_id
+        } else {
+            matching_hcs
+                .and_then(|s| s.runtime_id.clone())
+                .unwrap_or_default()
+        };
+        let authoritative_home_disk = entry
+            .home_disk_path
+            .as_deref()
+            .and_then(windows_path_to_host_path);
+        let has_unpreserved_projection = match authoritative_home_disk.as_deref() {
+            Some(disk) => crate::vm::read_unpreserved_projection_marker_info(disk).is_some(),
+            None => has_unpreserved_projection_in_accounts_dir(accounts_dir, &entry.vm_id),
+        };
+        out.push(WarmVmInfo {
+            vm_id: entry.vm_id,
+            runtime_id: effective_runtime_id,
+            state: effective_state,
+            generation_id: entry.generation_id,
+            regional_profile,
+            spec_digest: entry.spec_digest,
+            active_connections: entry.active_connections,
+            activity_known: activity_known && !non_terminal_untracked,
+            last_used_unix: entry.last_used_unix,
+            prewarmed: entry.prewarmed,
+            has_unpreserved_projection,
+            control_endpoint: live_running.then(|| pipe_path.to_string()),
+            home_disk_path: authoritative_home_disk,
+        });
+    }
+    // Also surface any untracked live Berth-owned HCS compute systems
+    // (`vm-*`, Owner matching `owner`, SystemType VirtualMachine)
+    // that exist outside `managed` (e.g. across a daemon restart) so callers
+    // NEVER mistake a live untracked Berth VM for absent and unpin its ref,
+    // while NEVER touching unrelated Windows/Hyper-V/WSL compute systems!
+    for sys in hcs_systems {
+        let is_terminal = sys.state.eq_ignore_ascii_case("Stopped")
+            || sys.state.eq_ignore_ascii_case("Off")
+            || sys.state.eq_ignore_ascii_case("Terminated")
+            || sys.state.eq_ignore_ascii_case("Exited")
+            || sys.state.eq_ignore_ascii_case("Aborted");
+        let is_berth_owned = sys.owner.eq_ignore_ascii_case(owner)
+            && sys.system_type.eq_ignore_ascii_case("VirtualMachine")
+            && sys.id.to_ascii_lowercase().starts_with("vm-");
+        if is_terminal || !is_berth_owned {
+            continue;
+        }
+        if out.iter().any(|w| w.vm_id.eq_ignore_ascii_case(&sys.id)) {
+            continue;
+        }
+        let has_unpreserved_projection =
+            has_unpreserved_projection_in_accounts_dir(accounts_dir, &sys.id);
+        out.push(WarmVmInfo {
+            vm_id: sys.id,
+            runtime_id: sys.runtime_id.unwrap_or_default(),
+            state: sys.state,
+            generation_id: None,
+            regional_profile: None,
+            spec_digest: String::new(),
+            active_connections: 0,
+            activity_known: false,
+            last_used_unix: 0,
+            prewarmed: false,
+            has_unpreserved_projection,
+            control_endpoint: None,
+            home_disk_path: None,
+        });
+    }
+    out.sort_by(|a, b| a.vm_id.cmp(&b.vm_id));
+    out
 }
 
 impl VmBackend for HcsBackend {
@@ -1867,111 +2061,17 @@ impl VmBackend for HcsBackend {
         if self.execution_mode() == HcsExecutionMode::Unsupported {
             return Ok(Vec::new());
         }
+        let accounts_dir = self.resolve_accounts_dir();
         let activity_known = self.probe_vmhost_capabilities().is_some_and(|c| c.warm_vm);
         let (managed, hcs_systems) = self.list_warm_vms()?;
-        let mut out = Vec::new();
-        for entry in managed {
-            let is_non_running_persisted = entry.state.eq_ignore_ascii_case("Prewarming")
-                || entry.state.eq_ignore_ascii_case("Persisted");
-            let matching_hcs = hcs_systems.iter().find(|sys| {
-                sys.id.eq_ignore_ascii_case(&entry.vm_id)
-                    && sys.owner.eq_ignore_ascii_case(&self.config.owner)
-                    && sys.system_type.eq_ignore_ascii_case("VirtualMachine")
-            });
-            let live_running =
-                matching_hcs.is_some_and(|sys| sys.state.eq_ignore_ascii_case("Running"));
-            let non_terminal_untracked = is_non_running_persisted
-                && matching_hcs.is_some_and(|sys| {
-                    !(sys.state.eq_ignore_ascii_case("Stopped")
-                        || sys.state.eq_ignore_ascii_case("Off")
-                        || sys.state.eq_ignore_ascii_case("Terminated")
-                        || sys.state.eq_ignore_ascii_case("Exited")
-                        || sys.state.eq_ignore_ascii_case("Aborted"))
-                });
-            if !live_running && !is_non_running_persisted {
-                continue;
-            }
-            let regional_profile = match (
-                entry.timezone.clone(),
-                entry.locale.clone(),
-                entry.country_code.clone(),
-            ) {
-                (Some(timezone), Some(locale), Some(country_code)) => Some(RegionalProfile {
-                    timezone,
-                    locale,
-                    country_code,
-                }),
-                _ => None,
-            };
-            let effective_state = if live_running {
-                "Running".to_string()
-            } else if non_terminal_untracked {
-                matching_hcs.map(|s| s.state.clone()).unwrap_or(entry.state)
-            } else {
-                entry.state
-            };
-            // P1-15: Preserve live HCS runtime_id when persisted warm entry has an
-            // empty runtime_id (e.g. after daemon restart) so forced shutdown ALWAYS
-            // verifies `expected_runtime_id` against the exact live HCS instance!
-            let effective_runtime_id = if !entry.runtime_id.trim().is_empty() {
-                entry.runtime_id
-            } else {
-                matching_hcs
-                    .and_then(|s| s.runtime_id.clone())
-                    .unwrap_or_default()
-            };
-            out.push(WarmVmInfo {
-                vm_id: entry.vm_id,
-                runtime_id: effective_runtime_id,
-                state: effective_state,
-                generation_id: entry.generation_id,
-                regional_profile,
-                spec_digest: entry.spec_digest,
-                active_connections: entry.active_connections,
-                activity_known: activity_known && !non_terminal_untracked,
-                last_used_unix: entry.last_used_unix,
-                prewarmed: entry.prewarmed,
-                has_unpreserved_projection: false,
-                control_endpoint: live_running.then(|| self.config.pipe_path.clone()),
-            });
-        }
-        // Also surface any untracked live Berth-owned HCS compute systems
-        // (`vm-*`, Owner matching `self.config.owner`, SystemType VirtualMachine)
-        // that exist outside `managed` (e.g. across a daemon restart) so callers
-        // NEVER mistake a live untracked Berth VM for absent and unpin its ref,
-        // while NEVER touching unrelated Windows/Hyper-V/WSL compute systems!
-        for sys in hcs_systems {
-            let is_terminal = sys.state.eq_ignore_ascii_case("Stopped")
-                || sys.state.eq_ignore_ascii_case("Off")
-                || sys.state.eq_ignore_ascii_case("Terminated")
-                || sys.state.eq_ignore_ascii_case("Exited")
-                || sys.state.eq_ignore_ascii_case("Aborted");
-            let is_berth_owned = sys.owner.eq_ignore_ascii_case(&self.config.owner)
-                && sys.system_type.eq_ignore_ascii_case("VirtualMachine")
-                && sys.id.to_ascii_lowercase().starts_with("vm-");
-            if is_terminal || !is_berth_owned {
-                continue;
-            }
-            if out.iter().any(|w| w.vm_id.eq_ignore_ascii_case(&sys.id)) {
-                continue;
-            }
-            out.push(WarmVmInfo {
-                vm_id: sys.id,
-                runtime_id: sys.runtime_id.unwrap_or_default(),
-                state: sys.state,
-                generation_id: None,
-                regional_profile: None,
-                spec_digest: String::new(),
-                active_connections: 0,
-                activity_known: false,
-                last_used_unix: 0,
-                prewarmed: false,
-                has_unpreserved_projection: false,
-                control_endpoint: None,
-            });
-        }
-        out.sort_by(|a, b| a.vm_id.cmp(&b.vm_id));
-        Ok(out)
+        Ok(translate_hcs_warm_inventory(
+            &self.config.owner,
+            &self.config.pipe_path,
+            accounts_dir.as_deref(),
+            activity_known,
+            managed,
+            hcs_systems,
+        ))
     }
 
     fn inspect_warm_vm(&self, vm_id: &str) -> Result<Option<WarmVmInfo>, VmError> {
@@ -2526,9 +2626,20 @@ impl VmBackend for HcsBackend {
     fn shutdown_graceful(
         &self,
         handle: &VmHandle,
+        fstrim: bool,
+        grace: Duration,
+    ) -> Result<(), VmError> {
+        self.shutdown_graceful_outcome_for_owner(handle, fstrim, grace, None)
+            .map(|_| ())
+    }
+
+    fn shutdown_graceful_outcome_for_owner(
+        &self,
+        handle: &VmHandle,
         _fstrim: bool,
         _grace: Duration,
-    ) -> Result<(), VmError> {
+        _session_owner_token: Option<&str>,
+    ) -> Result<ShutdownOutcome, VmError> {
         let req = if !handle.runtime_id.trim().is_empty() {
             HcsControlRequest::ShutdownVmBound {
                 vm_id: handle.vm_id.clone(),
@@ -2546,12 +2657,18 @@ impl VmBackend for HcsBackend {
         };
         let resp = self.send_control_rpc(&req)?;
         match resp {
-            HcsControlResponse::VmStopped { .. } => {
+            // Fail closed against legacy `berth-vmhost` daemons that omit `forced`:
+            // only report `Graceful` when the daemon affirmatively sets `forced == Some(false)`.
+            HcsControlResponse::VmStopped { forced, .. } => {
                 self.handles
                     .lock()
                     .expect("hcs handles lock poisoned")
                     .remove(&handle.vm_id);
-                Ok(())
+                if forced == Some(false) {
+                    Ok(ShutdownOutcome::Graceful)
+                } else {
+                    Ok(ShutdownOutcome::Forced)
+                }
             }
             HcsControlResponse::Error { message } => {
                 if message.to_ascii_lowercase().contains("is busy") {
@@ -3402,7 +3519,9 @@ pub fn uninstall_vmhost_scheduled_task(
     }
     let mut quiesced_daemon = false;
     if !force {
-        let svc_status = query_vmhost_service_status(hcs);
+        // Keep non-forced uninstall on the authoritative PowerShell query so
+        // ObjectNotFound vs AccessDenied classification never relies on schtasks heuristics.
+        let svc_status = query_vmhost_service_status_with_mode(hcs, false);
         if !svc_status.task_query_ok {
             return Err(VmError::LockConflict(format!(
                 "refusing to uninstall {VMHOST_TASK_NAME}: failed querying Windows Scheduled Task state ({}); pass --force to override",
@@ -3590,9 +3709,453 @@ pub fn uninstall_vmhost_scheduled_task(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedScheduledTaskInfo {
+    task_state: String,
+    enabled: bool,
+    last_run_time: Option<String>,
+    last_task_result: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DateOrder {
+    Dmy,
+    Mdy,
+    Ymd,
+}
+
+fn parse_windows_short_date_order(pattern: &str) -> Option<DateOrder> {
+    let lower = pattern.trim().to_ascii_lowercase();
+    let d_pos = lower.find('d')?;
+    let m_pos = lower.find('m')?;
+    let y_pos = lower.find('y')?;
+    if y_pos < m_pos && m_pos < d_pos {
+        Some(DateOrder::Ymd)
+    } else if d_pos < m_pos && m_pos < y_pos {
+        Some(DateOrder::Dmy)
+    } else if m_pos < d_pos && d_pos < y_pos {
+        Some(DateOrder::Mdy)
+    } else {
+        None
+    }
+}
+
+fn query_windows_short_date_order() -> Option<DateOrder> {
+    static CACHED: OnceLock<Option<DateOrder>> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let output = Command::new("reg.exe")
+            .args([
+                "query",
+                r"HKCU\Control Panel\International",
+                "/v",
+                "sShortDate",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = std::str::from_utf8(&output.stdout).ok()?;
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("sShortDate") {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if parts.len() >= 2 {
+                    return parse_windows_short_date_order(parts[parts.len() - 1]);
+                }
+            }
+        }
+        None
+    })
+}
+
+fn parse_reg_dword_value(raw: &str) -> Option<u32> {
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        raw.parse::<u32>().ok()
+    }
+}
+
+/// Parses `reg.exe query HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation`
+/// and returns a fixed UTC offset ONLY when Windows has NO active DST transitions
+/// (both `StandardStart` and `DaylightStart` are 16-byte all-zero `SYSTEMTIME`
+/// blobs, OR `DynamicDaylightTimeDisabled != 0` with `ActiveTimeBias == Bias + StandardBias`).
+///
+/// Whenever Windows observes DST (or any registry field is missing/unparseable),
+/// returns `None` so WSL2 falls back to PowerShell's authoritative Windows TZ
+/// conversion rather than risking historical cross-DST offset drift.
+fn parse_windows_fixed_timezone_offset(stdout: &str) -> Option<FixedOffset> {
+    let mut bias: Option<i32> = None;
+    let mut standard_bias: Option<i32> = None;
+    let mut active_bias: Option<i32> = None;
+    let mut standard_start_zero: Option<bool> = None;
+    let mut daylight_start_zero: Option<bool> = None;
+    let mut dynamic_dst_disabled: Option<u32> = None;
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let key = parts[0];
+        let val = *parts.last()?;
+        match key {
+            "Bias" => bias = parse_reg_dword_value(val).map(|v| v as i32),
+            "StandardBias" => standard_bias = parse_reg_dword_value(val).map(|v| v as i32),
+            "ActiveTimeBias" => active_bias = parse_reg_dword_value(val).map(|v| v as i32),
+            "DynamicDaylightTimeDisabled" => dynamic_dst_disabled = parse_reg_dword_value(val),
+            "StandardStart" => {
+                standard_start_zero = Some(val.len() == 32 && val.bytes().all(|b| b == b'0'));
+            }
+            "DaylightStart" => {
+                daylight_start_zero = Some(val.len() == 32 && val.bytes().all(|b| b == b'0'));
+            }
+            _ => {}
+        }
+    }
+
+    let active_minutes = active_bias?;
+    let bias_minutes = bias?;
+    let standard_minutes = standard_bias?;
+    // Require `ActiveTimeBias == Bias + StandardBias` in EVERY accepted branch
+    // so contradictory or partially corrupt registry data always falls back to PowerShell.
+    if bias_minutes.checked_add(standard_minutes) != Some(active_minutes) {
+        return None;
+    }
+    let no_dst_transitions = standard_start_zero == Some(true) && daylight_start_zero == Some(true);
+    let dst_explicitly_disabled = dynamic_dst_disabled.is_some_and(|v| v != 0);
+    if !no_dst_transitions && !dst_explicitly_disabled {
+        return None;
+    }
+
+    // Windows ActiveTimeBias is signed minutes such that UTC = local + bias,
+    // so local UTC offset seconds = -bias * 60.
+    let offset_secs = active_minutes.checked_neg()?.checked_mul(60)?;
+    FixedOffset::east_opt(offset_secs)
+}
+
+fn query_windows_fixed_timezone_offset() -> Option<FixedOffset> {
+    static CACHED: OnceLock<Option<FixedOffset>> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let output = Command::new("reg.exe")
+            .args([
+                "query",
+                r"HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = std::str::from_utf8(&output.stdout).ok()?;
+        parse_windows_fixed_timezone_offset(stdout)
+    })
+}
+
+/// Parses a `schtasks.exe` `Last Run Time` cell into RFC3339 (matching PowerShell
+/// `ToString('o')` with the `Year > 1999` filter). Returns `Err(())` whenever
+/// the timestamp is blank/malformed, date ordering is ambiguous, or DST conversion
+/// is ambiguous so callers fall back to PowerShell.
+fn parse_schtasks_last_run_time(
+    raw: &str,
+    date_order: Option<DateOrder>,
+    fixed_windows_offset: Option<FixedOffset>,
+) -> Result<Option<String>, ()> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("N/A") {
+        return Ok(None);
+    }
+    if trimmed.is_empty() {
+        return Err(());
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.len() < 2 || tokens.len() > 3 {
+        return Err(());
+    }
+    let date_part = tokens[0];
+    let time_part = tokens[1];
+    let meridiem = tokens.get(2).copied();
+
+    let sep = if date_part.contains('/') {
+        '/'
+    } else if date_part.contains('-') {
+        '-'
+    } else if date_part.contains('.') {
+        '.'
+    } else {
+        return Err(());
+    };
+    let d_parts: Vec<&str> = date_part.split(sep).collect();
+    if d_parts.len() != 3 {
+        return Err(());
+    }
+    let a: u32 = d_parts[0].parse().map_err(|_| ())?;
+    let b: u32 = d_parts[1].parse().map_err(|_| ())?;
+    let c: u32 = d_parts[2].parse().map_err(|_| ())?;
+
+    let (year, month, day) = if d_parts[0].len() == 4 {
+        (a as i32, b, c)
+    } else if d_parts[2].len() == 4 {
+        match date_order {
+            Some(DateOrder::Dmy) => (c as i32, b, a),
+            Some(DateOrder::Mdy) => (c as i32, a, b),
+            Some(DateOrder::Ymd) => return Err(()),
+            None => {
+                // Only unambiguous without locale when one component exceeds 12.
+                if a > 12 && b <= 12 {
+                    (c as i32, b, a)
+                } else if b > 12 && a <= 12 {
+                    (c as i32, a, b)
+                } else {
+                    return Err(());
+                }
+            }
+        }
+    } else {
+        return Err(());
+    };
+
+    // Validate full date AND time BEFORE applying the `year <= 1999` sentinel filter
+    // so malformed pre-2000 timestamps never silently produce `Ok(None)`.
+    let date = NaiveDate::from_ymd_opt(year, month, day).ok_or(())?;
+
+    let t_parts: Vec<&str> = time_part.split(':').collect();
+    if t_parts.len() != 3 {
+        return Err(());
+    }
+    let mut hour: u32 = t_parts[0].parse().map_err(|_| ())?;
+    let minute: u32 = t_parts[1].parse().map_err(|_| ())?;
+    let second: u32 = t_parts[2].parse().map_err(|_| ())?;
+
+    if let Some(m) = meridiem {
+        if m.eq_ignore_ascii_case("am") {
+            if hour == 0 || hour > 12 {
+                return Err(());
+            }
+            if hour == 12 {
+                hour = 0;
+            }
+        } else if m.eq_ignore_ascii_case("pm") {
+            if hour == 0 || hour > 12 {
+                return Err(());
+            }
+            if hour < 12 {
+                hour += 12;
+            }
+        } else {
+            return Err(());
+        }
+    }
+
+    let time = NaiveTime::from_hms_opt(hour, minute, second).ok_or(())?;
+    if year <= 1999 {
+        return Ok(None);
+    }
+    let naive = NaiveDateTime::new(date, time);
+    if let Some(fixed_offset) = fixed_windows_offset {
+        let dt = fixed_offset
+            .from_local_datetime(&naive)
+            .single()
+            .ok_or(())?;
+        return Ok(Some(dt.to_rfc3339()));
+    }
+    // Native Windows path: require unambiguous single local-time resolution
+    // (fall back to PowerShell on DST ambiguity).
+    let local_dt = Local.from_local_datetime(&naive).single().ok_or(())?;
+    Ok(Some(local_dt.to_rfc3339()))
+}
+
+/// Strictly parses English `schtasks.exe /Query /TN \BerthVmHost /FO LIST /V` output.
+/// Inspects ALL task blocks and rejects ANY missing/localized field, duplicate
+/// conflicting field within a block, conflicting multi-trigger blocks, mismatched
+/// task identity, or ambiguous date/timezone so the caller cleanly falls back to
+/// PowerShell `Get-ScheduledTask`.
+fn parse_schtasks_list_output(
+    stdout: &str,
+    expected_task_name: &str,
+    date_order: Option<DateOrder>,
+    fixed_windows_offset: Option<FixedOffset>,
+) -> Option<ParsedScheduledTaskInfo> {
+    let expected_fq = format!(r"\{expected_task_name}");
+
+    let mut parsed_blocks: Vec<ParsedScheduledTaskInfo> = Vec::new();
+    let mut in_block = false;
+    let mut task_name_seen: Option<String> = None;
+    let mut status_seen: Option<String> = None;
+    let mut last_run_seen: Option<String> = None;
+    let mut last_result_seen: Option<i64> = None;
+    let mut scheduled_state_seen: Option<bool> = None;
+
+    let finalize_block = |task_name_seen: &mut Option<String>,
+                          status_seen: &mut Option<String>,
+                          last_run_seen: &mut Option<String>,
+                          last_result_seen: &mut Option<i64>,
+                          scheduled_state_seen: &mut Option<bool>|
+     -> Option<ParsedScheduledTaskInfo> {
+        let task_name = task_name_seen.take()?;
+        if !task_name.eq_ignore_ascii_case(&expected_fq)
+            && !task_name.eq_ignore_ascii_case(expected_task_name)
+        {
+            return None;
+        }
+        let task_state = status_seen.take()?;
+        let enabled = scheduled_state_seen.take()?;
+        let last_run_raw = last_run_seen.take()?;
+        let last_run_time =
+            parse_schtasks_last_run_time(&last_run_raw, date_order, fixed_windows_offset).ok()?;
+        let last_task_result = Some(last_result_seen.take()?);
+        Some(ParsedScheduledTaskInfo {
+            task_state,
+            enabled,
+            last_run_time,
+            last_task_result,
+        })
+    };
+
+    for raw_line in stdout.lines().chain(std::iter::once("")) {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            if in_block {
+                let block = finalize_block(
+                    &mut task_name_seen,
+                    &mut status_seen,
+                    &mut last_run_seen,
+                    &mut last_result_seen,
+                    &mut scheduled_state_seen,
+                )?;
+                parsed_blocks.push(block);
+                in_block = false;
+            }
+            continue;
+        }
+        let Some((key_raw, val_raw)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key_raw.trim();
+        let val = val_raw.trim();
+        if key == "Folder" {
+            // Top-level folder banner preceding task blocks (not a task block itself).
+            continue;
+        }
+        in_block = true;
+        match key {
+            "TaskName" => {
+                if let Some(ref prev) = task_name_seen {
+                    if !prev.eq_ignore_ascii_case(val) {
+                        return None;
+                    }
+                } else {
+                    task_name_seen = Some(val.to_string());
+                }
+            }
+            "Status" => {
+                let canonical = match val {
+                    "Running" => "Running",
+                    "Ready" => "Ready",
+                    "Disabled" => "Disabled",
+                    "Queued" => "Queued",
+                    _ => return None,
+                };
+                if let Some(ref prev) = status_seen {
+                    if prev != canonical {
+                        return None;
+                    }
+                } else {
+                    status_seen = Some(canonical.to_string());
+                }
+            }
+            "Last Run Time" => {
+                if let Some(ref prev) = last_run_seen {
+                    if prev != val {
+                        return None;
+                    }
+                } else {
+                    last_run_seen = Some(val.to_string());
+                }
+            }
+            "Last Result" => {
+                let parsed = val.parse::<i64>().ok()?;
+                if let Some(prev) = last_result_seen {
+                    if prev != parsed {
+                        return None;
+                    }
+                } else {
+                    last_result_seen = Some(parsed);
+                }
+            }
+            "Scheduled Task State" => {
+                let en = match val {
+                    "Enabled" => true,
+                    "Disabled" => false,
+                    _ => return None,
+                };
+                if let Some(prev) = scheduled_state_seen {
+                    if prev != en {
+                        return None;
+                    }
+                } else {
+                    scheduled_state_seen = Some(en);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let first = parsed_blocks.first()?.clone();
+    if parsed_blocks.iter().skip(1).any(|b| b != &first) {
+        return None;
+    }
+    Some(first)
+}
+
+fn try_query_scheduled_task_fast() -> Option<ParsedScheduledTaskInfo> {
+    let task_fq = format!(r"\{VMHOST_TASK_NAME}");
+    let out = Command::new("schtasks.exe")
+        .args(["/Query", "/TN", &task_fq, "/FO", "LIST", "/V"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = std::str::from_utf8(&out.stdout).ok()?;
+    let fixed_offset = if detect_wsl2() {
+        // Under WSL2, only use the fast parser when Windows is provably on a
+        // fixed-offset timezone (no DST transitions); on DST-observing Windows
+        // timezones, fall back to PowerShell `ToString('o')` so historical
+        // timestamps are converted using Windows's own authoritative TZ rules.
+        Some(query_windows_fixed_timezone_offset()?)
+    } else {
+        None
+    };
+    // Try unambiguous parsing first; only invoke `reg.exe` for sShortDate if needed.
+    if let Some(parsed) = parse_schtasks_list_output(stdout, VMHOST_TASK_NAME, None, fixed_offset) {
+        return Some(parsed);
+    }
+    let date_order = query_windows_short_date_order()?;
+    parse_schtasks_list_output(stdout, VMHOST_TASK_NAME, Some(date_order), fixed_offset)
+}
+
 /// Queries the Windows Scheduled Task `BerthVmHost` plus live `berth-vmhost`
 /// reachability and warm VM counts (strictly read-only).
 pub fn query_vmhost_service_status(hcs: &HcsBackend) -> VmHostServiceStatus {
+    query_vmhost_service_status_with_mode(hcs, true)
+}
+
+fn query_vmhost_service_status_with_mode(
+    hcs: &HcsBackend,
+    allow_fast_schtasks: bool,
+) -> VmHostServiceStatus {
     if hcs.execution_mode() == HcsExecutionMode::Unsupported {
         return VmHostServiceStatus {
             supported: false,
@@ -3614,31 +4177,6 @@ pub fn query_vmhost_service_status(hcs: &HcsBackend) -> VmHostServiceStatus {
         };
     }
 
-    // Use `-ErrorAction Stop` inside `try/catch` so genuine Task Scheduler or
-    // access errors are NEVER conflated with `ObjectNotFound` (`installed=false`).
-    let script = format!(
-        "try {{ \
-           $t = Get-ScheduledTask -TaskName '{VMHOST_TASK_NAME}' -ErrorAction Stop; \
-           $info = $null; \
-           try {{ $info = Get-ScheduledTaskInfo -TaskName '{VMHOST_TASK_NAME}' -ErrorAction Stop }} catch {{ }}; \
-           ConvertTo-Json @{{ \
-             query_ok = $true; \
-             installed = $true; \
-             state = $t.State.ToString(); \
-             enabled = [bool]$t.Settings.Enabled; \
-             last_run_time = if ($info -and $info.LastRunTime.Year -gt 1999) {{ $info.LastRunTime.ToString('o') }} else {{ $null }}; \
-             last_task_result = if ($info) {{ [int64]$info.LastTaskResult }} else {{ $null }} \
-           }} -Compress \
-         }} catch {{ \
-           $msg = $_.Exception.Message; \
-           if ($_.CategoryInfo.Category -eq 'ObjectNotFound' -or $msg -match 'No MSFT_ScheduledTask|cannot find the file|0x80070002') {{ \
-             ConvertTo-Json @{{ query_ok = $true; installed = $false }} -Compress \
-           }} else {{ \
-             ConvertTo-Json @{{ query_ok = $false; error = $msg }} -Compress \
-           }} \
-         }}"
-    );
-    let encoded = encode_powershell_command_utf16le_b64(&script);
     let mut task_query_ok = false;
     let mut installed = false;
     let mut task_state = "Unknown".to_string();
@@ -3647,62 +4185,98 @@ pub fn query_vmhost_service_status(hcs: &HcsBackend) -> VmHostServiceStatus {
     let mut last_task_result = None;
     let mut detail = None;
 
-    match Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-    {
-        Ok(out) if out.status.success() => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
-                let query_ok = val
-                    .get("query_ok")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                if query_ok {
-                    task_query_ok = true;
-                    installed = val
-                        .get("installed")
+    if allow_fast_schtasks && let Some(fast) = try_query_scheduled_task_fast() {
+        task_query_ok = true;
+        installed = true;
+        task_state = fast.task_state;
+        enabled = fast.enabled;
+        last_run_time = fast.last_run_time;
+        last_task_result = fast.last_task_result;
+    } else {
+        // Authoritative PowerShell fallback: uses `-ErrorAction Stop` inside `try/catch`
+        // so genuine Task Scheduler or access errors are NEVER conflated with
+        // `ObjectNotFound` (`installed=false`) across any Windows locale.
+        let script = format!(
+            "try {{ \
+               $t = Get-ScheduledTask -TaskName '{VMHOST_TASK_NAME}' -ErrorAction Stop; \
+               $info = $null; \
+               try {{ $info = Get-ScheduledTaskInfo -TaskName '{VMHOST_TASK_NAME}' -ErrorAction Stop }} catch {{ }}; \
+               ConvertTo-Json @{{ \
+                 query_ok = $true; \
+                 installed = $true; \
+                 state = $t.State.ToString(); \
+                 enabled = [bool]$t.Settings.Enabled; \
+                 last_run_time = if ($info -and $info.LastRunTime.Year -gt 1999) {{ $info.LastRunTime.ToString('o') }} else {{ $null }}; \
+                 last_task_result = if ($info) {{ [int64]$info.LastTaskResult }} else {{ $null }} \
+               }} -Compress \
+             }} catch {{ \
+               $msg = $_.Exception.Message; \
+               if ($_.CategoryInfo.Category -eq 'ObjectNotFound' -or $msg -match 'No MSFT_ScheduledTask|cannot find the file|0x80070002') {{ \
+                 ConvertTo-Json @{{ query_ok = $true; installed = $false }} -Compress \
+               }} else {{ \
+                 ConvertTo-Json @{{ query_ok = $false; error = $msg }} -Compress \
+               }} \
+             }}"
+        );
+        let encoded = encode_powershell_command_utf16le_b64(&script);
+
+        match Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+                    let query_ok = val
+                        .get("query_ok")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    if installed {
-                        task_state = val
-                            .get("state")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("Unknown")
-                            .to_string();
-                        enabled = val
-                            .get("enabled")
+                    if query_ok {
+                        task_query_ok = true;
+                        installed = val
+                            .get("installed")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
-                        last_run_time = val
-                            .get("last_run_time")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                        last_task_result = val.get("last_task_result").and_then(|v| v.as_i64());
+                        if installed {
+                            task_state = val
+                                .get("state")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Unknown")
+                                .to_string();
+                            enabled = val
+                                .get("enabled")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            last_run_time = val
+                                .get("last_run_time")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            last_task_result = val.get("last_task_result").and_then(|v| v.as_i64());
+                        } else {
+                            task_state = "NotInstalled".to_string();
+                        }
                     } else {
-                        task_state = "NotInstalled".to_string();
+                        detail = Some(
+                            val.get("error")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| format!("scheduled task query failed: {s}"))
+                                .unwrap_or_else(|| "scheduled task query failed".into()),
+                        );
                     }
                 } else {
-                    detail = Some(
-                        val.get("error")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                            .map(|s| format!("scheduled task query failed: {s}"))
-                            .unwrap_or_else(|| "scheduled task query failed".into()),
-                    );
+                    detail = Some("malformed JSON from Scheduled Task query".into());
                 }
-            } else {
-                detail = Some("malformed JSON from Scheduled Task query".into());
             }
-        }
-        Ok(out) => {
-            detail = Some(format!("scheduled task query exited with {}", out.status));
-        }
-        Err(err) => {
-            detail = Some(format!("failed querying scheduled task: {err}"));
+            Ok(out) => {
+                detail = Some(format!("scheduled task query exited with {}", out.status));
+            }
+            Err(err) => {
+                detail = Some(format!("failed querying scheduled task: {err}"));
+            }
         }
     }
 
@@ -3745,5 +4319,239 @@ pub fn query_vmhost_service_status(hcs: &HcsBackend) -> VmHostServiceStatus {
         active_sessions,
         owner_sid: probe.map(|p| p.owner_sid),
         detail,
+    }
+}
+
+#[cfg(test)]
+mod schtasks_and_marker_tests {
+    use super::*;
+
+    #[test]
+    fn schtasks_list_parser_handles_real_windows_output_and_dates() {
+        // Consistent two-trigger block output (same task state/timestamps across triggers).
+        let sample = "\r\n\
+Folder: \\\r\n\
+HostName:                             ALGORITHM\r\n\
+TaskName:                             \\BerthVmHost\r\n\
+Next Run Time:                        N/A\r\n\
+Status:                               Running\r\n\
+Logon Mode:                           Interactive/Background\r\n\
+Last Run Time:                        30/12/2026 7:57:07 am\r\n\
+Last Result:                          267009\r\n\
+Author:                               N/A\r\n\
+Task To Run:                          C:\\Users\\test\\.local\\bin\\berth-vmhost.exe --serve --pipe \"\\\\.\\pipe\\Berth\\vmhost\"\r\n\
+Scheduled Task State:                 Enabled\r\n\
+\r\n\
+HostName:                             ALGORITHM\r\n\
+TaskName:                             \\BerthVmHost\r\n\
+Next Run Time:                        N/A\r\n\
+Status:                               Running\r\n\
+Last Run Time:                        30/12/2026 7:57:07 am\r\n\
+Last Result:                          267009\r\n\
+Scheduled Task State:                 Enabled\r\n";
+
+        // 30/12/2026 is unambiguous even without `date_order` because 30 > 12.
+        let fixed_plus8 = FixedOffset::east_opt(8 * 3600).unwrap();
+        let parsed = parse_schtasks_list_output(sample, "BerthVmHost", None, Some(fixed_plus8))
+            .expect("consistent multi-trigger DMY schtasks output should parse");
+        assert_eq!(parsed.task_state, "Running");
+        assert!(parsed.enabled);
+        assert_eq!(parsed.last_task_result, Some(267009));
+        let ts = parsed.last_run_time.expect("timestamp expected");
+        assert_eq!(ts, "2026-12-30T07:57:07+08:00");
+
+        // Conflicting second block (e.g. `Running` vs `Disabled`) MUST fall back to PowerShell!
+        let conflicting_blocks = sample.replacen(
+            "Status:                               Running\r\nLast Run Time:                        30/12/2026 7:57:07 am\r\nLast Result:                          267009\r\nScheduled Task State:                 Enabled",
+            "Status:                               Disabled\r\nLast Run Time:                        30/12/2026 7:57:07 am\r\nLast Result:                          267009\r\nScheduled Task State:                 Disabled",
+            1,
+        );
+        assert!(
+            parse_schtasks_list_output(&conflicting_blocks, "BerthVmHost", None, Some(fixed_plus8))
+                .is_none(),
+            "conflicting multi-trigger blocks must fall back to PowerShell"
+        );
+
+        // Conflicting duplicate field within a single block MUST fall back to PowerShell!
+        let conflicting_dup_field = sample.replacen(
+            "Status:                               Running\r\n",
+            "Status:                               Running\r\nStatus:                               Disabled\r\n",
+            1,
+        );
+        assert!(
+            parse_schtasks_list_output(
+                &conflicting_dup_field,
+                "BerthVmHost",
+                None,
+                Some(fixed_plus8)
+            )
+            .is_none(),
+            "conflicting duplicate Status field in one block must fall back to PowerShell"
+        );
+
+        // Ambiguous date `03/04/2026` MUST fail when `date_order` is `None` (triggers locale/PowerShell),
+        // and disambiguate cleanly when `date_order` is known.
+        let ambiguous = sample.replace("30/12/2026 7:57:07 am", "03/04/2026 7:57:07 pm");
+        assert!(
+            parse_schtasks_list_output(&ambiguous, "BerthVmHost", None, Some(fixed_plus8))
+                .is_none(),
+            "ambiguous date without locale order must fall back"
+        );
+        let dmy = parse_schtasks_list_output(
+            &ambiguous,
+            "BerthVmHost",
+            Some(DateOrder::Dmy),
+            Some(fixed_plus8),
+        )
+        .expect("DMY disambiguation");
+        assert_eq!(
+            dmy.last_run_time.as_deref(),
+            Some("2026-04-03T19:57:07+08:00")
+        );
+        let mdy = parse_schtasks_list_output(
+            &ambiguous,
+            "BerthVmHost",
+            Some(DateOrder::Mdy),
+            Some(fixed_plus8),
+        )
+        .expect("MDY disambiguation");
+        assert_eq!(
+            mdy.last_run_time.as_deref(),
+            Some("2026-03-04T19:57:07+08:00")
+        );
+
+        // `N/A` last run time produces `None` cleanly; blank or malformed pre-2000 MUST fail!
+        let na = sample.replace("30/12/2026 7:57:07 am", "N/A");
+        let parsed_na =
+            parse_schtasks_list_output(&na, "BerthVmHost", None, Some(fixed_plus8)).unwrap();
+        assert_eq!(parsed_na.last_run_time, None);
+
+        let blank = sample.replace("30/12/2026 7:57:07 am", "");
+        assert!(
+            parse_schtasks_list_output(&blank, "BerthVmHost", None, Some(fixed_plus8)).is_none(),
+            "blank Last Run Time must trigger PowerShell fallback"
+        );
+        let bad_pre2000 = sample.replace("30/12/2026 7:57:07 am", "31/02/1999 99:99:99 am");
+        assert!(
+            parse_schtasks_list_output(
+                &bad_pre2000,
+                "BerthVmHost",
+                Some(DateOrder::Dmy),
+                Some(fixed_plus8)
+            )
+            .is_none(),
+            "malformed pre-2000 timestamp must fail validation instead of returning Ok(None)"
+        );
+        let valid_pre2000 = sample.replace("30/12/2026 7:57:07 am", "30/11/1999 12:00:00 am");
+        assert_eq!(
+            parse_schtasks_list_output(
+                &valid_pre2000,
+                "BerthVmHost",
+                Some(DateOrder::Dmy),
+                Some(fixed_plus8)
+            )
+            .unwrap()
+            .last_run_time,
+            None
+        );
+
+        // Windows fixed-offset TZ parser: accepts all-zero StandardStart/DaylightStart
+        // (e.g. Singapore/China UTC+8) and REJECTS DST-observing timezones (e.g. London)!
+        let fixed_tz_reg = "\
+HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation\r\n\
+    Bias    REG_DWORD    0xfffffe20\r\n\
+    StandardBias    REG_DWORD    0x0\r\n\
+    DaylightStart    REG_BINARY    00000000000000000000000000000000\r\n\
+    StandardStart    REG_BINARY    00000000000000000000000000000000\r\n\
+    DynamicDaylightTimeDisabled    REG_DWORD    0x0\r\n\
+    ActiveTimeBias    REG_DWORD    0xfffffe20\r\n";
+        assert_eq!(
+            parse_windows_fixed_timezone_offset(fixed_tz_reg),
+            Some(fixed_plus8)
+        );
+        let dst_london_reg = "\
+HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation\r\n\
+    Bias    REG_DWORD    0x0\r\n\
+    StandardBias    REG_DWORD    0x0\r\n\
+    DaylightStart    REG_BINARY    00000300050001000000000000000000\r\n\
+    StandardStart    REG_BINARY    00000a00050002000000000000000000\r\n\
+    DynamicDaylightTimeDisabled    REG_DWORD    0x0\r\n\
+    ActiveTimeBias    REG_DWORD    0x0\r\n";
+        assert_eq!(
+            parse_windows_fixed_timezone_offset(dst_london_reg),
+            None,
+            "DST-observing Windows timezone must fall back to PowerShell on WSL2"
+        );
+        let contradictory_reg = fixed_tz_reg.replace(
+            "ActiveTimeBias    REG_DWORD    0xfffffe20",
+            "ActiveTimeBias    REG_DWORD    0x0",
+        );
+        assert_eq!(
+            parse_windows_fixed_timezone_offset(&contradictory_reg),
+            None,
+            "contradictory ActiveTimeBias vs Bias+StandardBias must fall back to PowerShell"
+        );
+
+        // Wrong task name or localized non-English fields MUST return None (PowerShell fallback).
+        assert!(parse_schtasks_list_output(sample, "OtherTask", None, Some(fixed_plus8)).is_none());
+        let localized = sample.replace(
+            "Status:                               Running",
+            "状态: 正在运行",
+        );
+        assert!(
+            parse_schtasks_list_output(&localized, "BerthVmHost", None, Some(fixed_plus8))
+                .is_none()
+        );
+
+        // Windows sShortDate registry pattern parser.
+        assert_eq!(
+            parse_windows_short_date_order("d/M/yyyy"),
+            Some(DateOrder::Dmy)
+        );
+        assert_eq!(
+            parse_windows_short_date_order("M/d/yyyy"),
+            Some(DateOrder::Mdy)
+        );
+        assert_eq!(
+            parse_windows_short_date_order("yyyy-MM-dd"),
+            Some(DateOrder::Ymd)
+        );
+    }
+
+    #[test]
+    fn hcs_backend_reports_unpreserved_projection_markers_from_accounts_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let accounts_dir = tmp.path().join("accounts");
+        let acct_clean = accounts_dir.join("acct-clean");
+        let acct_marked = accounts_dir.join("acct-marked");
+        let acct_corrupt = accounts_dir.join("acct-corrupt");
+        std::fs::create_dir_all(&acct_clean).unwrap();
+        std::fs::create_dir_all(&acct_marked).unwrap();
+        std::fs::create_dir_all(&acct_corrupt).unwrap();
+
+        let home_marked = acct_marked.join("home.vhdx");
+        crate::vm::write_unpreserved_projection_marker_with_runtime(
+            &home_marked,
+            "vm-acct-marked",
+            Some("rt-123"),
+            "guest tmpfs drain interrupted",
+        )
+        .unwrap();
+        let home_corrupt = acct_corrupt.join("home.vhdx");
+        std::fs::write(
+            crate::vm::unpreserved_projection_marker_path(&home_corrupt),
+            b"{ not valid json",
+        )
+        .unwrap();
+
+        let backend = HcsBackend::new(HcsConfig {
+            accounts_dir: Some(accounts_dir.clone()),
+            mode_override: Some(HcsExecutionMode::Unsupported),
+            ..HcsConfig::default()
+        });
+        assert!(!backend.has_unpreserved_projection_for_vm(Some(&accounts_dir), "vm-acct-clean"));
+        assert!(backend.has_unpreserved_projection_for_vm(Some(&accounts_dir), "vm-acct-marked"));
+        assert!(backend.has_unpreserved_projection_for_vm(Some(&accounts_dir), "vm-acct-corrupt"));
+        assert!(!backend.has_unpreserved_projection_for_vm(Some(&accounts_dir), "vm-../escape"));
     }
 }

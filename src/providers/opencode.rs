@@ -99,10 +99,50 @@ impl Schema {
 
 impl OpenCode {
     fn resume_spec(session_id: &str) -> LaunchSpec {
-        LaunchSpec::new(
+        let mut spec = LaunchSpec::new(
             "opencode",
             ["--session".to_string(), session_id.to_string()],
-        )
+        );
+        if let Some(override_db) = Self::berth_override_db_path() {
+            spec = spec.with_env("OPENCODE_DB", override_db.to_string_lossy().into_owned());
+        }
+        spec
+    }
+
+    fn render_resume_command(session_id: &str) -> String {
+        let spec = Self::resume_spec(session_id);
+        let cmd = spec.display();
+        if let Some((_, db_val)) = spec.env.iter().find(|(k, _)| k == "OPENCODE_DB") {
+            let quoted =
+                shlex::try_quote(db_val).unwrap_or_else(|_| std::borrow::Cow::Borrowed(db_val));
+            format!("OPENCODE_DB={quoted} {cmd}")
+        } else {
+            cmd
+        }
+    }
+
+    /// Resolves Berth-specific OpenCode database overrides (`OPENCODE_DB_PATH`
+    /// or `OPENCODE_HOME`) to an absolute path when set. OpenCode itself only
+    /// honors `OPENCODE_DB`, so both writes and emitted resume specs/commands
+    /// propagate this resolved path via `OPENCODE_DB`.
+    fn berth_override_db_path() -> Option<PathBuf> {
+        if let Ok(path) = std::env::var("OPENCODE_DB_PATH")
+            && !path.trim().is_empty()
+        {
+            return Self::absolute_path(PathBuf::from(path)).ok();
+        }
+        if let Ok(home) = std::env::var("OPENCODE_HOME")
+            && !home.trim().is_empty()
+        {
+            let home_path = PathBuf::from(home);
+            let db = if home_path.extension().is_some_and(|ext| ext == "db") {
+                home_path
+            } else {
+                home_path.join(DB_FILENAME)
+            };
+            return Self::absolute_path(db).ok();
+        }
+        None
     }
 
     fn binary_path() -> anyhow::Result<PathBuf> {
@@ -124,14 +164,48 @@ impl OpenCode {
 
     /// The database the official CLI must import into.
     ///
-    /// ags's `OPENCODE_HOME` and `OPENCODE_DB_PATH` overrides are intentionally
-    /// understood here even though OpenCode itself does not know them. The child
-    /// receives the resolved absolute path through OpenCode's own `OPENCODE_DB`.
+    /// Uses the exact same active target database as [`Self::active_db_path`]
+    /// and [`Self::resume_spec`]: Berth's `OPENCODE_DB_PATH`/`OPENCODE_HOME`
+    /// overrides (propagated via `OPENCODE_DB` to both import and resume), else
+    /// native `OPENCODE_DB` (failing closed on `:memory:` rather than silently
+    /// writing to disk), else `upstream_data_dir()/opencode.db`.
     fn write_db_path() -> anyhow::Result<PathBuf> {
-        let path = Self::env_db_path()
-            .or_else(|| Self::upstream_data_dir().map(|dir| dir.join(DB_FILENAME)))
-            .context("could not determine OpenCode's data directory")?;
-        Self::absolute_path(path)
+        let override_db = Self::berth_override_db_path();
+        let opencode_db = std::env::var("OPENCODE_DB").ok();
+        let upstream = Self::upstream_data_dir();
+        Self::resolve_target_db_path(
+            override_db.as_deref(),
+            opencode_db.as_deref(),
+            upstream.as_deref(),
+        )
+    }
+
+    fn resolve_target_db_path(
+        berth_override_db: Option<&Path>,
+        opencode_db_env: Option<&str>,
+        upstream_data_dir: Option<&Path>,
+    ) -> anyhow::Result<PathBuf> {
+        if let Some(override_db) = berth_override_db {
+            return Self::absolute_path(override_db.to_path_buf());
+        }
+        if let Some(raw) = opencode_db_env.filter(|s| !s.is_empty()) {
+            if raw == ":memory:" {
+                anyhow::bail!(
+                    "OPENCODE_DB=:memory: names an ephemeral in-memory database that cannot persist a resumable OpenCode session"
+                );
+            }
+            let db_path = PathBuf::from(raw);
+            let resolved = if db_path.is_absolute() {
+                db_path
+            } else {
+                upstream_data_dir
+                    .context("could not determine OpenCode's data directory")?
+                    .join(db_path)
+            };
+            return Self::absolute_path(resolved);
+        }
+        let dir = upstream_data_dir.context("could not determine OpenCode's data directory")?;
+        Self::absolute_path(dir.join(DB_FILENAME))
     }
 
     fn absolute_path(path: PathBuf) -> anyhow::Result<PathBuf> {
@@ -514,6 +588,52 @@ impl OpenCode {
         paths
     }
 
+    /// Resolves the single active database path that `resume_spec` /
+    /// `write_db_path` target: Berth's `OPENCODE_DB_PATH`/`OPENCODE_HOME`
+    /// override (which `resume_spec` and `render_resume_command` propagate via
+    /// `OPENCODE_DB`), else strictly native `OPENCODE_DB` (returning `None`
+    /// for `:memory:`), else `upstream_data_dir()/opencode.db`. Never matches
+    /// legacy `~/.opencode/opencode.db` or project-local `.opencode/opencode.db`.
+    #[cfg(test)]
+    fn native_active_db_path(
+        opencode_db_env: Option<&str>,
+        upstream_data_dir: Option<&Path>,
+    ) -> Option<PathBuf> {
+        Self::resolve_target_db_path(None, opencode_db_env, upstream_data_dir).ok()
+    }
+
+    fn active_db_path() -> Option<PathBuf> {
+        let override_db = Self::berth_override_db_path();
+        let opencode_db = std::env::var("OPENCODE_DB").ok();
+        let upstream = Self::upstream_data_dir();
+        Self::resolve_target_db_path(
+            override_db.as_deref(),
+            opencode_db.as_deref(),
+            upstream.as_deref(),
+        )
+        .ok()
+    }
+
+    fn native_resumable_candidates_in_db(
+        active_db: Option<&Path>,
+        session_id: &str,
+    ) -> Vec<PathBuf> {
+        let Some(active_db) = active_db else {
+            return Vec::new();
+        };
+        if !active_db.is_file() {
+            return Vec::new();
+        }
+        let Ok(conn) = Self::open_db(active_db) else {
+            return Vec::new();
+        };
+        if Self::session_exists(&conn, session_id) {
+            vec![Self::virtual_session_path(active_db, session_id)]
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Discover existing OpenCode DB files.
     ///
     /// If env override is set, discovery is constrained to that location.
@@ -552,13 +672,31 @@ impl OpenCode {
         db_path.join(encoded.as_ref())
     }
 
+    /// Returns `true` when `path` starts with the standard 16-byte SQLite 3
+    /// file magic header (`"SQLite format 3\0"`), allowing extensionless
+    /// `OPENCODE_DB` / `OPENCODE_DB_PATH` databases such as `OPENCODE_DB=history`.
+    fn has_sqlite_magic(path: &Path) -> bool {
+        use std::io::Read as _;
+        let Ok(mut f) = std::fs::File::open(path) else {
+            return false;
+        };
+        let mut magic = [0u8; 16];
+        f.read_exact(&mut magic).is_ok() && &magic == b"SQLite format 3\0"
+    }
+
     /// Parse virtual path back into `(db_path, session_id)`.
     fn parse_virtual_path(path: &Path) -> Option<(PathBuf, String)> {
         let parent = path.parent()?;
         if !parent.is_file() {
             return None;
         }
-        if parent.file_name().and_then(|n| n.to_str()) != Some(DB_FILENAME) {
+        if parent.file_name().and_then(|n| n.to_str()) != Some(DB_FILENAME)
+            && !matches!(
+                parent.extension().and_then(|e| e.to_str()),
+                Some("db" | "sqlite" | "sqlite3")
+            )
+            && !Self::has_sqlite_magic(parent)
+        {
             return None;
         }
 
@@ -1135,6 +1273,11 @@ impl Provider for OpenCode {
         None
     }
 
+    fn native_resumable_candidates(&self, session_id: &str) -> Vec<PathBuf> {
+        let active = Self::active_db_path();
+        Self::native_resumable_candidates_in_db(active.as_deref(), session_id)
+    }
+
     fn read_session(&self, path: &Path) -> anyhow::Result<CanonicalSession> {
         debug!(path = %path.display(), "reading OpenCode session");
 
@@ -1223,7 +1366,7 @@ impl Provider for OpenCode {
         Ok(WrittenSession {
             paths: vec![virtual_path],
             session_id: session_id.clone(),
-            resume_command: Self::resume_spec(&session_id).display(),
+            resume_command: Self::render_resume_command(&session_id),
             backups: Vec::new(),
             warnings,
         })
@@ -1254,7 +1397,7 @@ impl Provider for OpenCode {
     }
 
     fn resume_command(&self, session_id: &str) -> String {
-        Self::resume_spec(session_id).display()
+        Self::render_resume_command(session_id)
     }
 
     fn launch_spec(&self, session_id: &str) -> Option<LaunchSpec> {
@@ -1970,5 +2113,94 @@ CREATE TABLE `project` (
             "state":{"status":"completed","input":{},"output":"file body","title":"t","metadata":{},
                      "time":{"start":1,"end":2}}})]);
         assert_eq!(content, "file body");
+    }
+
+    #[test]
+    fn native_resumable_candidates_only_accepts_active_database() {
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy_db = tmp.path().join("legacy-opencode.db");
+        let active_db = tmp.path().join("active-opencode.db");
+
+        let create_db = |db: &Path, sid: Option<&str>| {
+            let conn = Connection::open(db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, created_at INTEGER, updated_at INTEGER);
+                 CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT);",
+            )
+            .unwrap();
+            if let Some(id) = sid {
+                conn.execute(
+                    "INSERT INTO sessions (id, title, created_at, updated_at) VALUES (?1, 't', 1, 1)",
+                    [id],
+                )
+                .unwrap();
+            }
+        };
+
+        create_db(&legacy_db, Some("sess-only-in-legacy"));
+        create_db(&active_db, Some("sess-in-active"));
+
+        assert!(
+            OpenCode::native_resumable_candidates_in_db(Some(&active_db), "sess-only-in-legacy")
+                .is_empty(),
+            "session present only in legacy/inactive DB MUST NOT qualify as natively resumable"
+        );
+        assert_eq!(
+            OpenCode::native_resumable_candidates_in_db(Some(&active_db), "sess-in-active"),
+            vec![OpenCode::virtual_session_path(&active_db, "sess-in-active")]
+        );
+
+        let upstream = tmp.path().join("xdg-opencode");
+        assert_eq!(
+            OpenCode::native_active_db_path(None, Some(&upstream)),
+            Some(upstream.join("opencode.db")),
+            "unset OPENCODE_DB resolves strictly to upstream_data_dir/opencode.db"
+        );
+        assert_eq!(
+            OpenCode::native_active_db_path(Some(":memory:"), Some(&upstream)),
+            None,
+            "OPENCODE_DB=:memory: MUST return None rather than falling through to disk"
+        );
+        assert!(
+            OpenCode::resolve_target_db_path(None, Some(":memory:"), Some(&upstream)).is_err(),
+            "write_db_path MUST fail closed on OPENCODE_DB=:memory: instead of writing to disk"
+        );
+        assert_eq!(
+            OpenCode::resolve_target_db_path(Some(&active_db), Some(":memory:"), Some(&upstream))
+                .ok(),
+            Some(active_db.clone()),
+            "explicit Berth override DB matches across write_db_path and active_db_path"
+        );
+        assert_eq!(
+            OpenCode::native_active_db_path(Some("custom.db"), Some(&upstream)),
+            Some(upstream.join("custom.db"))
+        );
+        assert_eq!(
+            OpenCode::native_active_db_path(Some(&active_db.to_string_lossy()), Some(&upstream)),
+            Some(active_db.clone())
+        );
+
+        // Custom-named AND extensionless override databases (e.g.
+        // `OPENCODE_DB_PATH=/data/custom.db`, `OPENCODE_DB=history`) must
+        // round-trip cleanly through `virtual_session_path` and `parse_virtual_path`,
+        // while non-SQLite text files are still rejected.
+        let custom_locator = OpenCode::virtual_session_path(&active_db, "sess/custom-1");
+        assert_eq!(
+            OpenCode::parse_virtual_path(&custom_locator),
+            Some((active_db, "sess/custom-1".to_string()))
+        );
+        let extless_db = tmp.path().join("history");
+        create_db(&extless_db, Some("sess/extless-1"));
+        let extless_locator = OpenCode::virtual_session_path(&extless_db, "sess/extless-1");
+        assert_eq!(
+            OpenCode::parse_virtual_path(&extless_locator),
+            Some((extless_db, "sess/extless-1".to_string()))
+        );
+        let non_db = tmp.path().join("notes.txt");
+        std::fs::write(&non_db, "not a sqlite database").unwrap();
+        assert!(
+            OpenCode::parse_virtual_path(&non_db.join("sess-1")).is_none(),
+            "non-SQLite plain text file MUST NOT parse as an OpenCode virtual DB locator"
+        );
     }
 }

@@ -9,6 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use anyhow::Context as _;
 use tracing::{debug, info, warn};
 
 use crate::discovery::{ProviderRegistry, ResolvedSession, SourceHint};
@@ -126,6 +127,20 @@ pub struct ConvertOptions {
     /// caller who named no flag gets: nothing is trimmed and no loss is
     /// reported. See [`crate::budget::ContextBudget::requested`].
     pub budget: crate::budget::ContextBudget,
+    /// Optional expected `(provider_slug, canonical_session_id)` enforced right
+    /// after reading the resolved source session (before store ingestion or
+    /// writing) so record-ID provider fallback cannot silently convert a
+    /// replaced session discovered by filename suffix.
+    pub expected_source: Option<(String, String)>,
+    /// Optional recorded origin snapshot enforced via digest verification for
+    /// redirected single-file origins so a replaced file that kept the same
+    /// session ID (even with identical length and mtime) cannot bypass origin
+    /// integrity verification through provider rediscovery.
+    pub expected_origin_snapshot: Option<crate::store::OriginSnapshot>,
+    /// When `true`, [`Self::expected_origin_snapshot`] requires an exact byte
+    /// length match in addition to digest equality (used for immutable archive
+    /// copies).
+    pub expected_origin_exact_length: bool,
 }
 
 impl Default for ConvertOptions {
@@ -140,6 +155,9 @@ impl Default for ConvertOptions {
             // Trimming is something the caller asks for. A conversion nobody
             // constrained carries the whole session.
             budget: crate::budget::ContextBudget::UNLIMITED,
+            expected_source: None,
+            expected_origin_snapshot: None,
+            expected_origin_exact_length: false,
         }
     }
 }
@@ -527,6 +545,475 @@ fn message_role_label(role: &MessageRole) -> String {
     }
 }
 
+/// Returns `true` when `path` uses the shared-provider logical locator layout
+/// (`<container-file>/<session-id>`, where the parent itself is a regular file).
+/// Every other origin path is treated strictly as a single-file origin and MUST
+/// fail closed if missing, replaced, or non-regular.
+fn is_logical_container_locator(path: &Path) -> bool {
+    path.parent().is_some_and(Path::is_file)
+}
+
+/// Returns `true` when two paths refer to the same existing file on disk.
+fn paths_refer_to_same_existing_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn write_private_file_bytes(dst: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write as _;
+
+    if let Some(parent) = dst.parent() {
+        create_private_dir_all(parent).with_context(|| {
+            format!("failed creating private staging dir '{}'", parent.display())
+        })?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(dst)
+        .with_context(|| format!("failed creating private staged file '{}'", dst.display()))?;
+    f.write_all(bytes)
+        .with_context(|| format!("failed writing private staged file '{}'", dst.display()))?;
+    Ok(())
+}
+
+/// Returns `true` when `candidate` (returned by `owns_session_candidates`)
+/// matches `resolved`, handling regular session files, logical container
+/// locators (`<container-file>/<session-id>`), and bare shared-container DB
+/// files (`--source /external/opencode.db`).
+fn resolved_path_matches_native_candidate(candidate: &Path, resolved: &Path) -> bool {
+    if is_logical_container_locator(resolved) {
+        is_logical_container_locator(candidate)
+            && candidate.file_name() == resolved.file_name()
+            && match (candidate.parent(), resolved.parent()) {
+                (Some(cp), Some(rp)) => paths_refer_to_same_existing_file(cp, rp),
+                _ => false,
+            }
+    } else if is_logical_container_locator(candidate) {
+        candidate
+            .parent()
+            .is_some_and(|cp| paths_refer_to_same_existing_file(cp, resolved))
+    } else {
+        paths_refer_to_same_existing_file(candidate, resolved)
+    }
+}
+
+fn read_regular_origin_bytes(path: &Path, reject_symlink: bool) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    if reject_symlink {
+        let lmeta = std::fs::symlink_metadata(path).with_context(|| {
+            format!(
+                "failed inspecting origin session '{}' for digest verification",
+                path.display()
+            )
+        })?;
+        if !lmeta.file_type().is_file() {
+            anyhow::bail!(
+                "Resolved archived origin '{}' is a symlink or non-regular file; refusing to convert.",
+                path.display()
+            );
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    if reject_symlink {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts.open(path).with_context(|| {
+        format!(
+            "failed opening origin session '{}' for digest verification",
+            path.display()
+        )
+    })?;
+    let meta = file.metadata().with_context(|| {
+        format!(
+            "failed inspecting origin session '{}' for digest verification",
+            path.display()
+        )
+    })?;
+    if !meta.is_file() {
+        anyhow::bail!(
+            "Resolved origin '{}' is no longer a regular file; refusing to convert.",
+            path.display()
+        );
+    }
+    let mut raw_bytes = Vec::new();
+    file.read_to_end(&mut raw_bytes).with_context(|| {
+        format!(
+            "failed reading origin session '{}' for digest verification",
+            path.display()
+        )
+    })?;
+    Ok(raw_bytes)
+}
+
+fn verify_origin_state_ok(
+    path: &Path,
+    verified: crate::store::OriginState,
+    exact_length: bool,
+) -> anyhow::Result<()> {
+    let ok = if exact_length {
+        matches!(
+            verified,
+            crate::store::OriginState::Unchanged { rehashed: true }
+        )
+    } else {
+        verified.usable()
+    };
+    if !ok {
+        anyhow::bail!(
+            "Resolved origin '{}' diverged from its recorded session-store snapshot; refusing to convert a replaced conversation.",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn normal_dir_name(p: &Path) -> Option<&std::ffi::OsStr> {
+    let name = p.file_name()?;
+    if name.is_empty() || name == "." || name == ".." {
+        return None;
+    }
+    matches!(
+        Path::new(name).components().next(),
+        Some(std::path::Component::Normal(_))
+    )
+    .then_some(name)
+}
+
+#[cfg(windows)]
+fn harden_windows_private_dir(dir: &Path) -> anyhow::Result<()> {
+    use std::process::{Command, Stdio};
+
+    let sys_root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let whoami_exe = sys_root.join("System32").join("whoami.exe");
+    let icacls_exe = sys_root.join("System32").join("icacls.exe");
+
+    let whoami = Command::new(&whoami_exe)
+        .args(["/user", "/fo", "csv", "/nh"])
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| {
+            format!(
+                "failed running '{}' to determine owner SID for private staging dir",
+                whoami_exe.display()
+            )
+        })?;
+    if !whoami.status.success() {
+        anyhow::bail!(
+            "whoami /user failed (status {:?}) while hardening private staging dir '{}'",
+            whoami.status.code(),
+            dir.display()
+        );
+    }
+    let csv = String::from_utf8_lossy(&whoami.stdout);
+    let sid = csv
+        .trim()
+        .rsplit(',')
+        .next()
+        .map(|s| s.trim().trim_matches('"'))
+        .filter(|s| {
+            s.starts_with("S-1-")
+                && s.len() > 6
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'-' || b == b'S')
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "could not parse current Windows user SID from whoami output while hardening '{}'",
+                dir.display()
+            )
+        })?;
+
+    let owner_grant = format!("*{sid}:(OI)(CI)F");
+    let status = Command::new(&icacls_exe)
+        .arg(dir)
+        .args([
+            "/inheritance:r",
+            "/grant:r",
+            &owner_grant,
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)F",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| {
+            format!(
+                "failed running '{}' to harden private staging dir '{}'",
+                icacls_exe.display(),
+                dir.display()
+            )
+        })?;
+    if !status.status.success() {
+        anyhow::bail!(
+            "icacls failed (status {:?}) hardening private staging dir '{}': {}",
+            status.status.code(),
+            dir.display(),
+            String::from_utf8_lossy(&status.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+fn create_private_staging_tempdir() -> anyhow::Result<tempfile::TempDir> {
+    let mut dir_builder = tempfile::Builder::new();
+    dir_builder.prefix("berth-verified-origin-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        dir_builder.permissions(std::fs::Permissions::from_mode(0o700));
+        return dir_builder
+            .tempdir()
+            .context("failed creating private tempdir for verified origin bytes");
+    }
+    #[cfg(windows)]
+    {
+        // Prefer a user-profile staging root rather than a potentially shared
+        // `%TEMP%`, then strip inherited ACLs to a strict owner-only Protected
+        // DACL BEFORE any transcript bytes are written into the directory.
+        let base_root = std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|v| PathBuf::from(v).join("berth").join("verified-origin"))
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .filter(|v| !v.is_empty())
+                    .map(|v| PathBuf::from(v).join(".berth").join("verified-origin"))
+            });
+        let dir = if let Some(root) = base_root {
+            std::fs::create_dir_all(&root).with_context(|| {
+                format!(
+                    "failed creating private staging parent '{}'",
+                    root.display()
+                )
+            })?;
+            dir_builder
+                .tempdir_in(&root)
+                .context("failed creating private tempdir for verified origin bytes")?
+        } else {
+            dir_builder
+                .tempdir()
+                .context("failed creating private tempdir for verified origin bytes")?
+        };
+        harden_windows_private_dir(dir.path())?;
+        return Ok(dir);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        dir_builder
+            .tempdir()
+            .context("failed creating private tempdir for verified origin bytes")
+    }
+}
+
+fn copy_optional_metadata_sibling(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    use std::io::Read as _;
+
+    if dst.exists() {
+        return Ok(());
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // `O_NOFOLLOW` prevents symlink swaps; `O_NONBLOCK` ensures opening a
+        // FIFO metadata sibling never blocks before `meta.is_file()` rejects it.
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        // Avoid following symlinks on Windows as well before opening.
+        let Ok(meta) = std::fs::symlink_metadata(src) else {
+            return Ok(());
+        };
+        if !meta.file_type().is_file() {
+            return Ok(());
+        }
+    }
+    let mut file = match opts.open(src) {
+        Ok(f) => f,
+        Err(_) => return Ok(()),
+    };
+    let Ok(meta) = file.metadata() else {
+        return Ok(());
+    };
+    if !meta.is_file() {
+        return Ok(());
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("failed reading sibling metadata '{}'", src.display()))?;
+    write_private_file_bytes(dst, &bytes)
+}
+
+/// Reads an origin file (and any paired companion transcript such as Kiro
+/// `<id>.jsonl` / `messages.jsonl` or Antigravity `transcript.jsonl`) once from
+/// single open file handles, cryptographically verifies `snapshot` over those
+/// exact bytes, and stages them into an owner-only (`0700` dir / `0600` file on
+/// Unix, Protected owner-only DACL on Windows) temporary directory while
+/// uniformly preserving up to 4 ancestor directory components and optional
+/// non-transcript metadata siblings. Every provider (`read_session` and
+/// `read_session_ir`) then parses strictly from the immutable, verified private
+/// copy on both Unix and Windows with zero TOCTOU.
+fn materialize_verified_origin_bytes(
+    path: &Path,
+    snapshot: &crate::store::OriginSnapshot,
+    exact_length: bool,
+) -> anyhow::Result<(tempfile::TempDir, PathBuf)> {
+    let raw_bytes = read_regular_origin_bytes(path, exact_length)?;
+    verify_origin_state_ok(
+        path,
+        snapshot.verify_digest_bytes(&raw_bytes, exact_length),
+        exact_length,
+    )?;
+
+    let dir = create_private_staging_tempdir()?;
+
+    // Uniformly preserve up to 4 normal ancestor directory components so all
+    // directory-backed layouts (Grok `<group>/<sid>`, Cline `tasks/<id>` and
+    // `sessions/<sid>`, Kiro `sessions/<bucket>/<id>`, Antigravity
+    // `brain/<uuid>/.system_generated/logs` & `conversations`, Vibe, Factory,
+    // OpenClaw, Gemini, etc.) remain intact without per-provider replicators.
+    let mut ancestors: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut cur = path.parent();
+    while let Some(p) = cur {
+        if ancestors.len() >= 4 {
+            break;
+        }
+        if let Some(name) = normal_dir_name(p) {
+            ancestors.push(name);
+        } else {
+            break;
+        }
+        cur = p.parent();
+    }
+    let mut staged_dir = dir.path().to_path_buf();
+    for name in ancestors.into_iter().rev() {
+        staged_dir.push(name);
+    }
+    let file_name = path
+        .file_name()
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| std::ffi::OsStr::new("origin.jsonl"));
+    let staged_path = staged_dir.join(file_name);
+    write_private_file_bytes(&staged_path, &raw_bytes)?;
+
+    // Cryptographically verify and stage any companion transcript file (e.g.
+    // Kiro CLI `<id>.jsonl`, Kiro IDE `messages.jsonl`, Antigravity
+    // `transcript.jsonl`) from a single open file handle. Fail closed if a
+    // companion transcript exists on disk without a recorded digest.
+    if let Some(ref comp) = snapshot.companion {
+        let src_comp = crate::store::companion_transcript_candidate(path).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Resolved origin '{}' requires a verified companion transcript, but its companion path could not be derived.",
+                path.display()
+            )
+        })?;
+        let dst_comp =
+            crate::store::companion_transcript_candidate(&staged_path).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Failed deriving private staging path for companion transcript of '{}'.",
+                    path.display()
+                )
+            })?;
+        let comp_bytes = read_regular_origin_bytes(&src_comp, exact_length)?;
+        verify_origin_state_ok(
+            &src_comp,
+            comp.verify_digest_bytes(&comp_bytes, exact_length),
+            exact_length,
+        )?;
+        write_private_file_bytes(&dst_comp, &comp_bytes)?;
+    } else if crate::store::companion_transcript_path(path).is_some() {
+        anyhow::bail!(
+            "Resolved origin '{}' has a companion transcript file on disk without a recorded digest in the session-store snapshot; refusing to convert unverified conversation content.",
+            path.display()
+        );
+    }
+
+    // Copy optional non-transcript metadata siblings (regular non-symlink
+    // files only; never overwrites the verified primary or companion files).
+    if let Some(parent) = path.parent() {
+        for meta_name in ["summary.json", "meta.json"] {
+            copy_optional_metadata_sibling(&parent.join(meta_name), &staged_dir.join(meta_name))?;
+        }
+        if let Some(stem) = path.file_stem() {
+            let mut settings = stem.to_os_string();
+            settings.push(".settings.json");
+            copy_optional_metadata_sibling(&parent.join(&settings), &staged_dir.join(&settings))?;
+            if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                let mut meta_json = stem.to_os_string();
+                meta_json.push(".json");
+                copy_optional_metadata_sibling(
+                    &parent.join(&meta_json),
+                    &staged_dir.join(&meta_json),
+                )?;
+            }
+        }
+        if let Some(grand) = parent.parent() {
+            // Preserve Grok group-level `.cwd` marker when present.
+            if let Some(staged_group) = staged_dir.parent()
+                && staged_group.starts_with(dir.path())
+            {
+                copy_optional_metadata_sibling(&grand.join(".cwd"), &staged_group.join(".cwd"))?;
+            }
+            if matches!(
+                grand.file_name().and_then(|n| n.to_str()),
+                Some("tasks" | "sessions")
+            ) && let Some(storage_root) = grand.parent()
+                && let Some(staged_root) = staged_dir.parent().and_then(Path::parent)
+                && staged_root.starts_with(dir.path())
+            {
+                copy_optional_metadata_sibling(
+                    &storage_root.join("state").join("taskHistory.json"),
+                    &staged_root.join("state").join("taskHistory.json"),
+                )?;
+            }
+        }
+    }
+
+    Ok((dir, staged_path))
+}
+
+/// Verifies a single-file or directory-backed origin against `snapshot` and
+/// parses its canonical session (plus pre-verified structured IR when
+/// supported) exclusively from the immutable private staged copy.
+fn read_verified_origin_session(
+    provider: &dyn Provider,
+    path: &Path,
+    snapshot: &crate::store::OriginSnapshot,
+    exact_length: bool,
+) -> anyhow::Result<(CanonicalSession, Option<Option<SessionIr>>)> {
+    let (guard, staged) = materialize_verified_origin_bytes(path, snapshot, exact_length)?;
+    let mut canonical = provider.read_session(&staged)?;
+    canonical.source_path = path.to_path_buf();
+    if canonical
+        .workspace
+        .as_ref()
+        .is_some_and(|w| w.starts_with(guard.path()))
+    {
+        canonical.workspace = path.parent().map(Path::to_path_buf);
+    }
+    let ir_opt = if provider.supports_structured_read() {
+        Some(provider.read_session_ir(&staged)?)
+    } else {
+        None
+    };
+    Ok((canonical, ir_opt))
+}
+
 // ---------------------------------------------------------------------------
 // Pipeline orchestrator
 // ---------------------------------------------------------------------------
@@ -583,13 +1070,80 @@ but resume may fail until the CLI is installed.",
             "source session resolved"
         );
 
+        // Reject unsupported same-provider context budget flags BEFORE reading
+        // or ingesting the session into the store so invalid requests never
+        // mutate persistent store state.
+        if resolved.provider.slug() == target_provider.slug() && !opts.budget.is_unlimited() {
+            anyhow::bail!(
+                "Context budget options (--drop-reasoning, --max-context-tokens, --max-tool-output) only apply to cross-provider conversions; source and target are both '{}'. Choose a different target provider or omit budget flags to resume natively.",
+                target_provider.slug()
+            );
+        }
+
         // 3. Read source session into canonical IR.
-        let mut canonical = resolved.provider.read_session(&resolved.path)?;
+        // When an expected origin snapshot is supplied for a single-file source,
+        // verify its cryptographic digest and bind both canonical and structured
+        // reads (staging single-file structured providers privately, and keeping
+        // directory-backed providers in-place with pre+post byte/identity checks).
+        let (mut canonical, mut preverified_source_ir): (
+            CanonicalSession,
+            Option<(PathBuf, Option<crate::ir::SessionIr>)>,
+        ) = if let Some(ref expected_snapshot) = opts.expected_origin_snapshot
+            && !is_logical_container_locator(&resolved.path)
+        {
+            let (canonical, ir_opt) = read_verified_origin_session(
+                resolved.provider,
+                &resolved.path,
+                expected_snapshot,
+                opts.expected_origin_exact_length,
+            )?;
+            let preverified = ir_opt.map(|ir| (resolved.path.clone(), ir));
+            (canonical, preverified)
+        } else {
+            let canonical = resolved.provider.read_session(&resolved.path)?;
+            let preverified =
+                if opts.expected_source.is_some() && resolved.provider.supports_structured_read() {
+                    Some((
+                        resolved.path.clone(),
+                        resolved.provider.read_session_ir(&resolved.path)?,
+                    ))
+                } else {
+                    None
+                };
+            (canonical, preverified)
+        };
         debug!(
             messages = canonical.messages.len(),
             session_id = canonical.session_id,
             "source session read"
         );
+
+        if let Some((ref expected_provider, ref expected_session_id)) = opts.expected_source {
+            if resolved.provider.slug() != expected_provider
+                || canonical.session_id != *expected_session_id
+            {
+                anyhow::bail!(
+                    "Resolved source '{}' parsed as {} session '{}', which does not match expected {} session '{}'; refusing to convert a different conversation.",
+                    resolved.path.display(),
+                    resolved.provider.slug(),
+                    canonical.session_id,
+                    expected_provider,
+                    expected_session_id
+                );
+            }
+            if let Some((_, Some(ref ir))) = preverified_source_ir
+                && !ir.origin.native_session_id.is_empty()
+                && ir.origin.native_session_id != *expected_session_id
+            {
+                anyhow::bail!(
+                    "Structured IR for '{}' resolved session '{}', which does not match expected {} session '{}'; refusing to convert a different conversation.",
+                    resolved.path.display(),
+                    ir.origin.native_session_id,
+                    expected_provider,
+                    expected_session_id
+                );
+            }
+        }
 
         // 3b. Source selection.
         //
@@ -615,6 +1169,7 @@ but resume may fail until the CLI is installed.",
             target_provider,
             &mut resolved,
             &mut canonical,
+            &mut preverified_source_ir,
             &opts,
             &mut all_warnings,
         );
@@ -643,7 +1198,42 @@ but resume may fail until the CLI is installed.",
         // whatever the flat projection would have earned, for a conversion that
         // never happens. Predicting the wrong path is the defect the dry run
         // below was rewritten to fix, and this is the first place it occurred.
-        if !opts.enrich && resolved.provider.slug() == target_provider.slug() {
+        let same_provider = resolved.provider.slug() == target_provider.slug();
+        if same_provider && !opts.budget.is_unlimited() {
+            anyhow::bail!(
+                "Context budget options (--drop-reasoning, --max-context-tokens, --max-tool-output) only apply to cross-provider conversions; source and target are both '{}'. Choose a different target provider or omit budget flags to resume natively.",
+                target_provider.slug()
+            );
+        }
+        // Only take the no-write same-provider shortcut when the final selected
+        // source is NOT an archived store copy and (for redirected record-ID
+        // sources) points at the unique natively discoverable live session file;
+        // archived store copies and external files must restore through a
+        // verified native write (or refuse if read-only) so the native resume
+        // command never opens missing or diverged live bytes.
+        let selected_archived = selection
+            .as_ref()
+            .and_then(SourceSelection::chosen)
+            .is_some_and(|c| matches!(c.availability, crate::store::Availability::Archived));
+        let store_reselected = selection.as_ref().is_some_and(SourceSelection::overrode);
+        let explicit_shared_container_path =
+            matches!(target_provider.slug(), "opencode" | "cursor" | "aider")
+                && matches!(source_hint, Some(SourceHint::Path(_)));
+        let native_same_provider_shortcut_safe =
+            if selected_archived || opts.expected_origin_exact_length {
+                false
+            } else if opts.expected_source.is_some()
+                || store_reselected
+                || is_logical_container_locator(&resolved.path)
+                || explicit_shared_container_path
+            {
+                let candidates = target_provider.native_resumable_candidates(&canonical.session_id);
+                candidates.len() == 1
+                    && resolved_path_matches_native_candidate(&candidates[0], &resolved.path)
+            } else {
+                true
+            };
+        if same_provider && !opts.enrich && native_same_provider_shortcut_safe {
             info!("source and target provider are the same — skipping write and verify");
             all_warnings.push(
                 "Source and target provider are the same. Skipping conversion write.".to_string(),
@@ -722,7 +1312,31 @@ but resume may fail until the CLI is installed.",
         // true statement; the alternative was a higher one that was false.
         let write_opts = WriteOptions { force: opts.force };
         let budget = opts.budget;
-        let source_ir = read_source_ir(resolved.provider, &resolved.path);
+        let source_ir = match preverified_source_ir {
+            Some((verified_path, verified_ir)) if verified_path == resolved.path => Ok(verified_ir),
+            _ => read_source_ir(resolved.provider, &resolved.path),
+        };
+        if opts.expected_source.is_some() {
+            if let Err(detail) = &source_ir {
+                anyhow::bail!(
+                    "Structured IR verification failed for {} session '{}': {detail}",
+                    resolved.provider.slug(),
+                    canonical.session_id
+                );
+            }
+            if let Ok(Some(ir)) = source_ir.as_ref()
+                && !ir.origin.native_session_id.is_empty()
+                && ir.origin.native_session_id != canonical.session_id
+            {
+                anyhow::bail!(
+                    "Structured IR for '{}' resolved session '{}', which does not match {} session '{}'; refusing to convert a different conversation.",
+                    resolved.path.display(),
+                    ir.origin.native_session_id,
+                    resolved.provider.slug(),
+                    canonical.session_id
+                );
+            }
+        }
         if let Err(detail) = &source_ir {
             all_warnings.push(detail.clone());
         }
@@ -1121,6 +1735,7 @@ but resume may fail until the CLI is installed.",
         target: &dyn Provider,
         resolved: &mut ResolvedSession<'a>,
         canonical: &mut CanonicalSession,
+        preverified_source_ir: &mut Option<(PathBuf, Option<SessionIr>)>,
         opts: &ConvertOptions,
         warnings: &mut Vec<String>,
     ) -> Option<SourceSelection> {
@@ -1180,26 +1795,32 @@ but resume may fail until the CLI is installed.",
             return None;
         };
 
+        // Any explicit transformation (`--exact-source`, `--enrich`, or a
+        // non-unlimited budget such as `--drop-reasoning` / token caps) pins
+        // the named source so the store never swaps it for an earlier derived
+        // incarnation that skipped or already altered the requested content,
+        // while still keeping record lineage and derived-write registration.
+        let pin_source = opts.exact_source || opts.enrich || !opts.budget.is_unlimited();
+
         if chosen.key == named {
             debug!(record = %record.id, %named, "the store agrees with the session that was named");
             return Some(SourceSelection {
                 record_id: record.id,
                 named,
                 choice,
-                pinned: opts.exact_source,
+                pinned: pin_source,
             });
         }
 
-        // `--exact-source` stops here: the record is known, the ranking has run,
-        // and neither is allowed to change which bytes get converted. Not a
-        // warning — the caller asked for this, and a line telling them the store
-        // knows better on every single run is noise they cannot act on.
-        if opts.exact_source {
+        if pin_source {
             debug!(
                 record = %record.id,
                 %named,
                 offered = %chosen.key,
-                "exact source: the store offers another incarnation and is not taking it"
+                exact_source = opts.exact_source,
+                enrich = opts.enrich,
+                budget_unlimited = opts.budget.is_unlimited(),
+                "pinned source: the store offers another incarnation and is not taking it"
             );
             return Some(SourceSelection {
                 record_id: record.id,
@@ -1210,6 +1831,16 @@ but resume may fail until the CLI is installed.",
         }
 
         let (key, path) = (chosen.key.clone(), chosen.path.clone());
+        if crate::store::path_is_unanchored_logical_locator(&key, &path)
+            || (is_logical_container_locator(&path) && !path.is_absolute())
+        {
+            warnings.push(format!(
+                "The session store offers {key} at an unanchored relative container path '{}'; \
+                 refusing ambiguous database reselection and reading {named} as named.",
+                path.display()
+            ));
+            return None;
+        }
         let Some(provider) = self.registry.find_by_slug(&key.provider) else {
             warnings.push(format!(
                 "The session store offers {key} as a better source than {named}, but this build \
@@ -1218,16 +1849,66 @@ but resume may fail until the CLI is installed.",
             ));
             return None;
         };
-        let fresh = match provider.read_session(&path) {
-            Ok(fresh) => fresh,
-            Err(err) => {
-                warnings.push(format!(
-                    "The session store offers {key} as a better source than {named}, but it could \
-                     not be read ({err}); reading {named} as named."
-                ));
-                return None;
+        let (fresh, reselected_ir) = if let crate::store::Role::Origin { snapshot } = &chosen.role
+            && !is_logical_container_locator(&path)
+        {
+            let exact_length = matches!(chosen.availability, crate::store::Availability::Archived);
+            match read_verified_origin_session(provider, &path, snapshot, exact_length) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    warnings.push(format!(
+                        "The session store offers {key} as a better source than {named}, but its \
+                         verified origin read failed ({err}); reading {named} as named."
+                    ));
+                    return None;
+                }
             }
+        } else {
+            let fresh = match provider.read_session(&path) {
+                Ok(fresh) => fresh,
+                Err(err) => {
+                    warnings.push(format!(
+                        "The session store offers {key} as a better source than {named}, but it could \
+                         not be read ({err}); reading {named} as named."
+                    ));
+                    return None;
+                }
+            };
+            let ir_opt = if provider.supports_structured_read() {
+                match provider.read_session_ir(&path) {
+                    Ok(ir_opt) => Some(ir_opt),
+                    Err(err) => {
+                        warnings.push(format!(
+                            "The session store offers {key} as a better source than {named}, but its \
+                             structured IR could not be read ({err}); reading {named} as named."
+                        ));
+                        return None;
+                    }
+                }
+            } else {
+                None
+            };
+            (fresh, ir_opt)
         };
+        if fresh.session_id != key.provider_session_id {
+            warnings.push(format!(
+                "The session store offers {key} as a better source than {named}, but it parsed as \
+                 session '{}'; reading {named} as named.",
+                fresh.session_id
+            ));
+            return None;
+        }
+        if let Some(Some(ref ir)) = reselected_ir
+            && !ir.origin.native_session_id.is_empty()
+            && ir.origin.native_session_id != key.provider_session_id
+        {
+            warnings.push(format!(
+                "The session store offers {key} as a better source than {named}, but its \
+                 structured IR parsed as session '{}'; reading {named} as named.",
+                ir.origin.native_session_id
+            ));
+            return None;
+        }
 
         info!(
             record = %record.id,
@@ -1235,6 +1916,11 @@ but resume may fail until the CLI is installed.",
             chosen = %key,
             "the store chose a different source for this target"
         );
+        if let Some(ir_opt) = reselected_ir {
+            *preverified_source_ir = Some((path.clone(), ir_opt));
+        } else {
+            *preverified_source_ir = None;
+        }
         *resolved = ResolvedSession { provider, path };
         *canonical = fresh;
         Some(SourceSelection {
@@ -3502,5 +4188,427 @@ mod tests {
                 msg.content
             );
         }
+    }
+
+    #[test]
+    fn materialize_verified_origin_bytes_enforces_private_permissions_and_missing_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("rollout-private.jsonl");
+        std::fs::write(&origin, b"{\"type\":\"session_meta\"}\n").unwrap();
+        let snap = crate::store::OriginSnapshot::of(&origin).unwrap();
+
+        let (guard, staged) = materialize_verified_origin_bytes(&origin, &snap, true)
+            .expect("valid origin stages cleanly");
+        assert_eq!(
+            std::fs::read(&staged).unwrap(),
+            std::fs::read(&origin).unwrap()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir_mode = std::fs::metadata(guard.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "staging tempdir MUST be owner-only 0700");
+            assert_eq!(
+                file_mode, 0o600,
+                "staged origin file MUST be owner-only 0600"
+            );
+        }
+        drop(guard);
+
+        // Once the single-file origin disappears (e.g. during pathname transition),
+        // staging MUST fail closed instead of skipping digest verification!
+        std::fs::remove_file(&origin).unwrap();
+        assert!(!is_logical_container_locator(&origin));
+        assert!(
+            materialize_verified_origin_bytes(&origin, &snap, false).is_err(),
+            "missing single-file origin must fail closed"
+        );
+    }
+
+    #[test]
+    fn read_verified_origin_session_preserves_grok_cline_and_kiro_layouts() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Grok: `<group>/<session_id>/updates.jsonl` + sibling `summary.json`,
+        //    and fallback to parent dir name when `summary.json` is absent.
+        let grok_dir = tmp.path().join("grok-group/sess-grok-summary");
+        std::fs::create_dir_all(&grok_dir).unwrap();
+        let grok_updates = grok_dir.join("updates.jsonl");
+        let grok_body = concat!(
+            r#"{"timestamp":1737100001,"method":"session/update","params":{"sessionId":"grok-summary-id-1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"hello grok"}}}}"#,
+            "\n",
+            r#"{"timestamp":1737100002,"method":"session/update","params":{"sessionId":"grok-summary-id-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi user"}}}}"#,
+            "\n",
+        );
+        std::fs::write(&grok_updates, grok_body).unwrap();
+        std::fs::write(
+            grok_dir.join("summary.json"),
+            r#"{"info":{"id":"grok-summary-id-1","cwd":"/work/grok"}}"#,
+        )
+        .unwrap();
+        let grok_snap = crate::store::OriginSnapshot::of(&grok_updates).unwrap();
+        let (grok_sess, grok_ir) = read_verified_origin_session(
+            &crate::providers::grok::Grok,
+            &grok_updates,
+            &grok_snap,
+            false,
+        )
+        .expect("read verified grok with summary.json");
+        assert!(grok_ir.is_none());
+        assert_eq!(grok_sess.session_id, "grok-summary-id-1");
+        assert_eq!(grok_sess.workspace, Some(PathBuf::from("/work/grok")));
+        assert_eq!(grok_sess.messages.len(), 2);
+
+        let grok_no_sum_dir = tmp.path().join("grok-group/sess-grok-dir-fallback");
+        std::fs::create_dir_all(&grok_no_sum_dir).unwrap();
+        let grok_no_sum = grok_no_sum_dir.join("updates.jsonl");
+        std::fs::copy(&grok_updates, &grok_no_sum).unwrap();
+        let grok_snap2 = crate::store::OriginSnapshot::of(&grok_no_sum).unwrap();
+        let (grok_sess2, _) = read_verified_origin_session(
+            &crate::providers::grok::Grok,
+            &grok_no_sum,
+            &grok_snap2,
+            false,
+        )
+        .expect("read verified grok without summary");
+        assert_eq!(grok_sess2.session_id, "sess-grok-dir-fallback");
+        assert_eq!(grok_sess2.messages.len(), 2);
+
+        // Tampered digest fails closed on directory-backed providers too!
+        let mut tampered_grok = grok_body.replace("hello grok", "tampered!!");
+        if tampered_grok.len() != grok_body.len() {
+            tampered_grok.truncate(grok_body.len());
+        }
+        std::fs::write(&grok_no_sum, tampered_grok).unwrap();
+        assert!(
+            read_verified_origin_session(
+                &crate::providers::grok::Grok,
+                &grok_no_sum,
+                &grok_snap2,
+                false,
+            )
+            .is_err(),
+            "tampered directory-backed origin MUST fail digest verification"
+        );
+
+        // 2. Cline: both `tasks/<taskId>/api_conversation_history.json` +
+        //    `state/taskHistory.json` AND `sessions/<sid>/<sid>.messages.json`.
+        let cline_root = tmp.path().join("cline-root");
+        let cline_task_dir = cline_root.join("tasks/task-123");
+        let cline_state_dir = cline_root.join("state");
+        std::fs::create_dir_all(&cline_task_dir).unwrap();
+        std::fs::create_dir_all(&cline_state_dir).unwrap();
+        let cline_api = cline_task_dir.join("api_conversation_history.json");
+        std::fs::write(
+            &cline_api,
+            r#"[{"role":"user","content":"hello cline"},{"role":"assistant","content":"hi back"}]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            cline_state_dir.join("taskHistory.json"),
+            r#"[{"id":"task-123","ts":1737100000000,"task":"Cline Task Title","cwdOnTaskInitialization":"/work/cline"}]"#,
+        )
+        .unwrap();
+        let cline_snap = crate::store::OriginSnapshot::of(&cline_api).unwrap();
+        let (cline_sess, _) = read_verified_origin_session(
+            &crate::providers::cline::Cline,
+            &cline_api,
+            &cline_snap,
+            false,
+        )
+        .expect("read verified cline task");
+        assert_eq!(cline_sess.session_id, "task-123");
+        assert_eq!(cline_sess.messages.len(), 2);
+
+        let cline_sess_dir = cline_root.join("sessions/sess-456");
+        std::fs::create_dir_all(&cline_sess_dir).unwrap();
+        let cline_msgs = cline_sess_dir.join("sess-456.messages.json");
+        std::fs::write(
+            &cline_msgs,
+            r#"[{"role":"user","content":"hello current cline"},{"role":"assistant","content":"hi current"}]"#,
+        )
+        .unwrap();
+        let cline_snap2 = crate::store::OriginSnapshot::of(&cline_msgs).unwrap();
+        let (cline_sess2, _) = read_verified_origin_session(
+            &crate::providers::cline::Cline,
+            &cline_msgs,
+            &cline_snap2,
+            false,
+        )
+        .expect("read verified cline current session");
+        assert_eq!(cline_sess2.session_id, "sess-456");
+        assert_eq!(cline_sess2.messages.len(), 2);
+
+        // 3. Kiro: both flat CLI `<id>.json` + sibling `<id>.jsonl` AND bucketed
+        //    IDE `sessions/<bucket>/<id>/session.json` + sibling `messages.jsonl`.
+        let fixtures_kiro = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/kiro");
+        let kiro_cli_dir = tmp.path().join("kiro/sessions/cli");
+        std::fs::create_dir_all(&kiro_cli_dir).unwrap();
+        let kiro_cli_id = "0a5376f2-7e2f-4981-bcbc-67195586604a";
+        let kiro_anchor = kiro_cli_dir.join(format!("{kiro_cli_id}.json"));
+        std::fs::copy(
+            fixtures_kiro.join(format!("{kiro_cli_id}.json")),
+            &kiro_anchor,
+        )
+        .unwrap();
+        std::fs::copy(
+            fixtures_kiro.join(format!("{kiro_cli_id}.jsonl")),
+            kiro_cli_dir.join(format!("{kiro_cli_id}.jsonl")),
+        )
+        .unwrap();
+        let kiro_snap = crate::store::OriginSnapshot::of(&kiro_anchor).unwrap();
+        let (kiro_sess, _) = read_verified_origin_session(
+            &crate::providers::kiro::Kiro,
+            &kiro_anchor,
+            &kiro_snap,
+            false,
+        )
+        .expect("read verified kiro cli with sibling jsonl");
+        assert_eq!(kiro_sess.session_id, kiro_cli_id);
+        assert!(
+            kiro_sess.messages.len() >= 2,
+            "verified Kiro CLI session must preserve sibling jsonl messages"
+        );
+
+        let kiro_ide_dir = tmp
+            .path()
+            .join("kiro/sessions/bucket-abc/sess_9c1f4c2e-6b0a-4f71-8a55-2f0d7b3ac914");
+        std::fs::create_dir_all(&kiro_ide_dir).unwrap();
+        let kiro_ide_anchor = kiro_ide_dir.join("session.json");
+        std::fs::copy(fixtures_kiro.join("ide_session.json"), &kiro_ide_anchor).unwrap();
+        std::fs::copy(
+            fixtures_kiro.join("ide_messages.jsonl"),
+            kiro_ide_dir.join("messages.jsonl"),
+        )
+        .unwrap();
+        let kiro_snap2 = crate::store::OriginSnapshot::of(&kiro_ide_anchor).unwrap();
+        let (kiro_sess2, _) = read_verified_origin_session(
+            &crate::providers::kiro::Kiro,
+            &kiro_ide_anchor,
+            &kiro_snap2,
+            false,
+        )
+        .expect("read verified kiro ide with sibling messages.jsonl");
+        assert_eq!(
+            kiro_sess2.session_id,
+            "sess_9c1f4c2e-6b0a-4f71-8a55-2f0d7b3ac914"
+        );
+        assert!(
+            kiro_sess2.messages.len() >= 2,
+            "verified Kiro IDE session must preserve sibling messages.jsonl"
+        );
+        assert!(
+            kiro_snap.companion.is_some() && kiro_snap2.companion.is_some(),
+            "Kiro OriginSnapshot MUST capture companion journal digests"
+        );
+
+        // Tampering ONLY Kiro CLI `<id>.jsonl` or Kiro IDE `messages.jsonl`
+        // (leaving the metadata anchor `.json` untouched and preserving exact
+        // byte length) MUST fail closed!
+        let cli_journal = kiro_cli_dir.join(format!("{kiro_cli_id}.jsonl"));
+        let mut cli_bytes = std::fs::read(&cli_journal).unwrap();
+        assert!(!cli_bytes.is_empty());
+        cli_bytes[0] = if cli_bytes[0] == b'{' { b' ' } else { b'{' };
+        std::fs::write(&cli_journal, &cli_bytes).unwrap();
+        assert!(
+            read_verified_origin_session(
+                &crate::providers::kiro::Kiro,
+                &kiro_anchor,
+                &kiro_snap,
+                false,
+            )
+            .is_err(),
+            "tampered Kiro CLI companion .jsonl MUST fail closed even with untouched .json anchor"
+        );
+
+        let ide_journal = kiro_ide_dir.join("messages.jsonl");
+        let mut ide_bytes = std::fs::read(&ide_journal).unwrap();
+        assert!(!ide_bytes.is_empty());
+        ide_bytes[0] = if ide_bytes[0] == b'{' { b' ' } else { b'{' };
+        std::fs::write(&ide_journal, &ide_bytes).unwrap();
+        assert!(
+            read_verified_origin_session(
+                &crate::providers::kiro::Kiro,
+                &kiro_ide_anchor,
+                &kiro_snap2,
+                false,
+            )
+            .is_err(),
+            "tampered Kiro IDE companion messages.jsonl MUST fail closed even with untouched session.json"
+        );
+
+        // Legacy/unrecorded snapshot missing `companion` digest MUST also fail
+        // closed when a companion journal file exists on disk!
+        let mut legacy_snap = kiro_snap2.clone();
+        legacy_snap.companion = None;
+        assert!(
+            read_verified_origin_session(
+                &crate::providers::kiro::Kiro,
+                &kiro_ide_anchor,
+                &legacy_snap,
+                false,
+            )
+            .is_err(),
+            "Kiro origin with companion journal on disk but no companion digest MUST fail closed"
+        );
+
+        // 4. Archived companion recovery (Kiro CLI + Kiro IDE): `OriginPolicy::Archive`
+        //    must copy both primary anchor and companion journal so deleting the live
+        //    origin still allows verified exact-length recovery of all messages!
+        let archive_store = crate::store::Store::open_at(tmp.path().join("kiro-archive-store"))
+            .expect("open archive store");
+        let kiro_cli_dir2 = tmp.path().join("kiro-arch-cli");
+        std::fs::create_dir_all(&kiro_cli_dir2).unwrap();
+        let kiro_cli_anchor2 = kiro_cli_dir2.join(format!("{kiro_cli_id}.json"));
+        let kiro_cli_journal2 = kiro_cli_dir2.join(format!("{kiro_cli_id}.jsonl"));
+        std::fs::copy(
+            fixtures_kiro.join(format!("{kiro_cli_id}.json")),
+            &kiro_cli_anchor2,
+        )
+        .unwrap();
+        std::fs::copy(
+            fixtures_kiro.join(format!("{kiro_cli_id}.jsonl")),
+            &kiro_cli_journal2,
+        )
+        .unwrap();
+        let kiro_cli_rec = archive_store
+            .ingest_origin(
+                &crate::store::SessionKey::new("kiro", kiro_cli_id),
+                &kiro_cli_anchor2,
+                crate::store::OriginPolicy::Archive,
+            )
+            .expect("archive kiro cli origin");
+        std::fs::remove_file(&kiro_cli_anchor2).unwrap();
+        std::fs::remove_file(&kiro_cli_journal2).unwrap();
+        let kiro_cli_arch_path = archive_store
+            .archived_origin_path(&kiro_cli_rec)
+            .expect("archived kiro cli path");
+        let kiro_cli_arch_snap = match &kiro_cli_rec.origin().unwrap().role {
+            crate::store::Role::Origin { snapshot } => snapshot.clone(),
+            _ => unreachable!(),
+        };
+        let (kiro_cli_restored, _) = read_verified_origin_session(
+            &crate::providers::kiro::Kiro,
+            &kiro_cli_arch_path,
+            &kiro_cli_arch_snap,
+            true,
+        )
+        .expect("archived kiro cli MUST recover all messages after live deletion");
+        assert_eq!(kiro_cli_restored.session_id, kiro_cli_id);
+        assert!(kiro_cli_restored.messages.len() >= 2);
+
+        // Rearchiving the same Kiro CLI anchor after its live companion journal
+        // disappears MUST create a clean new generation with no stale journal
+        // bytes left behind so exact-length verification still succeeds!
+        let kiro_cli_anchor3 = kiro_cli_dir2.join(format!("{kiro_cli_id}.json"));
+        std::fs::copy(
+            fixtures_kiro.join(format!("{kiro_cli_id}.json")),
+            &kiro_cli_anchor3,
+        )
+        .unwrap();
+        let rearchived = archive_store
+            .ingest_origin(
+                &crate::store::SessionKey::new("kiro", kiro_cli_id),
+                &kiro_cli_anchor3,
+                crate::store::OriginPolicy::Archive,
+            )
+            .expect("rearchive kiro cli without companion");
+        let rearch_path = archive_store
+            .archived_origin_path(&rearchived)
+            .expect("rearchived kiro cli path");
+        let rearch_snap = match &rearchived.origin().unwrap().role {
+            crate::store::Role::Origin { snapshot } => snapshot.clone(),
+            _ => unreachable!(),
+        };
+        assert!(
+            rearch_snap.companion.is_none(),
+            "rearchived origin without live companion must record companion: None"
+        );
+        assert!(
+            crate::store::companion_transcript_path(&rearch_path).is_none(),
+            "fresh archive generation MUST NOT retain stale companion journal from earlier archive"
+        );
+        assert_eq!(
+            rearch_snap.verify_digest(&rearch_path, true),
+            crate::store::OriginState::Unchanged { rehashed: true },
+            "rearchived origin without companion MUST pass exact-length verification cleanly"
+        );
+        let (kiro_rearch_sess, _) = read_verified_origin_session(
+            &crate::providers::kiro::Kiro,
+            &rearch_path,
+            &rearch_snap,
+            true,
+        )
+        .expect("rearchived kiro cli without companion must read cleanly");
+        assert_eq!(kiro_rearch_sess.session_id, kiro_cli_id);
+
+        let kiro_ide_dir2 = tmp
+            .path()
+            .join("kiro-arch-ide/sessions/b1/sess_9c1f4c2e-6b0a-4f71-8a55-2f0d7b3ac914");
+        std::fs::create_dir_all(&kiro_ide_dir2).unwrap();
+        let kiro_ide_anchor2 = kiro_ide_dir2.join("session.json");
+        let kiro_ide_journal2 = kiro_ide_dir2.join("messages.jsonl");
+        std::fs::copy(fixtures_kiro.join("ide_session.json"), &kiro_ide_anchor2).unwrap();
+        std::fs::copy(fixtures_kiro.join("ide_messages.jsonl"), &kiro_ide_journal2).unwrap();
+        let kiro_ide_rec = archive_store
+            .ingest_origin(
+                &crate::store::SessionKey::new("kiro", "sess_9c1f4c2e-6b0a-4f71-8a55-2f0d7b3ac914"),
+                &kiro_ide_anchor2,
+                crate::store::OriginPolicy::Archive,
+            )
+            .expect("archive kiro ide origin");
+        std::fs::remove_file(&kiro_ide_anchor2).unwrap();
+        std::fs::remove_file(&kiro_ide_journal2).unwrap();
+        let kiro_ide_arch_path = archive_store
+            .archived_origin_path(&kiro_ide_rec)
+            .expect("archived kiro ide path");
+        let kiro_ide_arch_snap = match &kiro_ide_rec.origin().unwrap().role {
+            crate::store::Role::Origin { snapshot } => snapshot.clone(),
+            _ => unreachable!(),
+        };
+        let (kiro_ide_restored, _) = read_verified_origin_session(
+            &crate::providers::kiro::Kiro,
+            &kiro_ide_arch_path,
+            &kiro_ide_arch_snap,
+            true,
+        )
+        .expect("archived kiro ide MUST recover all messages after live deletion");
+        assert_eq!(
+            kiro_ide_restored.session_id,
+            "sess_9c1f4c2e-6b0a-4f71-8a55-2f0d7b3ac914"
+        );
+        assert!(kiro_ide_restored.messages.len() >= 2);
+
+        // 5. Logical container locator candidate matching: `<db_a>/<sid>` MUST
+        //    match `<db_a>/<sid>` and REJECT `<db_b>/<sid>` or `<db_a>/<other>`.
+        let db_a = tmp.path().join("opencode-a.db");
+        let db_b = tmp.path().join("opencode-b.db");
+        std::fs::write(&db_a, b"sqlite-a").unwrap();
+        std::fs::write(&db_b, b"sqlite-b").unwrap();
+        let loc_a = db_a.join("sess-logical-1");
+        let loc_b = db_b.join("sess-logical-1");
+        let loc_a_other = db_a.join("sess-logical-2");
+        assert!(is_logical_container_locator(&loc_a));
+        assert!(resolved_path_matches_native_candidate(&loc_a, &loc_a));
+        assert!(
+            !resolved_path_matches_native_candidate(&loc_b, &loc_a),
+            "logical container in different DB MUST NOT satisfy same-provider shortcut"
+        );
+        assert!(
+            !resolved_path_matches_native_candidate(&loc_a_other, &loc_a),
+            "logical container with different session ID MUST NOT match"
+        );
+        // Bare database path (`--source /external/opencode.db`) compared against
+        // native `<active_db>/<sid>`: matches ONLY when it is the same DB file!
+        assert!(resolved_path_matches_native_candidate(&loc_a, &db_a));
+        assert!(
+            !resolved_path_matches_native_candidate(&loc_b, &db_a),
+            "bare external DB path MUST NOT satisfy same-provider shortcut for a different native DB"
+        );
     }
 }

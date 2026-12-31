@@ -38,8 +38,8 @@ use sha2::{Digest, Sha256};
 
 use crate::vm::apple_vz::AppleVzBackend;
 use crate::vm::backend::{
-    AccountVmSpec, HostVmCapabilities, MemoryPolicy, VmBackend, VmError, VmHandle, WarmVmInfo,
-    encode_hex,
+    AccountVmSpec, HostVmCapabilities, MemoryPolicy, ShutdownOutcome, VmBackend, VmError, VmHandle,
+    WarmVmInfo, encode_hex,
 };
 use crate::vm::firecracker::FirecrackerBackend;
 #[cfg(unix)]
@@ -314,6 +314,8 @@ pub enum UnixVmHostResponse {
     Ok,
     VmStopped {
         vm_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        forced: Option<bool>,
     },
     VmList {
         vms: Vec<WarmVmInfo>,
@@ -1397,9 +1399,13 @@ impl UnixDaemonState {
                     ),
                 };
             }
+            // Metadata-only persisted cleanup (no live graceful hypervisor exit
+            // observed — e.g. VM already absent or reaped after a crash): emit
+            // `forced: None` so callers NEVER classify this as GracefulConfirmed!
             return match self.remove_warm_registry(vm_id) {
                 Ok(true) => UnixVmHostResponse::VmStopped {
                     vm_id: vm_id.to_string(),
+                    forced: None,
                 },
                 Ok(false) => UnixVmHostResponse::Error {
                     message: format!("VM '{vm_id}' is not managed by this daemon"),
@@ -1437,16 +1443,21 @@ impl UnixDaemonState {
 
         self.close_hub(vm_id);
 
-        let res = if force {
-            self.backend.force_kill(&handle)
+        let res: Result<bool, VmError> = if force {
+            self.backend.force_kill(&handle).map(|()| true)
         } else {
-            self.backend
-                .shutdown_graceful(&handle, fstrim, grace)
-                .or_else(|_| self.backend.force_kill(&handle))
+            match self
+                .backend
+                .shutdown_graceful_outcome_for_owner(&handle, fstrim, grace, None)
+            {
+                Ok(ShutdownOutcome::Graceful) => Ok(false),
+                Ok(ShutdownOutcome::Forced) => Ok(true),
+                Err(_) => self.backend.force_kill(&handle).map(|()| true),
+            }
         };
 
         match res {
-            Ok(()) => {
+            Ok(was_forced) => {
                 let removed = self
                     .vms
                     .lock()
@@ -1468,6 +1479,7 @@ impl UnixDaemonState {
                 }
                 UnixVmHostResponse::VmStopped {
                     vm_id: vm_id.to_string(),
+                    forced: Some(was_forced),
                 }
             }
             Err(err) => UnixVmHostResponse::Error {
@@ -1541,6 +1553,7 @@ impl UnixDaemonState {
                         prewarmed: entry.prewarmed,
                         has_unpreserved_projection,
                         control_endpoint: Some(entry.handle.control_endpoint.clone()),
+                        home_disk_path: Some(entry.spec.layers.home_disk_path.clone()),
                     });
                 }
                 Err(std::sync::TryLockError::WouldBlock) => {
@@ -1571,6 +1584,7 @@ impl UnixDaemonState {
                             prewarmed: entry.prewarmed,
                             has_unpreserved_projection,
                             control_endpoint: Some(entry.handle.control_endpoint.clone()),
+                            home_disk_path: Some(entry.spec.layers.home_disk_path.clone()),
                         });
                     }
                 }
@@ -1611,6 +1625,7 @@ impl UnixDaemonState {
                 prewarmed: false,
                 has_unpreserved_projection,
                 control_endpoint: None,
+                home_disk_path: Some(rec.spec.layers.home_disk_path.clone()),
             });
         }
         out.sort_by(|a, b| a.vm_id.cmp(&b.vm_id));
@@ -1895,9 +1910,10 @@ fn confirm_unix_guest_shutdown_via_hub(
         transport.close().await;
         let _ = serve_task.await;
         if let Err(crate::vm::transport::ShutdownWaitError::UnpreservedData(ref reason)) = outcome {
-            let _ = crate::vm::write_unpreserved_projection_marker(
+            let _ = crate::vm::write_unpreserved_projection_marker_with_runtime(
                 home_disk_path,
                 &handle.vm_id,
+                Some(&handle.runtime_id),
                 reason,
             );
         }
@@ -1950,9 +1966,10 @@ fn confirm_unix_guest_shutdown_before_exit(
         }
         transport.close().await;
         if let Some(reason) = refusal {
-            let _ = crate::vm::write_unpreserved_projection_marker(
+            let _ = crate::vm::write_unpreserved_projection_marker_with_runtime(
                 home_disk_path,
                 &handle.vm_id,
+                Some(&handle.runtime_id),
                 &reason,
             );
         }
@@ -2948,6 +2965,17 @@ impl VmBackend for UnixVmHostBackend {
         grace: Duration,
         session_owner_token: Option<&str>,
     ) -> Result<(), VmError> {
+        self.shutdown_graceful_outcome_for_owner(handle, fstrim, grace, session_owner_token)
+            .map(|_| ())
+    }
+
+    fn shutdown_graceful_outcome_for_owner(
+        &self,
+        handle: &VmHandle,
+        fstrim: bool,
+        grace: Duration,
+        session_owner_token: Option<&str>,
+    ) -> Result<ShutdownOutcome, VmError> {
         let grace_ms = u64::try_from(grace.as_millis()).unwrap_or(5_000);
         match self.send_rpc(&UnixVmHostRequest::ShutdownVm {
             vm_id: handle.vm_id.clone(),
@@ -2958,7 +2986,13 @@ impl VmBackend for UnixVmHostBackend {
             session_owner_token: session_owner_token.map(str::to_string),
             expected_runtime_id: (!handle.runtime_id.is_empty()).then(|| handle.runtime_id.clone()),
         })? {
-            UnixVmHostResponse::VmStopped { .. } => Ok(()),
+            // Fail closed against legacy daemons that omit `forced`: only clear
+            // durable markers when the daemon affirmatively reports `forced == Some(false)`.
+            UnixVmHostResponse::VmStopped {
+                forced: Some(false),
+                ..
+            } => Ok(ShutdownOutcome::Graceful),
+            UnixVmHostResponse::VmStopped { .. } => Ok(ShutdownOutcome::Forced),
             UnixVmHostResponse::Error { message } => {
                 let lower = message.to_ascii_lowercase();
                 if lower.contains("is busy") || lower.contains("runtime_id mismatch") {

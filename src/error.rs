@@ -17,6 +17,50 @@ pub struct Candidate {
     pub path: PathBuf,
 }
 
+/// Formats [`AgsError::AmbiguousSessionId`] truthfully for both cross-provider
+/// and intra-provider collisions (never repeating `codex, codex` or suggesting
+/// `--source <alias>` when all matches already belong to one provider).
+fn format_ambiguous_session_id(session_id: &str, candidates: &[Candidate]) -> String {
+    let mut unique_providers: Vec<&str> = Vec::new();
+    for c in candidates {
+        if !unique_providers.contains(&c.provider.as_str()) {
+            unique_providers.push(c.provider.as_str());
+        }
+    }
+    if unique_providers.len() == 1 {
+        let provider = unique_providers[0];
+        const MAX_PREVIEW: usize = 3;
+        let mut names: Vec<String> = candidates
+            .iter()
+            .take(MAX_PREVIEW)
+            .map(|c| {
+                c.path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| c.path.display().to_string())
+            })
+            .collect();
+        names.sort();
+        let preview = if candidates.len() > MAX_PREVIEW {
+            format!(
+                "{}, +{} more",
+                names.join(", "),
+                candidates.len() - MAX_PREVIEW
+            )
+        } else {
+            names.join(", ")
+        };
+        format!(
+            "Session '{session_id}' matched multiple {provider} sessions ({preview}). Pass a longer session ID or use --source <file-path> to disambiguate."
+        )
+    } else {
+        format!(
+            "Session '{session_id}' found in multiple providers: {}. Use --source <alias> to choose.",
+            unique_providers.join(", ")
+        )
+    }
+}
+
 /// Errors that ags surfaces to the user.
 ///
 /// Every variant carries enough context to render an actionable message
@@ -33,11 +77,8 @@ pub enum AgsError {
         sessions_scanned: usize,
     },
 
-    /// Session ID matched in multiple providers — user must disambiguate.
-    #[error(
-        "Session '{session_id}' found in multiple providers: {}. Use --source <alias> to choose.",
-        candidates.iter().map(|c| c.provider.as_str()).collect::<Vec<_>>().join(", ")
-    )]
+    /// Session ID matched multiple sessions — user must disambiguate.
+    #[error("{}", format_ambiguous_session_id(.session_id, .candidates))]
     AmbiguousSessionId {
         session_id: String,
         candidates: Vec<Candidate>,
@@ -151,6 +192,72 @@ mod tests {
         assert!(msg.contains("claude-code"));
         assert!(msg.contains("codex"));
         assert!(msg.contains("--source"));
+    }
+
+    #[test]
+    fn ambiguous_session_id_intra_provider_display() {
+        let err = AgsError::AmbiguousSessionId {
+            session_id: "aaaa".to_string(),
+            candidates: vec![
+                Candidate {
+                    provider: "codex".to_string(),
+                    path: PathBuf::from(
+                        "/private/home/.codex/sessions/2026/12/30/rollout-2026-12-30T01-00-00-1111aaaa.jsonl",
+                    ),
+                },
+                Candidate {
+                    provider: "codex".to_string(),
+                    path: PathBuf::from(
+                        "/private/home/.codex/sessions/2026/12/30/rollout-2026-12-30T02-00-00-2222aaaa.jsonl",
+                    ),
+                },
+            ],
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("aaaa"), "msg: {msg}");
+        assert!(msg.contains("multiple codex sessions"), "msg: {msg}");
+        assert!(
+            !msg.contains("codex, codex"),
+            "must not duplicate provider: {msg}"
+        );
+        assert!(
+            !msg.contains("Use --source <alias>"),
+            "must not suggest --source <alias> for same-provider collision: {msg}"
+        );
+        assert!(msg.contains("--source <file-path>"), "msg: {msg}");
+        assert!(msg.contains("1111aaaa.jsonl"), "msg: {msg}");
+        assert!(msg.contains("2222aaaa.jsonl"), "msg: {msg}");
+        assert!(
+            !msg.contains("/private/home"),
+            "should avoid dumping private directory prefix: {msg}"
+        );
+    }
+
+    #[test]
+    fn ambiguous_session_id_multi_provider_dedups_slugs() {
+        let err = AgsError::AmbiguousSessionId {
+            session_id: "aaaa".to_string(),
+            candidates: vec![
+                Candidate {
+                    provider: "codex".to_string(),
+                    path: PathBuf::from("/tmp/rollout-1-aaaa.jsonl"),
+                },
+                Candidate {
+                    provider: "codex".to_string(),
+                    path: PathBuf::from("/tmp/rollout-2-aaaa.jsonl"),
+                },
+                Candidate {
+                    provider: "claude-code".to_string(),
+                    path: PathBuf::from("/tmp/aaaa.jsonl"),
+                },
+            ],
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("found in multiple providers: codex, claude-code"),
+            "msg: {msg}"
+        );
+        assert!(!msg.contains("codex, codex"), "msg: {msg}");
     }
 
     #[test]

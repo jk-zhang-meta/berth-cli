@@ -374,6 +374,11 @@ pub struct WarmVmInfo {
     pub has_unpreserved_projection: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_endpoint: Option<String>,
+    /// Authoritative host-side path to the VM's persistent home disk reported
+    /// by the managing daemon (used by `vm stop` to verify `--store-dir` lock
+    /// and marker ownership before initiating non-forced shutdown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_disk_path: Option<PathBuf>,
 }
 
 /// Coherent point-in-time strategy snapshot used by [`VmManager::acquire_session`]
@@ -385,6 +390,14 @@ pub struct VmHostStrategySnapshot {
     pub multi_session_vmhost: bool,
     pub owns_vm_lifetime_disk_lock: bool,
     pub manages_writable_root_clone: bool,
+}
+
+/// Reports whether a backend graceful-shutdown request completed cleanly
+/// without escalating to forced hypervisor termination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownOutcome {
+    Graceful,
+    Forced,
 }
 
 /// Compact platform-agnostic Micro-VM hypervisor seam.
@@ -537,6 +550,23 @@ pub trait VmBackend: Send + Sync {
         _session_owner_token: Option<&str>,
     ) -> Result<(), VmError> {
         self.shutdown_graceful(handle, fstrim, grace)
+    }
+
+    /// Requests graceful shutdown and reports whether termination completed
+    /// cleanly (`ShutdownOutcome::Graceful`) or escalated internally to forced
+    /// kill/termination (`ShutdownOutcome::Forced`). Production backends that
+    /// may escalate internally (or talk to daemons that may escalate) MUST
+    /// override this method so callers never clear durable projection markers
+    /// after forced termination.
+    fn shutdown_graceful_outcome_for_owner(
+        &self,
+        handle: &VmHandle,
+        fstrim: bool,
+        grace: Duration,
+        session_owner_token: Option<&str>,
+    ) -> Result<ShutdownOutcome, VmError> {
+        self.shutdown_graceful_for_owner(handle, fstrim, grace, session_owner_token)?;
+        Ok(ShutdownOutcome::Graceful)
     }
 
     /// Cancels a non-running `Persisted` warm-VM registry entry ONLY — under

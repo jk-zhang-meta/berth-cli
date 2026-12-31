@@ -218,6 +218,7 @@ impl VmBackend for FakeVmBackend {
                 )
                 .is_some(),
                 control_endpoint: Some(entry.handle.control_endpoint.clone()),
+                home_disk_path: Some(entry.spec.layers.home_disk_path.clone()),
             });
         }
         out.sort_by(|a, b| a.vm_id.cmp(&b.vm_id));

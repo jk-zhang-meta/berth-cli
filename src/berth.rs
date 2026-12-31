@@ -29,9 +29,13 @@ const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_STATUS_HTTP_TIMEOUT: Duration = Duration::from_secs(4);
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const AUTO_ZONE_CACHE_TTL_SECS: u64 = 300;
+const AUTO_ZONE_ENDPOINTS_TTL_SECS: u64 = 24 * 3600;
 const AUTO_ZONE_PROBE_PLAN_TIMEOUT: Duration = Duration::from_secs(3);
 const AUTO_ZONE_PING_TIMEOUT: Duration = Duration::from_millis(1200);
+const AUTO_ZONE_STRAGGLER_GRACE: Duration = Duration::from_millis(180);
+const AUTO_ZONE_FAILOVER_RELEASE_TIMEOUT: Duration = Duration::from_secs(3);
 const AUTO_ZONE_CACHE_FILE: &str = "auto-zone-cache.json";
+const PUBLIC_AUTO_FALLBACK_ZONES: &[&str] = &["cn_mainland", "overseas"];
 const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BHE1_LINE_BYTES: usize = 4096;
 
@@ -2111,8 +2115,10 @@ fn execute_http_once_with_deadline(
         let n = reader
             .read_line(&mut line)
             .map_err(|e| BerthError::Transport(format!("HTTP header read failed: {e}")))?;
-        if n == 0 {
-            break;
+        if n == 0 || !line.ends_with('\n') {
+            return Err(BerthError::Transport(
+                "upstream closed connection before completing HTTP response headers".into(),
+            ));
         }
         header_bytes += n;
         if header_bytes > 64 * 1024 {
@@ -2194,12 +2200,16 @@ pub(crate) fn read_chunked_body<R: BufRead>(
     let mut saw_zero_chunk = false;
     loop {
         let mut size_line = String::new();
-        if reader
+        let n = reader
             .read_line(&mut size_line)
-            .map_err(|e| BerthError::Transport(format!("chunk size read failed: {e}")))?
-            == 0
-        {
+            .map_err(|e| BerthError::Transport(format!("chunk size read failed: {e}")))?;
+        if n == 0 {
             break;
+        }
+        if !size_line.ends_with('\n') {
+            return Err(BerthError::Transport(
+                "unexpected EOF before completing chunk size line".into(),
+            ));
         }
         let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
         let chunk_size = usize::from_str_radix(hex_part, 16).map_err(|_| {
@@ -2207,13 +2217,18 @@ pub(crate) fn read_chunked_body<R: BufRead>(
         })?;
         if chunk_size == 0 {
             saw_zero_chunk = true;
-            // Drain trailer lines until empty line.
+            // Drain trailer lines until a properly newline-terminated empty line.
             loop {
                 let mut trailer = String::new();
                 let n = reader.read_line(&mut trailer).map_err(|e| {
                     BerthError::Transport(format!("chunk trailer read failed: {e}"))
                 })?;
-                if n == 0 || trailer.trim().is_empty() {
+                if n == 0 || !trailer.ends_with('\n') {
+                    return Err(BerthError::Transport(
+                        "unexpected EOF before completing chunked HTTP trailers".into(),
+                    ));
+                }
+                if trailer.trim_end_matches(['\r', '\n']).is_empty() {
                     break;
                 }
             }
@@ -2267,6 +2282,20 @@ fn central_http_request_with_token_timeout(
     body: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<HttpResponse, BerthError> {
+    central_http_request_with_token_timeout_inner(
+        config, bearer, method, api_path, body, timeout, true,
+    )
+}
+
+fn central_http_request_with_token_timeout_inner(
+    config: &BerthConfig,
+    bearer: Option<&str>,
+    method: &str,
+    api_path: &str,
+    body: Option<&[u8]>,
+    timeout: Duration,
+    allow_replay_after_send: bool,
+) -> Result<HttpResponse, BerthError> {
     config.validate_transport()?;
     let central_url = ParsedUrl::parse(&config.central_url)?;
     let full_path = central_url.join_path(api_path);
@@ -2315,7 +2344,7 @@ fn central_http_request_with_token_timeout(
             {
                 let mut entry_headers = base_headers.clone();
                 entry_headers.push(("X-Berth-Entry-Attestation", attestation));
-                if let Ok(resp) = execute_http_once_with_deadline(
+                match execute_http_once_with_deadline(
                     stream,
                     method,
                     &host_header,
@@ -2324,7 +2353,9 @@ fn central_http_request_with_token_timeout(
                     body,
                     deadline,
                 ) {
-                    return Ok(resp);
+                    Ok(resp) => return Ok(resp),
+                    Err(err) if !allow_replay_after_send => return Err(err),
+                    Err(_) => {}
                 }
             }
         }
@@ -3155,6 +3186,17 @@ impl ResolvedAgentAuth {
     pub fn token_fingerprint(&self) -> String {
         redact_secret(&self.bearer_token)
     }
+
+    /// Returns true ONLY when this credential was resolved directly from the
+    /// logged-in `config.user_session` (never for an explicit `--key sk-...`,
+    /// local pinned override, or static `config.api_key` that may belong to a
+    /// different account).
+    pub fn belongs_to_logged_in_session(&self) -> bool {
+        matches!(
+            self.source.as_str(),
+            "explicit-key-name" | "auto-platform-key" | "auto-ungrouped-key" | "user-jwt-fallback"
+        )
+    }
 }
 
 fn select_matching_platform_key<'a>(
@@ -3350,7 +3392,9 @@ pub fn resolve_auth_for_agent(
 }
 
 fn decode_lease_response(body: &[u8]) -> Result<LeaseResponse, BerthError> {
-    if let Ok(direct) = serde_json::from_slice::<LeaseResponse>(body) {
+    if let Ok(direct) = serde_json::from_slice::<LeaseResponse>(body)
+        && !direct.lease_id.trim().is_empty()
+    {
         return Ok(direct);
     }
     #[derive(Deserialize)]
@@ -3358,10 +3402,20 @@ fn decode_lease_response(body: &[u8]) -> Result<LeaseResponse, BerthError> {
         data: LeaseResponse,
     }
     let env: Envelope = serde_json::from_slice(body)?;
+    if env.data.lease_id.trim().is_empty() {
+        return Err(BerthError::Json(
+            "lease response missing non-empty lease_id".into(),
+        ));
+    }
     Ok(env.data)
 }
 
 /// Acquire a Berth v2 Cage Session Lease via `POST /api/v1/ags/leases` with an explicit Bearer token.
+///
+/// Never replays a lease `POST` across management entries or direct fallback
+/// once HTTP transmission on a connected entry stream has begun, so a truncated
+/// response after Central committed/superseded a lease cannot be masked by a
+/// replayed `409 Conflict` on another route.
 pub fn acquire_lease_with_token(
     config: &BerthConfig,
     bearer_token: &str,
@@ -3369,12 +3423,14 @@ pub fn acquire_lease_with_token(
 ) -> Result<LeaseResponse, BerthError> {
     let _ = validate_agent_name(&req.agent)?;
     let payload = serde_json::to_vec(req)?;
-    let resp = central_http_request_with_token(
+    let resp = central_http_request_with_token_timeout_inner(
         config,
         Some(bearer_token),
         "POST",
         "/api/v1/ags/leases",
         Some(&payload),
+        DEFAULT_HTTP_TIMEOUT,
+        false,
     )?;
     if !(200..300).contains(&resp.status) {
         return Err(BerthError::ApiStatus {
@@ -3436,15 +3492,23 @@ pub fn renew_lease(config: &BerthConfig, lease_id: &str) -> Result<LeaseResponse
     renew_lease_with_token(config, &config.api_key, lease_id)
 }
 
-/// Release an active Berth v2 Lease via `DELETE /api/v1/ags/leases/{lease_id}` with an explicit Bearer token.
-pub fn release_lease_with_token(
+/// Release an active Berth v2 Lease via `DELETE /api/v1/ags/leases/{lease_id}` with an explicit Bearer token and timeout.
+fn release_lease_with_token_timeout(
     config: &BerthConfig,
     bearer_token: &str,
     lease_id: &str,
+    timeout: Duration,
 ) -> Result<(), BerthError> {
     let encoded_id = urlencoding::encode(lease_id);
     let path = format!("/api/v1/ags/leases/{encoded_id}");
-    let resp = central_http_request_with_token(config, Some(bearer_token), "DELETE", &path, None)?;
+    let resp = central_http_request_with_token_timeout(
+        config,
+        Some(bearer_token),
+        "DELETE",
+        &path,
+        None,
+        timeout,
+    )?;
     if (200..300).contains(&resp.status) || resp.status == 404 {
         return Ok(());
     }
@@ -3452,6 +3516,55 @@ pub fn release_lease_with_token(
         status: resp.status,
         body: String::from_utf8_lossy(&resp.body).into_owned(),
     })
+}
+
+/// Release an active Berth v2 Lease via `DELETE /api/v1/ags/leases/{lease_id}` with an explicit Bearer token.
+pub fn release_lease_with_token(
+    config: &BerthConfig,
+    bearer_token: &str,
+    lease_id: &str,
+) -> Result<(), BerthError> {
+    release_lease_with_token_timeout(config, bearer_token, lease_id, DEFAULT_HTTP_TIMEOUT)
+}
+
+/// Releases a superseded or rejected lease during auto-zone failover with
+/// bounded retries and logs a warning if release still fails so orphaned leases
+/// are never silently discarded. Returns `true` ONLY when release was confirmed.
+fn release_lease_with_bounded_retry(
+    config: &BerthConfig,
+    bearer_token: &str,
+    lease_id: &str,
+    reason: &str,
+) -> bool {
+    let mut last_err: Option<BerthError> = None;
+    for attempt in 0..3 {
+        match release_lease_with_token_timeout(
+            config,
+            bearer_token,
+            lease_id,
+            AUTO_ZONE_FAILOVER_RELEASE_TIMEOUT,
+        ) {
+            Ok(()) => return true,
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            }
+        }
+    }
+    if let Some(err) = last_err {
+        tracing::warn!(
+            lease_id,
+            reason,
+            error = %err,
+            "failed releasing superseded or rejected lease after bounded retries"
+        );
+        eprintln!(
+            "[berth] warning: failed releasing lease `{lease_id}` ({reason}) after retries: {err}"
+        );
+    }
+    false
 }
 
 /// Release an active Berth v2 Lease via `DELETE /api/v1/ags/leases/{lease_id}`.
@@ -3653,17 +3766,64 @@ pub fn select_best_ingress(candidates: &[IngressCandidate]) -> Result<SelectedIn
     })
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CachedIngressEndpoint {
+    ingress_node_id: i64,
+    ingress_node_name: String,
+    zone_slug: String,
+    endpoint: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct AutoZoneCache {
     central_url: String,
+    #[serde(default)]
+    account_scope: String,
+    #[serde(default)]
     zone_slug: String,
+    #[serde(default)]
     ingress_node_name: String,
+    #[serde(default)]
     rtt_ms: u64,
+    #[serde(default)]
     resolved_at_unix: u64,
+    #[serde(default)]
+    endpoints: Vec<CachedIngressEndpoint>,
+    #[serde(default)]
+    endpoints_updated_at_unix: u64,
 }
 
 fn auto_zone_cache_path(state_dir: &Path) -> PathBuf {
     state_dir.join(AUTO_ZONE_CACHE_FILE)
+}
+
+/// Returns true ONLY for public auto-selectable zones (`cn_mainland`, `overseas`).
+/// Private zones such as `home_direct` are strictly excluded from implicit `--zone auto`.
+pub fn is_public_auto_zone_slug(slug: &str) -> bool {
+    let trimmed = slug.trim();
+    PUBLIC_AUTO_FALLBACK_ZONES
+        .iter()
+        .any(|z| z.eq_ignore_ascii_case(trimmed))
+}
+
+/// Sanitizes an ingress probe base URL before persisting it into the 24-hour
+/// `auto-zone-cache.json` directory: rejects embedded userinfo, query parameters
+/// (which could carry signed probe tokens), and fragments, returning only the
+/// validated `scheme://host[:port][base_path]` origin+path.
+fn sanitize_cached_probe_endpoint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('?') || trimmed.contains('#') {
+        return None;
+    }
+    let parsed = ParsedUrl::parse(trimmed).ok()?;
+    let scheme = if parsed.is_https { "https" } else { "http" };
+    let host_header = parsed.host_header();
+    let base_path = parsed.path_and_query.trim_end_matches('/');
+    if base_path.is_empty() || base_path == "/" {
+        Some(format!("{scheme}://{host_header}"))
+    } else {
+        Some(format!("{scheme}://{host_header}{base_path}"))
+    }
 }
 
 fn is_valid_concrete_zone_slug(slug: &str) -> bool {
@@ -3678,37 +3838,493 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Removes any cached auto-zone RTT resolution under `state_dir`.
+fn hash_scope_tag(prefix: &str, material: &str) -> String {
+    let digest = Sha256::digest(material.as_bytes());
+    let mut hex = String::with_capacity(12);
+    for b in &digest[..6] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    format!("{prefix}:{hex}")
+}
+
+/// Derives a non-secret account scope tag for `auto-zone-cache.json`.
+///
+/// Shares the logged-in `user_session` scope (`uid:<id>` / `email:<hash>` /
+/// `session:<hash>`) ONLY when `use_logged_in_session` is true — NEVER falling
+/// back to an unrelated static `config.api_key`. Independent explicit `--key`
+/// or static credentials derive an isolated `key:<hash>` scope strictly from
+/// the credential actually used.
+fn auto_zone_account_scope(
+    config: &BerthConfig,
+    bearer_token: Option<&str>,
+    use_logged_in_session: bool,
+) -> String {
+    if use_logged_in_session {
+        if let Some(ref sess) = config.user_session {
+            if sess.user_id > 0 {
+                return format!("uid:{}", sess.user_id);
+            }
+            let email = sess.email.trim().to_ascii_lowercase();
+            if !email.is_empty() {
+                return hash_scope_tag("email", &email);
+            }
+            let sess_tok = sess.access_token.trim();
+            if !sess_tok.is_empty() {
+                return hash_scope_tag("session", sess_tok);
+            }
+        }
+        if let Some(tok) = bearer_token.map(str::trim).filter(|t| !t.is_empty()) {
+            return hash_scope_tag("session", tok);
+        }
+        return String::new();
+    }
+    let key = bearer_token
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .or_else(|| {
+            let k = config.api_key.trim();
+            (!k.is_empty()).then_some(k)
+        });
+    if let Some(k) = key {
+        return hash_scope_tag("key", k);
+    }
+    String::new()
+}
+
+fn read_auto_zone_cache(
+    state_dir: &Path,
+    central_url: &str,
+    account_scope: &str,
+) -> Option<AutoZoneCache> {
+    if account_scope.is_empty() {
+        return None;
+    }
+    let raw = fs::read_to_string(auto_zone_cache_path(state_dir)).ok()?;
+    let cached: AutoZoneCache = serde_json::from_str(&raw).ok()?;
+    if cached.central_url != central_url {
+        return None;
+    }
+    if cached.account_scope.is_empty() || cached.account_scope != account_scope {
+        return None;
+    }
+    Some(cached)
+}
+
+fn write_auto_zone_cache_struct(state_dir: &Path, cache: &AutoZoneCache) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(cache) {
+        let _ = write_private_file_atomic(&auto_zone_cache_path(state_dir), &bytes);
+    }
+}
+
+/// Removes any cached auto-zone RTT resolution and endpoint directory under `state_dir`.
 pub fn invalidate_auto_zone_cache(state_dir: &Path) {
     let _ = fs::remove_file(auto_zone_cache_path(state_dir));
 }
 
-fn read_fresh_auto_zone_cache(state_dir: &Path, central_url: &str) -> Option<String> {
-    let raw = fs::read_to_string(auto_zone_cache_path(state_dir)).ok()?;
-    let cached: AutoZoneCache = serde_json::from_str(&raw).ok()?;
-    if cached.central_url != central_url || !is_valid_concrete_zone_slug(&cached.zone_slug) {
+/// Logically invalidates only the cached winning `zone_slug` while preserving
+/// the 24-hour cached ingress endpoint directory so failover can re-race
+/// alternate zones locally without another Central `probe-plan` roundtrip.
+fn invalidate_auto_zone_winning_zone(state_dir: &Path, central_url: &str, account_scope: &str) {
+    let Some(mut cached) = read_auto_zone_cache(state_dir, central_url, account_scope) else {
+        return;
+    };
+    if cached.endpoints.is_empty() {
+        let _ = fs::remove_file(auto_zone_cache_path(state_dir));
+        return;
+    }
+    cached.zone_slug.clear();
+    cached.ingress_node_name.clear();
+    cached.rtt_ms = 0;
+    cached.resolved_at_unix = 0;
+    write_auto_zone_cache_struct(state_dir, &cached);
+}
+
+fn read_fresh_auto_zone_cache(
+    state_dir: &Path,
+    central_url: &str,
+    account_scope: &str,
+) -> Option<String> {
+    let cached = read_auto_zone_cache(state_dir, central_url, account_scope)?;
+    if !is_public_auto_zone_slug(&cached.zone_slug) || cached.resolved_at_unix == 0 {
         return None;
     }
     let age = now_unix_secs().saturating_sub(cached.resolved_at_unix);
     (age < AUTO_ZONE_CACHE_TTL_SECS).then_some(cached.zone_slug)
 }
 
-fn write_auto_zone_cache(
+fn read_fresh_auto_zone_endpoints(
     state_dir: &Path,
     central_url: &str,
-    zone_slug: &str,
-    ingress_node_name: &str,
-    rtt_ms: u64,
+    account_scope: &str,
+) -> Option<Vec<CachedIngressEndpoint>> {
+    let cached = read_auto_zone_cache(state_dir, central_url, account_scope)?;
+    if cached.endpoints.is_empty() || cached.endpoints_updated_at_unix == 0 {
+        return None;
+    }
+    let age = now_unix_secs().saturating_sub(cached.endpoints_updated_at_unix);
+    let public_endpoints: Vec<CachedIngressEndpoint> = cached
+        .endpoints
+        .into_iter()
+        .filter_map(|mut ep| {
+            if !is_public_auto_zone_slug(&ep.zone_slug) {
+                return None;
+            }
+            ep.endpoint = sanitize_cached_probe_endpoint(&ep.endpoint)?;
+            Some(ep)
+        })
+        .collect();
+    (age < AUTO_ZONE_ENDPOINTS_TTL_SECS && !public_endpoints.is_empty()).then_some(public_endpoints)
+}
+
+fn extract_unique_cli_probe_endpoints(plans: &[EdgeProbeTargetPlan]) -> Vec<CachedIngressEndpoint> {
+    let mut unique = Vec::new();
+    for plan in plans {
+        for entry in &plan.entries {
+            let zone_slug = entry.zone_slug.trim();
+            if !is_public_auto_zone_slug(zone_slug) {
+                continue;
+            }
+            if let Some(raw_ep) = choose_probe_endpoint(entry, false)
+                && let Some(ep) = sanitize_cached_probe_endpoint(&raw_ep)
+                && !unique.iter().any(|item: &CachedIngressEndpoint| {
+                    item.ingress_node_id == entry.ingress_node_id
+                })
+            {
+                unique.push(CachedIngressEndpoint {
+                    ingress_node_id: entry.ingress_node_id,
+                    ingress_node_name: entry.ingress_node_name.clone(),
+                    zone_slug: zone_slug.to_string(),
+                    endpoint: ep,
+                });
+            }
+        }
+    }
+    unique
+}
+
+fn persist_auto_zone_update(
+    state_dir: &Path,
+    central_url: &str,
+    account_scope: &str,
+    winning: Option<(&str, &str, u64)>,
+    fresh_endpoints: Option<Vec<CachedIngressEndpoint>>,
 ) {
-    let cache = AutoZoneCache {
-        central_url: central_url.to_string(),
-        zone_slug: zone_slug.to_string(),
-        ingress_node_name: ingress_node_name.to_string(),
-        rtt_ms,
-        resolved_at_unix: now_unix_secs(),
+    if account_scope.is_empty() {
+        return;
+    }
+    let now = now_unix_secs();
+    let mut cache =
+        read_auto_zone_cache(state_dir, central_url, account_scope).unwrap_or_else(|| {
+            AutoZoneCache {
+                central_url: central_url.to_string(),
+                account_scope: account_scope.to_string(),
+                ..AutoZoneCache::default()
+            }
+        });
+    cache.central_url = central_url.to_string();
+    cache.account_scope = account_scope.to_string();
+    if let Some((zone_slug, ingress_node_name, rtt_ms)) = winning
+        && is_public_auto_zone_slug(zone_slug)
+    {
+        cache.zone_slug = zone_slug.to_string();
+        cache.ingress_node_name = ingress_node_name.to_string();
+        cache.rtt_ms = rtt_ms;
+        cache.resolved_at_unix = now;
+    }
+    if let Some(endpoints) = fresh_endpoints {
+        let public_only: Vec<CachedIngressEndpoint> = endpoints
+            .into_iter()
+            .filter_map(|mut ep| {
+                if !is_public_auto_zone_slug(&ep.zone_slug) {
+                    return None;
+                }
+                ep.endpoint = sanitize_cached_probe_endpoint(&ep.endpoint)?;
+                Some(ep)
+            })
+            .collect();
+        if !public_only.is_empty() {
+            cache.endpoints = public_only;
+            cache.endpoints_updated_at_unix = now;
+        }
+    }
+    write_auto_zone_cache_struct(state_dir, &cache);
+}
+
+/// Seeds the 24-hour cached ingress endpoint directory (and fastest measured public
+/// zone when available) from a complete, unfiltered `berth ping` CLI probe run so
+/// subsequent `--zone auto` launches can race public zones locally without waiting
+/// on Central's `probe-plan` WAN roundtrip.
+///
+/// Scope is bound strictly to the exact `(bearer_token, use_logged_in_session)`
+/// credential that authenticated the probe-plan request.
+pub fn cache_auto_zone_from_ping_report(
+    state_dir: &Path,
+    config: &BerthConfig,
+    bearer_token: &str,
+    use_logged_in_session: bool,
+    plans: &[EdgeProbeTargetPlan],
+    report: &EdgeProbeReport,
+) {
+    let endpoints = extract_unique_cli_probe_endpoints(plans);
+    if endpoints.is_empty() {
+        return;
+    }
+    let scope = auto_zone_account_scope(config, Some(bearer_token), use_logged_in_session);
+    let winning = report
+        .ingress_pings
+        .iter()
+        .filter_map(|p| {
+            let rtt = p.rtt_ms?;
+            is_public_auto_zone_slug(&p.zone_slug).then_some((
+                p.zone_slug.as_str(),
+                p.ingress_node_name.as_str(),
+                rtt,
+            ))
+        })
+        .min_by_key(|(_, _, rtt)| *rtt);
+    persist_auto_zone_update(
+        state_dir,
+        &config.central_url,
+        &scope,
+        winning,
+        Some(endpoints),
+    );
+}
+
+/// Concurrently probes public auto-zone ingress endpoints using owned threads +
+/// `mpsc::recv_timeout` with a short straggler grace after the first healthy response,
+/// so dead/blackholed ingresses (e.g. degraded `Hyonix(HK)`) never stall `--zone auto`
+/// for the full probe timeout once a fast healthy ingress has answered.
+fn probe_auto_zone_endpoints(
+    endpoints: &[CachedIngressEndpoint],
+    exclude_zone: Option<&str>,
+    timeout: Duration,
+) -> Vec<(u64, i64, String, String)> {
+    let candidates: Vec<CachedIngressEndpoint> = endpoints
+        .iter()
+        .filter(|ep| {
+            is_public_auto_zone_slug(&ep.zone_slug)
+                && !exclude_zone.is_some_and(|ex| ex.eq_ignore_ascii_case(&ep.zone_slug))
+        })
+        .cloned()
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let total = candidates.len();
+    let (tx, rx) = std::sync::mpsc::channel::<Option<(u64, i64, String, String)>>();
+    for (idx, item) in candidates.into_iter().enumerate() {
+        let tx = tx.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("berth-auto-zone-probe-{idx}"))
+            .spawn(move || {
+                let res = probe_ingress_ping(&item.endpoint, timeout).ok().map(|rtt| {
+                    (
+                        rtt,
+                        item.ingress_node_id,
+                        item.ingress_node_name,
+                        item.zone_slug,
+                    )
+                });
+                let _ = tx.send(res);
+            });
+    }
+    drop(tx);
+
+    let overall_deadline = Instant::now() + timeout;
+    let mut active_deadline = overall_deadline;
+    let mut received = 0usize;
+    let mut healthy = Vec::new();
+
+    while received < total {
+        let Some(wait) = active_deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if wait.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(wait) {
+            Ok(sample) => {
+                received += 1;
+                if let Some(entry) = sample {
+                    let was_empty = healthy.is_empty();
+                    healthy.push(entry);
+                    if was_empty {
+                        let early_cutoff = Instant::now() + AUTO_ZONE_STRAGGLER_GRACE;
+                        if early_cutoff < active_deadline {
+                            active_deadline = early_cutoff;
+                        }
+                    }
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    healthy.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    healthy
+}
+
+struct AutoZoneResolution {
+    best_zone: Option<String>,
+    /// Distinct healthy zones ordered fastest-first from probes performed in this call.
+    ranked_zones: Vec<String>,
+    /// True if a Central `probe-plan` HTTP call was attempted during this call.
+    plan_fetch_attempted: bool,
+}
+
+fn ranked_unique_zones(healthy: &[(u64, i64, String, String)]) -> Vec<String> {
+    let mut zones = Vec::new();
+    for (_, _, _, z) in healthy {
+        if !zones
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(z))
+        {
+            zones.push(z.clone());
+        }
+    }
+    zones
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_auto_zone_with_state(
+    paths: &BerthPaths,
+    config: &mut BerthConfig,
+    fallback_bearer: Option<&str>,
+    use_logged_in_session: bool,
+    force_refresh: bool,
+    allow_insecure_probe: bool,
+    exclude_zone: Option<&str>,
+    require_config_auto: bool,
+    skip_plan_fetch: bool,
+    persist_winning: bool,
+) -> AutoZoneResolution {
+    let empty = AutoZoneResolution {
+        best_zone: None,
+        ranked_zones: Vec::new(),
+        plan_fetch_attempted: false,
     };
-    if let Ok(bytes) = serde_json::to_vec_pretty(&cache) {
-        let _ = write_private_file_atomic(&auto_zone_cache_path(state_dir), &bytes);
+    if require_config_auto && !config.zone_preference.trim().eq_ignore_ascii_case("auto") {
+        return empty;
+    }
+    let scope = auto_zone_account_scope(config, fallback_bearer, use_logged_in_session);
+    if !force_refresh
+        && exclude_zone.is_none()
+        && let Some(cached) =
+            read_fresh_auto_zone_cache(&paths.state_dir, &config.central_url, &scope)
+    {
+        return AutoZoneResolution {
+            best_zone: Some(cached.clone()),
+            ranked_zones: vec![cached],
+            plan_fetch_attempted: false,
+        };
+    }
+    if config.allow_insecure_http_for_tests && !allow_insecure_probe {
+        return empty;
+    }
+
+    // Step 2: Try the 24-hour cached public ingress endpoint directory locally
+    // before paying a Central WAN `probe-plan` roundtrip.
+    if let Some(cached_endpoints) =
+        read_fresh_auto_zone_endpoints(&paths.state_dir, &config.central_url, &scope)
+    {
+        let healthy =
+            probe_auto_zone_endpoints(&cached_endpoints, exclude_zone, AUTO_ZONE_PING_TIMEOUT);
+        if let Some((best_rtt, _, best_name, best_zone)) = healthy.first() {
+            let ranked_zones = ranked_unique_zones(&healthy);
+            if persist_winning {
+                persist_auto_zone_update(
+                    &paths.state_dir,
+                    &config.central_url,
+                    &scope,
+                    Some((best_zone.as_str(), best_name.as_str(), *best_rtt)),
+                    None,
+                );
+            }
+            return AutoZoneResolution {
+                best_zone: Some(best_zone.clone()),
+                ranked_zones,
+                plan_fetch_attempted: false,
+            };
+        }
+    }
+
+    if skip_plan_fetch {
+        return empty;
+    }
+
+    // Only consult `config.user_session` when this resolution belongs to the
+    // logged-in account (and NEVER fall back to an unrelated static `config.api_key`
+    // in that case); independent explicit `--key` / pinned credentials MUST
+    // fetch their own probe plan with their own bearer token!
+    let bearer = if use_logged_in_session {
+        match ensure_fresh_user_session(paths, config) {
+            Ok(Some(session)) if !session.access_token.trim().is_empty() => session.access_token,
+            _ => match fallback_bearer.filter(|t| !t.trim().is_empty()) {
+                Some(tok) => tok.trim().to_string(),
+                None => return empty,
+            },
+        }
+    } else {
+        match fallback_bearer.filter(|t| !t.trim().is_empty()) {
+            Some(tok) => tok.trim().to_string(),
+            None if !config.api_key.trim().is_empty() => config.api_key.trim().to_string(),
+            None => return empty,
+        }
+    };
+
+    let plans = match fetch_user_probe_plans_with_timeout(
+        config,
+        &bearer,
+        None,
+        AUTO_ZONE_PROBE_PLAN_TIMEOUT,
+    ) {
+        Ok(plans) => plans,
+        Err(_) => {
+            return AutoZoneResolution {
+                best_zone: None,
+                ranked_zones: Vec::new(),
+                plan_fetch_attempted: true,
+            };
+        }
+    };
+
+    let unique_endpoints = extract_unique_cli_probe_endpoints(&plans);
+    if unique_endpoints.is_empty() {
+        return AutoZoneResolution {
+            best_zone: None,
+            ranked_zones: Vec::new(),
+            plan_fetch_attempted: true,
+        };
+    }
+
+    // Recompute scope from the ACTUAL bearer credential used for the probe-plan request.
+    let scope = auto_zone_account_scope(config, Some(&bearer), use_logged_in_session);
+    let healthy =
+        probe_auto_zone_endpoints(&unique_endpoints, exclude_zone, AUTO_ZONE_PING_TIMEOUT);
+    let winning = if persist_winning {
+        healthy
+            .first()
+            .map(|(rtt, _, name, zone)| (zone.as_str(), name.as_str(), *rtt))
+    } else {
+        None
+    };
+    persist_auto_zone_update(
+        &paths.state_dir,
+        &config.central_url,
+        &scope,
+        winning,
+        Some(unique_endpoints),
+    );
+    let ranked_zones = ranked_unique_zones(&healthy);
+    let best_zone = ranked_zones.first().cloned();
+    AutoZoneResolution {
+        best_zone,
+        ranked_zones,
+        plan_fetch_attempted: true,
     }
 }
 
@@ -3721,95 +4337,33 @@ fn resolve_auto_zone_preference_inner(
     exclude_zone: Option<&str>,
     require_config_auto: bool,
 ) -> Option<String> {
-    if require_config_auto && !config.zone_preference.trim().eq_ignore_ascii_case("auto") {
-        return None;
-    }
-    if !force_refresh
-        && exclude_zone.is_none()
-        && let Some(cached) = read_fresh_auto_zone_cache(&paths.state_dir, &config.central_url)
-    {
-        return Some(cached);
-    }
-    if config.allow_insecure_http_for_tests && !allow_insecure_probe {
-        return None;
-    }
-
-    let bearer = match ensure_fresh_user_session(paths, config) {
-        Ok(Some(session)) if !session.access_token.trim().is_empty() => session.access_token,
-        _ => {
-            if !config.api_key.trim().is_empty() {
-                config.api_key.trim().to_string()
-            } else {
-                fallback_bearer
-                    .filter(|t| !t.trim().is_empty())?
-                    .trim()
-                    .to_string()
-            }
-        }
+    let use_logged_in_session = match fallback_bearer.map(str::trim).filter(|t| !t.is_empty()) {
+        None => config
+            .user_session
+            .as_ref()
+            .is_some_and(|s| !s.access_token.trim().is_empty()),
+        Some(tok) => config
+            .user_session
+            .as_ref()
+            .is_some_and(|s| !s.access_token.trim().is_empty() && s.access_token.trim() == tok),
     };
-
-    let plans =
-        fetch_user_probe_plans_with_timeout(config, &bearer, None, AUTO_ZONE_PROBE_PLAN_TIMEOUT)
-            .ok()?;
-
-    let mut unique_ingresses: Vec<(i64, String, String, String)> = Vec::new();
-    for plan in &plans {
-        for entry in &plan.entries {
-            let zone_slug = entry.zone_slug.trim();
-            if !is_valid_concrete_zone_slug(zone_slug) {
-                continue;
-            }
-            if exclude_zone.is_some_and(|ex| ex.eq_ignore_ascii_case(zone_slug)) {
-                continue;
-            }
-            if let Some(ep) = choose_probe_endpoint(entry, false)
-                && !unique_ingresses
-                    .iter()
-                    .any(|(id, _, _, _)| *id == entry.ingress_node_id)
-            {
-                unique_ingresses.push((
-                    entry.ingress_node_id,
-                    entry.ingress_node_name.clone(),
-                    zone_slug.to_string(),
-                    ep,
-                ));
-            }
-        }
-    }
-    if unique_ingresses.is_empty() {
-        return None;
-    }
-
-    let mut healthy: Vec<(u64, i64, String, String)> = std::thread::scope(|s| {
-        let handles: Vec<_> = unique_ingresses
-            .into_iter()
-            .map(|(id, name, zone, ep)| {
-                s.spawn(move || {
-                    probe_ingress_ping(&ep, AUTO_ZONE_PING_TIMEOUT)
-                        .ok()
-                        .map(|rtt| (rtt, id, name, zone))
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .filter_map(|h| h.join().ok().flatten())
-            .collect()
-    });
-    healthy.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let (best_rtt, _, best_name, best_zone) = healthy.into_iter().next()?;
-    write_auto_zone_cache(
-        &paths.state_dir,
-        &config.central_url,
-        &best_zone,
-        &best_name,
-        best_rtt,
-    );
-    Some(best_zone)
+    resolve_auto_zone_with_state(
+        paths,
+        config,
+        fallback_bearer,
+        use_logged_in_session,
+        force_refresh,
+        allow_insecure_probe,
+        exclude_zone,
+        require_config_auto,
+        false,
+        true,
+    )
+    .best_zone
 }
 
-/// Resolves `"auto"` `zone_preference` to the concrete zone slug with the lowest
-/// real client-to-ingress RTT (cached for 5 minutes under `<state_dir>/auto-zone-cache.json`).
+/// Resolves `"auto"` `zone_preference` to the public concrete zone slug with the
+/// lowest real client-to-ingress RTT (cached for 5 minutes under `<state_dir>/auto-zone-cache.json`).
 ///
 /// Fails open (`None`) on any network/auth error so lease acquisition still proceeds.
 pub fn resolve_auto_zone_preference(
@@ -3833,9 +4387,32 @@ pub fn resolve_auto_zone_preference(
     )
 }
 
+/// Acquires a Berth lease and probes its ingress candidates using a resolved
+/// [`ResolvedAgentAuth`], strictly scoping auto-zone caching and probe-plan
+/// authentication to the resolved credential's account.
+pub fn acquire_lease_and_select_ingress_for_auth(
+    paths: &BerthPaths,
+    config: &mut BerthConfig,
+    auth: &ResolvedAgentAuth,
+    req: &LeaseRequest,
+) -> Result<(LeaseResponse, SelectedIngress), BerthError> {
+    let allow_insecure_probe = std::env::var("BERTH_ENABLE_TEST_AUTO_ZONE_PROBE")
+        .ok()
+        .as_deref()
+        == Some("1");
+    acquire_lease_and_select_ingress_inner(
+        paths,
+        config,
+        &auth.bearer_token,
+        auth.belongs_to_logged_in_session(),
+        req,
+        allow_insecure_probe,
+    )
+}
+
 /// Acquires a Berth lease and probes its ingress candidates, resolving `"auto"`
 /// zone preference by local client-to-ingress RTT and failing over once to an
-/// alternate zone if the initial zone returns zero reachable ingresses.
+/// alternate concrete public zone if the initial zone returns zero reachable ingresses.
 ///
 /// Releases any acquired lease immediately if ingress selection fails so empty
 /// ingress candidate lists never leak an active lease.
@@ -3845,77 +4422,260 @@ pub fn acquire_lease_and_select_ingress(
     bearer_token: &str,
     req: &LeaseRequest,
 ) -> Result<(LeaseResponse, SelectedIngress), BerthError> {
-    let is_auto = req.zone_preference.trim().eq_ignore_ascii_case("auto");
     let allow_insecure_probe = std::env::var("BERTH_ENABLE_TEST_AUTO_ZONE_PROBE")
         .ok()
         .as_deref()
         == Some("1");
+    let use_logged_in_session = config.user_session.as_ref().is_some_and(|s| {
+        !s.access_token.trim().is_empty() && s.access_token.trim() == bearer_token.trim()
+    });
+    acquire_lease_and_select_ingress_inner(
+        paths,
+        config,
+        bearer_token,
+        use_logged_in_session,
+        req,
+        allow_insecure_probe,
+    )
+}
+
+fn acquire_lease_and_select_ingress_inner(
+    paths: &BerthPaths,
+    config: &mut BerthConfig,
+    bearer_token: &str,
+    use_logged_in_session: bool,
+    req: &LeaseRequest,
+    allow_insecure_probe: bool,
+) -> Result<(LeaseResponse, SelectedIngress), BerthError> {
+    let is_auto = req.zone_preference.trim().eq_ignore_ascii_case("auto");
     let mut effective_req = req.clone();
-    if is_auto
-        && let Some(resolved_zone) = resolve_auto_zone_preference_inner(
+    let initial_resolution = if is_auto {
+        // NEVER persist a speculative winning zone before `acquire_lease_with_token`
+        // AND ingress probing confirm a public zone (`persist_winning = false`);
+        // 24h public endpoint directory caching still runs independently.
+        let res = resolve_auto_zone_with_state(
             paths,
             config,
             Some(bearer_token),
+            use_logged_in_session,
             false,
             allow_insecure_probe,
             None,
             false,
-        )
-    {
-        effective_req.zone_preference = resolved_zone;
-    }
+            false,
+            false,
+        );
+        if let Some(ref resolved_zone) = res.best_zone {
+            effective_req.zone_preference = resolved_zone.clone();
+        }
+        res
+    } else {
+        AutoZoneResolution {
+            best_zone: None,
+            ranked_zones: Vec::new(),
+            plan_fetch_attempted: false,
+        }
+    };
 
     let lease = acquire_lease_with_token(config, bearer_token, &effective_req)?;
-    let first_selected = select_best_ingress(&lease.zone.ingress_candidates);
-    let first_probed = matches!(&first_selected, Ok(sel) if sel.probed);
+    let first_zone_allowed = !is_auto || is_public_auto_zone_slug(&lease.zone.zone_slug);
+    let first_selected = if first_zone_allowed {
+        select_best_ingress(&lease.zone.ingress_candidates)
+    } else {
+        Err(BerthError::InvalidConfig(format!(
+            "refusing non-public zone `{}` returned by Berth Central for implicit `--zone auto`; pass `--zone {}` explicitly if intended",
+            lease.zone.zone_slug, lease.zone.zone_slug
+        )))
+    };
+    let first_probed = first_zone_allowed && matches!(&first_selected, Ok(sel) if sel.probed);
+
+    // Persist the confirmed winning public zone ONLY AFTER lease acquisition AND
+    // real ingress probe confirmation succeed (including when the returned zone
+    // matches `effective_req.zone_preference`).
+    if is_auto
+        && first_zone_allowed
+        && let Ok(ref sel) = first_selected
+        && sel.probed
+    {
+        let scope = auto_zone_account_scope(config, Some(bearer_token), use_logged_in_session);
+        persist_auto_zone_update(
+            &paths.state_dir,
+            &config.central_url,
+            &scope,
+            Some((
+                lease.zone.zone_slug.trim(),
+                sel.candidate.name.as_str(),
+                sel.rtt_ms.unwrap_or(1),
+            )),
+            None,
+        );
+    }
 
     let allow_retry =
         is_auto && !first_probed && (!config.allow_insecure_http_for_tests || allow_insecure_probe);
     if allow_retry {
-        invalidate_auto_zone_cache(&paths.state_dir);
+        let scope = auto_zone_account_scope(config, Some(bearer_token), use_logged_in_session);
+        invalidate_auto_zone_winning_zone(&paths.state_dir, &config.central_url, &scope);
         let leased_zone = lease.zone.zone_slug.trim();
-        let failed_zone = if is_valid_concrete_zone_slug(leased_zone) {
+        let failed_zone = if is_public_auto_zone_slug(leased_zone) {
+            leased_zone
+        } else if is_public_auto_zone_slug(&effective_req.zone_preference) {
+            effective_req.zone_preference.trim()
+        } else if is_valid_concrete_zone_slug(leased_zone) {
             leased_zone
         } else {
             effective_req.zone_preference.as_str()
         };
         let excluded = (!failed_zone.eq_ignore_ascii_case("auto")).then_some(failed_zone);
-        let alt_zone = resolve_auto_zone_preference_inner(
-            paths,
-            config,
-            Some(bearer_token),
-            true,
-            allow_insecure_probe,
-            excluded,
-            false,
-        )
-        .or_else(|| {
-            if !effective_req.zone_preference.eq_ignore_ascii_case("auto") {
-                Some("auto".to_string())
-            } else {
-                None
-            }
-        });
+
+        // 1. Prefer an alternate healthy public zone already measured in this acquisition.
+        // 2. Otherwise race cached public endpoints (or fetch probe-plan ONLY if not already attempted)
+        //    with `persist_winning = false` so speculative retry probes never commit before lease success.
+        // 3. Otherwise deterministically try one alternate public concrete zone
+        //    (`cn_mainland` <-> `overseas`, never implicit `home_direct`).
+        let alt_zone = initial_resolution
+            .ranked_zones
+            .iter()
+            .find(|z| is_public_auto_zone_slug(z) && !z.eq_ignore_ascii_case(failed_zone))
+            .cloned()
+            .or_else(|| {
+                resolve_auto_zone_with_state(
+                    paths,
+                    config,
+                    Some(bearer_token),
+                    use_logged_in_session,
+                    true,
+                    allow_insecure_probe,
+                    excluded,
+                    false,
+                    initial_resolution.plan_fetch_attempted,
+                    false,
+                )
+                .best_zone
+            })
+            .or_else(|| {
+                PUBLIC_AUTO_FALLBACK_ZONES
+                    .iter()
+                    .find(|z| !z.eq_ignore_ascii_case(failed_zone))
+                    .map(|z| (*z).to_string())
+            });
 
         if let Some(fallback_zone) = alt_zone
+            && is_public_auto_zone_slug(&fallback_zone)
             && !fallback_zone.eq_ignore_ascii_case(failed_zone)
         {
             let mut retry_req = req.clone();
-            retry_req.zone_preference = fallback_zone;
-            if let Ok(retry_lease) = acquire_lease_with_token(config, bearer_token, &retry_req) {
-                match select_best_ingress(&retry_lease.zone.ingress_candidates) {
-                    Ok(retry_selected) if retry_selected.probed => {
-                        let _ = release_lease_with_token(config, bearer_token, &lease.lease_id);
-                        return Ok((retry_lease, retry_selected));
+            retry_req.zone_preference = fallback_zone.clone();
+            match acquire_lease_with_token(config, bearer_token, &retry_req) {
+                Ok(retry_lease) => {
+                    let same_lease_id = retry_lease.lease_id == lease.lease_id;
+                    if !is_public_auto_zone_slug(&retry_lease.zone.zone_slug) {
+                        let cleaned = release_lease_with_bounded_retry(
+                            config,
+                            bearer_token,
+                            &retry_lease.lease_id,
+                            "rejected non-public failover zone",
+                        );
+                        if same_lease_id {
+                            let release_note = if cleaned {
+                                "released superseded lease"
+                            } else {
+                                "attempted releasing superseded lease (cleanup failed; see warning)"
+                            };
+                            return Err(BerthError::InvalidConfig(format!(
+                                "refusing non-public zone `{}` returned by Berth Central on auto-zone failover under the same lease ID; {release_note}",
+                                retry_lease.zone.zone_slug
+                            )));
+                        }
+                    } else {
+                        match select_best_ingress(&retry_lease.zone.ingress_candidates) {
+                            Ok(retry_selected) if retry_selected.probed => {
+                                if !same_lease_id {
+                                    let _ = release_lease_with_bounded_retry(
+                                        config,
+                                        bearer_token,
+                                        &lease.lease_id,
+                                        "superseded initial lease after failover",
+                                    );
+                                }
+                                let scope = auto_zone_account_scope(
+                                    config,
+                                    Some(bearer_token),
+                                    use_logged_in_session,
+                                );
+                                persist_auto_zone_update(
+                                    &paths.state_dir,
+                                    &config.central_url,
+                                    &scope,
+                                    Some((
+                                        retry_lease.zone.zone_slug.trim(),
+                                        retry_selected.candidate.name.as_str(),
+                                        retry_selected.rtt_ms.unwrap_or(1),
+                                    )),
+                                    None,
+                                );
+                                return Ok((retry_lease, retry_selected));
+                            }
+                            Ok(retry_selected) if first_selected.is_err() && !same_lease_id => {
+                                let _ = release_lease_with_bounded_retry(
+                                    config,
+                                    bearer_token,
+                                    &lease.lease_id,
+                                    "superseded rejected initial lease",
+                                );
+                                return Ok((retry_lease, retry_selected));
+                            }
+                            Ok(_) => {
+                                let cleaned = release_lease_with_bounded_retry(
+                                    config,
+                                    bearer_token,
+                                    &retry_lease.lease_id,
+                                    "unhealthy failover lease",
+                                );
+                                if same_lease_id {
+                                    let release_note = if cleaned {
+                                        "released superseded lease"
+                                    } else {
+                                        "attempted releasing superseded lease (cleanup failed; see warning)"
+                                    };
+                                    return Err(BerthError::Transport(format!(
+                                        "auto-zone failover for lease `{}` returned no reachable ingress candidates; {release_note}",
+                                        retry_lease.lease_id
+                                    )));
+                                }
+                            }
+                            Err(retry_err) => {
+                                let _ = release_lease_with_bounded_retry(
+                                    config,
+                                    bearer_token,
+                                    &retry_lease.lease_id,
+                                    "unusable failover lease",
+                                );
+                                if same_lease_id {
+                                    return Err(retry_err);
+                                }
+                            }
+                        }
                     }
-                    Ok(retry_selected) if first_selected.is_err() => {
-                        let _ = release_lease_with_token(config, bearer_token, &lease.lease_id);
-                        return Ok((retry_lease, retry_selected));
-                    }
-                    _ => {
-                        let _ =
-                            release_lease_with_token(config, bearer_token, &retry_lease.lease_id);
-                    }
+                }
+                Err(BerthError::ApiStatus { status, .. }) if (400..500).contains(&status) => {
+                    // Clean 4xx policy/validation rejection on failover: Central
+                    // definitively did not create or supersede a lease, so fall
+                    // through to final `first_selected` handling.
+                }
+                Err(retry_err) => {
+                    // Ambiguous failover outcome (malformed HTTP 200 JSON,
+                    // interrupted transport/IO, or 5xx/proxy error after Central
+                    // may have created or superseded the same lease ID): never
+                    // return the potentially-superseded initial lease; attempt
+                    // bounded cleanup of the original lease and fail closed!
+                    let _ = release_lease_with_bounded_retry(
+                        config,
+                        bearer_token,
+                        &lease.lease_id,
+                        "ambiguous failover response",
+                    );
+                    return Err(retry_err);
                 }
             }
         }
@@ -3924,7 +4684,12 @@ pub fn acquire_lease_and_select_ingress(
     match first_selected {
         Ok(selected) => Ok((lease, selected)),
         Err(err) => {
-            let _ = release_lease_with_token(config, bearer_token, &lease.lease_id);
+            release_lease_with_bounded_retry(
+                config,
+                bearer_token,
+                &lease.lease_id,
+                "rejected or unreachable initial lease",
+            );
             Err(err)
         }
     }
@@ -5851,8 +6616,7 @@ mod tests {
                 match central.accept() {
                     Ok((mut s, _)) => {
                         plan_hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        let mut buf = [0u8; 2048];
-                        let _ = s.read(&mut buf);
+                        let _ = read_full_http_request(&mut s);
                         let payload = serde_json::json!({
                             "code": 0,
                             "data": {
@@ -5918,7 +6682,9 @@ mod tests {
         assert_eq!(cached.as_deref(), Some("cn_mainland"));
         assert_eq!(plan_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        // 3. Invalidating cache forces a fresh probe on next call; excluding `cn_mainland` skips it cleanly.
+        // 3. Invalidating cache forces a fresh probe on next call; excluding `cn_mainland` skips it cleanly
+        //    while still caching the 24h endpoint directory so the subsequent unfiltered call re-races
+        //    locally without an extra Central `probe-plan` roundtrip!
         invalidate_auto_zone_cache(&paths.state_dir);
         let excluded = resolve_auto_zone_preference_inner(
             &paths,
@@ -5930,15 +6696,1434 @@ mod tests {
             true,
         );
         assert_eq!(excluded, None);
+        assert_eq!(plan_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
         let refreshed =
             resolve_auto_zone_preference_inner(&paths, &mut config, None, false, true, None, true);
         assert_eq!(refreshed.as_deref(), Some("cn_mainland"));
-        assert_eq!(plan_hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(plan_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         central_stop.store(true, std::sync::atomic::Ordering::SeqCst);
         fast_stop.store(true, std::sync::atomic::Ordering::SeqCst);
         central_thread.join().unwrap();
         fast_thread.join().unwrap();
+    }
+
+    #[test]
+    fn auto_zone_lease_fails_over_on_probe_plan_failure_and_dead_overseas_ingress() {
+        let tmp = TempDir::new().unwrap();
+        let paths = BerthPaths::new(
+            tmp.path().join("config/berth.json"),
+            tmp.path().join("state"),
+        );
+
+        // Healthy local `cn_mainland` ingress answering `/healthz` with 200 OK.
+        let healthy_ing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let healthy_addr = healthy_ing.local_addr().unwrap();
+        let ing_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ing_stop_bg = Arc::clone(&ing_stop);
+        healthy_ing.set_nonblocking(true).unwrap();
+        let ing_thread = std::thread::spawn(move || {
+            while !ing_stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                match healthy_ing.accept() {
+                    Ok((mut s, _)) => {
+                        let mut buf = [0u8; 512];
+                        let _ = s.read(&mut buf);
+                        let _ = s.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        );
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Closed port simulating unreachable `Hyonix(HK)` overseas ingress.
+        let dead_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        // Mock Central:
+        // - `POST /api/v1/user/landing-nodes/probe-plan` -> 503 (simulates Central WAN failure/timeout)
+        // - `POST /api/v1/ags/leases` with `zone_preference="auto"` -> overseas + dead ingress
+        // - `POST /api/v1/ags/leases` with `zone_preference="cn_mainland"` -> cn_mainland + healthy ingress
+        // - `DELETE /api/v1/ags/leases/<id>` -> records released lease IDs
+        let central = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let central_addr = central.local_addr().unwrap();
+        let plan_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lease_zones = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let released_leases = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let plan_hits_bg = Arc::clone(&plan_hits);
+        let lease_zones_bg = Arc::clone(&lease_zones);
+        let released_bg = Arc::clone(&released_leases);
+        let central_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let central_stop_bg = Arc::clone(&central_stop);
+        central.set_nonblocking(true).unwrap();
+        let central_thread = std::thread::spawn(move || {
+            while !central_stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                match central.accept() {
+                    Ok((mut s, _)) => {
+                        let req_str = read_full_http_request(&mut s);
+                        let first_line = req_str.lines().next().unwrap_or("");
+                        let (_, body_part) = req_str.split_once("\r\n\r\n").unwrap_or(("", ""));
+
+                        if first_line.starts_with("POST /api/v1/user/landing-nodes/probe-plan") {
+                            plan_hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let _ = s.write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        } else if first_line.starts_with("DELETE /api/v1/ags/leases/") {
+                            let path_part = first_line.split_whitespace().nth(1).unwrap_or("");
+                            if let Some(id) = path_part.strip_prefix("/api/v1/ags/leases/") {
+                                released_bg.lock().unwrap().push(id.to_string());
+                            }
+                            let _ = s.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                            );
+                        } else if first_line.starts_with("POST /api/v1/ags/leases") {
+                            let body_json: serde_json::Value =
+                                serde_json::from_str(body_part).unwrap_or_default();
+                            let zp = body_json
+                                .get("zone_preference")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("auto")
+                                .to_string();
+                            lease_zones_bg.lock().unwrap().push(zp.clone());
+                            let (lease_id, zone_slug, zone_source, ing_name, ing_url) =
+                                if zp == "cn_mainland" {
+                                    (
+                                        "lease-cn-ok",
+                                        "cn_mainland",
+                                        "explicit_preference",
+                                        "Tencent(SH)",
+                                        format!("http://{healthy_addr}"),
+                                    )
+                                } else {
+                                    (
+                                        "lease-overseas-dead",
+                                        "overseas",
+                                        "fallback",
+                                        "Hyonix(HK)",
+                                        format!("http://127.0.0.1:{dead_port}"),
+                                    )
+                                };
+                            let payload = serde_json::json!({
+                                "code": 0,
+                                "data": {
+                                    "lease_id": lease_id,
+                                    "lease_token": "tok-test",
+                                    "work_session_id": "ws-auto-1",
+                                    "expires_at": "2030-01-01T00:00:00Z",
+                                    "cage": {
+                                        "cage_id": "cage-1",
+                                        "timezone": "Asia/Singapore",
+                                        "country_code": "SG",
+                                        "locale": "en_SG.UTF-8",
+                                        "strict_mode": true
+                                    },
+                                    "zone": {
+                                        "zone_slug": zone_slug,
+                                        "zone_source": zone_source,
+                                        "ingress_candidates": [{
+                                            "node_id": "2",
+                                            "name": ing_name,
+                                            "url": ing_url,
+                                            "probe_url": format!("{ing_url}/healthz"),
+                                            "weight": 100
+                                        }]
+                                    }
+                                }
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            let _ = s.write_all(resp.as_bytes());
+                        }
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut config = BerthConfig {
+            schema: BERTH_CONFIG_SCHEMA.into(),
+            central_url: format!("http://{central_addr}"),
+            api_key: "sk-auto-failover-test".into(),
+            platform_keys: BTreeMap::new(),
+            user_session: None,
+            mgmt_entries: vec![],
+            zone_preference: "auto".into(),
+            allow_insecure_http_for_tests: true,
+        };
+        let req = LeaseRequest {
+            agent: "claude".into(),
+            work_session_id: None,
+            account_id: None,
+            landing_node_id: None,
+            account_preference: vec![],
+            zone_preference: "auto".into(),
+            isolation_mode: IsolationMode::Vm.wire_lease_mode(),
+            cohort_hint: None,
+            rebind_ref: None,
+            ags_version: AGS_VERSION_HEADER_VALUE.into(),
+        };
+
+        // Call internal failover path directly with insecure test probe enabled via env-free
+        // helper check: temporarily set `allow_insecure_http_for_tests = false`? No, http://
+        // requires `allow_insecure_http_for_tests = true` and `BERTH_ENABLE_TEST_AUTO_ZONE_PROBE=1`
+        // (or verify both retry and caching via explicit `acquire_lease_and_select_ingress`!).
+        // Test the exact public path using a scoped cache + direct call via `resolve_auto_zone_with_state`
+        // AND full `acquire_lease_and_select_ingress` with a fresh scope:
+        let initial = resolve_auto_zone_with_state(
+            &paths,
+            &mut config,
+            Some("sk-auto-failover-test"),
+            false,
+            false,
+            true,
+            None,
+            false,
+            false,
+            true,
+        );
+        assert!(initial.best_zone.is_none());
+        assert!(initial.plan_fetch_attempted);
+        assert_eq!(plan_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Second attempt inside the same acquisition with `skip_plan_fetch=true` MUST NOT
+        // hit Central `/probe-plan` a second time.
+        let skipped = resolve_auto_zone_with_state(
+            &paths,
+            &mut config,
+            Some("sk-auto-failover-test"),
+            false,
+            true,
+            true,
+            Some("overseas"),
+            false,
+            initial.plan_fetch_attempted,
+            false,
+        );
+        assert!(skipped.best_zone.is_none());
+        assert_eq!(plan_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Simulate real production failover via `acquire_lease_and_select_ingress_inner`.
+        let (lease, selected) = acquire_lease_and_select_ingress_inner(
+            &paths,
+            &mut config,
+            "sk-auto-failover-test",
+            false,
+            &req,
+            true,
+        )
+        .expect("auto-zone failover should succeed via cn_mainland");
+        assert_eq!(lease.lease_id, "lease-cn-ok");
+        assert_eq!(lease.zone.zone_slug, "cn_mainland");
+        assert!(selected.probed);
+        assert!(selected.rtt_ms.is_some());
+        assert_eq!(
+            plan_hits.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "acquire_lease_and_select_ingress must attempt probe-plan at most once (not repeat on failover)"
+        );
+        let lease_zones_snap = lease_zones.lock().unwrap().clone();
+        assert_eq!(
+            lease_zones_snap,
+            vec!["auto".to_string(), "cn_mainland".to_string()]
+        );
+        let released_snap = released_leases.lock().unwrap().clone();
+        assert_eq!(
+            released_snap,
+            vec!["lease-overseas-dead".to_string()],
+            "losing overseas lease must be released on failover"
+        );
+
+        // Next call MUST reuse cached `cn_mainland` directly without touching `/probe-plan`!
+        let (lease2, selected2) = acquire_lease_and_select_ingress_inner(
+            &paths,
+            &mut config,
+            "sk-auto-failover-test",
+            false,
+            &req,
+            true,
+        )
+        .expect("second call should reuse cached cn_mainland");
+        assert_eq!(lease2.lease_id, "lease-cn-ok");
+        assert!(selected2.probed);
+        assert_eq!(plan_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let lease_zones_snap2 = lease_zones.lock().unwrap().clone();
+        assert_eq!(
+            lease_zones_snap2,
+            vec![
+                "auto".to_string(),
+                "cn_mainland".to_string(),
+                "cn_mainland".to_string()
+            ]
+        );
+
+        // Test `cache_auto_zone_from_ping_report`:
+        // - MUST ignore `home_direct` even when `home_direct` is the fastest endpoint!
+        // - MUST never persist `probe_token`.
+        // - `invalidate_auto_zone_winning_zone` preserves the 24h public endpoint directory.
+        // - Legacy cache without `account_scope` and explicit `--key` overrides MUST NOT reuse
+        //   another account's cached entries!
+        let plans = vec![EdgeProbeTargetPlan {
+            mode: "edge_direct".into(),
+            proxy_id: 0,
+            landing_node_id: 15,
+            landing_node_name: "legend-sg".into(),
+            exit_ip: String::new(),
+            exit_country_code: "SG".into(),
+            exit_timezone: "Asia/Singapore".into(),
+            status: "active".into(),
+            entries: vec![
+                EdgeProbeEntry {
+                    ingress_node_id: 99,
+                    ingress_node_name: "HomeDirect(LAN)".into(),
+                    zone_slug: "home_direct".into(),
+                    browser_probe_base: String::new(),
+                    cli_probe_base: format!("http://{healthy_addr}"),
+                    route_hops: vec![],
+                    estimated_rtt_ms: 1,
+                    probe_token: "secret-home-token".into(),
+                    expires_at: 0,
+                },
+                EdgeProbeEntry {
+                    ingress_node_id: 2,
+                    ingress_node_name: "Tencent(SH)".into(),
+                    zone_slug: "cn_mainland".into(),
+                    browser_probe_base: String::new(),
+                    cli_probe_base: format!("http://{healthy_addr}"),
+                    route_hops: vec![],
+                    estimated_rtt_ms: 50,
+                    probe_token: "secret-probe-token-must-never-be-cached".into(),
+                    expires_at: 0,
+                },
+            ],
+        }];
+        let report = EdgeProbeReport {
+            ingress_pings: vec![
+                IngressPingSample {
+                    ingress_node_id: 99,
+                    ingress_node_name: "HomeDirect(LAN)".into(),
+                    zone_slug: "home_direct".into(),
+                    endpoint: format!("http://{healthy_addr}"),
+                    rtt_ms: Some(1),
+                    error: None,
+                },
+                IngressPingSample {
+                    ingress_node_id: 2,
+                    ingress_node_name: "Tencent(SH)".into(),
+                    zone_slug: "cn_mainland".into(),
+                    endpoint: format!("http://{healthy_addr}"),
+                    rtt_ms: Some(48),
+                    error: None,
+                },
+            ],
+            results: vec![],
+        };
+        cache_auto_zone_from_ping_report(
+            &paths.state_dir,
+            &config,
+            &config.api_key,
+            false,
+            &plans,
+            &report,
+        );
+        let raw_cache = fs::read_to_string(auto_zone_cache_path(&paths.state_dir)).unwrap();
+        assert!(
+            !raw_cache.contains("secret-probe-token") && !raw_cache.contains("secret-home-token"),
+            "probe_token MUST never be persisted into auto-zone-cache.json"
+        );
+        assert!(
+            !raw_cache.contains("home_direct"),
+            "home_direct MUST never be cached for implicit auto-zone selection: {raw_cache}"
+        );
+        let scope = auto_zone_account_scope(&config, None, false);
+        assert_eq!(
+            read_fresh_auto_zone_cache(&paths.state_dir, &config.central_url, &scope).as_deref(),
+            Some("cn_mainland"),
+            "fastest public zone cn_mainland must win over faster home_direct"
+        );
+        invalidate_auto_zone_winning_zone(&paths.state_dir, &config.central_url, &scope);
+        assert!(
+            read_fresh_auto_zone_cache(&paths.state_dir, &config.central_url, &scope).is_none(),
+            "winning zone should be logically cleared"
+        );
+        let eps = read_fresh_auto_zone_endpoints(&paths.state_dir, &config.central_url, &scope)
+            .expect("24h endpoint directory MUST survive logical winning-zone invalidation");
+        assert_eq!(eps.len(), 1);
+        assert_eq!(eps[0].zone_slug, "cn_mainland");
+        // Different account scope or explicit `--key` override must not read account A's cache!
+        let mut cfg_with_sess = config.clone();
+        cfg_with_sess.user_session = Some(UserAuthSession {
+            email: "acct-a@example.com".into(),
+            user_id: 1,
+            role: "user".into(),
+            access_token: "jwt-a".into(),
+            refresh_token: None,
+            expires_at_unix: Some(9_999_999_999),
+        });
+        let acct_a_scope = auto_zone_account_scope(&cfg_with_sess, None, true);
+        let acct_b_override_scope =
+            auto_zone_account_scope(&cfg_with_sess, Some("sk-account-b-explicit"), false);
+        assert_ne!(acct_a_scope, acct_b_override_scope);
+        assert!(
+            read_fresh_auto_zone_endpoints(
+                &paths.state_dir,
+                &config.central_url,
+                &acct_b_override_scope
+            )
+            .is_none()
+        );
+        // Legacy cache entry with missing/empty `account_scope` MUST NOT act as a wildcard!
+        let legacy_no_scope = serde_json::json!({
+            "central_url": config.central_url,
+            "zone_slug": "cn_mainland",
+            "ingress_node_name": "Tencent(SH)",
+            "rtt_ms": 40,
+            "resolved_at_unix": now_unix_secs(),
+        });
+        fs::write(
+            auto_zone_cache_path(&paths.state_dir),
+            serde_json::to_vec_pretty(&legacy_no_scope).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            read_fresh_auto_zone_cache(&paths.state_dir, &config.central_url, &scope).is_none(),
+            "cache without account_scope must not match as a wildcard"
+        );
+
+        central_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        ing_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        central_thread.join().unwrap();
+        ing_thread.join().unwrap();
+    }
+
+    fn read_full_http_request(stream: &mut std::net::TcpStream) -> String {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut header_end: Option<usize> = None;
+        let mut content_length: usize = 0;
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    data.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let hdr_str = String::from_utf8_lossy(&data[..end]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_length = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && data.len() >= end + content_length
+                    {
+                        break;
+                    }
+                }
+                Err(ref e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&data).into_owned()
+    }
+
+    #[test]
+    fn auto_zone_enforces_public_zones_confirmed_cache_and_auth_isolation() {
+        let tmp = TempDir::new().unwrap();
+        let paths = BerthPaths::new(
+            tmp.path().join("config/berth.json"),
+            tmp.path().join("state"),
+        );
+
+        // Healthy public ingress and a private home_direct ingress whose probe hit
+        // counter proves implicit `--zone auto` NEVER probes a rejected `home_direct` lease!
+        let pub_ing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let pub_addr = pub_ing.local_addr().unwrap();
+        let pub_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pub_stop_bg = Arc::clone(&pub_stop);
+        pub_ing.set_nonblocking(true).unwrap();
+        let pub_thread = std::thread::spawn(move || {
+            while !pub_stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                match pub_ing.accept() {
+                    Ok((mut s, _)) => {
+                        let mut buf = [0u8; 512];
+                        let _ = s.read(&mut buf);
+                        let _ = s.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let priv_ing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let priv_addr = priv_ing.local_addr().unwrap();
+        let priv_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let priv_hits_bg = Arc::clone(&priv_hits);
+        let priv_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let priv_stop_bg = Arc::clone(&priv_stop);
+        priv_ing.set_nonblocking(true).unwrap();
+        let priv_thread = std::thread::spawn(move || {
+            while !priv_stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                match priv_ing.accept() {
+                    Ok((mut s, _)) => {
+                        priv_hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let mut buf = [0u8; 512];
+                        let _ = s.read(&mut buf);
+                        let _ = s.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Modes:
+        // 0 = normal public cn_mainland lease
+        // 1 = fail POST /leases with 500 (proves speculative probe winner is NOT cached!)
+        // 2 = return home_direct for zone_preference="auto"/"cn_mainland", overseas for fallback
+        // 3 = always return home_direct (even on failover -> must reject & release both!)
+        // 4 = initial public lease with dead ingress, same lease_id failover returning home_direct!
+        // 5 = initial public lease with dead ingress, same lease_id failover returning empty candidates!
+        // 6 = initial public lease with dead ingress, failover returning malformed HTTP 200 (ingress_candidates: null)!
+        // 7 = initial public lease with dead ingress, failover interrupting/closing TCP response mid-stream!
+        let central_mode = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let central_mode_bg = Arc::clone(&central_mode);
+        let delete_fail_budget = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let delete_fail_budget_bg = Arc::clone(&delete_fail_budget);
+        let dead_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let probe_auths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let probe_auths_bg = Arc::clone(&probe_auths);
+        let lease_auths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let lease_auths_bg = Arc::clone(&lease_auths);
+        let released = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let released_bg = Arc::clone(&released);
+
+        let central = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let central_addr = central.local_addr().unwrap();
+        let central_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let central_stop_bg = Arc::clone(&central_stop);
+        central.set_nonblocking(true).unwrap();
+        let central_thread = std::thread::spawn(move || {
+            let mut lease_seq = 0usize;
+            while !central_stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                match central.accept() {
+                    Ok((mut s, _)) => {
+                        let req_str = read_full_http_request(&mut s);
+                        let first_line = req_str.lines().next().unwrap_or("");
+                        let auth_hdr = req_str
+                            .lines()
+                            .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                            .map(|l| l.split_once(':').map(|(_, v)| v.trim()).unwrap_or(""))
+                            .unwrap_or("")
+                            .to_string();
+                        let body_text = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+
+                        let (status_line, body) = if first_line.contains("/probe-plan") {
+                            probe_auths_bg.lock().unwrap().push(auth_hdr);
+                            let resp = serde_json::json!({
+                                "code": 0,
+                                "data": {
+                                    "targets": [{
+                                        "mode": "edge_direct",
+                                        "landing_node_id": 15,
+                                        "landing_node_name": "legend-sg",
+                                        "entries": [
+                                            {
+                                                "ingress_node_id": 91,
+                                                "ingress_node_name": "SignedQueryBad",
+                                                "zone_slug": "cn_mainland",
+                                                "cli_probe_base": format!("http://{pub_addr}/edge?sig=secret-query-token"),
+                                                "probe_token": "tok-bad"
+                                            },
+                                            {
+                                                "ingress_node_id": 92,
+                                                "ingress_node_name": "UserInfoBad",
+                                                "zone_slug": "cn_mainland",
+                                                "cli_probe_base": format!("http://user:pass@{pub_addr}"),
+                                                "probe_token": "tok-bad2"
+                                            },
+                                            {
+                                                "ingress_node_id": 2,
+                                                "ingress_node_name": "Tencent(SH)",
+                                                "zone_slug": "cn_mainland",
+                                                "cli_probe_base": format!("http://{pub_addr}"),
+                                                "probe_token": "tok-pub"
+                                            }
+                                        ]
+                                    }]
+                                }
+                            });
+                            ("HTTP/1.1 200 OK", resp.to_string())
+                        } else if first_line.starts_with("DELETE /api/v1/ags/leases/") {
+                            let id = first_line
+                                .split_whitespace()
+                                .nth(1)
+                                .unwrap_or("")
+                                .trim_start_matches("/api/v1/ags/leases/")
+                                .to_string();
+                            released_bg.lock().unwrap().push(id);
+                            let remaining_fails =
+                                delete_fail_budget_bg.load(std::sync::atomic::Ordering::SeqCst);
+                            if remaining_fails > 0 {
+                                delete_fail_budget_bg
+                                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                                (
+                                    "HTTP/1.1 500 Internal Server Error",
+                                    r#"{"error":"transient delete failure"}"#.to_string(),
+                                )
+                            } else {
+                                ("HTTP/1.1 200 OK", "{}".to_string())
+                            }
+                        } else if first_line.starts_with("POST /api/v1/ags/leases") {
+                            lease_auths_bg.lock().unwrap().push(auth_hdr);
+                            let mode = central_mode_bg.load(std::sync::atomic::Ordering::SeqCst);
+                            if mode == 1 {
+                                (
+                                    "HTTP/1.1 500 Internal Server Error",
+                                    r#"{"error":"simulated refusal"}"#.to_string(),
+                                )
+                            } else if mode == 6
+                                && serde_json::from_str::<serde_json::Value>(body_text)
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("zone_preference")
+                                            .and_then(|z| z.as_str())
+                                            .map(|z| z.eq_ignore_ascii_case("overseas"))
+                                    })
+                                    .unwrap_or(false)
+                            {
+                                // Malformed HTTP 200 (`ingress_candidates: null`) on failover
+                                // reissuing the same lease ID!
+                                (
+                                    "HTTP/1.1 200 OK",
+                                    serde_json::json!({
+                                        "lease_id": "lease-ambiguous-orig-6",
+                                        "lease_token": "tok-malformed",
+                                        "work_session_id": "ws-auth-test",
+                                        "account_id": 7,
+                                        "expires_at": "2099-01-01T00:00:00Z",
+                                        "cage": {
+                                            "cage_id": "cage-7",
+                                            "timezone": "UTC",
+                                            "country_code": "US",
+                                            "locale": "en_US.UTF-8",
+                                            "strict_mode": true
+                                        },
+                                        "zone": {
+                                            "zone_slug": "overseas",
+                                            "landing_node_id": 15,
+                                            "ingress_candidates": null
+                                        }
+                                    })
+                                    .to_string(),
+                                )
+                            } else if mode == 7
+                                && serde_json::from_str::<serde_json::Value>(body_text)
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("zone_preference")
+                                            .and_then(|z| z.as_str())
+                                            .map(|z| z.eq_ignore_ascii_case("overseas"))
+                                    })
+                                    .unwrap_or(false)
+                            {
+                                // Interrupt TCP connection mid-response (truncated HTTP body)!
+                                let _ = s.write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"partial\":",
+                                );
+                                drop(s);
+                                continue;
+                            } else if mode == 8
+                                && serde_json::from_str::<serde_json::Value>(body_text)
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("zone_preference")
+                                            .and_then(|z| z.as_str())
+                                            .map(|z| z.eq_ignore_ascii_case("overseas"))
+                                    })
+                                    .unwrap_or(false)
+                            {
+                                // Otherwise valid LeaseResponse with an empty `lease_id` MUST be
+                                // rejected as malformed by `decode_lease_response` (NOT treated
+                                // as a distinct lease).
+                                (
+                                    "HTTP/1.1 200 OK",
+                                    serde_json::json!({
+                                        "lease_id": "",
+                                        "lease_token": "tok-empty-id",
+                                        "work_session_id": "ws-auth-test",
+                                        "account_id": 7,
+                                        "expires_at": "2099-01-01T00:00:00Z",
+                                        "cage": {
+                                            "cage_id": "cage-7",
+                                            "timezone": "UTC",
+                                            "country_code": "US",
+                                            "locale": "en_US.UTF-8",
+                                            "strict_mode": true
+                                        },
+                                        "zone": {
+                                            "zone_slug": "overseas",
+                                            "landing_node_id": 15,
+                                            "ingress_candidates": []
+                                        }
+                                    })
+                                    .to_string(),
+                                )
+                            } else if mode == 9
+                                && serde_json::from_str::<serde_json::Value>(body_text)
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("zone_preference")
+                                            .and_then(|z| z.as_str())
+                                            .map(|z| z.eq_ignore_ascii_case("overseas"))
+                                    })
+                                    .unwrap_or(false)
+                            {
+                                // Truncated HTTP 409 ending right after lone `\r` (before `\n`)
+                                // MUST be treated as transport failure, NOT a clean 409 rejection!
+                                let _ = s.write_all(
+                                    b"HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\n\r",
+                                );
+                                drop(s);
+                                continue;
+                            } else if mode == 10
+                                && serde_json::from_str::<serde_json::Value>(body_text)
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("zone_preference")
+                                            .and_then(|z| z.as_str())
+                                            .map(|z| z.eq_ignore_ascii_case("overseas"))
+                                    })
+                                    .unwrap_or(false)
+                            {
+                                // Truncated chunked HTTP 409 (EOF after `0\r\n` without closing
+                                // trailer `\r\n`) MUST be treated as transport failure!
+                                let _ = s.write_all(
+                                    b"HTTP/1.1 409 Conflict\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n",
+                                );
+                                drop(s);
+                                continue;
+                            } else {
+                                lease_seq += 1;
+                                let req_val: serde_json::Value =
+                                    serde_json::from_str(body_text).unwrap_or_default();
+                                let zp = req_val
+                                    .get("zone_preference")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("auto");
+                                let (lease_id, zone_slug, candidates) = match mode {
+                                    0 => {
+                                        let is_home = zp.eq_ignore_ascii_case("home_direct");
+                                        let z = if is_home {
+                                            "home_direct"
+                                        } else {
+                                            "cn_mainland"
+                                        };
+                                        let (url, name) = if is_home {
+                                            (format!("http://{priv_addr}"), "HomeDirect(LAN)")
+                                        } else {
+                                            (format!("http://{pub_addr}"), "Tencent(SH)")
+                                        };
+                                        (
+                                            format!("lease-{z}-{lease_seq}"),
+                                            z,
+                                            vec![serde_json::json!({
+                                                "node_id": "2",
+                                                "name": name,
+                                                "url": url,
+                                                "weight": 100
+                                            })],
+                                        )
+                                    }
+                                    2 => {
+                                        if zp.eq_ignore_ascii_case("auto")
+                                            || zp.eq_ignore_ascii_case("cn_mainland")
+                                        {
+                                            (
+                                                format!("lease-home_direct-{lease_seq}"),
+                                                "home_direct",
+                                                vec![serde_json::json!({
+                                                    "node_id": "2",
+                                                    "name": "HomeDirect(LAN)",
+                                                    "url": format!("http://{priv_addr}"),
+                                                    "weight": 100
+                                                })],
+                                            )
+                                        } else {
+                                            (
+                                                format!("lease-overseas-{lease_seq}"),
+                                                "overseas",
+                                                vec![serde_json::json!({
+                                                    "node_id": "2",
+                                                    "name": "Hyonix(SG)",
+                                                    "url": format!("http://{pub_addr}"),
+                                                    "weight": 100
+                                                })],
+                                            )
+                                        }
+                                    }
+                                    4 => {
+                                        // Same lease ID across initial unreachable public lease and
+                                        // failover returning rejected `home_direct`!
+                                        if zp.eq_ignore_ascii_case("cn_mainland")
+                                            || zp.eq_ignore_ascii_case("auto")
+                                        {
+                                            (
+                                                "lease-same-id-home".to_string(),
+                                                "cn_mainland",
+                                                vec![serde_json::json!({
+                                                    "node_id": "2",
+                                                    "name": "DeadCN",
+                                                    "url": format!("http://127.0.0.1:{dead_port}"),
+                                                    "weight": 100
+                                                })],
+                                            )
+                                        } else {
+                                            (
+                                                "lease-same-id-home".to_string(),
+                                                "home_direct",
+                                                vec![serde_json::json!({
+                                                    "node_id": "99",
+                                                    "name": "HomeDirect(LAN)",
+                                                    "url": format!("http://{priv_addr}"),
+                                                    "weight": 100
+                                                })],
+                                            )
+                                        }
+                                    }
+                                    5 => {
+                                        // Same lease ID across initial unreachable public lease and
+                                        // failover returning empty/unusable candidates!
+                                        if zp.eq_ignore_ascii_case("cn_mainland")
+                                            || zp.eq_ignore_ascii_case("auto")
+                                        {
+                                            (
+                                                "lease-same-id-empty".to_string(),
+                                                "cn_mainland",
+                                                vec![serde_json::json!({
+                                                    "node_id": "2",
+                                                    "name": "DeadCN",
+                                                    "url": format!("http://127.0.0.1:{dead_port}"),
+                                                    "weight": 100
+                                                })],
+                                            )
+                                        } else {
+                                            (
+                                                "lease-same-id-empty".to_string(),
+                                                "overseas",
+                                                Vec::new(),
+                                            )
+                                        }
+                                    }
+                                    6..=10 => (
+                                        format!("lease-ambiguous-orig-{mode}"),
+                                        "cn_mainland",
+                                        vec![serde_json::json!({
+                                            "node_id": "2",
+                                            "name": "DeadCN",
+                                            "url": format!("http://127.0.0.1:{dead_port}"),
+                                            "weight": 100
+                                        })],
+                                    ),
+                                    _ => (
+                                        format!("lease-home_direct-{lease_seq}"),
+                                        "home_direct",
+                                        vec![serde_json::json!({
+                                            "node_id": "2",
+                                            "name": "HomeDirect(LAN)",
+                                            "url": format!("http://{priv_addr}"),
+                                            "weight": 100
+                                        })],
+                                    ),
+                                };
+                                let resp = serde_json::json!({
+                                    "lease_id": lease_id,
+                                    "lease_token": format!("tok-{lease_seq}"),
+                                    "work_session_id": "ws-auth-test",
+                                    "account_id": 7,
+                                    "expires_at": "2099-01-01T00:00:00Z",
+                                    "cage": {
+                                        "cage_id": "cage-7",
+                                        "timezone": "UTC",
+                                        "country_code": "US",
+                                        "locale": "en_US.UTF-8",
+                                        "strict_mode": true
+                                    },
+                                    "zone": {
+                                        "zone_slug": zone_slug,
+                                        "landing_node_id": 15,
+                                        "ingress_candidates": candidates
+                                    }
+                                });
+                                ("HTTP/1.1 200 OK", resp.to_string())
+                            }
+                        } else {
+                            ("HTTP/1.1 404 Not Found", "{}".to_string())
+                        };
+                        let raw = format!(
+                            "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(raw.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut config = BerthConfig {
+            schema: BERTH_CONFIG_SCHEMA.into(),
+            central_url: format!("http://{central_addr}"),
+            api_key: "sk-static-account-b".into(),
+            platform_keys: BTreeMap::new(),
+            user_session: Some(UserAuthSession {
+                email: "acct-a@example.com".into(),
+                user_id: 42,
+                role: "user".into(),
+                access_token: "jwt-account-a".into(),
+                refresh_token: None,
+                expires_at_unix: Some(9_999_999_999),
+            }),
+            mgmt_entries: vec![],
+            zone_preference: "auto".into(),
+            allow_insecure_http_for_tests: true,
+        };
+        let req_auto = LeaseRequest {
+            agent: "codex".into(),
+            work_session_id: Some("ws-auth-test".into()),
+            account_id: None,
+            landing_node_id: None,
+            account_preference: vec![],
+            zone_preference: "auto".into(),
+            isolation_mode: IsolationMode::Vm,
+            cohort_hint: None,
+            rebind_ref: None,
+            ags_version: AGS_VERSION_HEADER_VALUE.into(),
+        };
+
+        // 1. P1-02 + P2-08: When initial POST /leases fails (mode=1), speculative
+        //    probe MUST NOT persist a winning zone in auto-zone-cache.json, while
+        //    sanitized public endpoints ARE persisted and credential/query URLs are stripped!
+        let sess_auth = ResolvedAgentAuth {
+            bearer_token: "sk-acct-a-platform".into(),
+            source: "auto-platform-key".into(),
+            platform: "openai".into(),
+            key_name: Some("acct-a-key".into()),
+            key_id: Some(1),
+            group_name: None,
+        };
+        let err = acquire_lease_and_select_ingress_inner(
+            &paths,
+            &mut config,
+            &sess_auth.bearer_token,
+            sess_auth.belongs_to_logged_in_session(),
+            &req_auto,
+            true,
+        )
+        .expect_err("simulated HTTP 500 lease refusal must error");
+        assert!(err.to_string().contains("500"));
+        let sess_scope = auto_zone_account_scope(&config, Some(&sess_auth.bearer_token), true);
+        assert!(
+            read_fresh_auto_zone_cache(&paths.state_dir, &config.central_url, &sess_scope)
+                .is_none(),
+            "failed initial lease MUST NOT leave speculative winning zone cached"
+        );
+        let raw_cache = fs::read_to_string(auto_zone_cache_path(&paths.state_dir)).unwrap();
+        assert!(
+            !raw_cache.contains("secret-query-token") && !raw_cache.contains("user:pass"),
+            "query-bearing and userinfo-bearing probe URLs MUST be excluded from cache: {raw_cache}"
+        );
+        let cached_eps =
+            read_fresh_auto_zone_endpoints(&paths.state_dir, &config.central_url, &sess_scope)
+                .expect("sanitized public endpoint directory should be cached");
+        assert_eq!(cached_eps.len(), 1);
+        assert_eq!(cached_eps[0].endpoint, format!("http://{pub_addr}"));
+        let probe_auths_snap1 = probe_auths.lock().unwrap().clone();
+        assert_eq!(
+            probe_auths_snap1,
+            vec!["Bearer jwt-account-a".to_string()],
+            "logged-in session credential must fetch probe-plan with logged-in JWT"
+        );
+
+        // 2. P1-03 + P2-07: Explicit `--key` credential MUST send its OWN bearer
+        //    on `/probe-plan` and `/leases` (NEVER logged-in JWT or session cache)!
+        central_mode.store(0, std::sync::atomic::Ordering::SeqCst);
+        let explicit_auth = ResolvedAgentAuth {
+            bearer_token: "sk-explicit-account-c".into(),
+            source: "explicit-key".into(),
+            platform: "openai".into(),
+            key_name: None,
+            key_id: None,
+            group_name: None,
+        };
+        assert!(!explicit_auth.belongs_to_logged_in_session());
+        let (exp_lease, exp_sel) = acquire_lease_and_select_ingress_inner(
+            &paths,
+            &mut config,
+            &explicit_auth.bearer_token,
+            explicit_auth.belongs_to_logged_in_session(),
+            &req_auto,
+            true,
+        )
+        .expect("explicit key acquisition should succeed");
+        assert_eq!(exp_lease.zone.zone_slug, "cn_mainland");
+        assert!(exp_sel.probed);
+        let probe_auths_snap2 = probe_auths.lock().unwrap().clone();
+        assert_eq!(
+            probe_auths_snap2.last().map(String::as_str),
+            Some("Bearer sk-explicit-account-c"),
+            "explicit --key MUST authenticate /probe-plan with its own bearer, never logged-in JWT"
+        );
+        let lease_auths_snap2 = lease_auths.lock().unwrap().clone();
+        assert_eq!(
+            lease_auths_snap2.last().map(String::as_str),
+            Some("Bearer sk-explicit-account-c")
+        );
+
+        // 3. P1-03: Logged-in session with incomplete metadata (`user_id=0, email=""`)
+        //    MUST NOT fall back to unrelated `config.api_key`'s scope!
+        let mut incomplete_cfg = config.clone();
+        incomplete_cfg.user_session = Some(UserAuthSession {
+            email: String::new(),
+            user_id: 0,
+            role: "user".into(),
+            access_token: "jwt-incomplete-a".into(),
+            refresh_token: None,
+            expires_at_unix: Some(9_999_999_999),
+        });
+        let scope_sess_a = auto_zone_account_scope(&incomplete_cfg, Some("jwt-incomplete-a"), true);
+        let scope_static_b = auto_zone_account_scope(&incomplete_cfg, None, false);
+        assert!(!scope_sess_a.is_empty());
+        assert_ne!(
+            scope_sess_a, scope_static_b,
+            "incomplete logged-in session must NEVER collapse into unrelated static config.api_key scope"
+        );
+
+        // 4. P1-01: When Central returns `home_direct` during implicit `--zone auto`,
+        //    it MUST NOT probe the private ingress, MUST release the `home_direct`
+        //    lease, and fail over to a public zone (mode=2)!
+        invalidate_auto_zone_cache(&paths.state_dir);
+        released.lock().unwrap().clear();
+        priv_hits.store(0, std::sync::atomic::Ordering::SeqCst);
+        central_mode.store(2, std::sync::atomic::Ordering::SeqCst);
+        let (failover_lease, failover_sel) = acquire_lease_and_select_ingress_inner(
+            &paths,
+            &mut config,
+            &explicit_auth.bearer_token,
+            false,
+            &req_auto,
+            true,
+        )
+        .expect("implicit auto-zone should fail over away from home_direct to public overseas");
+        assert_eq!(failover_lease.zone.zone_slug, "overseas");
+        assert!(failover_sel.probed);
+        assert_eq!(
+            priv_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "implicit --zone auto MUST NEVER probe a rejected home_direct ingress"
+        );
+        let released_snap = released.lock().unwrap().clone();
+        assert!(
+            released_snap
+                .iter()
+                .any(|id| id.starts_with("lease-home_direct-")),
+            "rejected home_direct lease MUST be released: {released_snap:?}"
+        );
+
+        // 5. P1-01: When BOTH initial and failover return `home_direct` (mode=3),
+        //    implicit `--zone auto` MUST fail closed, never probe private ingress,
+        //    and release BOTH rejected leases!
+        invalidate_auto_zone_cache(&paths.state_dir);
+        released.lock().unwrap().clear();
+        central_mode.store(3, std::sync::atomic::Ordering::SeqCst);
+        let rejected_err = acquire_lease_and_select_ingress_inner(
+            &paths,
+            &mut config,
+            &explicit_auth.bearer_token,
+            false,
+            &req_auto,
+            true,
+        )
+        .expect_err("implicit --zone auto must fail when Central only returns home_direct");
+        assert!(rejected_err.to_string().contains("home_direct"));
+        assert_eq!(priv_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let released_snap = released.lock().unwrap().clone();
+        assert_eq!(
+            released_snap.len(),
+            2,
+            "both rejected home_direct leases must be released: {released_snap:?}"
+        );
+
+        // 5b. R3 P1-01 + P2-06: Same-ID failover returning rejected `home_direct` (mode=4)
+        //     and same-ID failover returning empty candidates (mode=5) MUST both fail closed
+        //     and release the superseded lease (exercising transient DELETE retry on mode=4
+        //     and permanent DELETE failure bounding on mode=5)!
+        invalidate_auto_zone_cache(&paths.state_dir);
+        released.lock().unwrap().clear();
+        delete_fail_budget.store(1, std::sync::atomic::Ordering::SeqCst);
+        central_mode.store(4, std::sync::atomic::Ordering::SeqCst);
+        let same_id_home_err = acquire_lease_and_select_ingress_inner(
+            &paths,
+            &mut config,
+            &explicit_auth.bearer_token,
+            false,
+            &req_auto,
+            true,
+        )
+        .expect_err("same-ID failover returning home_direct MUST fail closed");
+        assert!(same_id_home_err.to_string().contains("same lease ID"));
+        assert_eq!(priv_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let released_mode4 = released.lock().unwrap().clone();
+        assert_eq!(
+            released_mode4,
+            vec![
+                "lease-same-id-home".to_string(),
+                "lease-same-id-home".to_string()
+            ],
+            "transient DELETE 500 must be retried and succeed on attempt 2: {released_mode4:?}"
+        );
+
+        invalidate_auto_zone_cache(&paths.state_dir);
+        released.lock().unwrap().clear();
+        delete_fail_budget.store(5, std::sync::atomic::Ordering::SeqCst);
+        central_mode.store(5, std::sync::atomic::Ordering::SeqCst);
+        let same_id_empty_err = acquire_lease_and_select_ingress_inner(
+            &paths,
+            &mut config,
+            &explicit_auth.bearer_token,
+            false,
+            &req_auto,
+            true,
+        )
+        .expect_err("same-ID failover returning empty candidates MUST fail closed");
+        assert!(!same_id_empty_err.to_string().is_empty());
+        let released_mode5 = released.lock().unwrap().clone();
+        assert_eq!(
+            released_mode5.len(),
+            3,
+            "permanent DELETE failure must stop after exactly 3 bounded retries: {released_mode5:?}"
+        );
+        delete_fail_budget.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        // 5c. R4 P1-01 + R11 P1-05 + R10 P2-01: Ambiguous failover outcomes —
+        //     malformed HTTP 200 (mode=6), interrupted TCP body (mode=7), HTTP
+        //     200 with empty lease_id (mode=8), and HTTP 409 truncated after a
+        //     lone `\r` header byte (mode=9) — MUST NOT fall through to
+        //     returning the original unprobed lease; MUST attempt bounded
+        //     cleanup of the original lease and fail closed!
+        for (amb_mode, expected_lease_id) in [
+            (6usize, "lease-ambiguous-orig-6"),
+            (7usize, "lease-ambiguous-orig-7"),
+            (8usize, "lease-ambiguous-orig-8"),
+            (9usize, "lease-ambiguous-orig-9"),
+            (10usize, "lease-ambiguous-orig-10"),
+        ] {
+            invalidate_auto_zone_cache(&paths.state_dir);
+            released.lock().unwrap().clear();
+            central_mode.store(amb_mode, std::sync::atomic::Ordering::SeqCst);
+            let amb_err = acquire_lease_and_select_ingress_inner(
+                &paths,
+                &mut config,
+                &explicit_auth.bearer_token,
+                false,
+                &req_auto,
+                true,
+            )
+            .expect_err("ambiguous failover response MUST fail closed");
+            if amb_mode == 6 || amb_mode == 8 {
+                assert!(
+                    matches!(amb_err, BerthError::Json(_)),
+                    "malformed 200 (mode={amb_mode}) should surface JSON decode error, got: {amb_err:?}"
+                );
+            } else {
+                assert!(
+                    matches!(amb_err, BerthError::Transport(_) | BerthError::Io(_)),
+                    "interrupted HTTP response (mode={amb_mode}) should surface transport/IO error, got: {amb_err:?}"
+                );
+            }
+            let amb_released = released.lock().unwrap().clone();
+            assert_eq!(
+                amb_released,
+                vec![expected_lease_id.to_string()],
+                "ambiguous failover mode={amb_mode} MUST clean up original lease: {amb_released:?}"
+            );
+        }
+
+        // 5d. R5 P1-01: Truncated response from a BHE1 management entry on
+        //     failover POST MUST NOT replay to direct Central (which would
+        //     return HTTP 409 and trick failover into returning the superseded
+        //     original lease without cleanup)!
+        {
+            let entry_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let entry_addr = entry_listener.local_addr().unwrap();
+            let direct_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let direct_addr = direct_listener.local_addr().unwrap();
+            let entry_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let entry_stop_bg = Arc::clone(&entry_stop);
+            let direct_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let direct_stop_bg = Arc::clone(&direct_stop);
+            let direct_failover_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let direct_failover_hits_bg = Arc::clone(&direct_failover_hits);
+            let entry_released = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let entry_released_bg = Arc::clone(&entry_released);
+
+            entry_listener.set_nonblocking(true).unwrap();
+            let entry_thread = std::thread::spawn(move || {
+                while !entry_stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                    match entry_listener.accept() {
+                        Ok((mut s, _)) => {
+                            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut peek_buf = [0u8; 256];
+                            let n = s.read(&mut peek_buf).unwrap_or(0);
+                            let head = String::from_utf8_lossy(&peek_buf[..n]).to_string();
+                            if head.starts_with("BHE1 attest ") {
+                                let _ = s.write_all(b"BHE1 ok test.entry.jwt\n");
+                                continue;
+                            }
+                            let mut raw = head.into_bytes();
+                            let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
+                            let mut more = [0u8; 4096];
+                            while let Ok(k) = s.read(&mut more) {
+                                if k == 0 {
+                                    break;
+                                }
+                                raw.extend_from_slice(&more[..k]);
+                                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let hdr_s = String::from_utf8_lossy(&raw[..pos]);
+                                    let cl = hdr_s
+                                        .lines()
+                                        .find_map(|l| {
+                                            let (k, v) = l.split_once(':')?;
+                                            k.trim()
+                                                .eq_ignore_ascii_case("content-length")
+                                                .then(|| v.trim().parse::<usize>().ok())
+                                                .flatten()
+                                        })
+                                        .unwrap_or(0);
+                                    if raw.len() >= pos + 4 + cl {
+                                        break;
+                                    }
+                                }
+                            }
+                            let req_str = String::from_utf8_lossy(&raw).to_string();
+                            let first_line = req_str.lines().next().unwrap_or("");
+                            let (_, body_text) = req_str.split_once("\r\n\r\n").unwrap_or(("", ""));
+                            if first_line.starts_with("POST /api/v1/user/landing-nodes/probe-plan")
+                            {
+                                let body = serde_json::json!({
+                                    "code": 0,
+                                    "data": { "plans": [] }
+                                })
+                                .to_string();
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = s.write_all(resp.as_bytes());
+                            } else if first_line.starts_with("DELETE /api/v1/ags/leases/") {
+                                let id = first_line
+                                    .split_whitespace()
+                                    .nth(1)
+                                    .unwrap_or("")
+                                    .trim_start_matches("/api/v1/ags/leases/")
+                                    .to_string();
+                                entry_released_bg.lock().unwrap().push(id);
+                                let _ = s.write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                                );
+                            } else if first_line.starts_with("POST /api/v1/ags/leases") {
+                                let zp = serde_json::from_str::<serde_json::Value>(body_text)
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("zone_preference")
+                                            .and_then(|z| z.as_str())
+                                            .map(str::to_string)
+                                    })
+                                    .unwrap_or_default();
+                                if zp.eq_ignore_ascii_case("overseas") {
+                                    // Truncated HTTP 200 after entry transmitted failover POST!
+                                    let _ = s.write_all(
+                                        b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"partial\":",
+                                    );
+                                    drop(s);
+                                    continue;
+                                }
+                                let body = serde_json::json!({
+                                    "lease_id": "lease-entry-orig",
+                                    "lease_token": "tok-entry-orig",
+                                    "work_session_id": "ws-entry-test",
+                                    "account_id": 7,
+                                    "expires_at": "2099-01-01T00:00:00Z",
+                                    "cage": {
+                                        "cage_id": "cage-7",
+                                        "timezone": "UTC",
+                                        "country_code": "US",
+                                        "locale": "en_US.UTF-8",
+                                        "strict_mode": true
+                                    },
+                                    "zone": {
+                                        "zone_slug": "cn_mainland",
+                                        "landing_node_id": 15,
+                                        "ingress_candidates": [{
+                                            "node_id": "2",
+                                            "name": "DeadCN",
+                                            "url": format!("http://127.0.0.1:{dead_port}"),
+                                            "weight": 100
+                                        }]
+                                    }
+                                })
+                                .to_string();
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = s.write_all(resp.as_bytes());
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            direct_listener.set_nonblocking(true).unwrap();
+            let direct_thread = std::thread::spawn(move || {
+                while !direct_stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                    match direct_listener.accept() {
+                        Ok((mut s, _)) => {
+                            let req_str = read_full_http_request(&mut s);
+                            let first_line = req_str.lines().next().unwrap_or("");
+                            if first_line.starts_with("POST /api/v1/ags/leases") {
+                                direct_failover_hits_bg
+                                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                let body = r#"{"error":"already superseded"}"#;
+                                let resp = format!(
+                                    "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = s.write_all(resp.as_bytes());
+                            } else {
+                                let _ = s.write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                                );
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            invalidate_auto_zone_cache(&paths.state_dir);
+            let mut entry_cfg = BerthConfig {
+                schema: BERTH_CONFIG_SCHEMA.into(),
+                central_url: format!("http://{direct_addr}"),
+                api_key: explicit_auth.bearer_token.clone(),
+                platform_keys: BTreeMap::new(),
+                user_session: None,
+                mgmt_entries: vec![entry_addr.to_string()],
+                zone_preference: "auto".into(),
+                allow_insecure_http_for_tests: true,
+            };
+            let entry_err = acquire_lease_and_select_ingress_inner(
+                &paths,
+                &mut entry_cfg,
+                &explicit_auth.bearer_token,
+                false,
+                &req_auto,
+                true,
+            )
+            .expect_err("truncated management-entry failover response MUST fail closed without direct replay");
+            assert!(
+                matches!(entry_err, BerthError::Transport(_) | BerthError::Io(_)),
+                "expected Transport/Io error (never masked by direct 409), got: {entry_err:?}"
+            );
+            assert_eq!(
+                direct_failover_hits.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "potentially transmitted failover POST MUST NOT be replayed to direct Central"
+            );
+            assert_eq!(
+                entry_released.lock().unwrap().clone(),
+                vec!["lease-entry-orig".to_string()],
+                "original lease MUST be released after truncated management-entry failover"
+            );
+
+            entry_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            direct_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            entry_thread.join().unwrap();
+            direct_thread.join().unwrap();
+        }
+
+        // 6. P1-01: Explicit `--zone home_direct` MUST continue to be accepted!
+        central_mode.store(0, std::sync::atomic::Ordering::SeqCst);
+        let mut req_home = req_auto.clone();
+        req_home.zone_preference = "home_direct".into();
+        let (home_lease, home_sel) = acquire_lease_and_select_ingress_inner(
+            &paths,
+            &mut config,
+            &explicit_auth.bearer_token,
+            false,
+            &req_home,
+            true,
+        )
+        .expect("explicit --zone home_direct must remain supported");
+        assert_eq!(home_lease.zone.zone_slug, "home_direct");
+        assert!(home_sel.probed);
+        assert!(priv_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+
+        central_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        pub_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        priv_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        central_thread.join().unwrap();
+        pub_thread.join().unwrap();
+        priv_thread.join().unwrap();
     }
 
     #[test]

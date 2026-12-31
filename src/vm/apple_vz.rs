@@ -23,7 +23,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::vm::backend::{
-    AccountVmSpec, HostVmCapabilities, MemoryPolicy, VmBackend, VmError, VmHandle,
+    AccountVmSpec, HostVmCapabilities, MemoryPolicy, ShutdownOutcome, VmBackend, VmError, VmHandle,
     build_verity_kernel_cmdline,
 };
 use crate::vm::transport::GuestTransport;
@@ -648,12 +648,13 @@ impl VmBackend for AppleVzBackend {
         }
 
         let pid = child.id();
+        let runtime_id = format!("vz-pid-{pid}-{}", uuid::Uuid::new_v4().simple());
         let handle = VmHandle {
             vm_id: spec.vm_id.clone(),
             account_key: spec.account_key.clone(),
             backend_name: BACKEND_NAME.to_string(),
             generation_id: spec.generation_id.clone(),
-            runtime_id: format!("vz-pid-{pid}"),
+            runtime_id,
             control_endpoint: vz_spec.vsock_uds_path.to_string_lossy().into_owned(),
             vsock_cid: None,
             vsock_port: spec.vsock_port,
@@ -708,13 +709,33 @@ impl VmBackend for AppleVzBackend {
     fn shutdown_graceful(
         &self,
         handle: &VmHandle,
-        _fstrim: bool,
+        fstrim: bool,
         grace: Duration,
     ) -> Result<(), VmError> {
+        self.shutdown_graceful_outcome_for_owner(handle, fstrim, grace, None)
+            .map(|_| ())
+    }
+
+    fn shutdown_graceful_outcome_for_owner(
+        &self,
+        handle: &VmHandle,
+        _fstrim: bool,
+        grace: Duration,
+        _session_owner_token: Option<&str>,
+    ) -> Result<ShutdownOutcome, VmError> {
         // Keep entry in `self.vms` until `child.wait()` confirms exit so
         // concurrent `is_vm_alive` probes never report death prematurely.
         let extracted = {
             let mut guard = self.vms.lock().expect("apple-vz vms lock poisoned");
+            if let Some(m) = guard.get(&handle.vm_id)
+                && !handle.runtime_id.trim().is_empty()
+                && m.handle.runtime_id != handle.runtime_id
+            {
+                return Err(VmError::LockConflict(format!(
+                    "VM '{}' runtime_id mismatch (expected '{}', live '{}'); refusing to stop replacement VM",
+                    handle.vm_id, handle.runtime_id, m.handle.runtime_id
+                )));
+            }
             guard.get_mut(&handle.vm_id).map(|m| {
                 (
                     m.child.take(),
@@ -724,6 +745,10 @@ impl VmBackend for AppleVzBackend {
                 )
             })
         };
+        // Fail-closed default: ONLY report `Graceful` when we actually owned
+        // the `berth-vz` helper process and observed a clean zero exit status
+        // (`status.success()`, NOT exit 143 from internal `vm.stop()` escalation!).
+        let mut outcome = ShutdownOutcome::Forced;
         if let Some((mut child_opt, vsock_uds_path, control_uds_path, spec_file)) = extracted {
             if let Some(mut child) = child_opt.take() {
                 #[cfg(unix)]
@@ -737,13 +762,17 @@ impl VmBackend for AppleVzBackend {
                 let mut exited = false;
                 let deadline = Instant::now() + grace;
                 while Instant::now() < deadline {
-                    if let Ok(Some(_)) = child.try_wait() {
+                    if let Ok(Some(status)) = child.try_wait() {
                         exited = true;
+                        if status.success() {
+                            outcome = ShutdownOutcome::Graceful;
+                        }
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(25));
                 }
                 if !exited {
+                    outcome = ShutdownOutcome::Forced;
                     if let Err(err) = child.kill()
                         && err.kind() != std::io::ErrorKind::InvalidInput
                     {
@@ -784,12 +813,21 @@ impl VmBackend for AppleVzBackend {
                 .expect("apple-vz vms lock poisoned")
                 .remove(&handle.vm_id);
         }
-        Ok(())
+        Ok(outcome)
     }
 
     fn force_kill(&self, handle: &VmHandle) -> Result<(), VmError> {
         let extracted = {
             let mut guard = self.vms.lock().expect("apple-vz vms lock poisoned");
+            if let Some(m) = guard.get(&handle.vm_id)
+                && !handle.runtime_id.trim().is_empty()
+                && m.handle.runtime_id != handle.runtime_id
+            {
+                return Err(VmError::LockConflict(format!(
+                    "VM '{}' runtime_id mismatch (expected '{}', live '{}'); refusing to force-kill replacement VM",
+                    handle.vm_id, handle.runtime_id, m.handle.runtime_id
+                )));
+            }
             guard.get_mut(&handle.vm_id).map(|m| {
                 (
                     m.child.take(),

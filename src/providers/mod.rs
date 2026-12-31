@@ -550,6 +550,17 @@ pub trait Provider: Send + Sync {
         self.owns_session(session_id).into_iter().collect()
     }
 
+    /// Return candidate session paths that this provider's native CLI can
+    /// actually resume via [`Self::resume_command`] right now.
+    ///
+    /// Defaults to [`Self::owns_session_candidates`]. Providers that scan
+    /// legacy or project-local databases for discovery (e.g. OpenCode)
+    /// override this to restrict native same-provider shortcuts strictly to
+    /// the active database that `resume_command` will open.
+    fn native_resumable_candidates(&self, session_id: &str) -> Vec<PathBuf> {
+        self.owns_session_candidates(session_id)
+    }
+
     /// Read a session from its native format into canonical IR.
     fn read_session(&self, path: &Path) -> anyhow::Result<CanonicalSession>;
 

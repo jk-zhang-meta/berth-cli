@@ -543,6 +543,24 @@ fn an_archived_origin_is_what_the_second_hop_reads_once_the_rollout_is_gone() {
         "the archive is still the best source for a codex target: {}",
         selection.line()
     );
+    let written = second
+        .written
+        .as_ref()
+        .expect("archived second-hop recovery must write a native rollout");
+    assert!(
+        !written.paths.is_empty(),
+        "archived second-hop recovery MUST write a fresh resumable Codex file instead of pointing at the deleted origin"
+    );
+    let registry = ProviderRegistry::default_registry();
+    let codex_provider = registry.find_by_slug("codex").expect("codex provider");
+    assert!(
+        codex_provider
+            .owns_session_candidates(&written.session_id)
+            .iter()
+            .any(|p| p == &written.paths[0]),
+        "Codex must natively discover the restored second-hop session '{}'",
+        written.session_id
+    );
     assert_eq!(
         capsules_in("codex", &delivered(&second)),
         origin_capsules,
@@ -880,6 +898,696 @@ fn a_record_id_resolves_to_the_session_a_provider_can_resume() {
         berth::launch::session_named_by_record(&record, "gemini"),
         Some(&codex),
         "a target with no incarnation falls back to the conversation's origin"
+    );
+}
+
+#[test]
+fn drop_reasoning_after_prior_conversion_re_converts_from_source_and_drops_reasoning() {
+    let _lock = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let _redirect = redirect(tmp.path());
+
+    const REASONING_SENTINEL: &str = "DROP_REASONING_TEST_SENTINEL_9f3c";
+    let origin = tmp.path().join("rollout.jsonl");
+    let fixture_raw = std::fs::read_to_string(fixture(CODEX_WITH_CAPSULES)).expect("read fixture");
+    let seeded_raw = fixture_raw.replacen(
+        "\"summary\": []",
+        &format!(
+            "\"summary\": [{{\"type\": \"summary_text\", \"text\": \"{REASONING_SENTINEL}\"}}]"
+        ),
+        1,
+    );
+    assert!(
+        seeded_raw.contains(REASONING_SENTINEL),
+        "fixture must contain a Codex reasoning item with empty summary to seed"
+    );
+    std::fs::write(&origin, seeded_raw).expect("write seeded codex origin");
+    let origin_capsules = capsules_in("codex", &origin);
+    assert!(origin_capsules > 0);
+
+    let stored = pipeline(Some(
+        Store::open_at(tmp.path().join("store")).expect("open store"),
+    ));
+
+    // 1. Initial Codex -> Claude conversion WITHOUT --drop-reasoning.
+    let first = convert(&stored, "cc", &origin).expect("first codex -> claude");
+    let first_written = first.written.as_ref().expect("first write");
+    let first_path = first_written.paths[0].clone();
+    let first_raw = std::fs::read_to_string(&first_path).expect("read first claude");
+
+    // 2. Re-convert the SAME Codex session into Claude WITH --drop-reasoning.
+    // Must NOT silently reuse the earlier derived Claude session via same-provider short-circuit!
+    let named = origin
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let dropped = stored
+        .convert(
+            "cc",
+            &named,
+            ConvertOptions {
+                source_hint: Some(origin.display().to_string()),
+                budget: berth::budget::ContextBudget::requested(None, None, true),
+                ..ConvertOptions::default()
+            },
+        )
+        .expect("second codex -> claude with --drop-reasoning");
+
+    assert_eq!(dropped.source_provider, "codex");
+    assert_eq!(dropped.target_provider, "claude-code");
+    assert!(
+        !dropped
+            .warnings
+            .iter()
+            .any(|w| w.contains("Source and target provider are the same")),
+        "must not short-circuit onto prior derived Claude session: {:?}",
+        dropped.warnings
+    );
+    let dropped_written = dropped.written.as_ref().expect("second write");
+    assert_ne!(
+        dropped_written.session_id, first_written.session_id,
+        "re-conversion with --drop-reasoning must write a fresh Claude session UUID"
+    );
+    assert!(
+        !dropped_written.paths.is_empty(),
+        "re-conversion must actually write a file"
+    );
+    let dropped_raw =
+        std::fs::read_to_string(&dropped_written.paths[0]).expect("read dropped claude");
+    assert!(
+        dropped_raw.len() < first_raw.len(),
+        "dropping reasoning should shrink transcript ({} vs {})",
+        dropped_raw.len(),
+        first_raw.len()
+    );
+    assert!(
+        dropped
+            .losses
+            .iter()
+            .any(|l| l.kind == berth::ir::LossKind::Reasoning),
+        "expected Reasoning loss when --drop-reasoning is applied, got {:?}",
+        dropped.losses
+    );
+
+    // Independently parse both written Claude transcripts and prove the fixture's
+    // readable reasoning payload arrived on the normal conversion and was completely
+    // stripped from the `--drop-reasoning` output!
+    let registry = ProviderRegistry::default_registry();
+    let cc_provider = registry.find_by_slug("claude-code").unwrap();
+    let has_reasoning_or_sentinel = |path: &Path| -> (usize, bool) {
+        let ir = cc_provider
+            .read_session_ir(path)
+            .expect("read claude IR")
+            .expect("claude structured reader");
+        let mut reasoning_events = 0usize;
+        let mut sentinel_visible = false;
+        for ev in ir.model_visible() {
+            match &ev.body {
+                berth::ir::Body::Reasoning { text, summary } => {
+                    reasoning_events += 1;
+                    if text
+                        .as_deref()
+                        .is_some_and(|t| t.contains(REASONING_SENTINEL))
+                        || summary.iter().any(|s| s.contains(REASONING_SENTINEL))
+                    {
+                        sentinel_visible = true;
+                    }
+                }
+                berth::ir::Body::Message { blocks, .. }
+                    if blocks.iter().any(|b| match b {
+                        berth::ir::Block::Text { text } => text.contains(REASONING_SENTINEL),
+                        _ => false,
+                    }) =>
+                {
+                    sentinel_visible = true;
+                }
+                _ => {}
+            }
+        }
+        (reasoning_events, sentinel_visible)
+    };
+    let (_, first_has_sentinel) = has_reasoning_or_sentinel(&first_path);
+    assert!(
+        first_has_sentinel,
+        "initial conversion without --drop-reasoning must preserve the readable reasoning payload"
+    );
+    let (dropped_reasoning_events, dropped_has_sentinel) =
+        has_reasoning_or_sentinel(&dropped_written.paths[0]);
+    assert_eq!(
+        dropped_reasoning_events, 0,
+        "written Claude transcript with --drop-reasoning MUST contain zero reasoning events"
+    );
+    assert!(
+        !dropped_has_sentinel && !dropped_raw.contains(REASONING_SENTINEL),
+        "written Claude transcript with --drop-reasoning MUST strip the fixture's reasoning payload"
+    );
+
+    // 3. Direct same-provider request with ANY non-unlimited context budget must fail
+    //    explicitly across the full (budget x enrich x dry_run) matrix AND must NOT
+    //    mutate/ingest into a fresh session store!
+    let budgets = [
+        (
+            "drop-reasoning",
+            berth::budget::ContextBudget::requested(None, None, true),
+        ),
+        (
+            "max-context-tokens",
+            berth::budget::ContextBudget::requested(Some(500), None, false),
+        ),
+        (
+            "max-tool-output",
+            berth::budget::ContextBudget::requested(None, Some(100), false),
+        ),
+    ];
+    let isolated_store_dir = tmp.path().join("rejected-same-provider-store");
+    let isolated_pipeline = pipeline(Some(
+        Store::open_at(isolated_store_dir.clone()).expect("open isolated store"),
+    ));
+    let snapshot_tree = |root: &Path| -> Vec<(PathBuf, Vec<u8>)> {
+        let mut items = Vec::new();
+        if !root.exists() {
+            return items;
+        }
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    let rel = p.strip_prefix(root).unwrap_or(&p).to_path_buf();
+                    if p.is_dir() {
+                        items.push((rel, Vec::new()));
+                        stack.push(p);
+                    } else {
+                        let bytes = std::fs::read(&p).unwrap_or_default();
+                        items.push((rel, bytes));
+                    }
+                }
+            }
+        }
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        items
+    };
+    let before_tree = snapshot_tree(&isolated_store_dir);
+    for (label, budget) in budgets {
+        for (enrich, dry_run) in [(false, false), (false, true), (true, false), (true, true)] {
+            let same_provider_err = isolated_pipeline
+                .convert(
+                    "cc",
+                    &first_written.session_id,
+                    ConvertOptions {
+                        source_hint: Some(first_path.display().to_string()),
+                        enrich,
+                        dry_run,
+                        budget,
+                        ..ConvertOptions::default()
+                    },
+                )
+                .expect_err(
+                    "same-provider budget flags must fail explicitly across all enrich/dry_run combinations",
+                );
+            assert!(
+                same_provider_err.to_string().contains("cross-provider"),
+                "budget={label} enrich={enrich} dry_run={dry_run} got: {same_provider_err}"
+            );
+        }
+    }
+    let after_tree = snapshot_tree(&isolated_store_dir);
+    assert_eq!(
+        before_tree, after_tree,
+        "rejected same-provider budgeted conversions must leave every nested file and byte in the store unchanged"
+    );
+
+    // 4. Subsequent untransformed conversion back to Codex still recovers the Codex origin capsules.
+    let back = convert(&stored, "cod", &dropped_written.paths[0]).expect("claude -> codex");
+    assert_eq!(
+        capsules_in("codex", &delivered(&back)),
+        origin_capsules,
+        "untransformed return hop must still select the Codex origin"
+    );
+
+    // 5. After a derived Claude session advances independently, an explicit budgeted
+    //    re-conversion of the Codex origin still reads from the Codex origin (stripping
+    //    the reasoning sentinel), while an untransformed return hop preserves the work.
+    work_in(&first_path, "claude-code", 5);
+    let dropped_after_advance = stored
+        .convert(
+            "cc",
+            &named,
+            ConvertOptions {
+                source_hint: Some(origin.display().to_string()),
+                budget: berth::budget::ContextBudget::requested(None, None, true),
+                ..ConvertOptions::default()
+            },
+        )
+        .expect("repeat codex -> claude with --drop-reasoning after derivative advanced");
+    assert_eq!(dropped_after_advance.source_provider, "codex");
+    assert_eq!(dropped_after_advance.target_provider, "claude-code");
+    let dropped_after_written = dropped_after_advance
+        .written
+        .as_ref()
+        .expect("repeat dropped write");
+    let (after_reasoning_events, after_has_sentinel) =
+        has_reasoning_or_sentinel(&dropped_after_written.paths[0]);
+    assert_eq!(after_reasoning_events, 0);
+    assert!(!after_has_sentinel);
+
+    let back_advanced = convert(&stored, "cod", &first_path).expect("advanced claude -> codex");
+    assert!(
+        holds_the_work(&delivered(&back_advanced)),
+        "advanced derivative must still win when converting back without transformations"
+    );
+}
+
+#[test]
+fn transformed_record_id_resume_refuses_replaced_discoverable_codex_rollout() {
+    let _lock = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let codex_home = tmp.path().join("codex");
+    let claude_home = tmp.path().join("claude");
+    let store_dir = tmp.path().join("store");
+    let sessions_day = codex_home.join("sessions/2026/01/01");
+    std::fs::create_dir_all(&sessions_day).expect("create codex sessions dir");
+    std::fs::create_dir_all(&claude_home).expect("create claude dir");
+
+    let sid_a = "019c3eae-94c3-7d73-9b2a-aaaaaaaaaaaa";
+    let sid_b = "019c3eae-94c3-7d73-9b2a-bbbbbbbbbbbb";
+    let rollout_a = sessions_day.join(format!("rollout-2026-01-01T00-00-00-{sid_a}.jsonl"));
+
+    let make_codex_rollout = |sid: &str, msg: &str| {
+        format!(
+            "{{\"type\":\"session_meta\",\"timestamp\":1737100000.0,\"payload\":{{\"id\":\"{sid}\",\"cwd\":\"/tmp\"}}}}\n\
+             {{\"type\":\"event_msg\",\"timestamp\":1737100001.0,\"payload\":{{\"type\":\"user_message\",\"message\":\"{msg}\"}}}}\n\
+             {{\"type\":\"response_item\",\"timestamp\":1737100002.0,\"payload\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"reply to {msg}\"}}]}}}}\n"
+        )
+    };
+
+    std::fs::write(&rollout_a, make_codex_rollout(sid_a, "original session A"))
+        .expect("write rollout A");
+    let orig_a_bytes = std::fs::read(&rollout_a).expect("read rollout A");
+    let orig_a_mtime = std::fs::metadata(&rollout_a)
+        .expect("stat rollout A")
+        .modified()
+        .expect("mtime rollout A");
+
+    let store = Store::open_at(store_dir.clone()).expect("open store");
+    let rec = store
+        .ingest_origin(
+            &SessionKey::new("codex", sid_a),
+            &rollout_a,
+            berth::store::OriginPolicy::Reference,
+        )
+        .expect("ingest origin A");
+
+    let count_jsonl = |dir: &Path| -> usize {
+        let mut count = 0usize;
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            if let Ok(rd) = std::fs::read_dir(&d) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.extension().is_some_and(|e| e == "jsonl") {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
+    };
+
+    // 1. Replace discoverable rollout A's contents with valid Codex session B
+    //    while keeping A's filename (`rollout-...-<sid_a>.jsonl`). Provider-slug
+    //    fallback rediscovers this exact file by filename suffix, and the CLI
+    //    MUST refuse to convert B and MUST NOT ingest B or write any Claude file!
+    std::fs::write(&rollout_a, make_codex_rollout(sid_b, "hijacked session B"))
+        .expect("replace rollout A with B");
+
+    let out_b = std::process::Command::new(env!("CARGO_BIN_EXE_berth"))
+        .args(["convert", "resume", "cc", &rec.id, "--drop-reasoning"])
+        .env("CODEX_HOME", &codex_home)
+        .env("CLAUDE_HOME", &claude_home)
+        .env("AGS_STORE", &store_dir)
+        .output()
+        .expect("run berth convert resume");
+    assert!(
+        !out_b.status.success(),
+        "replaced rollout with different session ID MUST fail closed; stdout={} stderr={}",
+        String::from_utf8_lossy(&out_b.stdout),
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    let stderr_b = String::from_utf8_lossy(&out_b.stderr);
+    assert!(
+        stderr_b.contains("diverged from its recorded session-store snapshot")
+            || stderr_b.contains("does not match expected codex session"),
+        "expected snapshot divergence or mismatched session identity error, got: {stderr_b}"
+    );
+    assert_eq!(
+        count_jsonl(&claude_home),
+        0,
+        "refused conversion MUST NOT write any Claude session file"
+    );
+    assert!(
+        store
+            .find_by_session(&SessionKey::new("codex", sid_b))
+            .expect("store lookup")
+            .is_none(),
+        "refused conversion MUST NOT ingest hijacked session B into store"
+    );
+
+    // 2. Replace rollout A with DIFFERENT conversation bytes while keeping
+    //    session ID A -> snapshot check MUST ALSO refuse conversion!
+    std::fs::write(
+        &rollout_a,
+        make_codex_rollout(sid_a, "rewritten different conversation keeping id A"),
+    )
+    .expect("rewrite rollout A with diverged bytes");
+
+    let out_div = std::process::Command::new(env!("CARGO_BIN_EXE_berth"))
+        .args(["convert", "resume", "cc", &rec.id, "--drop-reasoning"])
+        .env("CODEX_HOME", &codex_home)
+        .env("CLAUDE_HOME", &claude_home)
+        .env("AGS_STORE", &store_dir)
+        .output()
+        .expect("run berth convert resume on diverged bytes");
+    assert!(
+        !out_div.status.success(),
+        "diverged rollout keeping same session ID MUST fail closed; stdout={} stderr={}",
+        String::from_utf8_lossy(&out_div.stdout),
+        String::from_utf8_lossy(&out_div.stderr)
+    );
+    let stderr_div = String::from_utf8_lossy(&out_div.stderr);
+    assert!(
+        stderr_div.contains("diverged from its recorded session-store snapshot"),
+        "expected snapshot divergence refusal, got: {stderr_div}"
+    );
+    assert_eq!(
+        count_jsonl(&claude_home),
+        0,
+        "refused diverged conversion MUST NOT write any Claude session file"
+    );
+
+    // 3. P1-05a: Replace rollout A with DIFFERENT text of the EXACT SAME byte
+    //    length, keeping session ID A AND restoring the EXACT SAME mtime!
+    //    Digest verification MUST still reject it with zero files written!
+    let same_len_content = make_codex_rollout(sid_a, "HIJACKED session X");
+    assert_eq!(same_len_content.len(), orig_a_bytes.len());
+    std::fs::write(&rollout_a, &same_len_content).expect("write same-len replacement");
+    std::fs::File::options()
+        .write(true)
+        .open(&rollout_a)
+        .expect("open rollout for set_modified")
+        .set_modified(orig_a_mtime)
+        .expect("restore exact mtime");
+
+    let out_same_len = std::process::Command::new(env!("CARGO_BIN_EXE_berth"))
+        .args(["convert", "resume", "cc", &rec.id, "--drop-reasoning"])
+        .env("CODEX_HOME", &codex_home)
+        .env("CLAUDE_HOME", &claude_home)
+        .env("AGS_STORE", &store_dir)
+        .output()
+        .expect("run berth convert resume on same-len same-mtime replacement");
+    assert!(
+        !out_same_len.status.success(),
+        "same-length same-mtime replacement MUST fail digest verification; stdout={} stderr={}",
+        String::from_utf8_lossy(&out_same_len.stdout),
+        String::from_utf8_lossy(&out_same_len.stderr)
+    );
+    let stderr_same_len = String::from_utf8_lossy(&out_same_len.stderr);
+    assert!(
+        stderr_same_len.contains("diverged from its recorded session-store snapshot"),
+        "expected snapshot divergence refusal, got: {stderr_same_len}"
+    );
+    assert_eq!(
+        count_jsonl(&claude_home),
+        0,
+        "same-len same-mtime replacement MUST NOT write any Claude session file"
+    );
+
+    // 4. P1-05b: Restore intact rollout A prefix and APPEND a conflicting
+    //    second `session_meta` identifying session B + session B's messages
+    //    (so prefix digest matches as `Grew`). Both canonical & structured IR
+    //    validation MUST reject conflicting session IDs BEFORE store mutation
+    //    or writing any target file!
+    let mut appended = orig_a_bytes;
+    appended.extend_from_slice(make_codex_rollout(sid_b, "appended hijack B").as_bytes());
+    std::fs::write(&rollout_a, &appended).expect("append conflicting session_meta B");
+
+    let out_conflict = std::process::Command::new(env!("CARGO_BIN_EXE_berth"))
+        .args(["convert", "resume", "cc", &rec.id, "--drop-reasoning"])
+        .env("CODEX_HOME", &codex_home)
+        .env("CLAUDE_HOME", &claude_home)
+        .env("AGS_STORE", &store_dir)
+        .output()
+        .expect("run berth convert resume on conflicting appended session_meta");
+    assert!(
+        !out_conflict.status.success(),
+        "conflicting appended session_meta MUST fail closed; stdout={} stderr={}",
+        String::from_utf8_lossy(&out_conflict.stdout),
+        String::from_utf8_lossy(&out_conflict.stderr)
+    );
+    let stderr_conflict = String::from_utf8_lossy(&out_conflict.stderr);
+    assert!(
+        stderr_conflict.contains("conflicting session_meta IDs"),
+        "expected conflicting session_meta refusal, got: {stderr_conflict}"
+    );
+    assert_eq!(
+        count_jsonl(&claude_home),
+        0,
+        "conflicting appended session_meta MUST NOT write any Claude session file"
+    );
+    assert!(
+        store
+            .find_by_session(&SessionKey::new("codex", sid_b))
+            .expect("store lookup")
+            .is_none(),
+        "conflicting appended session_meta MUST NOT ingest session B into store"
+    );
+
+    // 5. P1-05a.1 (live origin, untransformed resume): An ordinary untransformed
+    //    `berth convert resume cc <record-id>` on an origin-only record MUST ALSO
+    //    verify the origin digest and refuse same-length same-mtime replacement!
+    std::fs::write(&rollout_a, &same_len_content).expect("restore same-len replacement");
+    std::fs::File::options()
+        .write(true)
+        .open(&rollout_a)
+        .expect("open rollout for set_modified")
+        .set_modified(orig_a_mtime)
+        .expect("restore exact mtime");
+
+    let out_ordinary_same_len = std::process::Command::new(env!("CARGO_BIN_EXE_berth"))
+        .args(["convert", "resume", "cc", &rec.id])
+        .env("CODEX_HOME", &codex_home)
+        .env("CLAUDE_HOME", &claude_home)
+        .env("AGS_STORE", &store_dir)
+        .output()
+        .expect("run ordinary berth convert resume on same-len same-mtime replacement");
+    assert!(
+        !out_ordinary_same_len.status.success(),
+        "ordinary untransformed record-ID resume MUST refuse same-len same-mtime origin replacement; stdout={} stderr={}",
+        String::from_utf8_lossy(&out_ordinary_same_len.stdout),
+        String::from_utf8_lossy(&out_ordinary_same_len.stderr)
+    );
+    assert_eq!(
+        count_jsonl(&claude_home),
+        0,
+        "ordinary refused conversion MUST NOT write any Claude session file"
+    );
+
+    // 6. P1-05a (archive CLI E2E): Archive a fresh origin, delete the live file,
+    //    tamper the archive with the EXACT SAME length and mtime keeping its ID,
+    //    and confirm CLI `berth convert resume cc <arch_rec.id> --drop-reasoning`
+    //    fails closed with zero Claude files written!
+    let sid_arch = "019c3eae-94c3-7d73-9b2a-cccccccccccc";
+    let rollout_arch = sessions_day.join(format!("rollout-2026-01-01T00-00-01-{sid_arch}.jsonl"));
+    let orig_arch_text = make_codex_rollout(sid_arch, "archived origin CC");
+    std::fs::write(&rollout_arch, &orig_arch_text).expect("write archived origin");
+    let arch_rec = store
+        .ingest_origin(
+            &SessionKey::new("codex", sid_arch),
+            &rollout_arch,
+            berth::store::OriginPolicy::Archive,
+        )
+        .expect("ingest archived origin");
+    let archived_copy = store
+        .archived_origin_path(&arch_rec)
+        .expect("archived copy path");
+    let arch_mtime = std::fs::metadata(&archived_copy)
+        .expect("stat archive")
+        .modified()
+        .expect("mtime archive");
+    let tampered_arch_text = make_codex_rollout(sid_arch, "TAMPERED origin XX");
+    assert_eq!(tampered_arch_text.len(), orig_arch_text.len());
+    std::fs::write(&archived_copy, &tampered_arch_text).expect("tamper archive");
+    std::fs::File::options()
+        .write(true)
+        .open(&archived_copy)
+        .expect("open archive for set_modified")
+        .set_modified(arch_mtime)
+        .expect("restore exact archive mtime");
+    std::fs::remove_file(&rollout_arch).expect("remove live archived rollout");
+
+    let out_tampered_arch = std::process::Command::new(env!("CARGO_BIN_EXE_berth"))
+        .args(["convert", "resume", "cc", &arch_rec.id, "--drop-reasoning"])
+        .env("CODEX_HOME", &codex_home)
+        .env("CLAUDE_HOME", &claude_home)
+        .env("AGS_STORE", &store_dir)
+        .output()
+        .expect("run berth convert resume on tampered archive");
+    assert!(
+        !out_tampered_arch.status.success(),
+        "same-len same-mtime tampered archive MUST fail closed; stdout={} stderr={}",
+        String::from_utf8_lossy(&out_tampered_arch.stdout),
+        String::from_utf8_lossy(&out_tampered_arch.stderr)
+    );
+    assert_eq!(
+        count_jsonl(&claude_home),
+        0,
+        "tampered archive MUST NOT write any Claude session file"
+    );
+
+    // 7. P1-05b.1: Legitimate store reselection on untransformed record-ID resume!
+    //    Restore intact rollout A, convert A -> Claude (creating a derived Claude
+    //    incarnation), then legitimately append a new turn to Codex origin A.
+    //    An untransformed `berth convert resume cc <rec.id>` initially names the
+    //    Claude derivative, store ranking reselects the advanced Codex origin A,
+    //    and conversion MUST SUCCEED and include the newly appended turn!
+    let orig_a_text = make_codex_rollout(sid_a, "original session A");
+    std::fs::write(&rollout_a, &orig_a_text).expect("restore intact rollout A");
+    std::fs::File::options()
+        .write(true)
+        .open(&rollout_a)
+        .expect("open rollout A")
+        .set_modified(orig_a_mtime)
+        .expect("restore mtime A");
+
+    let first_conv = std::process::Command::new(env!("CARGO_BIN_EXE_berth"))
+        .args(["convert", "resume", "cc", &rec.id])
+        .env("CODEX_HOME", &codex_home)
+        .env("CLAUDE_HOME", &claude_home)
+        .env("AGS_STORE", &store_dir)
+        .output()
+        .expect("initial conversion of intact rollout A");
+    assert!(
+        first_conv.status.success(),
+        "initial conversion of intact rollout A must succeed; stderr={}",
+        String::from_utf8_lossy(&first_conv.stderr)
+    );
+    let claude_count_after_first = count_jsonl(&claude_home);
+    assert_eq!(claude_count_after_first, 1);
+
+    // Append a legitimate follow-up turn to Codex origin A (no conflicting session_meta!).
+    let mut grown_a = orig_a_text;
+    grown_a.push_str(
+        "{\"type\":\"event_msg\",\"timestamp\":1737100010.0,\"payload\":{\"type\":\"user_message\",\"message\":\"ADVANCE_TURN_MARKER_77\"}}\n\
+         {\"type\":\"response_item\",\"timestamp\":1737100011.0,\"payload\":{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"reply to advance turn\"}]}}\n",
+    );
+    std::fs::write(&rollout_a, &grown_a).expect("append legitimate turn to rollout A");
+
+    let reselect_conv = std::process::Command::new(env!("CARGO_BIN_EXE_berth"))
+        .args(["convert", "resume", "cc", &rec.id])
+        .env("CODEX_HOME", &codex_home)
+        .env("CLAUDE_HOME", &claude_home)
+        .env("AGS_STORE", &store_dir)
+        .output()
+        .expect("untransformed record-ID resume after Codex origin advanced");
+    assert!(
+        reselect_conv.status.success(),
+        "legitimate store reselection from Claude derivative to advanced Codex origin MUST succeed; stdout={} stderr={}",
+        String::from_utf8_lossy(&reselect_conv.stdout),
+        String::from_utf8_lossy(&reselect_conv.stderr)
+    );
+    assert!(
+        count_jsonl(&claude_home) > claude_count_after_first,
+        "reselected advanced Codex origin should write a fresh Claude session"
+    );
+    let mut found_advance_marker = false;
+    let mut stack = vec![claude_home.clone()];
+    while let Some(d) = stack.pop() {
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|e| e == "jsonl")
+                    && std::fs::read_to_string(&p)
+                        .unwrap_or_default()
+                        .contains("ADVANCE_TURN_MARKER_77")
+                {
+                    found_advance_marker = true;
+                }
+            }
+        }
+    }
+    assert!(
+        found_advance_marker,
+        "reselected Claude session MUST contain the newly appended turn ADVANCE_TURN_MARKER_77"
+    );
+
+    // 8. R8 P1-04 (same-provider archive recovery): Archive a Codex origin,
+    //    overwrite the live discoverable Codex rollout with a DIFFERENT session,
+    //    and run ordinary same-provider `berth convert resume cod <rec_id>`!
+    //    It MUST NOT take the `ByteIdentical` no-write shortcut pointing at the
+    //    hijacked live session ID; it MUST restore the verified archived content
+    //    into a fresh Codex session file with a new session ID!
+    let sid_sp = "019c3eae-94c3-7d73-9b2a-dddddddddddd";
+    let rollout_sp = sessions_day.join(format!("rollout-2026-01-01T00-00-02-{sid_sp}.jsonl"));
+    std::fs::write(
+        &rollout_sp,
+        make_codex_rollout(sid_sp, "ARCHIVED_RESTORE_SENTINEL_88"),
+    )
+    .expect("write same-provider archived origin");
+    let sp_rec = store
+        .ingest_origin(
+            &SessionKey::new("codex", sid_sp),
+            &rollout_sp,
+            berth::store::OriginPolicy::Archive,
+        )
+        .expect("archive same-provider origin");
+    // Overwrite live file with a hijacked replacement keeping the same filename!
+    std::fs::write(
+        &rollout_sp,
+        make_codex_rollout(sid_sp, "HIJACKED_LIVE_CONTENT_99"),
+    )
+    .expect("hijack live same-provider rollout");
+
+    let sp_out = std::process::Command::new(env!("CARGO_BIN_EXE_berth"))
+        .args(["--json", "convert", "resume", "cod", &sp_rec.id])
+        .env("CODEX_HOME", &codex_home)
+        .env("CLAUDE_HOME", &claude_home)
+        .env("AGS_STORE", &store_dir)
+        .output()
+        .expect("same-provider archive recovery via berth convert resume cod");
+    assert!(
+        sp_out.status.success(),
+        "same-provider archive recovery must restore cleanly; stdout={} stderr={}",
+        String::from_utf8_lossy(&sp_out.stdout),
+        String::from_utf8_lossy(&sp_out.stderr)
+    );
+    let sp_json: serde_json::Value =
+        serde_json::from_slice(&sp_out.stdout).expect("parse JSON resume output");
+    assert_eq!(sp_json["ok"], true);
+    let target_sid = sp_json["target_session_id"]
+        .as_str()
+        .expect("target_session_id");
+    assert_ne!(
+        target_sid, sid_sp,
+        "same-provider archive recovery MUST mint a fresh restored session ID instead of resuming hijacked live ID"
+    );
+    let written_paths = sp_json["written_paths"].as_array().expect("written_paths");
+    assert!(
+        !written_paths.is_empty(),
+        "same-provider archive recovery MUST write a restored native Codex file"
+    );
+    let restored_path = PathBuf::from(written_paths[0].as_str().expect("written path str"));
+    let restored_body = std::fs::read_to_string(&restored_path).expect("read restored Codex file");
+    assert!(
+        restored_body.contains("ARCHIVED_RESTORE_SENTINEL_88"),
+        "restored Codex file must contain verified archived conversation: {restored_body}"
+    );
+    assert!(
+        !restored_body.contains("HIJACKED_LIVE_CONTENT_99"),
+        "restored Codex file must NOT contain hijacked live bytes"
     );
 }
 

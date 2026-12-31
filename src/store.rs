@@ -188,6 +188,190 @@ impl std::fmt::Display for SessionKey {
 /// [`OriginSnapshot::archived`] is meaningful for an origin only. A derived
 /// session is a file this tool wrote and can write again; there is nothing to
 /// archive against its loss.
+/// Recorded cryptographic prefix digest for a separate companion transcript
+/// file (e.g. Kiro CLI `<id>.jsonl`, Kiro IDE `messages.jsonl`, or Antigravity
+/// `brain/<uuid>/.system_generated/logs/transcript.jsonl`) paired with a
+/// metadata anchor origin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompanionFileDigest {
+    /// SHA-256 of the first `size` bytes of the companion transcript.
+    pub sha256: String,
+    /// Bytes the digest covers; the file's whole length when snapshotted.
+    pub size: u64,
+}
+
+impl CompanionFileDigest {
+    pub fn verify_digest_bytes(&self, bytes: &[u8], exact_length: bool) -> OriginState {
+        verify_prefix_digest_bytes(bytes, &self.sha256, self.size, exact_length)
+    }
+
+    pub fn verify_digest(&self, path: &Path, exact_length: bool) -> OriginState {
+        verify_prefix_digest_path(path, &self.sha256, self.size, exact_length)
+    }
+}
+
+/// Computes the deterministic companion transcript path when `path` is a
+/// metadata anchor whose conversation turns live in a separate sibling or
+/// layout-paired file (Kiro CLI `<id>.json` -> `<id>.jsonl`, Kiro IDE
+/// `session.json` -> `messages.jsonl`, Antigravity `conversations/<uuid>.db`
+/// -> `../brain/<uuid>/.system_generated/logs/transcript.jsonl`, or alternate
+/// metadata anchors for Grok/Vibe/Cline). Pure path calculation without disk I/O.
+pub fn companion_transcript_candidate(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    let file_name = path.file_name()?.to_str()?;
+    if file_name == "session.json" {
+        Some(parent.join("messages.jsonl"))
+    } else if file_name == "summary.json" {
+        Some(parent.join("updates.jsonl"))
+    } else if file_name == "meta.json" {
+        Some(parent.join("messages.jsonl"))
+    } else if file_name == "ui_messages.json" {
+        Some(parent.join("api_conversation_history.json"))
+    } else if parent.file_name().and_then(|n| n.to_str()) == Some("conversations")
+        && path.extension().and_then(|e| e.to_str()) == Some("db")
+        && let Some(uuid) = path.file_stem().and_then(|s| s.to_str())
+        && !uuid.is_empty()
+        && let Some(cli_dir) = parent.parent()
+    {
+        Some(
+            cli_dir
+                .join("brain")
+                .join(uuid)
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl"),
+        )
+    } else if path.extension().and_then(|e| e.to_str()) == Some("json")
+        && file_name != "api_conversation_history.json"
+        && !file_name.ends_with(".messages.json")
+        && !file_name.starts_with("session-")
+    {
+        Some(path.with_extension("jsonl"))
+    } else {
+        None
+    }
+}
+
+/// Returns the companion transcript path when it currently exists as a regular
+/// file on disk.
+pub fn companion_transcript_path(path: &Path) -> Option<PathBuf> {
+    companion_transcript_candidate(path).filter(|p| p.is_file())
+}
+
+fn verify_prefix_digest_bytes(
+    bytes: &[u8],
+    expected_sha256: &str,
+    recorded_size: u64,
+    exact_length: bool,
+) -> OriginState {
+    let size = bytes.len() as u64;
+    if exact_length && size != recorded_size {
+        return OriginState::Unavailable {
+            reason: format!(
+                "diverged: archive length changed from {recorded_size} to {size} bytes"
+            ),
+        };
+    }
+    if size < recorded_size {
+        return OriginState::Unavailable {
+            reason: format!(
+                "diverged: shrank from {recorded_size} to {size} bytes, so the recorded prefix cannot survive"
+            ),
+        };
+    }
+    let Ok(prefix_len) = usize::try_from(recorded_size) else {
+        return OriginState::Unavailable {
+            reason: format!(
+                "unreadable: recorded prefix length {recorded_size} exceeds addressable memory"
+            ),
+        };
+    };
+    let digest = format!("{:x}", Sha256::digest(&bytes[..prefix_len]));
+    if digest == expected_sha256 {
+        if size == recorded_size {
+            OriginState::Unchanged { rehashed: true }
+        } else {
+            OriginState::Grew {
+                added_bytes: size - recorded_size,
+            }
+        }
+    } else {
+        OriginState::Unavailable {
+            reason: format!(
+                "diverged: the first {recorded_size} bytes no longer hash to the recorded digest"
+            ),
+        }
+    }
+}
+
+fn verify_prefix_digest_path(
+    path: &Path,
+    expected_sha256: &str,
+    recorded_size: u64,
+    exact_length: bool,
+) -> OriginState {
+    let meta = match if exact_length {
+        fs::symlink_metadata(path)
+    } else {
+        fs::metadata(path)
+    } {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return OriginState::Unavailable {
+                reason: "missing: the origin session file is gone".to_string(),
+            };
+        }
+        Err(err) => {
+            return OriginState::Unavailable {
+                reason: format!("unreadable: {err}"),
+            };
+        }
+    };
+    if !meta.file_type().is_file() {
+        return OriginState::Unavailable {
+            reason: if exact_length {
+                "unreadable: archived file is a symlink or non-regular file".to_string()
+            } else {
+                "unreadable: no longer a regular file".to_string()
+            },
+        };
+    }
+    let size = meta.len();
+    if exact_length && size != recorded_size {
+        return OriginState::Unavailable {
+            reason: format!(
+                "diverged: archive length changed from {recorded_size} to {size} bytes"
+            ),
+        };
+    }
+    if size < recorded_size {
+        return OriginState::Unavailable {
+            reason: format!(
+                "diverged: shrank from {recorded_size} to {size} bytes, so the recorded prefix cannot survive"
+            ),
+        };
+    }
+    match hash_prefix(path, recorded_size) {
+        Err(err) => OriginState::Unavailable {
+            reason: format!("unreadable: {err}"),
+        },
+        Ok((digest, _)) if digest == expected_sha256 => {
+            if size == recorded_size {
+                OriginState::Unchanged { rehashed: true }
+            } else {
+                OriginState::Grew {
+                    added_bytes: size - recorded_size,
+                }
+            }
+        }
+        Ok(_) => OriginState::Unavailable {
+            reason: format!(
+                "diverged: the first {recorded_size} bytes no longer hash to the recorded digest"
+            ),
+        },
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OriginSnapshot {
     /// SHA-256 of the first `size` bytes.
@@ -200,6 +384,10 @@ pub struct OriginSnapshot {
     /// File name of the byte copy under `records/<id>/origin/`, when this
     /// record was ingested with [`OriginPolicy::Archive`].
     pub archived: Option<String>,
+    /// Optional digest of a separate companion transcript file paired with a
+    /// metadata anchor (e.g. Kiro `.jsonl` / `messages.jsonl`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion: Option<CompanionFileDigest>,
 }
 
 impl OriginSnapshot {
@@ -213,11 +401,22 @@ impl OriginSnapshot {
         // `stat`: a session that was appended to mid-hash still yields a
         // self-consistent (digest, length) pair.
         let (sha256, size) = hash_prefix(path, u64::MAX)?;
+        let companion = match companion_transcript_path(path) {
+            Some(comp_path) => {
+                let (comp_sha256, comp_size) = hash_prefix(&comp_path, u64::MAX)?;
+                Some(CompanionFileDigest {
+                    sha256: comp_sha256,
+                    size: comp_size,
+                })
+            }
+            None => None,
+        };
         Ok(Self {
             sha256,
             size,
             mtime_ms: stamped,
             archived: None,
+            companion,
         })
     }
 
@@ -259,40 +458,160 @@ impl OriginSnapshot {
 
         let size = meta.len();
 
-        // Cheap positive: same length, same mtime. No bytes read.
-        if size == self.size && mtime_ms(&meta) == Some(self.mtime_ms) {
-            return OriginState::Unchanged { rehashed: false };
-        }
-        // Cheap negative: too short to still contain the prefix we hashed.
-        if size < self.size {
+        // Cheap positive: same length, same mtime. No bytes read (unless a
+        // companion transcript digest must also be verified).
+        let primary_state = if size == self.size && mtime_ms(&meta) == Some(self.mtime_ms) {
+            OriginState::Unchanged { rehashed: false }
+        } else if size < self.size {
             return OriginState::Unavailable {
                 reason: format!(
                     "diverged: shrank from {} to {size} bytes, so the recorded prefix cannot survive",
                     self.size
                 ),
             };
-        }
-
-        match hash_prefix(path, self.size) {
-            Err(err) => OriginState::Unavailable {
-                reason: format!("unreadable: {err}"),
-            },
-            Ok((digest, _)) if digest == self.sha256 => {
-                if size == self.size {
-                    OriginState::Unchanged { rehashed: true }
-                } else {
-                    OriginState::Grew {
-                        added_bytes: size - self.size,
+        } else {
+            match hash_prefix(path, self.size) {
+                Err(err) => {
+                    return OriginState::Unavailable {
+                        reason: format!("unreadable: {err}"),
+                    };
+                }
+                Ok((digest, _)) if digest == self.sha256 => {
+                    if size == self.size {
+                        OriginState::Unchanged { rehashed: true }
+                    } else {
+                        OriginState::Grew {
+                            added_bytes: size - self.size,
+                        }
                     }
                 }
+                Ok(_) => {
+                    return OriginState::Unavailable {
+                        reason: format!(
+                            "diverged: the first {} bytes no longer hash to the recorded digest",
+                            self.size
+                        ),
+                    };
+                }
             }
-            Ok(_) => OriginState::Unavailable {
-                reason: format!(
-                    "diverged: the first {} bytes no longer hash to the recorded digest",
-                    self.size
-                ),
-            },
+        };
+
+        if let Some(ref comp) = self.companion {
+            let Some(comp_path) = companion_transcript_candidate(path) else {
+                return OriginState::Unavailable {
+                    reason: "missing: companion transcript path could not be derived".to_string(),
+                };
+            };
+            let comp_state = comp.verify_digest(&comp_path, false);
+            if !comp_state.usable() {
+                return comp_state;
+            }
+            if let OriginState::Grew { added_bytes } = comp_state
+                && matches!(primary_state, OriginState::Unchanged { .. })
+            {
+                return OriginState::Grew { added_bytes };
+            }
+        } else if companion_transcript_path(path).is_some() {
+            return OriginState::Unavailable {
+                reason: "diverged: companion transcript exists on disk without a recorded digest"
+                    .to_string(),
+            };
         }
+        primary_state
+    }
+
+    /// Cryptographically verifies `bytes` (already read once from disk) against
+    /// this snapshot's recorded `sha256` prefix digest without ever reopening
+    /// the path or relying on `(size, mtime)` equality.
+    ///
+    /// When `exact_length` is `true` (e.g. an immutable store archive copy),
+    /// any byte-length mismatch (shrunk or appended) returns
+    /// [`OriginState::Unavailable`].
+    pub fn verify_digest_bytes(&self, bytes: &[u8], exact_length: bool) -> OriginState {
+        verify_prefix_digest_bytes(bytes, &self.sha256, self.size, exact_length)
+    }
+
+    /// Cryptographically verifies `path` (and any paired companion transcript)
+    /// against this snapshot's recorded `sha256` prefix digest without ever
+    /// relying on `(size, mtime)` equality.
+    ///
+    /// When `exact_length` is `true` (e.g. an immutable store archive copy),
+    /// any byte-length mismatch (shrunk or appended) returns
+    /// [`OriginState::Unavailable`].
+    pub fn verify_digest(&self, path: &Path, exact_length: bool) -> OriginState {
+        let primary_state = verify_prefix_digest_path(path, &self.sha256, self.size, exact_length);
+        if !primary_state.usable() {
+            return primary_state;
+        }
+        if let Some(ref comp) = self.companion {
+            let Some(comp_path) = companion_transcript_candidate(path) else {
+                return OriginState::Unavailable {
+                    reason: "missing: companion transcript path could not be derived".to_string(),
+                };
+            };
+            let comp_state = comp.verify_digest(&comp_path, exact_length);
+            if !comp_state.usable() {
+                return comp_state;
+            }
+            if let OriginState::Grew { added_bytes } = comp_state
+                && matches!(primary_state, OriginState::Unchanged { .. })
+            {
+                return OriginState::Grew { added_bytes };
+            }
+        } else if companion_transcript_path(path).is_some() {
+            return OriginState::Unavailable {
+                reason: "diverged: companion transcript exists on disk without a recorded digest"
+                    .to_string(),
+            };
+        }
+        primary_state
+    }
+}
+
+/// Returns `true` when `path` is an unanchored (relative) logical container
+/// locator (e.g. `./external/opencode.db/foo%2Fbar`) using purely lexical
+/// checks without consulting the ambient current working directory.
+///
+/// Checking this BEFORE any `path.is_file()` / `parent.is_file()` probe
+/// prevents a shadowing regular file in CWD from bypassing relative-container
+/// rejection across `Store::locate`, `ConversionPipeline::select_source`, and
+/// `redirect_record_id`.
+pub fn path_is_unanchored_logical_locator(key: &SessionKey, path: &Path) -> bool {
+    if path.is_absolute() {
+        return false;
+    }
+    if matches!(key.provider.as_str(), "opencode" | "cursor" | "aider") {
+        return true;
+    }
+    let leaf_matches = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|leaf| {
+            leaf == key.provider_session_id
+                || urlencoding::decode(leaf).ok().as_deref()
+                    == Some(key.provider_session_id.as_str())
+        });
+    leaf_matches && path.parent().and_then(Path::extension).is_some()
+}
+
+/// Anchors a relative logical container locator (`./external/opencode.db/<sid>`)
+/// to an absolute container path at store persistence time while leaving
+/// regular single-file paths untouched.
+fn anchor_logical_locator(path: &Path) -> PathBuf {
+    let Some(backing) = session_backing_file(path) else {
+        return path.to_path_buf();
+    };
+    if backing == path || path.is_absolute() {
+        return path.to_path_buf();
+    }
+    let Some(leaf) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    let abs_backing =
+        fs::canonicalize(backing).or_else(|_| std::env::current_dir().map(|cwd| cwd.join(backing)));
+    match abs_backing {
+        Ok(abs) => abs.join(leaf),
+        Err(_) => path.to_path_buf(),
     }
 }
 
@@ -791,6 +1110,7 @@ impl Store {
                 backing.display()
             );
         }
+        let stored_path = anchor_logical_locator(path);
         let mut snapshot = OriginSnapshot::of(backing)?;
 
         let mut conn = self.write_index()?;
@@ -809,19 +1129,21 @@ impl Store {
                 );
                 return Ok(record);
             }
-            snapshot.archived = record
-                .find(key)
-                .and_then(|inc| match &inc.role {
-                    Role::Origin { snapshot } => snapshot.archived.clone(),
-                    Role::Derived { .. } => None,
-                })
-                .or(snapshot.archived);
+            let old_archived = record.find(key).and_then(|inc| match &inc.role {
+                Role::Origin { snapshot } => snapshot.archived.clone(),
+                Role::Derived { .. } => None,
+            });
+            snapshot.archived = old_archived.clone().or(snapshot.archived);
+            let mut new_archive_gen: Option<String> = None;
             if let OriginPolicy::Archive = policy {
-                snapshot.archived = Some(self.archive(&record.id, path)?);
+                let (gen_id, archived_snap) =
+                    self.archive_with_snapshot(&record.id, path, snapshot.mtime_ms)?;
+                snapshot = archived_snap;
+                new_archive_gen = Some(gen_id);
             }
             let fresh = Incarnation {
                 key: key.clone(),
-                path: path.to_path_buf(),
+                path: stored_path,
                 recorded_at: now_ms(),
                 role: Role::Origin { snapshot },
             };
@@ -833,15 +1155,31 @@ impl Store {
             // The index already points at this record — that is how we found it
             // — so there is nothing to claim; the transaction ends having only
             // taken the lock.
-            self.commit(&record)?;
+            if let Err(err) = self.commit(&record) {
+                if let Some(gen_id) = new_archive_gen {
+                    let _ = fs::remove_dir_all(
+                        self.record_dir(&record.id).join(ORIGIN_DIR).join(gen_id),
+                    );
+                }
+                return Err(err);
+            }
             write.commit()?;
+            if new_archive_gen.is_some()
+                && let Some(old_rel) = old_archived
+            {
+                self.prune_superseded_archive(&record.id, &old_rel);
+            }
             return Ok(record);
         }
 
         let id = uuid::Uuid::new_v4().as_hyphenated().to_string();
         fs::create_dir_all(self.record_dir(&id))?;
+        let mut new_archive_gen: Option<String> = None;
         if let OriginPolicy::Archive = policy {
-            snapshot.archived = Some(self.archive(&id, path)?);
+            let (gen_id, archived_snap) =
+                self.archive_with_snapshot(&id, path, snapshot.mtime_ms)?;
+            snapshot = archived_snap;
+            new_archive_gen = Some(gen_id);
         }
         let now = now_ms();
         let record = Record {
@@ -850,12 +1188,17 @@ impl Store {
             updated_at: now,
             incarnations: vec![Incarnation {
                 key: key.clone(),
-                path: path.to_path_buf(),
+                path: stored_path,
                 recorded_at: now,
                 role: Role::Origin { snapshot },
             }],
         };
-        self.commit(&record)?;
+        if let Err(err) = self.commit(&record) {
+            if let Some(gen_id) = new_archive_gen {
+                let _ = fs::remove_dir_all(self.record_dir(&id).join(ORIGIN_DIR).join(gen_id));
+            }
+            return Err(err);
+        }
         claim(&write, key, &id)?;
         write.commit()?;
         debug!(record = %id, %key, "ingested origin");
@@ -895,9 +1238,10 @@ impl Store {
                 None
             }
         };
+        let stored_path = anchor_logical_locator(&derived.path);
         let fresh = Incarnation {
             key: derived.key.clone(),
-            path: derived.path,
+            path: stored_path,
             recorded_at: now_ms(),
             role: Role::Derived {
                 from: derived.from,
@@ -1310,15 +1654,222 @@ impl Store {
         })
     }
 
-    fn archive(&self, record_id: &str, path: &Path) -> anyhow::Result<String> {
-        let dir = self.record_dir(record_id).join(ORIGIN_DIR);
-        fs::create_dir_all(&dir)?;
+    /// Archives `path` (and any companion transcript such as Kiro `.jsonl` /
+    /// `messages.jsonl` or Antigravity `transcript.jsonl`) into a brand-new
+    /// immutable generation directory `records/<id>/origin/<gen_id>/`.
+    ///
+    /// Because every archive generation occupies its own fresh directory and
+    /// becomes active only when `record.json` commits atomically via
+    /// [`Self::commit`], publication is single-point atomic on both Unix and
+    /// Windows, copy or commit failures never disturb any previously committed
+    /// archive, and rearchiving after a live companion disappears can never
+    /// inherit stale companion bytes from a prior generation.
+    fn archive_with_snapshot(
+        &self,
+        record_id: &str,
+        path: &Path,
+        live_mtime_ms: i64,
+    ) -> anyhow::Result<(String, OriginSnapshot)> {
+        if !is_safe_single_component(record_id) {
+            anyhow::bail!("refusing to archive origin under invalid record id '{record_id}'");
+        }
+        let origin_dir = self.record_dir(record_id).join(ORIGIN_DIR);
+        fs::create_dir_all(&origin_dir)?;
+        if self.verified_origin_dir(record_id).is_none() {
+            anyhow::bail!(
+                "refusing to archive origin into non-contained or symlinked archive directory '{}'",
+                origin_dir.display()
+            );
+        }
+
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "origin".to_string());
-        fs::copy(path, dir.join(&name))?;
-        Ok(name)
+        let src_comp = companion_transcript_path(path);
+        let rel_primary = if src_comp.is_some()
+            && path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                == Some("conversations")
+        {
+            format!("conversations/{name}")
+        } else if src_comp.is_some()
+            && name == "session.json"
+            && let Some(parent_name) = path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .filter(|n| is_safe_single_component(n))
+        {
+            format!("{parent_name}/{name}")
+        } else {
+            name
+        };
+
+        let gen_id = format!("gen-{}", uuid::Uuid::new_v4().as_simple());
+        let archived_rel = format!("{gen_id}/{rel_primary}");
+        if safe_archive_rel_path(&archived_rel).is_none() {
+            anyhow::bail!(
+                "refusing to archive origin '{}': derived archive relative path '{}' contains disallowed characters",
+                path.display(),
+                archived_rel
+            );
+        }
+        let gen_dir = origin_dir.join(&gen_id);
+        let stage_result: anyhow::Result<OriginSnapshot> = (|| {
+            fs::create_dir_all(&gen_dir)?;
+            let dst_primary = gen_dir.join(&rel_primary);
+            if let Some(p) = dst_primary.parent() {
+                fs::create_dir_all(p)?;
+            }
+            fs::copy(path, &dst_primary)?;
+
+            if let Some(src_comp) = src_comp {
+                let dst_comp = companion_transcript_candidate(&dst_primary).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "failed deriving archive companion path for '{}'",
+                        path.display()
+                    )
+                })?;
+                if let Some(p) = dst_comp.parent() {
+                    fs::create_dir_all(p)?;
+                }
+                fs::copy(&src_comp, &dst_comp)?;
+            }
+
+            // Hash directly from the immutable generation files so the recorded
+            // snapshot matches the archived primary & companion bytes exactly.
+            let mut archived_snapshot = OriginSnapshot::of(&dst_primary)?;
+            archived_snapshot.mtime_ms = live_mtime_ms;
+            archived_snapshot.archived = Some(archived_rel.clone());
+            sync_dir(dst_primary.parent().unwrap_or(&gen_dir));
+            sync_dir(&origin_dir);
+            if self
+                .resolve_contained_archive_file(record_id, &archived_rel)
+                .is_none()
+            {
+                anyhow::bail!(
+                    "archived origin '{}' failed post-copy containment verification",
+                    archived_rel
+                );
+            }
+            Ok(archived_snapshot)
+        })();
+
+        match stage_result {
+            Ok(archived_snapshot) => Ok((gen_id, archived_snapshot)),
+            Err(err) => {
+                let _ = fs::remove_dir_all(&gen_dir);
+                Err(err)
+            }
+        }
+    }
+
+    /// Validates `records/<id>/origin` and returns its canonical path ONLY when
+    /// `record_id` is a safe single path component and `records`,
+    /// `records/<id>`, and `records/<id>/origin` are all real non-symlink
+    /// directories contained inside canonical `records/`.
+    fn verified_origin_dir(&self, record_id: &str) -> Option<(PathBuf, PathBuf)> {
+        if !is_safe_single_component(record_id) {
+            return None;
+        }
+        let records_dir = self.root.join(RECORDS_DIR);
+        let record_dir = records_dir.join(record_id);
+        let origin_dir = record_dir.join(ORIGIN_DIR);
+        for dir in [&records_dir, &record_dir, &origin_dir] {
+            if !fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
+                return None;
+            }
+        }
+        let canon_records = fs::canonicalize(&records_dir).ok()?;
+        let canon_origin = fs::canonicalize(&origin_dir).ok()?;
+        canon_origin
+            .starts_with(&canon_records)
+            .then_some((origin_dir, canon_origin))
+    }
+
+    /// Walks `rel_path` strictly under `origin_dir`, rejecting any symlinked
+    /// intermediate directory or final entry and verifying canonical
+    /// containment under `canon_origin`.
+    fn verify_non_symlink_contained_file(
+        origin_dir: &Path,
+        canon_origin: &Path,
+        rel_path: &Path,
+    ) -> Option<PathBuf> {
+        let mut cur = origin_dir.to_path_buf();
+        let comps: Vec<_> = rel_path.components().collect();
+        for (idx, comp) in comps.iter().enumerate() {
+            cur.push(comp.as_os_str());
+            let meta = fs::symlink_metadata(&cur).ok()?;
+            if idx + 1 < comps.len() {
+                if !meta.file_type().is_dir() {
+                    return None;
+                }
+            } else if !meta.file_type().is_file() {
+                return None;
+            }
+        }
+        let canon_target = fs::canonicalize(&cur).ok()?;
+        canon_target.starts_with(canon_origin).then_some(cur)
+    }
+
+    /// Resolves a serialized archive relative path under `records/<id>/origin`,
+    /// rejecting any non-normal segment, symlinked ancestor/target, or path
+    /// escaping the canonical archive directory. Also verifies companion
+    /// containment whenever a paired companion transcript entry exists under
+    /// `origin_dir` (or is expected by the archive layout).
+    fn resolve_contained_archive_file(&self, record_id: &str, rel: &str) -> Option<PathBuf> {
+        let rel_path = safe_archive_rel_path(rel)?;
+        let (origin_dir, canon_origin) = self.verified_origin_dir(record_id)?;
+        let primary =
+            Self::verify_non_symlink_contained_file(&origin_dir, &canon_origin, rel_path)?;
+        if let Some(comp) = companion_transcript_candidate(&primary)
+            && fs::symlink_metadata(&comp).is_ok()
+        {
+            let comp_rel = comp.strip_prefix(&origin_dir).ok()?;
+            let comp_rel_norm = comp_rel.to_str()?.replace('\\', "/");
+            let comp_safe = safe_archive_rel_path(&comp_rel_norm)?;
+            Self::verify_non_symlink_contained_file(&origin_dir, &canon_origin, comp_safe)?;
+        }
+        Some(primary)
+    }
+
+    /// Best-effort cleanup of a superseded archive generation AFTER the new
+    /// `record.json` has already committed. Strictly contained to validated,
+    /// non-symlink entries inside a verified `records/<id>/origin/` directory.
+    fn prune_superseded_archive(&self, record_id: &str, old_rel: &str) {
+        let Some(old_primary) = self.resolve_contained_archive_file(record_id, old_rel) else {
+            return;
+        };
+        let Some((origin_dir, canon_origin)) = self.verified_origin_dir(record_id) else {
+            return;
+        };
+        let Some(rel_path) = safe_archive_rel_path(old_rel) else {
+            return;
+        };
+        let mut comps = rel_path.components();
+        if let Some(std::path::Component::Normal(first)) = comps.next()
+            && first.to_str().is_some_and(|s| s.starts_with("gen-"))
+        {
+            let gen_dir = origin_dir.join(first);
+            if fs::symlink_metadata(&gen_dir).is_ok_and(|m| m.file_type().is_dir())
+                && fs::canonicalize(&gen_dir).is_ok_and(|c| c.starts_with(&canon_origin))
+            {
+                let _ = fs::remove_dir_all(&gen_dir);
+            }
+        } else {
+            if let Some(old_comp) = companion_transcript_candidate(&old_primary)
+                && let Ok(comp_rel) = old_comp.strip_prefix(&origin_dir)
+                && let Some(comp_rel_str) = comp_rel.to_str()
+                && let Some(verified_comp) =
+                    self.resolve_contained_archive_file(record_id, &comp_rel_str.replace('\\', "/"))
+            {
+                let _ = fs::remove_file(verified_comp);
+            }
+            let _ = fs::remove_file(old_primary);
+        }
     }
 
     fn discard_ir(&self, path: &Path) {
@@ -1350,26 +1901,54 @@ impl Store {
     /// read and the only thing that can explain the fallback to a user. What it
     /// is not is a judgement of the archive's own content — see [`Advance::of`],
     /// which reads `Archived` as [`Advance::Unmoved`] rather than inheriting it.
+    /// Returns the store-archived copy of `record`'s origin session if one was
+    /// archived and still exists on disk.
+    pub fn archived_origin_path(&self, record: &Record) -> Option<PathBuf> {
+        let origin = record.origin()?;
+        let Role::Origin { snapshot } = &origin.role else {
+            return None;
+        };
+        self.resolve_contained_archive_file(&record.id, snapshot.archived.as_deref()?)
+    }
+
     fn locate(
         &self,
         record: &Record,
         inc: &Incarnation,
     ) -> (PathBuf, Availability, Option<OriginState>) {
+        if path_is_unanchored_logical_locator(&inc.key, &inc.path) {
+            return (
+                inc.path.clone(),
+                Availability::Unavailable {
+                    why: "unanchored relative logical container path".to_string(),
+                },
+                None,
+            );
+        }
         match &inc.role {
             Role::Origin { snapshot } => {
                 let backing = session_backing_file(&inc.path).unwrap_or(&inc.path);
                 let logical_locator = backing != inc.path;
+                if logical_locator && !inc.path.is_absolute() {
+                    return (
+                        inc.path.clone(),
+                        Availability::Unavailable {
+                            why: "unanchored relative logical container path".to_string(),
+                        },
+                        None,
+                    );
+                }
                 let state = snapshot.state(backing);
                 if state.usable() || logical_locator {
                     return (inc.path.clone(), Availability::Ready, Some(state));
                 }
                 let archived = snapshot
                     .archived
-                    .as_ref()
-                    .map(|name| self.record_dir(&record.id).join(ORIGIN_DIR).join(name));
+                    .as_deref()
+                    .and_then(|rel| self.resolve_contained_archive_file(&record.id, rel));
                 match archived {
-                    Some(copy) if copy.is_file() => (copy, Availability::Archived, Some(state)),
-                    _ => {
+                    Some(copy) => (copy, Availability::Archived, Some(state)),
+                    None => {
                         let why = state.describe();
                         (
                             inc.path.clone(),
@@ -1380,11 +1959,20 @@ impl Store {
                 }
             }
             Role::Derived { snapshot, .. } => {
-                if session_backing_file(&inc.path).is_none() {
+                let Some(backing) = session_backing_file(&inc.path) else {
                     return (
                         inc.path.clone(),
                         Availability::Unavailable {
                             why: "the written session file is gone".to_string(),
+                        },
+                        None,
+                    );
+                };
+                if backing != inc.path && !inc.path.is_absolute() {
+                    return (
+                        inc.path.clone(),
+                        Availability::Unavailable {
+                            why: "unanchored relative logical container path".to_string(),
                         },
                         None,
                     );
@@ -2034,6 +2622,47 @@ fn read_record(path: &Path) -> anyhow::Result<Record> {
 /// The cost is one metadata `fsync` per store write, two or three per
 /// conversion, against a conversion that has already written and fsynced a whole
 /// session file. It is paid on every conversion because the guarantee is.
+/// Returns `true` when `seg` is a single safe path component (non-empty, not
+/// `.` or `..`, no `/`, `\`, or `:`).
+fn is_safe_single_component(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.contains('/')
+        && !seg.contains('\\')
+        && !seg.contains(':')
+}
+
+/// Validates that a serialized archive path is strictly contained under
+/// `records/<id>/origin/`: non-empty, `/` separated only, no backslashes, no
+/// drive/colon prefixes (even on Unix), no interior `.` or `..` segments, and
+/// no empty/repeated separators.
+fn safe_archive_rel_path(rel: &str) -> Option<&Path> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.starts_with('\\')
+        || rel.contains('\\')
+        || rel.contains(':')
+        || rel.contains("//")
+    {
+        return None;
+    }
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+    }
+    let p = Path::new(rel);
+    let mut has_any = false;
+    for comp in p.components() {
+        match comp {
+            std::path::Component::Normal(_) => has_any = true,
+            _ => return None,
+        }
+    }
+    has_any.then_some(p)
+}
+
 fn write_json<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
     let bytes = serde_json::to_vec_pretty(value)?;
     let name = path
@@ -2511,6 +3140,145 @@ mod tests {
         assert!(
             line.contains("you named claude-code a3f, which would have cost 3 capsules"),
             "got {line}"
+        );
+    }
+
+    #[test]
+    fn archive_containment_blocks_escape_paths_and_relative_logical_locate() {
+        let (tmp, store) = store();
+        let outside = tmp.path().join("outside-precious.txt");
+        fs::write(&outside, "keep me").unwrap();
+
+        assert!(safe_archive_rel_path("/etc/passwd").is_none());
+        assert!(safe_archive_rel_path("../outside-precious.txt").is_none());
+        assert!(safe_archive_rel_path("./gen-1/origin.jsonl").is_none());
+        assert!(safe_archive_rel_path("gen-1/./origin.jsonl").is_none());
+        assert!(safe_archive_rel_path("gen-1//origin.jsonl").is_none());
+        assert!(safe_archive_rel_path(r"C:\outside\origin.jsonl").is_none());
+        assert!(safe_archive_rel_path("C:origin.jsonl").is_none());
+        assert!(safe_archive_rel_path("").is_none());
+        assert!(safe_archive_rel_path("gen-123/origin.jsonl").is_some());
+
+        // Even if a restored record had an absolute `archived` path, pruning
+        // MUST NEVER delete files outside `records/<id>/origin/`.
+        let origin_path = session(tmp.path(), "orig.jsonl", "{}\n");
+        let rec = store
+            .ingest_origin(
+                &SessionKey::new("codex", "c-1"),
+                &origin_path,
+                OriginPolicy::Archive,
+            )
+            .expect("ingest archive");
+        store.prune_superseded_archive(&rec.id, &outside.to_string_lossy());
+        store.prune_superseded_archive(&rec.id, "../../outside-precious.txt");
+        assert!(
+            outside.is_file(),
+            "prune_superseded_archive MUST NEVER remove files outside records/<id>/origin"
+        );
+
+        // Symlinked `origin` directory or symlinked intermediate subdirectory
+        // MUST be rejected by both `archived_origin_path` and `prune_superseded_archive`.
+        #[cfg(unix)]
+        {
+            let ext_dir = tmp.path().join("ext-target-dir");
+            fs::create_dir_all(&ext_dir).unwrap();
+            let ext_file = ext_dir.join("orig.jsonl");
+            fs::write(&ext_file, "{}\n").unwrap();
+
+            let origin_dir = store.record_dir(&rec.id).join(ORIGIN_DIR);
+            let sym_sub = origin_dir.join("gen-sym");
+            std::os::unix::fs::symlink(&ext_dir, &sym_sub).unwrap();
+            assert!(
+                store
+                    .resolve_contained_archive_file(&rec.id, "gen-sym/orig.jsonl")
+                    .is_none(),
+                "symlinked archive generation dir MUST fail containment check"
+            );
+            store.prune_superseded_archive(&rec.id, "gen-sym/orig.jsonl");
+            assert!(
+                ext_file.is_file(),
+                "prune_superseded_archive MUST NOT delete through symlinked archive generation dir"
+            );
+
+            // Traversal record_id MUST fail `verified_origin_dir` containment
+            // even when an existing target file sits at `<root>/escape/origin/gen-1/orig.jsonl`!
+            let escaped_dir = store.root().join("escape").join(ORIGIN_DIR).join("gen-1");
+            fs::create_dir_all(&escaped_dir).unwrap();
+            let escaped_file = escaped_dir.join("orig.jsonl");
+            fs::write(&escaped_file, "{}\n").unwrap();
+            assert!(
+                store
+                    .resolve_contained_archive_file("../escape", "gen-1/orig.jsonl")
+                    .is_none(),
+                "traversal record_id MUST fail containment even when target file exists"
+            );
+            store.prune_superseded_archive("../escape", "gen-1/orig.jsonl");
+            assert!(
+                escaped_file.is_file(),
+                "prune_superseded_archive MUST NOT delete through traversal record_id"
+            );
+
+            // Invalid/missing descendant in `gen-*` MUST NOT delete the live generation dir!
+            let live_rel = match &rec.origin().unwrap().role {
+                Role::Origin { snapshot } => snapshot.archived.clone().unwrap(),
+                _ => unreachable!(),
+            };
+            let live_gen = Path::new(&live_rel)
+                .components()
+                .next()
+                .unwrap()
+                .as_os_str()
+                .to_string_lossy()
+                .to_string();
+            store.prune_superseded_archive(&rec.id, &format!("{live_gen}/missing.jsonl"));
+            assert!(
+                store.archived_origin_path(&rec).is_some(),
+                "prune_superseded_archive MUST NOT remove a generation when the referenced leaf is missing"
+            );
+        }
+
+        // Unanchored relative logical container locators (both Origin and
+        // Derived, even when shadowed by an existing relative file in CWD!)
+        // MUST report Unavailable in `locate`.
+        let shadow_rel = PathBuf::from("Cargo.toml");
+        assert!(
+            shadow_rel.is_file(),
+            "test relies on Cargo.toml existing as a relative regular file in workspace CWD"
+        );
+        let rel_origin = Incarnation {
+            key: SessionKey::new("opencode", "sid-1"),
+            path: shadow_rel.clone(),
+            recorded_at: 0,
+            role: Role::Origin {
+                snapshot: OriginSnapshot {
+                    sha256: "0".repeat(64),
+                    size: 1,
+                    mtime_ms: 0,
+                    archived: None,
+                    companion: None,
+                },
+            },
+        };
+        let (_, avail_origin, _) = store.locate(&rec, &rel_origin);
+        assert!(
+            matches!(avail_origin, Availability::Unavailable { .. }),
+            "relative opencode origin shadowed by CWD file MUST locate as Unavailable: {avail_origin:?}"
+        );
+        let rel_derived = Incarnation {
+            key: SessionKey::new("opencode", "sid-1"),
+            path: shadow_rel,
+            recorded_at: 0,
+            role: Role::Derived {
+                from: SessionKey::new("codex", "c-1"),
+                fidelity: Fidelity::ConversationOnly,
+                losses: Vec::new(),
+                snapshot: None,
+            },
+        };
+        let (_, avail_derived, _) = store.locate(&rec, &rel_derived);
+        assert!(
+            matches!(avail_derived, Availability::Unavailable { .. }),
+            "relative opencode derived shadowed by CWD file MUST locate as Unavailable: {avail_derived:?}"
         );
     }
 }

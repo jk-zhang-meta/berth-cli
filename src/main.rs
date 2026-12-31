@@ -33,6 +33,11 @@ use berth::vm::VmBackend as _;
 /// Maximum characters per turn snippet in `info --peek` output.
 const PEEK_SNIPPET_MAX_CHARS: usize = 200;
 
+/// Internal hidden clap subcommand name used by `berth convert resume` and
+/// shorthand target rewrites. Avoids `__` because `clap_complete`'s Bash
+/// generator uses `__` as its subcommand-path delimiter.
+const INTERNAL_CONVERT_RESUME_CMD: &str = "internal-convert-resume";
+
 /// Berth CLI (`berth` / `bh`) — Cage-isolated AI coding-agent launcher & session manager.
 #[derive(Parser, Debug)]
 #[command(
@@ -662,9 +667,6 @@ enum Command {
         #[arg(long = "interval-hours", value_name = "HOURS")]
         interval_hours: Option<u64>,
     },
-    /// Internal detached background auto-update worker spawned by interactive commands.
-    #[command(name = "__auto-update", hide = true)]
-    AutoUpdateWorker,
     /// Measure real local-to-egress latency (`gstatic/generate_204`) through Berth Edge nodes.
     #[command(name = "ping", alias = "probe")]
     Ping {
@@ -1068,7 +1070,7 @@ enum Command {
     /// `--launch` and `--launch-dry-run` are mutually exclusive, and
     /// `--launch-anyway` / `-- <agent flags>` only mean something alongside
     /// one of them.
-    #[command(name = "__convert-resume", hide = true, group(clap::ArgGroup::new("launching").args(["launch", "launch_dry_run"])))]
+    #[command(name = INTERNAL_CONVERT_RESUME_CMD, hide = true, group(clap::ArgGroup::new("launching").args(["launch", "launch_dry_run"])))]
     Resume {
         /// Target provider alias (cc, cod, gmi, agy, cur, cln, aid, amp, opc, gpt).
         target: String,
@@ -1406,7 +1408,7 @@ fn rewrite_shorthand_resume_args(args: Vec<OsString>) -> Vec<OsString> {
     // Preserve any global options before the shorthand flag.
     rewritten.extend(args.iter().take(idx).skip(1).cloned());
 
-    rewritten.push(OsString::from("__convert-resume"));
+    rewritten.push(OsString::from(INTERNAL_CONVERT_RESUME_CMD));
     rewritten.push(OsString::from(alias));
 
     // Preserve the remaining args after shorthand (session id + options).
@@ -1469,6 +1471,13 @@ fn main() -> ExitCode {
     // stably anchored across discovery, materialization, projection, and ledger.
     let _ = berth::vm::host_session_store::capture_invocation_cwd();
     let raw: Vec<OsString> = std::env::args_os().collect();
+    // Early-dispatch internal detached auto-update worker on all platforms before
+    // clap parsing so its `__auto-update` CLI spelling stays stable without
+    // registering a `__`-prefixed subcommand that panics `clap_complete::Shell::Bash`.
+    if raw.len() == 2 && raw[1] == "__auto-update" {
+        berth::self_update::run_auto_update_worker();
+        return ExitCode::SUCCESS;
+    }
     #[cfg(unix)]
     if raw
         .first()
@@ -1576,17 +1585,16 @@ fn main() -> ExitCode {
         if !rebuilt.is_empty() {
             rebuilt[0] = OsString::from("berth convert");
         }
-        // Map `bh convert resume ...` -> hidden `__convert-resume` so top-level `bh resume`
+        // Map `bh convert resume ...` -> hidden `internal-convert-resume` so top-level `bh resume`
         // owns the clean pure-Rust session resume command.
         rebuilt = rewrite_shorthand_resume_args(rebuilt);
         if let Some(sub) = rebuilt
             .iter_mut()
             .skip(1)
             .find(|a| !a.to_string_lossy().starts_with('-'))
+            && sub.to_string_lossy() == "resume"
         {
-            if sub.to_string_lossy() == "resume" {
-                *sub = OsString::from("__convert-resume");
-            }
+            *sub = OsString::from(INTERNAL_CONVERT_RESUME_CMD);
         }
         if !passthrough_os.is_empty() {
             rebuilt.push(OsString::from("--"));
@@ -1603,7 +1611,7 @@ fn main() -> ExitCode {
     } else if is_legacy_two_pos_resume {
         let at = selector.as_ref().map_or(1, |(index, _)| *index);
         let mut rebuilt = prefix_raw.clone();
-        rebuilt[at] = OsString::from("__convert-resume");
+        rebuilt[at] = OsString::from(INTERNAL_CONVERT_RESUME_CMD);
         if !passthrough_os.is_empty() {
             rebuilt.push(OsString::from("--"));
             rebuilt.extend(passthrough_os.iter().cloned());
@@ -1751,10 +1759,6 @@ fn main() -> ExitCode {
             interval_hours,
             cli.json,
         ),
-        Command::AutoUpdateWorker => {
-            berth::self_update::run_auto_update_worker();
-            Ok(ExitCode::SUCCESS)
-        }
         Command::Ping {
             node,
             ingress,
@@ -2998,12 +3002,12 @@ fn cmd_berth_ping(
     let paths = berth::berth::BerthPaths::from_env();
     let mut config =
         berth::berth::load_config(&paths)?.ok_or(berth::berth::BerthError::NotConfigured)?;
-    let bearer = if let Some(session) =
+    let (bearer, used_logged_in_session) = if let Some(session) =
         berth::berth::ensure_fresh_user_session(&paths, &mut config)?
     {
-        session.access_token
+        (session.access_token, true)
     } else if !config.api_key.trim().is_empty() {
-        config.api_key.trim().to_string()
+        (config.api_key.trim().to_string(), false)
     } else {
         anyhow::bail!(
             "no active Berth login session found — run `bh login --url https://berth.itachi.fans`"
@@ -3019,6 +3023,19 @@ fn cmd_berth_ping(
         all_ingress,
         prefer_https,
     );
+    // Warm the 24-hour auto-zone ingress endpoint directory (and fastest zone)
+    // only from complete, unfiltered CLI probe runs, scoped strictly to the
+    // credential that authenticated the probe-plan request.
+    if node.is_none() && ingress.is_none() && !prefer_https {
+        berth::berth::cache_auto_zone_from_ping_report(
+            &paths.state_dir,
+            &config,
+            &bearer,
+            used_logged_in_session,
+            &plans,
+            &report,
+        );
+    }
 
     if json_mode {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -3520,12 +3537,13 @@ fn cmd_berth(command: BerthCommand, json_mode: bool) -> anyhow::Result<ExitCode>
                 rebind_ref: None,
                 ags_version: berth::berth::AGS_VERSION_HEADER_VALUE.to_string(),
             };
-            let (lease, selected_ingress) = berth::berth::acquire_lease_and_select_ingress(
-                &paths,
-                &mut config,
-                &resolved_auth.bearer_token,
-                &req,
-            )?;
+            let (lease, selected_ingress) =
+                berth::berth::acquire_lease_and_select_ingress_for_auth(
+                    &paths,
+                    &mut config,
+                    &resolved_auth,
+                    &req,
+                )?;
             let mut lease_guard = OwnedLeaseGuard::new(
                 config.clone(),
                 resolved_auth.bearer_token.clone(),
@@ -4910,6 +4928,18 @@ fn lease_identity_drift_reason(
             resp.landing_node_id()
         ));
     }
+    if spec
+        .base_request
+        .zone_preference
+        .trim()
+        .eq_ignore_ascii_case("auto")
+        && !berth::berth::is_public_auto_zone_slug(&resp.zone.zone_slug)
+    {
+        return Some(format!(
+            "zone shifted to non-public zone `{}` under implicit auto-zone policy",
+            resp.zone.zone_slug
+        ));
+    }
     if let Some(ref expected_region) = spec.expected_region
         && lease_region_drifted(expected_region, &resp.cage)
     {
@@ -5123,10 +5153,24 @@ impl LeaseRenewalHandle {
                     }
                     false
                 };
+                let auto_zone_policy = reacquire
+                    .as_ref()
+                    .map(|s| s.base_request.zone_preference.trim())
+                    .unwrap_or_else(|| config.zone_preference.trim())
+                    .eq_ignore_ascii_case("auto");
                 let apply_lease_update = |resp: &berth::berth::LeaseResponse| -> Result<bool, ()> {
                     if resp.lease_id.trim().is_empty() || resp.lease_token.trim().is_empty() {
                         eprintln!(
                             "[berth] warning: lease response missing lease_id or lease_token; refusing partial credential install"
+                        );
+                        return Err(());
+                    }
+                    if auto_zone_policy
+                        && !berth::berth::is_public_auto_zone_slug(&resp.zone.zone_slug)
+                    {
+                        eprintln!(
+                            "[berth] warning: refusing non-public zone `{}` returned under implicit auto-zone policy",
+                            resp.zone.zone_slug
                         );
                         return Err(());
                     }
@@ -6766,10 +6810,10 @@ fn cmd_berth_launch_inner(
             rebind_ref: next_rebind_ref.clone(),
             ags_version: berth::berth::AGS_VERSION_HEADER_VALUE.to_string(),
         };
-        let (lease, selected) = berth::berth::acquire_lease_and_select_ingress(
+        let (lease, selected) = berth::berth::acquire_lease_and_select_ingress_for_auth(
             paths,
             &mut config,
-            &resolved_auth.bearer_token,
+            &resolved_auth,
             &req,
         )?;
         vm_workspace.set_regional_env(&lease.cage.timezone, &lease.cage.locale);
@@ -7788,8 +7832,19 @@ fn host_vm_remediation_steps(caps: &berth::vm::HostVmCapabilities) -> Vec<String
     steps
 }
 
+fn select_host_backend_for_store(store_dir: &Path) -> std::sync::Arc<dyn berth::vm::VmBackend> {
+    if cfg!(windows) || berth::vm::detect_wsl2() {
+        let accounts_dir = store_dir.parent().map(|p| p.join("accounts"));
+        return std::sync::Arc::new(berth::vm::HcsBackend::new(berth::vm::HcsConfig {
+            accounts_dir,
+            ..berth::vm::HcsConfig::default()
+        }));
+    }
+    berth::vm::select_host_backend()
+}
+
 fn build_vm_status_report(state_dir: &Path, store_dir: &Path) -> anyhow::Result<VmStatusReport> {
-    let backend = berth::vm::select_host_backend();
+    let backend = select_host_backend_for_store(store_dir);
     let backend_caps = backend.probe_host();
     let warm_vms = backend.list_warm_vms_info().unwrap_or_default();
     let store = berth::vm::ImageStore::open(store_dir);
@@ -8007,14 +8062,15 @@ fn send_guest_shutdown_for_stop(
                 handle.vm_id
             )));
         }
-        // Strictly exceed `berth-guestd`'s 13s phantom drain/refusal window AND
+        // Strictly exceed `berth-guestd`'s 3s drain + 13s phantom barrier + recovery
+        // flush window (matching `VmManager`'s `guest_grace + 24s` = 27s) AND
         // require explicit affirmative `__shutdown_ready__` confirmation so an
         // abrupt transport disconnect/EOF/mux error can NEVER be mistaken for
         // completed guest data preservation!
         let wait_budget = if backend.name() == "fake" {
             std::time::Duration::from_secs(2)
         } else {
-            std::time::Duration::from_secs(16)
+            std::time::Duration::from_secs(27)
         };
         let outcome = transport
             .wait_for_shutdown_confirmed_or_refused(wait_budget)
@@ -8030,16 +8086,21 @@ fn send_guest_shutdown_for_stop(
         }
         transport.close().await;
         match outcome {
-            Ok(()) => {
-                berth::vm::clear_unpreserved_projection_marker(home_disk_path);
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(reason) => {
                 let mut marker_note = String::new();
+                let rt_opt = (!handle.runtime_id.trim().is_empty())
+                    .then_some(handle.runtime_id.as_str());
+                let existing = berth::vm::read_unpreserved_projection_marker_info(home_disk_path);
                 if let Some(refusal) = explicit_refusal
-                    && let Err(m_err) = berth::vm::write_unpreserved_projection_marker(
+                    && berth::vm::should_persist_unpreserved_marker_for_runtime(
+                        existing.as_ref(),
+                        rt_opt,
+                    )
+                    && let Err(m_err) = berth::vm::write_unpreserved_projection_marker_with_runtime(
                         home_disk_path,
                         &handle.vm_id,
+                        rt_opt,
                         &refusal,
                     )
                 {
@@ -8054,9 +8115,27 @@ fn send_guest_shutdown_for_stop(
     })
 }
 
-fn cleanup_disposable_root_clones(state_dir: &Path, store: &berth::vm::ImageStore, vm_id: &str) {
+fn cleanup_disposable_root_clones(
+    state_dir: &Path,
+    store: &berth::vm::ImageStore,
+    vm_id: &str,
+    authoritative_home_disk: Option<&Path>,
+) {
     let account_key = vm_id.strip_prefix("vm-").unwrap_or(vm_id);
     if berth::vm::validate_safe_id(account_key, "account_key").is_err() {
+        return;
+    }
+    if let Some(auth_disk) = authoritative_home_disk {
+        let is_vhdx = auth_disk
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("vhdx"));
+        let root_rw = if is_vhdx {
+            berth::vm::disposable_root_vhdx_path_for_home(auth_disk)
+        } else {
+            berth::vm::disposable_root_ext4_path_for_home(auth_disk)
+        };
+        let _ = std::fs::remove_file(&root_rw);
         return;
     }
     if let Some(store_parent) = store.root().parent() {
@@ -8074,6 +8153,121 @@ fn cleanup_disposable_root_clones(state_dir: &Path, store: &berth::vm::ImageStor
         .join("home.img");
     let unix_root_rw = berth::vm::disposable_root_ext4_path_for_home(&unix_home);
     let _ = std::fs::remove_file(&unix_root_rw);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WarmVmStopState {
+    Running,
+    Prewarming,
+    Persisted,
+    Terminal,
+    Unsupported,
+}
+
+fn classify_warm_vm_stop_state(state: &str) -> WarmVmStopState {
+    if state.eq_ignore_ascii_case("Running") {
+        WarmVmStopState::Running
+    } else if state.eq_ignore_ascii_case("Prewarming") {
+        WarmVmStopState::Prewarming
+    } else if state.eq_ignore_ascii_case("Persisted") {
+        WarmVmStopState::Persisted
+    } else if state.eq_ignore_ascii_case("Stopped")
+        || state.eq_ignore_ascii_case("Off")
+        || state.eq_ignore_ascii_case("Terminated")
+        || state.eq_ignore_ascii_case("Exited")
+        || state.eq_ignore_ascii_case("Aborted")
+        || state.eq_ignore_ascii_case("NotFound")
+    {
+        WarmVmStopState::Terminal
+    } else {
+        WarmVmStopState::Unsupported
+    }
+}
+
+/// Validates that the CLI's resolved `home_disk_path` matches the managing
+/// daemon's authoritative `warm.home_disk_path` sidecar directory and filename
+/// before acquiring locks or opening guest shutdown transport. On HCS, a live
+/// non-forced stop REQUIRES an authoritative `home_disk_path` from the daemon
+/// (fail-closed if missing).
+fn verify_daemon_home_disk_authority(
+    backend_name: &str,
+    vm_id: &str,
+    resolved_home_disk: &Path,
+    warm: &berth::vm::WarmVmInfo,
+) -> Result<(), berth::vm::VmError> {
+    let state_kind = classify_warm_vm_stop_state(&warm.state);
+    let is_live = matches!(
+        state_kind,
+        WarmVmStopState::Running | WarmVmStopState::Prewarming
+    );
+    if !is_live && state_kind != WarmVmStopState::Persisted {
+        return Ok(());
+    }
+    match warm.home_disk_path.as_deref() {
+        Some(daemon_home) => {
+            if !berth::vm::home_disk_sidecar_paths_match(resolved_home_disk, daemon_home) {
+                return Err(berth::vm::VmError::LockConflict(format!(
+                    "refusing non-forced stop of '{vm_id}': resolved home disk '{}' does not match daemon's authoritative home disk '{}'; pass the matching `--store-dir` or pass --force",
+                    resolved_home_disk.display(),
+                    daemon_home.display()
+                )));
+            }
+            Ok(())
+        }
+        None if backend_name == "hcs" => Err(berth::vm::VmError::LockConflict(format!(
+            "refusing non-forced stop of HCS warm VM '{vm_id}': daemon did not report an authoritative home_disk_path; upgrade berth-vmhost or pass --force"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Verifies whether a non-forced `berth vm stop` may safely proceed to the live
+/// guest `__shutdown_ready__` handshake when an unpreserved-projection marker is
+/// present. Only a readable marker whose `runtime_id` matches the live Running/Prewarming
+/// VM is eligible for live guest confirmation; unreadable markers, non-running VMs,
+/// legacy markers without `runtime_id`, and markers from a prior VM runtime all fail
+/// closed and require explicit `--force` after manual review.
+fn validate_marker_for_non_forced_stop(
+    vm_id: &str,
+    marker: &berth::vm::UnpreservedProjectionMarker,
+    warm_opt: Option<&berth::vm::WarmVmInfo>,
+) -> Result<(), berth::vm::VmError> {
+    let reason = marker.display_reason();
+    if marker.unreadable {
+        return Err(berth::vm::VmError::SessionSync(format!(
+            "refusing non-forced stop of '{vm_id}' due to unreadable projection marker: {reason}; recover session data or pass --force"
+        )));
+    }
+    let Some(warm) = warm_opt else {
+        return Err(berth::vm::VmError::SessionSync(format!(
+            "refusing non-forced stop of '{vm_id}' due to unresolved projection marker while VM is not running: {reason}; recover session data or pass --force"
+        )));
+    };
+    let live_state =
+        warm.state.eq_ignore_ascii_case("Running") || warm.state.eq_ignore_ascii_case("Prewarming");
+    if !live_state {
+        return Err(berth::vm::VmError::SessionSync(format!(
+            "refusing non-forced stop of '{vm_id}' (state '{}') due to unresolved projection marker: {reason}; recover session data or pass --force",
+            warm.state
+        )));
+    }
+    let Some(marker_rt) = marker.runtime_id.as_deref() else {
+        return Err(berth::vm::VmError::SessionSync(format!(
+            "refusing non-forced stop of '{vm_id}' due to historical unresolved projection marker without runtime_id: {reason}; recover session data or pass --force"
+        )));
+    };
+    let live_rt = warm.runtime_id.trim();
+    if live_rt.is_empty() || live_rt != marker_rt {
+        return Err(berth::vm::VmError::SessionSync(format!(
+            "refusing non-forced stop of '{vm_id}' due to unresolved projection marker from a different VM runtime (marker runtime '{marker_rt}', live runtime '{}'): {reason}; recover session data or pass --force",
+            if live_rt.is_empty() {
+                "(unknown)"
+            } else {
+                live_rt
+            }
+        )));
+    }
+    Ok(())
 }
 
 fn stop_warm_vms_with_backend(
@@ -8108,21 +8302,40 @@ fn stop_warm_vms_with_backend(
     let mut stopped_entries = Vec::new();
     for (vm_id, warm_opt) in targets {
         let account_key = vm_id.strip_prefix("vm-").unwrap_or(&vm_id).to_string();
-        let home_disk_path =
+        let resolved_home_disk =
             resolve_account_home_disk_path(backend.name(), state_dir, store, &account_key);
+        let mut home_disk_path = berth::vm::canonical_sidecar_disk_path(&resolved_home_disk);
 
-        if !force
-            && let Some(marker_reason) =
-                berth::vm::read_unpreserved_projection_marker(&home_disk_path)
+        if let Some(ref warm) = warm_opt
+            && !force
         {
-            return Err(berth::vm::VmError::SessionSync(format!(
-                "refusing non-forced stop of '{vm_id}' due to unresolved projection marker: {marker_reason}; recover session data or pass --force"
-            ))
-            .into());
+            let initial_state_kind = classify_warm_vm_stop_state(&warm.state);
+            if initial_state_kind == WarmVmStopState::Unsupported {
+                return Err(berth::vm::VmError::LockConflict(format!(
+                    "refusing non-forced stop of '{}' in non-running/unknown state '{}'; wait for it to return to Running or Stopped, or pass --force",
+                    warm.vm_id, warm.state
+                ))
+                .into());
+            }
+            verify_daemon_home_disk_authority(backend.name(), &vm_id, &resolved_home_disk, warm)?;
+            if let Some(daemon_home) = warm.home_disk_path.as_deref() {
+                home_disk_path = berth::vm::canonical_sidecar_disk_path(daemon_home);
+            }
+        } else if force
+            && let Some(daemon_home) = warm_opt.as_ref().and_then(|w| w.home_disk_path.as_deref())
+            && daemon_home.parent().is_some_and(Path::is_dir)
+        {
+            home_disk_path = berth::vm::canonical_sidecar_disk_path(daemon_home);
+        }
+
+        let initial_marker = berth::vm::read_unpreserved_projection_marker_info(&home_disk_path);
+        if !force && let Some(ref marker) = initial_marker {
+            validate_marker_for_non_forced_stop(&vm_id, marker, warm_opt.as_ref())?;
         }
 
         if let Some(ref warm) = warm_opt
             && !force
+            && classify_warm_vm_stop_state(&warm.state) != WarmVmStopState::Terminal
         {
             if !warm.activity_known {
                 return Err(berth::vm::VmError::LockConflict(format!(
@@ -8140,25 +8353,22 @@ fn stop_warm_vms_with_backend(
             }
         }
 
-        let home_dir_exists = home_disk_path.parent().is_some_and(Path::is_dir);
-
         // If the VM is actively `Prewarming` during a non-forced stop, wait for
         // the prewarm transition to settle and reinspect so we NEVER skip the
         // guest `__shutdown_ready__` handshake and kill a freshly booted VM!
         let mut warm_opt = warm_opt;
         if !force
-            && warm_opt
-                .as_ref()
-                .is_some_and(|w| w.state.eq_ignore_ascii_case("Prewarming"))
+            && warm_opt.as_ref().is_some_and(|w| {
+                classify_warm_vm_stop_state(&w.state) == WarmVmStopState::Prewarming
+            })
         {
             let settle_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(150));
                 warm_opt = backend.inspect_warm_vm(&vm_id)?;
-                if !warm_opt
-                    .as_ref()
-                    .is_some_and(|w| w.state.eq_ignore_ascii_case("Prewarming"))
-                {
+                if !warm_opt.as_ref().is_some_and(|w| {
+                    classify_warm_vm_stop_state(&w.state) == WarmVmStopState::Prewarming
+                }) {
                     break;
                 }
                 if std::time::Instant::now() >= settle_deadline {
@@ -8168,32 +8378,73 @@ fn stop_warm_vms_with_backend(
                     .into());
                 }
             }
-            if let Some(ref w) = warm_opt
-                && w.active_connections > 0
-            {
-                return Err(berth::vm::VmError::LockConflict(format!(
-                    "refusing to stop warm VM '{}' while {} active session(s) are connected; close sessions or pass --force",
-                    w.vm_id, w.active_connections
-                ))
-                .into());
+            if let Some(ref w) = warm_opt {
+                let settled_kind = classify_warm_vm_stop_state(&w.state);
+                if settled_kind == WarmVmStopState::Unsupported {
+                    return Err(berth::vm::VmError::LockConflict(format!(
+                        "refusing non-forced stop of '{}' in non-running/unknown state '{}' after pre-warming settled; wait for it to return to Running or Stopped, or pass --force",
+                        w.vm_id, w.state
+                    ))
+                    .into());
+                }
+                verify_daemon_home_disk_authority(backend.name(), &vm_id, &resolved_home_disk, w)?;
+                if let Some(daemon_home) = w.home_disk_path.as_deref() {
+                    home_disk_path = berth::vm::canonical_sidecar_disk_path(daemon_home);
+                }
+                if settled_kind != WarmVmStopState::Terminal {
+                    if !w.activity_known {
+                        return Err(berth::vm::VmError::LockConflict(format!(
+                            "refusing non-forced stop of '{}' because session activity could not be confirmed after pre-warming settled; upgrade berth-vmhost or pass --force",
+                            w.vm_id
+                        ))
+                        .into());
+                    }
+                    if w.active_connections > 0 {
+                        return Err(berth::vm::VmError::LockConflict(format!(
+                            "refusing to stop warm VM '{}' while {} active session(s) are connected; close sessions or pass --force",
+                            w.vm_id, w.active_connections
+                        ))
+                        .into());
+                    }
+                }
             }
         }
 
-        let warm_is_running_or_prewarming = warm_opt.as_ref().is_some_and(|w| {
-            w.state.eq_ignore_ascii_case("Running") || w.state.eq_ignore_ascii_case("Prewarming")
-        });
+        let home_dir_exists = home_disk_path.parent().is_some_and(Path::is_dir);
+
+        let pre_lock_state_kind = warm_opt
+            .as_ref()
+            .map(|w| classify_warm_vm_stop_state(&w.state));
+        let pre_lock_was_live = matches!(
+            pre_lock_state_kind,
+            Some(WarmVmStopState::Running | WarmVmStopState::Prewarming)
+        );
+        let pre_lock_was_persisted = pre_lock_state_kind == Some(WarmVmStopState::Persisted);
+        let pre_lock_runtime_id = warm_opt
+            .as_ref()
+            .map(|w| w.runtime_id.trim().to_string())
+            .unwrap_or_default();
+
+        // Bind stop authorization to the daemon's authoritative home disk BEFORE
+        // acquiring any lock so a wrong `--store-dir` with a pre-existing directory
+        // or symlinked `home.vhdx` can NEVER satisfy lock or marker checks against
+        // the wrong store!
+        if !force && let Some(ref w) = warm_opt {
+            verify_daemon_home_disk_authority(backend.name(), &vm_id, &resolved_home_disk, w)?;
+        }
 
         // Serialize stop + rootfs cleanup + generation unpin against concurrent CLI
         // launches and direct-backend VMs:
         // - For non-running `Persisted` or absent records on a Unix daemon, acquire
         //   the actual VM-lifetime `<home>.lock` BEFORE mutating daemon state or
         //   touching clones/pins so a live direct VM can NEVER lose its resources!
-        // - For `Running`/`Prewarming` VMs, hold `<home>.session.lock` (Unix daemon)
-        //   or `<home>.lock` (HCS/other) during non-forced shutdown.
+        // - For live (`Running`/`Prewarming`) non-forced stops, REQUIRE authoritative
+        //   disk/session lock ownership (never proceed unlocked when `--store-dir`
+        //   or home directory is missing/mismatched!).
         let mut pre_lifetime_lock: Option<berth::vm::HomeDiskLock> = None;
         let stop_lock = if !force && home_dir_exists {
             if backend.owns_vm_lifetime_disk_lock() {
-                if !warm_is_running_or_prewarming {
+                if !pre_lock_was_live {
                     pre_lifetime_lock = Some(berth::vm::HomeDiskLock::acquire(&home_disk_path)?);
                 }
                 Some(berth::vm::HomeDiskLock::acquire_session(&home_disk_path)?)
@@ -8205,9 +8456,157 @@ fn stop_warm_vms_with_backend(
         } else {
             None
         };
+        if !force && pre_lock_was_live && stop_lock.is_none() {
+            return Err(berth::vm::VmError::LockConflict(format!(
+                "refusing non-forced stop of live warm VM '{vm_id}': cannot acquire authoritative home disk/session lock at '{}' (directory or disk missing — check `--store-dir` or pass --force)",
+                home_disk_path.display()
+            ))
+            .into());
+        }
         let stop_owner_token = stop_lock
             .as_ref()
             .and_then(berth::vm::HomeDiskLock::owner_token);
+
+        // Re-inspect live VM state, activity, runtime identity, and marker under
+        // `stop_lock` so a VM that became busy, replaced by a new runtime,
+        // transitioned from Persisted to Running, entered a non-terminal state
+        // such as `Paused`, or lost activity/marker visibility between inventory
+        // collection and lock acquisition can NEVER bypass guest Shutdown!
+        let mut disappeared_after_live = false;
+        if !force && warm_opt.is_some() {
+            let reinspected = backend.inspect_warm_vm_for_owner(&vm_id, stop_owner_token)?;
+            if reinspected.is_none() && pre_lock_was_live {
+                disappeared_after_live = true;
+            }
+            if let Some(ref w) = reinspected {
+                match classify_warm_vm_stop_state(&w.state) {
+                    WarmVmStopState::Running => {
+                        if pre_lock_was_persisted {
+                            return Err(berth::vm::VmError::LockConflict(format!(
+                                "warm VM '{}' transitioned from Persisted to '{}' before stop lock was acquired; refusing to convert persisted-entry cancellation into a live shutdown — re-run `berth vm stop`",
+                                w.vm_id, w.state
+                            ))
+                            .into());
+                        }
+                        if !pre_lock_was_live {
+                            return Err(berth::vm::VmError::LockConflict(format!(
+                                "warm VM '{}' transitioned to '{}' before stop lock was acquired; refusing live shutdown — re-run `berth vm stop`",
+                                w.vm_id, w.state
+                            ))
+                            .into());
+                        }
+                        let new_rt = w.runtime_id.trim();
+                        if !pre_lock_runtime_id.is_empty() && new_rt != pre_lock_runtime_id {
+                            return Err(berth::vm::VmError::LockConflict(format!(
+                                "warm VM '{}' was replaced by a different runtime ('{}' -> '{}') before stop lock was acquired; refusing to stop replacement VM",
+                                w.vm_id,
+                                pre_lock_runtime_id,
+                                if new_rt.is_empty() {
+                                    "(unknown)"
+                                } else {
+                                    new_rt
+                                }
+                            ))
+                            .into());
+                        }
+                        if pre_lock_runtime_id.is_empty()
+                            && !new_rt.is_empty()
+                            && backend.supports_persistent_warm_vm()
+                        {
+                            return Err(berth::vm::VmError::LockConflict(format!(
+                                "warm VM '{}' acquired a new runtime identity ('{}') after unbound inventory collection; refusing non-forced stop — re-run `berth vm stop`",
+                                w.vm_id, new_rt
+                            ))
+                            .into());
+                        }
+                        verify_daemon_home_disk_authority(
+                            backend.name(),
+                            &vm_id,
+                            &home_disk_path,
+                            w,
+                        )?;
+                        if !w.activity_known {
+                            return Err(berth::vm::VmError::LockConflict(format!(
+                                "refusing non-forced stop of '{}' because live session activity could not be confirmed under lock; upgrade berth-vmhost or pass --force",
+                                w.vm_id
+                            ))
+                            .into());
+                        }
+                        if w.active_connections > 0 {
+                            return Err(berth::vm::VmError::LockConflict(format!(
+                                "refusing to stop warm VM '{}' while {} active session(s) are connected; close sessions or pass --force",
+                                w.vm_id, w.active_connections
+                            ))
+                            .into());
+                        }
+                    }
+                    WarmVmStopState::Prewarming => {
+                        return Err(berth::vm::VmError::LockConflict(format!(
+                            "warm VM '{}' transitioned to Prewarming before stop lock acquired; retry shortly or pass --force",
+                            w.vm_id
+                        ))
+                        .into());
+                    }
+                    WarmVmStopState::Persisted => {
+                        if pre_lock_was_live {
+                            return Err(berth::vm::VmError::LockConflict(format!(
+                                "warm VM '{}' transitioned from live state to Persisted before stop lock was acquired; re-run `berth vm stop` to cancel the persisted entry",
+                                w.vm_id
+                            ))
+                            .into());
+                        }
+                        verify_daemon_home_disk_authority(
+                            backend.name(),
+                            &vm_id,
+                            &home_disk_path,
+                            w,
+                        )?;
+                        if !w.activity_known {
+                            return Err(berth::vm::VmError::LockConflict(format!(
+                                "refusing non-forced stop of '{}' because session activity could not be confirmed under lock; upgrade berth-vmhost or pass --force",
+                                w.vm_id
+                            ))
+                            .into());
+                        }
+                        if w.active_connections > 0 {
+                            return Err(berth::vm::VmError::LockConflict(format!(
+                                "refusing to stop warm VM '{}' while {} active session(s) are connected; close sessions or pass --force",
+                                w.vm_id, w.active_connections
+                            ))
+                            .into());
+                        }
+                    }
+                    WarmVmStopState::Terminal => {
+                        // Already in a terminal/stopped state (`Stopped`/`Off`/`Terminated`/`Exited`/`Aborted`/`NotFound`):
+                        // skip live shutdown RPCs; marker validation below still prevents erasing unresolved markers.
+                    }
+                    WarmVmStopState::Unsupported => {
+                        return Err(berth::vm::VmError::LockConflict(format!(
+                            "refusing non-forced stop of warm VM '{}' in non-terminal/unknown state '{}'; wait for it to return to Running or Stopped, or pass --force",
+                            w.vm_id, w.state
+                        ))
+                        .into());
+                    }
+                }
+            }
+            warm_opt = reinspected;
+        }
+        let locked_marker = berth::vm::read_unpreserved_projection_marker_info(&home_disk_path);
+        if !force
+            && warm_opt
+                .as_ref()
+                .is_some_and(|w| w.has_unpreserved_projection)
+            && locked_marker.is_none()
+        {
+            return Err(berth::vm::VmError::SessionSync(format!(
+                "refusing non-forced stop of '{vm_id}': backend reports an unpreserved projection marker that is not visible at '{}'; verify `--store-dir` or pass --force if safe",
+                berth::vm::unpreserved_projection_marker_path(&home_disk_path).display()
+            ))
+            .into());
+        }
+        if !force && let Some(ref marker) = locked_marker {
+            validate_marker_for_non_forced_stop(&vm_id, marker, warm_opt.as_ref())?;
+        }
 
         let handle = berth::vm::VmHandle {
             vm_id: vm_id.clone(),
@@ -8231,13 +8630,27 @@ fn stop_warm_vms_with_backend(
             created_at_unix: 0,
         };
 
-        let (stopped, confirmed_absent, mut detail) = if let Some(ref warm) = warm_opt {
+        let (stopped, confirmed_absent, effective_forced, mut detail) = if let Some(ref warm) =
+            warm_opt
+        {
+            let mut guest_shutdown_confirmed = false;
             if !force && warm.state.eq_ignore_ascii_case("Running") {
+                if locked_marker.is_some()
+                    && backend.supports_persistent_warm_vm()
+                    && handle.runtime_id.trim().is_empty()
+                {
+                    return Err(berth::vm::VmError::SessionSync(format!(
+                        "refusing non-forced stop of marked warm VM '{}' without a verified runtime_id; pass --force if safe",
+                        handle.vm_id
+                    ))
+                    .into());
+                }
                 // R6 P2-07: Verify host-side shutdown support (e.g. HCS
                 // `runtime_bound_shutdown`) BEFORE issuing irreversible guest
                 // shutdown so a legacy daemon never leaves a half-stopped VM!
                 backend.preflight_shutdown_capability(&handle, force)?;
                 send_guest_shutdown_for_stop(backend, &handle, &home_disk_path, true)?;
+                guest_shutdown_confirmed = true;
             }
             // NEVER escalate a non-forced shutdown failure (especially busy/LockConflict
             // or data-preservation refusals) to force_kill; require explicit `--force`.
@@ -8251,10 +8664,15 @@ fn stop_warm_vms_with_backend(
                 && handle.runtime_id.trim().is_empty();
             if is_unbound_non_live {
                 backend.cancel_persisted_warm_vm(&handle)?;
-                if force {
-                    berth::vm::clear_unpreserved_projection_marker(&home_disk_path);
-                }
-                (true, true, "canceled persisted warm entry".to_string())
+                // Preserve any unpreserved-projection marker across forced or
+                // persisted-only teardown (never delete without confirmed guest
+                // drain + graceful termination + matching runtime_id!).
+                (
+                    true,
+                    true,
+                    force,
+                    "canceled persisted warm entry".to_string(),
+                )
             } else if force {
                 // R5 P1-06: On persistent warm-VM backends (HCS / UnixVmHost), NEVER
                 // send an identity-unbound forced kill for a live/untracked entry
@@ -8269,30 +8687,84 @@ fn stop_warm_vms_with_backend(
                     .into());
                 }
                 backend.force_kill(&handle)?;
-                berth::vm::clear_unpreserved_projection_marker(&home_disk_path);
-                (true, true, "force-stopped warm VM".to_string())
-            } else if warm.state.eq_ignore_ascii_case("Persisted") {
-                backend.cancel_persisted_warm_vm(&handle)?;
-                (true, true, "canceled persisted warm entry".to_string())
-            } else {
-                backend.shutdown_graceful_for_owner(
-                    &handle,
-                    true,
-                    std::time::Duration::from_secs(5),
-                    stop_owner_token,
-                )?;
-                let msg = if warm.state.eq_ignore_ascii_case("Prewarming") {
-                    "canceled persisted warm entry".to_string()
+                // Preserve any unpreserved-projection marker through forced teardown
+                // so historical/unreadable/active incidents are never silently erased.
+                let msg = if berth::vm::read_unpreserved_projection_marker_info(&home_disk_path)
+                    .is_some()
+                {
+                    "force-stopped warm VM (unpreserved-projection marker preserved for review)"
+                        .to_string()
                 } else {
-                    "gracefully stopped warm VM (with guest fstrim)".to_string()
+                    "force-stopped warm VM".to_string()
                 };
-                (true, true, msg)
+                (true, true, true, msg)
+            } else {
+                match classify_warm_vm_stop_state(&warm.state) {
+                    WarmVmStopState::Running => {
+                        let shutdown_outcome = backend.shutdown_graceful_outcome_for_owner(
+                            &handle,
+                            true,
+                            std::time::Duration::from_secs(5),
+                            stop_owner_token,
+                        )?;
+                        let escalated_forced =
+                            shutdown_outcome == berth::vm::ShutdownOutcome::Forced;
+                        if guest_shutdown_confirmed
+                            && !escalated_forced
+                            && let Some(ref marker) =
+                                berth::vm::read_unpreserved_projection_marker_info(&home_disk_path)
+                            && !marker.unreadable
+                            && marker.runtime_id.as_deref().is_some()
+                            && marker.runtime_id.as_deref()
+                                == (!handle.runtime_id.trim().is_empty())
+                                    .then_some(handle.runtime_id.as_str())
+                        {
+                            berth::vm::clear_unpreserved_projection_marker(&home_disk_path);
+                        }
+                        let msg = if escalated_forced {
+                            "stopped warm VM (backend escalated to forced termination)".to_string()
+                        } else {
+                            "gracefully stopped warm VM (with guest fstrim)".to_string()
+                        };
+                        (true, true, escalated_forced, msg)
+                    }
+                    WarmVmStopState::Persisted => {
+                        backend.cancel_persisted_warm_vm(&handle)?;
+                        (
+                            true,
+                            true,
+                            false,
+                            "canceled persisted warm entry".to_string(),
+                        )
+                    }
+                    WarmVmStopState::Terminal => (
+                        false,
+                        true,
+                        false,
+                        format!("VM already stopped (state '{}')", warm.state),
+                    ),
+                    WarmVmStopState::Prewarming | WarmVmStopState::Unsupported => {
+                        return Err(berth::vm::VmError::LockConflict(format!(
+                            "refusing non-forced stop of warm VM '{}' in non-running state '{}'; wait for it to settle or pass --force",
+                            handle.vm_id, warm.state
+                        ))
+                        .into());
+                    }
+                }
             }
+        } else if disappeared_after_live {
+            // The previously live VM transitioned to terminal/absent in backend
+            // inventory (for example HCS filters terminal compute systems out
+            // of `list_warm_vms_info`) before stop lock was acquired: do NOT
+            // issue shutdown or persisted-cancellation RPCs; marker checks
+            // above already failed closed if any marker existed.
+            (false, true, false, "VM already stopped".to_string())
         } else if backend.supports_persistent_warm_vm() {
             match backend.cancel_persisted_warm_vm(&handle) {
                 Ok(()) => (
                     true,
                     true,
+                    force,
                     "cleared persisted warm VM entry (VM was not running)".to_string(),
                 ),
                 Err(berth::vm::VmError::LockConflict(msg)) => {
@@ -8301,12 +8773,12 @@ fn stop_warm_vms_with_backend(
                 Err(berth::vm::VmError::Backend { ref message, .. })
                     if message.to_ascii_lowercase().contains("not managed") =>
                 {
-                    (false, true, "VM not running".to_string())
+                    (false, true, force, "VM not running".to_string())
                 }
                 Err(err) => return Err(err.into()),
             }
         } else {
-            (false, false, "VM not running".to_string())
+            (false, false, force, "VM not running".to_string())
         };
 
         // Hold authoritative exclusive disk ownership (and session ownership on
@@ -8353,7 +8825,7 @@ fn stop_warm_vms_with_backend(
                         || post_session_guard.is_some()));
 
             if owns_cleanup_locks {
-                cleanup_disposable_root_clones(state_dir, store, &vm_id);
+                cleanup_disposable_root_clones(state_dir, store, &vm_id, Some(&home_disk_path));
                 if store.refs_dir().is_dir() {
                     unpinned_ref = store.release_ref(&vm_id)?;
                 }
@@ -8373,7 +8845,7 @@ fn stop_warm_vms_with_backend(
         stopped_entries.push(VmStopEntry {
             vm_id,
             stopped,
-            forced: force,
+            forced: effective_forced,
             unpinned_ref,
             detail,
         });
@@ -8461,8 +8933,13 @@ fn cmd_vm(command: VmCommand, json_mode: bool) -> anyhow::Result<ExitCode> {
                 }
                 println!("  warm_vms           {}", report.warm_vms.len());
                 for vm in &report.warm_vms {
+                    let marker_flag = if vm.has_unpreserved_projection {
+                        " unpreserved_projection=true"
+                    } else {
+                        ""
+                    };
                     println!(
-                        "    warm             {} state={} gen={} active={} prewarmed={}",
+                        "    warm             {} state={} gen={} active={} prewarmed={}{marker_flag}",
                         vm.vm_id,
                         vm.state,
                         vm.generation_id.as_deref().unwrap_or("(unknown)"),
@@ -8708,7 +9185,7 @@ fn cmd_vm(command: VmCommand, json_mode: bool) -> anyhow::Result<ExitCode> {
         } => {
             let resolved_store = resolve_vm_store_dir(&paths.state_dir, store_dir.as_deref());
             let store = berth::vm::ImageStore::open(&resolved_store);
-            let backend = berth::vm::select_host_backend();
+            let backend = select_host_backend_for_store(&resolved_store);
             let report = stop_warm_vms_with_backend(
                 &backend,
                 &paths.state_dir,
@@ -11114,7 +11591,8 @@ fn summarize_trimmed_asset_dirs(dropped_paths: &[String]) -> Vec<String> {
 
 /// Formats a concise one-line summary of skipped host workflow assets so
 /// interactive TUI launches never spam hundreds of stderr lines.
-fn format_workflow_diagnostics_summary(
+fn format_workflow_diagnostics_summary_with_verb(
+    verb: &str,
     synced_count: usize,
     diagnostics: &[berth::vm::AssetDiagnostic],
     dropped_cap_paths: &[String],
@@ -11179,9 +11657,23 @@ fn format_workflow_diagnostics_summary(
         parts.push(format!("{invalid_path} invalid path"));
     }
     Some(format!(
-        "[berth-vm] workflow assets: synced {synced_count} file(s), skipped {total_skipped} ({}; set BERTH_VERBOSE=1 for details)",
+        "[berth-vm] workflow assets: {verb} {synced_count} file(s), skipped {total_skipped} ({}; set BERTH_VERBOSE=1 for details)",
         parts.join(", ")
     ))
+}
+
+#[cfg(test)]
+fn format_workflow_diagnostics_summary(
+    synced_count: usize,
+    diagnostics: &[berth::vm::AssetDiagnostic],
+    dropped_cap_paths: &[String],
+) -> Option<String> {
+    format_workflow_diagnostics_summary_with_verb(
+        "synced",
+        synced_count,
+        diagnostics,
+        dropped_cap_paths,
+    )
 }
 
 /// Awaits OS termination signals (`SIGINT` / `SIGTERM` / `SIGHUP` on Unix, Ctrl-C on non-Unix)
@@ -14513,31 +15005,12 @@ async fn run_interactive_vm_session_async(
         }
 
         // Sync the pre-packed atomic workflow asset generation after MountGrantAck.
-        progress.update("syncing workflow assets...");
-        if !json_mode {
-            if is_vm_verbose() {
-                for diag in &diagnostics {
-                    progress.eprintln(&format!(
-                        "[berth-vm] workflow asset skipped ({:?}): {} ({})",
-                        diag.kind, diag.rel_path, diag.message
-                    ));
-                }
-                for dropped_path in &dropped_cap_paths {
-                    progress.eprintln(&format!(
-                        "[berth-vm] workflow asset trimmed by 256 KiB frame budget: {dropped_path}"
-                    ));
-                }
-            }
-            if let Some(summary) = format_workflow_diagnostics_summary(
-                synced_count,
-                &diagnostics,
-                &dropped_cap_paths,
-            ) {
-                progress.eprintln(&summary);
-            }
-        }
-        if let Some(sync_msg) = bounded_sync
-            && let Some(early_code) = send_workflow_assets_and_fence(
+        // Only log progress and synced/sent summary when `bounded_sync` is actually
+        // transmitted and confirmed (never after `negotiate_workflow_sync_for_guest_capabilities`
+        // skipped a partial sync on a legacy guest image!).
+        if let Some(sync_msg) = bounded_sync {
+            progress.update("syncing workflow assets...");
+            if let Some(early_code) = send_workflow_assets_and_fence(
                 &mut control_sub,
                 &vm_lease.transport,
                 &session_id,
@@ -14545,8 +15018,37 @@ async fn run_interactive_vm_session_async(
                 &mut shutdown_rx,
             )
             .await?
-        {
-            return Ok(early_code);
+            {
+                return Ok(early_code);
+            }
+            if !json_mode {
+                if is_vm_verbose() {
+                    for diag in &diagnostics {
+                        progress.eprintln(&format!(
+                            "[berth-vm] workflow asset skipped ({:?}): {} ({})",
+                            diag.kind, diag.rel_path, diag.message
+                        ));
+                    }
+                    for dropped_path in &dropped_cap_paths {
+                        progress.eprintln(&format!(
+                            "[berth-vm] workflow asset trimmed by 256 KiB frame budget: {dropped_path}"
+                        ));
+                    }
+                }
+                let verb = if vm_lease.transport.has_capability("workflow-assets") {
+                    "synced"
+                } else {
+                    "sent"
+                };
+                if let Some(summary) = format_workflow_diagnostics_summary_with_verb(
+                    verb,
+                    synced_count,
+                    &diagnostics,
+                    &dropped_cap_paths,
+                ) {
+                    progress.eprintln(&summary);
+                }
+            }
         }
 
         // Project host-authoritative sessions into the per-launch ephemeral phantom
@@ -15962,10 +16464,10 @@ fn cmd_exec(args: ExecCliArgs, json_mode: bool) -> anyhow::Result<ExitCode> {
         rebind_ref: None,
         ags_version: berth::berth::AGS_VERSION_HEADER_VALUE.to_string(),
     };
-    let (lease, selected) = berth::berth::acquire_lease_and_select_ingress(
+    let (lease, selected) = berth::berth::acquire_lease_and_select_ingress_for_auth(
         &paths,
         &mut config,
-        &resolved_auth.bearer_token,
+        &resolved_auth,
         &lease_req,
     )?;
     workspace_binding.set_regional_env(&lease.cage.timezone, &lease.cage.locale);
@@ -16537,19 +17039,123 @@ fn open_store(no_store: bool, dry_run: bool) -> Option<berth::store::Store> {
 /// break the documented `resume <record-id>` form to defend against a 2⁻¹²²
 /// event. What was worth fixing is that when the lookup *does* redirect, for any
 /// reason, it says so.
+#[derive(Debug)]
+struct RecordRedirect {
+    session_id: String,
+    source: Option<String>,
+    warning: Option<String>,
+    expected_source: Option<(String, String)>,
+    expected_origin_snapshot: Option<berth::store::OriginSnapshot>,
+    expected_origin_exact_length: bool,
+    refusal: Option<String>,
+}
+
+fn incarnation_looks_like_logical_container(inc: &berth::store::Incarnation) -> bool {
+    if berth::store::path_is_unanchored_logical_locator(&inc.key, &inc.path) {
+        return true;
+    }
+    let leaf_matches = inc
+        .path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|leaf| {
+            leaf == inc.key.provider_session_id
+                || urlencoding::decode(leaf).ok().as_deref()
+                    == Some(inc.key.provider_session_id.as_str())
+        });
+    if leaf_matches && inc.path.parent().and_then(Path::extension).is_some() {
+        return true;
+    }
+    inc.path.is_absolute() && !inc.path.is_file() && inc.path.parent().is_some_and(Path::is_file)
+}
+
+fn origin_path_matches_record(
+    registry: &ProviderRegistry,
+    origin: &berth::store::Incarnation,
+    candidate_path: &Path,
+    require_exact_snapshot: bool,
+) -> bool {
+    if !candidate_path.is_absolute() {
+        return false;
+    }
+    let is_logical = candidate_path.parent().is_some_and(Path::is_file);
+    if !candidate_path.is_file() && !is_logical {
+        return false;
+    }
+    let Some(rendered) = candidate_path.to_str() else {
+        return false;
+    };
+    if !matches!(
+        berth::discovery::SourceHint::parse(rendered),
+        berth::discovery::SourceHint::Path(_)
+    ) {
+        return false;
+    }
+    if !is_logical && let berth::store::Role::Origin { snapshot } = &origin.role {
+        let state = snapshot.verify_digest(candidate_path, require_exact_snapshot);
+        let ok = if require_exact_snapshot {
+            matches!(
+                state,
+                berth::store::OriginState::Unchanged { rehashed: true }
+            )
+        } else {
+            state.usable()
+        };
+        if !ok {
+            return false;
+        }
+    }
+    let hint = berth::discovery::SourceHint::Path(candidate_path.to_path_buf());
+    let Ok(resolved) = registry.resolve_session(&origin.key.provider_session_id, Some(&hint))
+    else {
+        return false;
+    };
+    if resolved.provider.slug() != origin.key.provider || resolved.path != candidate_path {
+        return false;
+    }
+    if !resolved
+        .provider
+        .read_session(&resolved.path)
+        .is_ok_and(|canonical| canonical.session_id == origin.key.provider_session_id)
+    {
+        return false;
+    }
+    if resolved.provider.supports_structured_read() {
+        let Ok(ir_opt) = resolved.provider.read_session_ir(&resolved.path) else {
+            return false;
+        };
+        if let Some(ir) = ir_opt
+            && !ir.origin.native_session_id.is_empty()
+            && ir.origin.native_session_id != origin.key.provider_session_id
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn redirect_record_id(
     store: Option<&berth::store::Store>,
     target: &str,
     session_id: &str,
     source: Option<String>,
-) -> (String, Option<String>, Option<String>) {
-    let untouched = (session_id.to_string(), source, None);
+    prefer_origin: bool,
+) -> RecordRedirect {
+    let untouched = RecordRedirect {
+        session_id: session_id.to_string(),
+        source,
+        warning: None,
+        expected_source: None,
+        expected_origin_snapshot: None,
+        expected_origin_exact_length: false,
+        refusal: None,
+    };
     let Some(store) = store else {
         return untouched;
     };
     // A `--source` was given explicitly, so the user is naming a provider
     // session and not a record.
-    if untouched.1.is_some() {
+    if untouched.source.is_some() {
         return untouched;
     }
     let Ok(Some(record)) = store.get(session_id) else {
@@ -16560,16 +17166,144 @@ fn redirect_record_id(
         .find_by_alias(target)
         .map(|provider| provider.slug().to_string())
         .unwrap_or_else(|| target.to_string());
-    match berth::launch::session_named_by_record(&record, &target_slug) {
-        Some(key) => (
-            key.provider_session_id.clone(),
-            Some(key.provider.clone()),
-            Some(format!(
+    if prefer_origin && let Some(origin) = record.origin() {
+        let mut refusal = None;
+        let (source_hint, exact_length) = if origin_path_matches_record(
+            &registry,
+            origin,
+            &origin.path,
+            false,
+        ) {
+            (origin.path.display().to_string(), false)
+        } else if let Some(archived) = store
+            .archived_origin_path(&record)
+            .and_then(|p| {
+                if p.is_absolute() {
+                    Some(p)
+                } else {
+                    std::fs::canonicalize(&p).ok()
+                }
+            })
+            .filter(|p| origin_path_matches_record(&registry, origin, p, true))
+        {
+            (archived.display().to_string(), true)
+        } else if incarnation_looks_like_logical_container(origin) {
+            if !origin.path.is_absolute() {
+                refusal = Some(format!(
+                    "Session-store record '{session_id}' references an unanchored relative container path '{}'; refusing ambiguous redirect to a different database.",
+                    origin.path.display()
+                ));
+            }
+            (origin.path.display().to_string(), false)
+        } else {
+            (origin.key.provider.clone(), false)
+        };
+        let expected_origin_snapshot = match &origin.role {
+            berth::store::Role::Origin { snapshot } => Some(snapshot.clone()),
+            _ => None,
+        };
+        return RecordRedirect {
+            session_id: origin.key.provider_session_id.clone(),
+            source: Some(source_hint),
+            warning: Some(format!(
                 "'{session_id}' is a session-store record id, not a provider session; it names \
                  the {} session {} in this conversation, and that is what was converted.",
-                key.provider, key.provider_session_id
+                origin.key.provider, origin.key.provider_session_id
             )),
-        ),
+            expected_source: Some((
+                origin.key.provider.clone(),
+                origin.key.provider_session_id.clone(),
+            )),
+            expected_origin_snapshot,
+            expected_origin_exact_length: exact_length,
+            refusal,
+        };
+    }
+    match berth::launch::session_named_by_record(&record, &target_slug) {
+        Some(key) => {
+            if let Some(origin) = record.origin().filter(|o| &o.key == key) {
+                let mut refusal = None;
+                let (source_hint, exact_length) = if origin_path_matches_record(
+                    &registry,
+                    origin,
+                    &origin.path,
+                    false,
+                ) {
+                    (origin.path.display().to_string(), false)
+                } else if let Some(archived) = store
+                    .archived_origin_path(&record)
+                    .and_then(|p| {
+                        if p.is_absolute() {
+                            Some(p)
+                        } else {
+                            std::fs::canonicalize(&p).ok()
+                        }
+                    })
+                    .filter(|p| origin_path_matches_record(&registry, origin, p, true))
+                {
+                    (archived.display().to_string(), true)
+                } else if incarnation_looks_like_logical_container(origin) {
+                    if !origin.path.is_absolute() {
+                        refusal = Some(format!(
+                            "Session-store record '{session_id}' references an unanchored relative container path '{}'; refusing ambiguous redirect to a different database.",
+                            origin.path.display()
+                        ));
+                    }
+                    (origin.path.display().to_string(), false)
+                } else {
+                    (origin.key.provider.clone(), false)
+                };
+                let expected_origin_snapshot = match &origin.role {
+                    berth::store::Role::Origin { snapshot } => Some(snapshot.clone()),
+                    _ => None,
+                };
+                return RecordRedirect {
+                    session_id: origin.key.provider_session_id.clone(),
+                    source: Some(source_hint),
+                    warning: Some(format!(
+                        "'{session_id}' is a session-store record id, not a provider session; it names \
+                         the {} session {} in this conversation, and that is what was converted.",
+                        origin.key.provider, origin.key.provider_session_id
+                    )),
+                    expected_source: Some((
+                        origin.key.provider.clone(),
+                        origin.key.provider_session_id.clone(),
+                    )),
+                    expected_origin_snapshot,
+                    expected_origin_exact_length: exact_length,
+                    refusal,
+                };
+            }
+            let mut refusal = None;
+            let derived_source = match record
+                .find(key)
+                .filter(|inc| incarnation_looks_like_logical_container(inc))
+            {
+                Some(inc) => {
+                    if !inc.path.is_absolute() {
+                        refusal = Some(format!(
+                            "Session-store record '{session_id}' references an unanchored relative container path '{}'; refusing ambiguous redirect to a different database.",
+                            inc.path.display()
+                        ));
+                    }
+                    inc.path.display().to_string()
+                }
+                None => key.provider.clone(),
+            };
+            RecordRedirect {
+                session_id: key.provider_session_id.clone(),
+                source: Some(derived_source),
+                warning: Some(format!(
+                    "'{session_id}' is a session-store record id, not a provider session; it names \
+                     the {} session {} in this conversation, and that is what was converted.",
+                    key.provider, key.provider_session_id
+                )),
+                expected_source: Some((key.provider.clone(), key.provider_session_id.clone())),
+                expected_origin_snapshot: None,
+                expected_origin_exact_length: false,
+                refusal,
+            }
+        }
         None => untouched,
     }
 }
@@ -16591,13 +17325,46 @@ fn cmd_resume(
     launch: LaunchRequest,
 ) -> anyhow::Result<ExitCode> {
     let registry = ProviderRegistry::default_registry();
-    let store = open_store(no_store, dry_run);
-    // The store may be holding the conversation under our own record id rather
-    // than a provider's session id, in which case the positional argument names
-    // no session any provider has heard of. Translated before the pipeline runs,
-    // so that everything downstream sees an ordinary source session.
-    let (session_id, source, redirection) =
-        redirect_record_id(store.as_ref(), target, session_id, source);
+    let budget = ContextBudget::requested(max_context_tokens, max_tool_output, drop_reasoning);
+    let prefer_origin = enrich || !budget.is_unlimited();
+    // Do NOT create a brand-new session store directory on disk before rejecting
+    // an unsupported same-provider budget request! Open an existing store (if any)
+    // first for record-ID translation, and only initialize a new store once the
+    // request has passed same-provider budget validation.
+    let existing_store = open_store(no_store, true);
+    let redirect = redirect_record_id(
+        existing_store.as_ref(),
+        target,
+        session_id,
+        source,
+        prefer_origin,
+    );
+    if let Some(refusal) = redirect.refusal {
+        anyhow::bail!("{refusal}");
+    }
+    let session_id = redirect.session_id;
+    let source = redirect.source;
+    let redirection = redirect.warning;
+    let parsed_source_hint = source.as_deref().map(berth::discovery::SourceHint::parse);
+    if !budget.is_unlimited()
+        && let Some(target_provider) = registry.find_by_alias(target)
+        && redirect
+            .expected_source
+            .as_ref()
+            .is_none_or(|(p, _)| p == target_provider.slug())
+        && let Ok(resolved) = registry.resolve_session(&session_id, parsed_source_hint.as_ref())
+        && resolved.provider.slug() == target_provider.slug()
+    {
+        anyhow::bail!(
+            "Context budget options (--drop-reasoning, --max-context-tokens, --max-tool-output) only apply to cross-provider conversions; source and target are both '{}'. Choose a different target provider or omit budget flags to resume natively.",
+            target_provider.slug()
+        );
+    }
+    let store = if existing_store.is_some() {
+        existing_store
+    } else {
+        open_store(no_store, dry_run)
+    };
     let pipeline = ConversionPipeline { registry, store };
 
     let opts = ConvertOptions {
@@ -16609,7 +17376,10 @@ fn cmd_resume(
         exact_source,
         // Absent flags mean an absent budget. A converter graded on fidelity
         // does not trim a session nobody asked it to trim.
-        budget: ContextBudget::requested(max_context_tokens, max_tool_output, drop_reasoning),
+        budget,
+        expected_source: redirect.expected_source,
+        expected_origin_snapshot: redirect.expected_origin_snapshot,
+        expected_origin_exact_length: redirect.expected_origin_exact_length,
     };
 
     let result = pipeline.convert(target, &session_id, opts)?;
@@ -18997,7 +19767,7 @@ fn cmd_providers(json_mode: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn cmd_completions(shell: &str) -> anyhow::Result<()> {
+fn generate_completions_to_writer(shell: &str, writer: &mut dyn Write) -> anyhow::Result<()> {
     use clap::CommandFactory;
     use clap_complete::{Shell, generate};
 
@@ -19006,9 +19776,14 @@ fn cmd_completions(shell: &str) -> anyhow::Result<()> {
         .map_err(|_| anyhow::anyhow!("Unknown shell '{shell}'. Use: bash, zsh, fish"))?;
 
     let mut cmd = Cli::command();
-    generate(parsed_shell, &mut cmd, "ags", &mut std::io::stdout());
+    let bin_name = cmd.get_name().to_string();
+    generate(parsed_shell, &mut cmd, bin_name, writer);
 
     Ok(())
+}
+
+fn cmd_completions(shell: &str) -> anyhow::Result<()> {
+    generate_completions_to_writer(shell, &mut std::io::stdout())
 }
 
 #[cfg(test)]
@@ -19198,7 +19973,7 @@ mod pool_account_tests {
                                 "strict_mode": true
                             },
                             "zone": {
-                                "zone_id": "us",
+                                "zone_slug": "overseas",
                                 "landing_node_id": 10,
                                 "ingress_candidates": [{
                                     "node_id": "edge-1",
@@ -24009,6 +24784,7 @@ args = ["/root/.local/share/personal-statusline/codex.py"]
                     prewarmed: false,
                     has_unpreserved_projection: false,
                     control_endpoint: None,
+                    home_disk_path: None,
                 }])
             }
             fn ensure_vm(
@@ -24213,6 +24989,7 @@ args = ["/root/.local/share/personal-statusline/codex.py"]
                     prewarmed: false,
                     has_unpreserved_projection: false,
                     control_endpoint: None,
+                    home_disk_path: None,
                 }])
             }
             fn ensure_vm(
@@ -24422,5 +25199,1514 @@ args = ["/root/.local/share/personal-statusline/codex.py"]
         .await
         .expect_err("unknown explicit resume must still fail closed");
         assert!(err.to_string().contains("no matching authoritative"));
+    }
+
+    #[test]
+    fn completions_generate_for_bash_zsh_and_fish_with_berth_name() {
+        let mut bash_buf = Vec::new();
+        generate_completions_to_writer("bash", &mut bash_buf)
+            .expect("bash completions must generate without panicking");
+        let bash_out = String::from_utf8(bash_buf).unwrap();
+        assert!(
+            bash_out.contains("_berth()"),
+            "missing _berth() in bash output"
+        );
+        assert!(
+            bash_out.contains("complete -F _berth"),
+            "missing complete -F _berth registration"
+        );
+        assert!(
+            !bash_out.contains("__auto-update") && !bash_out.contains("__convert-resume"),
+            "__-prefixed internal commands must not appear in bash completions"
+        );
+
+        let mut zsh_buf = Vec::new();
+        generate_completions_to_writer("zsh", &mut zsh_buf).expect("zsh completions");
+        let zsh_out = String::from_utf8(zsh_buf).unwrap();
+        assert!(
+            zsh_out.contains("#compdef berth"),
+            "expected #compdef berth"
+        );
+        assert!(
+            !zsh_out.contains("#compdef ags"),
+            "must not emit #compdef ags"
+        );
+
+        let mut fish_buf = Vec::new();
+        generate_completions_to_writer("fish", &mut fish_buf).expect("fish completions");
+        let fish_out = String::from_utf8(fish_buf).unwrap();
+        assert!(
+            fish_out.contains("__fish_berth_"),
+            "expected __fish_berth_ helper prefix"
+        );
+        assert!(
+            !fish_out.contains("__fish_ags_"),
+            "must not emit __fish_ags_ helper prefix"
+        );
+    }
+
+    #[test]
+    fn workflow_summary_verb_distinguishes_synced_and_sent() {
+        let dropped = vec![".claude/skills/big/ref.md".to_string()];
+        let synced = format_workflow_diagnostics_summary_with_verb("synced", 10, &[], &dropped)
+            .expect("summary");
+        assert!(
+            synced.contains("synced 10 file(s), skipped 1"),
+            "got: {synced}"
+        );
+        let sent = format_workflow_diagnostics_summary_with_verb("sent", 10, &[], &dropped)
+            .expect("summary");
+        assert!(sent.contains("sent 10 file(s), skipped 1"), "got: {sent}");
+    }
+
+    #[test]
+    fn redirect_record_id_prefers_origin_when_transformation_requested() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = berth::store::Store::open_at(tmp.path().join("store")).unwrap();
+        let codex_jsonl = |sid: &str| {
+            format!(
+                "{{\"type\":\"session_meta\",\"timestamp\":1737100000.0,\"payload\":{{\"id\":\"{sid}\",\"cwd\":\"/tmp\"}}}}\n\
+                 {{\"type\":\"event_msg\",\"timestamp\":1737100001.0,\"payload\":{{\"type\":\"user_message\",\"message\":\"hi\"}}}}\n\
+                 {{\"type\":\"response_item\",\"timestamp\":1737100002.0,\"payload\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"hello\"}}]}}}}\n"
+            )
+        };
+        let claude_jsonl = |sid: &str| {
+            format!(
+                "{{\"type\":\"user\",\"sessionId\":\"{sid}\",\"cwd\":\"/tmp\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"uuid\":\"u1\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n\
+                 {{\"type\":\"assistant\",\"sessionId\":\"{sid}\",\"cwd\":\"/tmp\",\"timestamp\":\"2026-01-01T00:00:01Z\",\"uuid\":\"u2\",\"parentUuid\":\"u1\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"hello\"}}]}}}}\n"
+            )
+        };
+        let origin_file = tmp.path().join("codex-origin.jsonl");
+        let derived_file = tmp.path().join("claude-derived.jsonl");
+        std::fs::write(&origin_file, codex_jsonl("cod-orig-1")).unwrap();
+        std::fs::write(&derived_file, claude_jsonl("cc-derived-1")).unwrap();
+
+        let origin_key = berth::store::SessionKey::new("codex", "cod-orig-1");
+        let record = store
+            .ingest_origin(
+                &origin_key,
+                &origin_file,
+                berth::store::OriginPolicy::Reference,
+            )
+            .unwrap();
+        store
+            .record_conversion(
+                &record.id,
+                berth::store::DerivedWrite {
+                    key: berth::store::SessionKey::new("claude-code", "cc-derived-1"),
+                    path: derived_file,
+                    from: origin_key,
+                    fidelity: berth::ir::Fidelity::ConversationOnly,
+                    losses: vec![],
+                },
+            )
+            .unwrap();
+
+        // Untransformed lookup prefers target's existing derived incarnation.
+        let default_red = redirect_record_id(Some(&store), "cc", &record.id, None, false);
+        assert_eq!(default_red.session_id, "cc-derived-1");
+        assert_eq!(default_red.source.as_deref(), Some("claude-code"));
+        assert_eq!(
+            default_red.expected_source,
+            Some(("claude-code".to_string(), "cc-derived-1".to_string()))
+        );
+        assert!(default_red.expected_origin_snapshot.is_none());
+
+        // Transformed lookup (`--drop-reasoning` / budget / `--enrich`) prefers origin
+        // AND preserves the recorded absolute file path when it still matches provider + ID!
+        let transform_red = redirect_record_id(Some(&store), "cc", &record.id, None, true);
+        assert_eq!(transform_red.session_id, "cod-orig-1");
+        assert_eq!(
+            transform_red.source.as_deref(),
+            Some(origin_file.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            transform_red.expected_source,
+            Some(("codex".to_string(), "cod-orig-1".to_string()))
+        );
+        assert!(transform_red.expected_origin_snapshot.is_some());
+
+        // R4 P1-05 (a0): Same-length, same-mtime replacement on the live origin
+        // (preserving session ID, byte count, AND mtime!) MUST still be caught by
+        // cryptographic digest verification!
+        let orig_mtime = std::fs::metadata(&origin_file).unwrap().modified().unwrap();
+        let same_len_replacement = codex_jsonl("cod-orig-1").replace("hello", "WORLD");
+        assert_eq!(same_len_replacement.len(), codex_jsonl("cod-orig-1").len());
+        std::fs::write(&origin_file, &same_len_replacement).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&origin_file)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+        let same_len_red = redirect_record_id(Some(&store), "cc", &record.id, None, true);
+        assert_eq!(same_len_red.session_id, "cod-orig-1");
+        assert_eq!(
+            same_len_red.source.as_deref(),
+            Some("codex"),
+            "same-length, same-mtime live origin replacement must fail digest verification"
+        );
+
+        // R4 P1-05 (a): Replacing `origin.path` with a DIFFERENT Codex session ID
+        // MUST reject the replaced path and fall back to provider-slug ID lookup
+        // while preserving expected_source + expected_origin_snapshot!
+        std::fs::write(&origin_file, codex_jsonl("cod-other-999")).unwrap();
+        let replaced_id_red = redirect_record_id(Some(&store), "cc", &record.id, None, true);
+        assert_eq!(replaced_id_red.session_id, "cod-orig-1");
+        assert_eq!(
+            replaced_id_red.source.as_deref(),
+            Some("codex"),
+            "replaced file with different session ID must fall back to provider ID lookup"
+        );
+        assert_eq!(
+            replaced_id_red.expected_source,
+            Some(("codex".to_string(), "cod-orig-1".to_string()))
+        );
+
+        // R4 P1-05 (b): Replacing `origin.path` with a DIFFERENT provider (Claude Code)
+        // MUST reject the replaced path and fall back to provider-slug ID lookup!
+        std::fs::write(&origin_file, claude_jsonl("cod-orig-1")).unwrap();
+        let replaced_prov_red = redirect_record_id(Some(&store), "cc", &record.id, None, true);
+        assert_eq!(replaced_prov_red.session_id, "cod-orig-1");
+        assert_eq!(
+            replaced_prov_red.source.as_deref(),
+            Some("codex"),
+            "replaced file belonging to a different provider must fall back to provider ID lookup"
+        );
+
+        // R4 P1-05 (c): Once removed, falls back to provider slug (for ID lookup).
+        std::fs::remove_file(&origin_file).unwrap();
+        let missing_red = redirect_record_id(Some(&store), "cc", &record.id, None, true);
+        assert_eq!(missing_red.session_id, "cod-orig-1");
+        assert_eq!(missing_red.source.as_deref(), Some("codex"));
+
+        // R4/R5 P1-05 (d): An archived origin recovers from the verified store archive
+        // when the live `origin.path` is replaced, AND a tampered archive copy (even
+        // keeping the same session ID!) is rejected by exact snapshot verification!
+        let archived_live = tmp.path().join("archived-origin.jsonl");
+        std::fs::write(&archived_live, codex_jsonl("cod-arch-1")).unwrap();
+        let arch_rec = store
+            .ingest_origin(
+                &berth::store::SessionKey::new("codex", "cod-arch-1"),
+                &archived_live,
+                berth::store::OriginPolicy::Archive,
+            )
+            .unwrap();
+        let expected_archive = store
+            .archived_origin_path(&arch_rec)
+            .expect("archived origin path");
+        std::fs::write(&archived_live, codex_jsonl("cod-hijack-2")).unwrap();
+        let arch_red = redirect_record_id(Some(&store), "cc", &arch_rec.id, None, true);
+        assert_eq!(arch_red.session_id, "cod-arch-1");
+        assert_eq!(
+            arch_red.source.as_deref(),
+            Some(expected_archive.to_string_lossy().as_ref()),
+            "replaced live file with intact archive must recover verified archived origin"
+        );
+        // Tamper the archived copy with the EXACT SAME byte length AND mtime
+        // while preserving the same session_id -> MUST reject via digest verification!
+        let arch_mtime = std::fs::metadata(&expected_archive)
+            .unwrap()
+            .modified()
+            .unwrap();
+        let tampered_archive = codex_jsonl("cod-arch-1").replace("hello", "WORLD");
+        assert_eq!(tampered_archive.len(), codex_jsonl("cod-arch-1").len());
+        std::fs::write(&expected_archive, &tampered_archive).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&expected_archive)
+            .unwrap()
+            .set_modified(arch_mtime)
+            .unwrap();
+        let tampered_red = redirect_record_id(Some(&store), "cc", &arch_rec.id, None, true);
+        assert_eq!(tampered_red.session_id, "cod-arch-1");
+        assert_eq!(
+            tampered_red.source.as_deref(),
+            Some("codex"),
+            "same-length same-mtime tampered archive with same session ID must fail digest check"
+        );
+
+        // R4 P1-05 (e): Unanchored relative `origin.path` MUST NEVER be trusted
+        // even when a matching file currently exists at that relative path in CWD!
+        let rel_fixture = Path::new("tests/fixtures/codex/codex_modern.jsonl");
+        assert!(
+            rel_fixture.is_file(),
+            "relative fixture should exist from cargo test CWD"
+        );
+        let rel_rec = store
+            .ingest_origin(
+                &berth::store::SessionKey::new("codex", "codex-modern-001"),
+                rel_fixture,
+                berth::store::OriginPolicy::Reference,
+            )
+            .unwrap();
+        let rel_red = redirect_record_id(Some(&store), "cc", &rel_rec.id, None, true);
+        assert_eq!(rel_red.session_id, "codex-modern-001");
+        assert_eq!(
+            rel_red.source.as_deref(),
+            Some("codex"),
+            "unanchored relative origin.path must fall back to provider ID lookup"
+        );
+    }
+
+    #[test]
+    fn vm_stop_marker_lifecycle_resolves_matching_runtime_and_refuses_stale_or_legacy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let store_dir = tmp.path().join("vm-store");
+        let store = berth::vm::ImageStore::open(&store_dir);
+        std::fs::create_dir_all(store.generations_dir().join("gen-mk")).unwrap();
+        std::fs::write(store.generations_dir().join("gen-mk/manifest.json"), b"{}").unwrap();
+        std::fs::create_dir_all(store.refs_dir()).unwrap();
+        store.acquire_ref("vm-acct-mk", Some("gen-mk")).unwrap();
+
+        let fake =
+            std::sync::Arc::new(berth::vm::FakeVmBackend::new().with_persistent_warm_vm(true));
+        let confirm_shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let confirm_clone = std::sync::Arc::clone(&confirm_shutdown);
+        fake.set_guest_hook(std::sync::Arc::new(move |_handle, guest_tr| {
+            let confirm = std::sync::Arc::clone(&confirm_clone);
+            tokio::spawn(async move {
+                if let Some(ctrl) = guest_tr.accept_channel().await {
+                    while let Ok(Some(env)) = ctrl.recv_control().await {
+                        if matches!(env.payload, berth_protocol::ControlMessage::Shutdown { .. }) {
+                            if confirm.load(std::sync::atomic::Ordering::Acquire) {
+                                let _ = ctrl
+                                    .send_control(&berth_protocol::ControlEnvelope::new(
+                                        env.id,
+                                        berth_protocol::ControlMessage::SessionProjectionDrained {
+                                            session_id: "__shutdown_ready__".to_string(),
+                                            synced_chunks: 0,
+                                            synced_files: 0,
+                                        },
+                                    ))
+                                    .await;
+                            }
+                            guest_tr.close().await;
+                            break;
+                        }
+                    }
+                }
+            });
+        }));
+        let fake_dyn = std::sync::Arc::clone(&fake) as std::sync::Arc<dyn berth::vm::VmBackend>;
+        let account_vm_dir = state_dir.join("cages/acct-mk/vm");
+        std::fs::create_dir_all(&account_vm_dir).unwrap();
+        let home_img = account_vm_dir.join("home.img");
+        std::fs::write(&home_img, b"home").unwrap();
+
+        let spec = berth::vm::AccountVmSpec {
+            account_key: "acct-mk".into(),
+            vm_id: "vm-acct-mk".into(),
+            generation_id: "gen-mk".into(),
+            layers: berth::vm::LayerDiskSpec {
+                kernel_path: tmp.path().join("vmlinux"),
+                initrd_path: None,
+                base_layer_path: tmp.path().join("base.img"),
+                base_fs_format: Some("ext4".into()),
+                base_writable: false,
+                base_verity_path: None,
+                base_verity_root_hash: None,
+                agents_layer_path: tmp.path().join("agents.img"),
+                agents_verity_path: None,
+                agents_verity_root_hash: None,
+                home_disk_path: home_img.clone(),
+                kernel_cmdline: String::new(),
+            },
+            memory: berth::vm::MemoryPolicy::default(),
+            vsock_cid: Some(9),
+            vsock_port: berth::vm::DEFAULT_GUESTD_VSOCK_PORT,
+            extra_vsock_ports: Vec::new(),
+            runtime_dir: tmp.path().join("rt"),
+            idle_timeout: std::time::Duration::from_secs(600),
+            regional_profile: None,
+        };
+        let handle = fake.ensure_vm(&spec).unwrap();
+        assert!(!handle.runtime_id.is_empty());
+
+        // 1. Legacy marker WITHOUT runtime_id MUST refuse non-forced stop cleanly (no double marker path).
+        berth::vm::write_unpreserved_projection_marker(&home_img, "vm-acct-mk", "legacy incident")
+            .unwrap();
+        let err_legacy = stop_warm_vms_with_backend(
+            &fake_dyn,
+            &state_dir,
+            &store,
+            Some("acct-mk"),
+            false,
+            false,
+        )
+        .expect_err("legacy marker without runtime_id must refuse non-forced stop");
+        let msg_legacy = err_legacy.to_string();
+        assert!(
+            msg_legacy.contains("without runtime_id"),
+            "got: {msg_legacy}"
+        );
+        assert_eq!(
+            msg_legacy.matches("(marker:").count(),
+            1,
+            "got: {msg_legacy}"
+        );
+
+        // 2. Mismatched runtime_id marker MUST refuse non-forced stop cleanly.
+        berth::vm::write_unpreserved_projection_marker_with_runtime(
+            &home_img,
+            "vm-acct-mk",
+            Some("rt-previous-dead-vm"),
+            "previous runtime crash",
+        )
+        .unwrap();
+        let err_mismatch = stop_warm_vms_with_backend(
+            &fake_dyn,
+            &state_dir,
+            &store,
+            Some("acct-mk"),
+            false,
+            false,
+        )
+        .expect_err("mismatched runtime_id marker must refuse non-forced stop");
+        let msg_mismatch = err_mismatch.to_string();
+        assert!(
+            msg_mismatch.contains("different VM runtime"),
+            "got: {msg_mismatch}"
+        );
+        assert_eq!(
+            msg_mismatch.matches("(marker:").count(),
+            1,
+            "got: {msg_mismatch}"
+        );
+
+        // 3. Matching runtime_id marker: if guest does NOT confirm `__shutdown_ready__`,
+        //    non-forced stop fails closed and preserves marker!
+        berth::vm::write_unpreserved_projection_marker_with_runtime(
+            &home_img,
+            "vm-acct-mk",
+            Some(&handle.runtime_id),
+            "sigterm drain interrupted",
+        )
+        .unwrap();
+        let err_unconfirmed = stop_warm_vms_with_backend(
+            &fake_dyn,
+            &state_dir,
+            &store,
+            Some("acct-mk"),
+            false,
+            false,
+        )
+        .expect_err("unconfirmed guest shutdown must refuse non-forced stop");
+        assert!(err_unconfirmed.to_string().contains("did not confirm"));
+        assert!(berth::vm::read_unpreserved_projection_marker_info(&home_img).is_some());
+        assert!(fake.is_running("vm-acct-mk"));
+
+        // 4. Matching runtime_id marker + guest affirmatively confirms `__shutdown_ready__`:
+        //    VM stops cleanly AND clears the matching marker!
+        confirm_shutdown.store(true, std::sync::atomic::Ordering::Release);
+        let report = stop_warm_vms_with_backend(
+            &fake_dyn,
+            &state_dir,
+            &store,
+            Some("acct-mk"),
+            false,
+            false,
+        )
+        .expect("matching runtime_id marker with affirmative __shutdown_ready__ must stop cleanly");
+        assert_eq!(report.stopped.len(), 1);
+        assert!(report.stopped[0].stopped);
+        assert!(!fake.is_running("vm-acct-mk"));
+        assert!(
+            berth::vm::read_unpreserved_projection_marker_info(&home_img).is_none(),
+            "matching marker must be cleared after confirmed shutdown + backend stop"
+        );
+    }
+
+    #[test]
+    fn vm_stop_revalidates_live_activity_under_stop_lock_before_guest_shutdown() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct StaleInventoryThenBusyBackend {
+            backend_name: &'static str,
+            initial_state: &'static str,
+            initial_runtime_id: &'static str,
+            reinspected_state: &'static str,
+            reinspected_runtime_id: &'static str,
+            busy_connections: usize,
+            activity_known: bool,
+            has_unpreserved_projection: bool,
+            daemon_home_disk_path: Option<PathBuf>,
+            open_transport_called: AtomicBool,
+            shutdown_called: AtomicBool,
+        }
+
+        impl berth::vm::VmBackend for StaleInventoryThenBusyBackend {
+            fn name(&self) -> &'static str {
+                self.backend_name
+            }
+            fn supports_persistent_warm_vm(&self) -> bool {
+                true
+            }
+            fn probe_host(&self) -> berth::vm::HostVmCapabilities {
+                unreachable!()
+            }
+            fn ensure_vm(
+                &self,
+                _spec: &berth::vm::AccountVmSpec,
+            ) -> Result<berth::vm::VmHandle, berth::vm::VmError> {
+                unreachable!()
+            }
+            fn open_transport(
+                &self,
+                _handle: &berth::vm::VmHandle,
+            ) -> Result<berth::vm::GuestTransport, berth::vm::VmError> {
+                self.open_transport_called.store(true, Ordering::SeqCst);
+                unreachable!(
+                    "must not open guest shutdown transport when under-lock reinspect fails"
+                )
+            }
+            fn configure_memory(
+                &self,
+                _handle: &berth::vm::VmHandle,
+                _policy: &berth::vm::MemoryPolicy,
+            ) -> Result<(), berth::vm::VmError> {
+                Ok(())
+            }
+            fn list_warm_vms_info(&self) -> Result<Vec<berth::vm::WarmVmInfo>, berth::vm::VmError> {
+                Ok(vec![berth::vm::WarmVmInfo {
+                    vm_id: "vm-acct-race".to_string(),
+                    runtime_id: self.initial_runtime_id.to_string(),
+                    state: self.initial_state.to_string(),
+                    generation_id: Some("gen-race".to_string()),
+                    regional_profile: None,
+                    spec_digest: "dig".to_string(),
+                    active_connections: 0,
+                    activity_known: true,
+                    last_used_unix: 100,
+                    prewarmed: false,
+                    has_unpreserved_projection: self.has_unpreserved_projection,
+                    control_endpoint: Some("/tmp/fake.sock".to_string()),
+                    home_disk_path: self.daemon_home_disk_path.clone(),
+                }])
+            }
+            fn inspect_warm_vm(
+                &self,
+                _vm_id: &str,
+            ) -> Result<Option<berth::vm::WarmVmInfo>, berth::vm::VmError> {
+                Ok(Some(berth::vm::WarmVmInfo {
+                    vm_id: "vm-acct-race".to_string(),
+                    runtime_id: self.reinspected_runtime_id.to_string(),
+                    state: self.reinspected_state.to_string(),
+                    generation_id: Some("gen-race".to_string()),
+                    regional_profile: None,
+                    spec_digest: "dig".to_string(),
+                    active_connections: self.busy_connections,
+                    activity_known: self.activity_known,
+                    last_used_unix: 101,
+                    prewarmed: false,
+                    has_unpreserved_projection: self.has_unpreserved_projection,
+                    control_endpoint: Some("/tmp/fake.sock".to_string()),
+                    home_disk_path: self.daemon_home_disk_path.clone(),
+                }))
+            }
+            fn shutdown_graceful(
+                &self,
+                _handle: &berth::vm::VmHandle,
+                _fstrim: bool,
+                _grace: std::time::Duration,
+            ) -> Result<(), berth::vm::VmError> {
+                self.shutdown_called.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn force_kill(&self, _handle: &berth::vm::VmHandle) -> Result<(), berth::vm::VmError> {
+                unreachable!()
+            }
+        }
+
+        // Cases:
+        // 1. Busy session under lock
+        // 2. Activity unknown under lock
+        // 3. Replacement VM runtime under lock (`rt-race-1` -> `rt-race-2`)
+        // 4. Persisted -> Running transition under lock
+        // 5. Missing home directory / lock on live non-forced stop
+        // 6. Backend reports `has_unpreserved_projection = true` while local marker missing
+        for (
+            initial_state,
+            initial_rt,
+            reinspected_state,
+            reinspected_rt,
+            busy_connections,
+            activity_known,
+            has_backend_marker,
+            create_home_dir,
+            write_local_marker,
+            expected_substr,
+        ) in [
+            (
+                "Running",
+                "rt-race-1",
+                "Running",
+                "rt-race-1",
+                1usize,
+                true,
+                true,
+                true,
+                true,
+                "active session",
+            ),
+            (
+                "Running",
+                "rt-race-1",
+                "Running",
+                "rt-race-1",
+                0usize,
+                false,
+                true,
+                true,
+                true,
+                "activity could not be confirmed",
+            ),
+            (
+                "Running",
+                "rt-race-1",
+                "Running",
+                "rt-race-2",
+                0usize,
+                true,
+                true,
+                true,
+                true,
+                "replaced by a different runtime",
+            ),
+            (
+                "Persisted",
+                "",
+                "Running",
+                "rt-race-2",
+                0usize,
+                true,
+                false,
+                true,
+                false,
+                "transitioned from Persisted",
+            ),
+            (
+                "Running",
+                "rt-race-1",
+                "Running",
+                "rt-race-1",
+                0usize,
+                true,
+                false,
+                false,
+                false,
+                "cannot acquire authoritative home disk/session lock",
+            ),
+            (
+                "Running",
+                "rt-race-1",
+                "Running",
+                "rt-race-1",
+                0usize,
+                true,
+                true,
+                true,
+                false,
+                "backend reports an unpreserved projection marker",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let state_dir = tmp.path().join("state");
+            let store = berth::vm::ImageStore::open(tmp.path().join("store"));
+            let vm_dir = state_dir.join("cages/acct-race/vm");
+            let home_img = vm_dir.join("home.img");
+            if create_home_dir {
+                std::fs::create_dir_all(&vm_dir).unwrap();
+                std::fs::write(&home_img, b"home").unwrap();
+                if write_local_marker {
+                    berth::vm::write_unpreserved_projection_marker_with_runtime(
+                        &home_img,
+                        "vm-acct-race",
+                        Some("rt-race-1"),
+                        "incident under test",
+                    )
+                    .unwrap();
+                }
+            }
+
+            let mock = std::sync::Arc::new(StaleInventoryThenBusyBackend {
+                backend_name: "fake",
+                initial_state,
+                initial_runtime_id: initial_rt,
+                reinspected_state,
+                reinspected_runtime_id: reinspected_rt,
+                busy_connections,
+                activity_known,
+                has_unpreserved_projection: has_backend_marker,
+                daemon_home_disk_path: Some(home_img.clone()),
+                open_transport_called: AtomicBool::new(false),
+                shutdown_called: AtomicBool::new(false),
+            });
+            let backend: std::sync::Arc<dyn berth::vm::VmBackend> = mock.clone();
+            let err = stop_warm_vms_with_backend(
+                &backend,
+                &state_dir,
+                &store,
+                Some("acct-race"),
+                false,
+                false,
+            )
+            .expect_err("under-lock safety check must refuse non-forced stop");
+            assert!(
+                err.to_string().contains(expected_substr),
+                "expected {expected_substr:?}, got: {err}"
+            );
+            assert!(
+                !mock.open_transport_called.load(Ordering::SeqCst),
+                "must not open guest shutdown transport when under-lock reinspect fails"
+            );
+            assert!(
+                !mock.shutdown_called.load(Ordering::SeqCst),
+                "must not call backend shutdown when under-lock reinspect fails"
+            );
+            if write_local_marker {
+                assert!(
+                    berth::vm::read_unpreserved_projection_marker_info(&home_img).is_some(),
+                    "marker must remain intact when under-lock reinspect refuses stop"
+                );
+            }
+        }
+
+        // 6b. R3 P1-02: Wrong `--store-dir` containing an existing account dir MUST
+        //     fail closed when HCS daemon reports a different authoritative home_disk_path
+        //     (or omits home_disk_path)!
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let state_dir = tmp.path().join("state");
+            let wrong_store_root = tmp.path().join("wrong-root");
+            let wrong_store = berth::vm::ImageStore::open(wrong_store_root.join("store"));
+            let wrong_acct_dir = wrong_store_root.join("accounts/acct-race");
+            std::fs::create_dir_all(&wrong_acct_dir).unwrap();
+            std::fs::write(wrong_acct_dir.join("home.vhdx"), b"fake").unwrap();
+
+            let real_home = tmp.path().join("real-root/accounts/acct-race/home.vhdx");
+            std::fs::create_dir_all(real_home.parent().unwrap()).unwrap();
+            std::fs::write(&real_home, b"real").unwrap();
+
+            for (daemon_path, expected_substr) in [
+                (
+                    Some(real_home.clone()),
+                    "does not match daemon's authoritative home disk",
+                ),
+                (None, "did not report an authoritative home_disk_path"),
+            ] {
+                let mock = std::sync::Arc::new(StaleInventoryThenBusyBackend {
+                    backend_name: "hcs",
+                    initial_state: "Running",
+                    initial_runtime_id: "rt-race-1",
+                    reinspected_state: "Running",
+                    reinspected_runtime_id: "rt-race-1",
+                    busy_connections: 0,
+                    activity_known: true,
+                    has_unpreserved_projection: false,
+                    daemon_home_disk_path: daemon_path,
+                    open_transport_called: AtomicBool::new(false),
+                    shutdown_called: AtomicBool::new(false),
+                });
+                let backend: std::sync::Arc<dyn berth::vm::VmBackend> = mock.clone();
+                let err = stop_warm_vms_with_backend(
+                    &backend,
+                    &state_dir,
+                    &wrong_store,
+                    Some("acct-race"),
+                    false,
+                    false,
+                )
+                .expect_err("wrong --store-dir or missing HCS home_disk_path must fail closed");
+                assert!(
+                    err.to_string().contains(expected_substr),
+                    "expected {expected_substr:?}, got: {err}"
+                );
+                assert!(!mock.open_transport_called.load(Ordering::SeqCst));
+            }
+
+            // R4 P1-02: Symlinked `home.vhdx` in another store MUST NOT pass disk
+            // authority check (different sibling `.session.lock` and projection marker)!
+            #[cfg(unix)]
+            {
+                let sym_store_root = tmp.path().join("sym-root");
+                let sym_store = berth::vm::ImageStore::open(sym_store_root.join("store"));
+                let sym_acct_dir = sym_store_root.join("accounts/acct-race");
+                std::fs::create_dir_all(&sym_acct_dir).unwrap();
+                std::os::unix::fs::symlink(&real_home, sym_acct_dir.join("home.vhdx")).unwrap();
+
+                let sym_mock = std::sync::Arc::new(StaleInventoryThenBusyBackend {
+                    backend_name: "hcs",
+                    initial_state: "Running",
+                    initial_runtime_id: "rt-race-1",
+                    reinspected_state: "Running",
+                    reinspected_runtime_id: "rt-race-1",
+                    busy_connections: 0,
+                    activity_known: true,
+                    has_unpreserved_projection: false,
+                    daemon_home_disk_path: Some(real_home.clone()),
+                    open_transport_called: AtomicBool::new(false),
+                    shutdown_called: AtomicBool::new(false),
+                });
+                let backend: std::sync::Arc<dyn berth::vm::VmBackend> = sym_mock.clone();
+                let err = stop_warm_vms_with_backend(
+                    &backend,
+                    &state_dir,
+                    &sym_store,
+                    Some("acct-race"),
+                    false,
+                    false,
+                )
+                .expect_err("symlinked home.vhdx in another store must fail closed");
+                assert!(
+                    err.to_string()
+                        .contains("does not match daemon's authoritative home disk"),
+                    "got: {err}"
+                );
+                assert!(!sym_mock.open_transport_called.load(Ordering::SeqCst));
+                assert!(!sym_mock.shutdown_called.load(Ordering::SeqCst));
+            }
+
+            // R4 P1-03: Under-lock HCS transition from `Running` -> `Paused` (or unknown
+            // non-terminal state, even with `activity_known: false` and `home_disk_path: None`)
+            // MUST fail closed BEFORE guest shutdown or `shutdown_graceful_outcome_for_owner`;
+            // while a truly terminal `Stopped`/`NotFound` transition cleanly finishes
+            // without invoking shutdown RPC!
+            let real_store = berth::vm::ImageStore::open(tmp.path().join("real-root/store"));
+            for bad_state in ["Paused", "Saving", "UnknownState"] {
+                struct UnderLockStateTransitionBackend {
+                    reinspected_state: &'static str,
+                    initial_home: PathBuf,
+                    open_transport_called: AtomicBool,
+                    shutdown_called: AtomicBool,
+                }
+                impl berth::vm::VmBackend for UnderLockStateTransitionBackend {
+                    fn name(&self) -> &'static str {
+                        "hcs"
+                    }
+                    fn supports_persistent_warm_vm(&self) -> bool {
+                        true
+                    }
+                    fn probe_host(&self) -> berth::vm::HostVmCapabilities {
+                        unreachable!()
+                    }
+                    fn ensure_vm(
+                        &self,
+                        _spec: &berth::vm::AccountVmSpec,
+                    ) -> Result<berth::vm::VmHandle, berth::vm::VmError> {
+                        unreachable!()
+                    }
+                    fn open_transport(
+                        &self,
+                        _handle: &berth::vm::VmHandle,
+                    ) -> Result<berth::vm::GuestTransport, berth::vm::VmError> {
+                        self.open_transport_called.store(true, Ordering::SeqCst);
+                        unreachable!("must not open transport on Paused/unknown transition")
+                    }
+                    fn configure_memory(
+                        &self,
+                        _handle: &berth::vm::VmHandle,
+                        _policy: &berth::vm::MemoryPolicy,
+                    ) -> Result<(), berth::vm::VmError> {
+                        Ok(())
+                    }
+                    fn list_warm_vms_info(
+                        &self,
+                    ) -> Result<Vec<berth::vm::WarmVmInfo>, berth::vm::VmError>
+                    {
+                        Ok(vec![berth::vm::WarmVmInfo {
+                            vm_id: "vm-acct-race".to_string(),
+                            runtime_id: "rt-race-1".to_string(),
+                            state: "Running".to_string(),
+                            generation_id: Some("gen-race".to_string()),
+                            regional_profile: None,
+                            spec_digest: "dig".to_string(),
+                            active_connections: 0,
+                            activity_known: true,
+                            last_used_unix: 100,
+                            prewarmed: false,
+                            has_unpreserved_projection: false,
+                            control_endpoint: Some(r"\\.\pipe\berth-test".to_string()),
+                            home_disk_path: Some(self.initial_home.clone()),
+                        }])
+                    }
+                    fn inspect_warm_vm(
+                        &self,
+                        _vm_id: &str,
+                    ) -> Result<Option<berth::vm::WarmVmInfo>, berth::vm::VmError>
+                    {
+                        Ok(Some(berth::vm::WarmVmInfo {
+                            vm_id: "vm-acct-race".to_string(),
+                            runtime_id: "rt-race-1".to_string(),
+                            state: self.reinspected_state.to_string(),
+                            generation_id: Some("gen-race".to_string()),
+                            regional_profile: None,
+                            spec_digest: "dig".to_string(),
+                            active_connections: 0,
+                            activity_known: false,
+                            last_used_unix: 101,
+                            prewarmed: false,
+                            has_unpreserved_projection: false,
+                            control_endpoint: None,
+                            home_disk_path: None,
+                        }))
+                    }
+                    fn shutdown_graceful(
+                        &self,
+                        _handle: &berth::vm::VmHandle,
+                        _fstrim: bool,
+                        _grace: std::time::Duration,
+                    ) -> Result<(), berth::vm::VmError> {
+                        self.shutdown_called.store(true, Ordering::SeqCst);
+                        Ok(())
+                    }
+                    fn force_kill(
+                        &self,
+                        _handle: &berth::vm::VmHandle,
+                    ) -> Result<(), berth::vm::VmError> {
+                        unreachable!()
+                    }
+                }
+
+                let bad_mock = std::sync::Arc::new(UnderLockStateTransitionBackend {
+                    reinspected_state: bad_state,
+                    initial_home: real_home.clone(),
+                    open_transport_called: AtomicBool::new(false),
+                    shutdown_called: AtomicBool::new(false),
+                });
+                let backend: std::sync::Arc<dyn berth::vm::VmBackend> = bad_mock.clone();
+                let err = stop_warm_vms_with_backend(
+                    &backend,
+                    &state_dir,
+                    &real_store,
+                    Some("acct-race"),
+                    false,
+                    false,
+                )
+                .expect_err("under-lock transition to Paused/unknown MUST fail closed");
+                assert!(
+                    err.to_string().contains("non-terminal/unknown state"),
+                    "state={bad_state} got: {err}"
+                );
+                assert!(!bad_mock.open_transport_called.load(Ordering::SeqCst));
+                assert!(!bad_mock.shutdown_called.load(Ordering::SeqCst));
+            }
+
+            // Terminal transition via REAL `translate_hcs_warm_inventory`:
+            // 1. When no persisted warm record remains, HCS filters terminal
+            //    compute systems (`Stopped`/`Exited`) out of `list_warm_vms_info`,
+            //    so `inspect_warm_vm` returns `None` and `stop_warm_vms_with_backend`
+            //    finishes cleanly with ZERO shutdown or cancel RPCs.
+            // 2. When `berth-vmhost` removes the terminated live handle and
+            //    reintroduces its retained warm record as `Persisted` alongside
+            //    terminal HCS inventory, `inspect_warm_vm` returns `Some(Persisted)`
+            //    and `stop_warm_vms_with_backend` rejects the `Running -> Persisted`
+            //    transition with `LockConflict` and ZERO shutdown or cancel RPCs!
+            for hcs_term_state in ["Stopped", "Exited"] {
+                struct RealHcsInventoryTransitionBackend {
+                    initial_home: PathBuf,
+                    reinspected_hcs_state: &'static str,
+                    retain_persisted_entry: bool,
+                    open_transport_called: AtomicBool,
+                    shutdown_called: AtomicBool,
+                    cancel_called: AtomicBool,
+                }
+                impl berth::vm::VmBackend for RealHcsInventoryTransitionBackend {
+                    fn name(&self) -> &'static str {
+                        "hcs"
+                    }
+                    fn supports_persistent_warm_vm(&self) -> bool {
+                        true
+                    }
+                    fn probe_host(&self) -> berth::vm::HostVmCapabilities {
+                        unreachable!()
+                    }
+                    fn ensure_vm(
+                        &self,
+                        _spec: &berth::vm::AccountVmSpec,
+                    ) -> Result<berth::vm::VmHandle, berth::vm::VmError> {
+                        unreachable!()
+                    }
+                    fn open_transport(
+                        &self,
+                        _handle: &berth::vm::VmHandle,
+                    ) -> Result<berth::vm::GuestTransport, berth::vm::VmError> {
+                        self.open_transport_called.store(true, Ordering::SeqCst);
+                        unreachable!("must not open transport after terminal HCS transition")
+                    }
+                    fn configure_memory(
+                        &self,
+                        _handle: &berth::vm::VmHandle,
+                        _policy: &berth::vm::MemoryPolicy,
+                    ) -> Result<(), berth::vm::VmError> {
+                        Ok(())
+                    }
+                    fn list_warm_vms_info(
+                        &self,
+                    ) -> Result<Vec<berth::vm::WarmVmInfo>, berth::vm::VmError>
+                    {
+                        let managed = vec![berth::vm::HcsManagedVmMetadata {
+                            vm_id: "vm-acct-race".into(),
+                            runtime_id: "rt-race-1".into(),
+                            state: "Running".into(),
+                            allowed_ports: std::collections::BTreeSet::new(),
+                            generation_id: Some("gen-race".into()),
+                            timezone: None,
+                            locale: None,
+                            country_code: None,
+                            hostname: None,
+                            spec_digest: "dig".into(),
+                            active_connections: 0,
+                            last_used_unix: 100,
+                            prewarmed: false,
+                            home_disk_path: Some(self.initial_home.display().to_string()),
+                        }];
+                        let hcs_systems = vec![berth::vm::HcsComputeSystemInfo {
+                            id: "vm-acct-race".into(),
+                            system_type: "VirtualMachine".into(),
+                            owner: "Berth".into(),
+                            state: "Running".into(),
+                            runtime_id: Some("rt-race-1".into()),
+                        }];
+                        Ok(berth::vm::translate_hcs_warm_inventory(
+                            "Berth",
+                            r"\\.\pipe\berth-test",
+                            None,
+                            true,
+                            managed,
+                            hcs_systems,
+                        ))
+                    }
+                    fn inspect_warm_vm(
+                        &self,
+                        vm_id: &str,
+                    ) -> Result<Option<berth::vm::WarmVmInfo>, berth::vm::VmError>
+                    {
+                        let managed = if self.retain_persisted_entry {
+                            vec![berth::vm::HcsManagedVmMetadata {
+                                vm_id: "vm-acct-race".into(),
+                                runtime_id: String::new(),
+                                state: "Persisted".into(),
+                                allowed_ports: std::collections::BTreeSet::new(),
+                                generation_id: Some("gen-race".into()),
+                                timezone: None,
+                                locale: None,
+                                country_code: None,
+                                hostname: None,
+                                spec_digest: "dig".into(),
+                                active_connections: 0,
+                                last_used_unix: 100,
+                                prewarmed: false,
+                                home_disk_path: Some(self.initial_home.display().to_string()),
+                            }]
+                        } else {
+                            Vec::new()
+                        };
+                        let hcs_systems = vec![berth::vm::HcsComputeSystemInfo {
+                            id: "vm-acct-race".into(),
+                            system_type: "VirtualMachine".into(),
+                            owner: "Berth".into(),
+                            state: self.reinspected_hcs_state.into(),
+                            runtime_id: Some("rt-race-1".into()),
+                        }];
+                        Ok(berth::vm::translate_hcs_warm_inventory(
+                            "Berth",
+                            r"\\.\pipe\berth-test",
+                            None,
+                            true,
+                            managed,
+                            hcs_systems,
+                        )
+                        .into_iter()
+                        .find(|w| w.vm_id.eq_ignore_ascii_case(vm_id)))
+                    }
+                    fn cancel_persisted_warm_vm(
+                        &self,
+                        _handle: &berth::vm::VmHandle,
+                    ) -> Result<(), berth::vm::VmError> {
+                        self.cancel_called.store(true, Ordering::SeqCst);
+                        Ok(())
+                    }
+                    fn shutdown_graceful(
+                        &self,
+                        _handle: &berth::vm::VmHandle,
+                        _fstrim: bool,
+                        _grace: std::time::Duration,
+                    ) -> Result<(), berth::vm::VmError> {
+                        self.shutdown_called.store(true, Ordering::SeqCst);
+                        Ok(())
+                    }
+                    fn force_kill(
+                        &self,
+                        _handle: &berth::vm::VmHandle,
+                    ) -> Result<(), berth::vm::VmError> {
+                        unreachable!()
+                    }
+                }
+
+                // Case 1: Empty managed inventory after terminal HCS exit.
+                let real_term_mock = std::sync::Arc::new(RealHcsInventoryTransitionBackend {
+                    initial_home: real_home.clone(),
+                    reinspected_hcs_state: hcs_term_state,
+                    retain_persisted_entry: false,
+                    open_transport_called: AtomicBool::new(false),
+                    shutdown_called: AtomicBool::new(false),
+                    cancel_called: AtomicBool::new(false),
+                });
+                assert!(
+                    real_term_mock
+                        .inspect_warm_vm("vm-acct-race")
+                        .unwrap()
+                        .is_none(),
+                    "real HCS inventory translation must filter terminal state {hcs_term_state}"
+                );
+                let backend: std::sync::Arc<dyn berth::vm::VmBackend> = real_term_mock.clone();
+                let rep = stop_warm_vms_with_backend(
+                    &backend,
+                    &state_dir,
+                    &real_store,
+                    Some("acct-race"),
+                    false,
+                    false,
+                )
+                .expect("real HCS terminal transition under lock should finish cleanly");
+                assert!(!rep.stopped[0].stopped);
+                assert!(rep.stopped[0].detail.contains("already stopped"));
+                assert!(!real_term_mock.open_transport_called.load(Ordering::SeqCst));
+                assert!(!real_term_mock.shutdown_called.load(Ordering::SeqCst));
+                assert!(
+                    !real_term_mock.cancel_called.load(Ordering::SeqCst),
+                    "confirmed disappearance after live observation MUST NOT send persisted-cancel/ShutdownVm RPC"
+                );
+
+                // Case 2: Daemon retains `Persisted` metadata alongside terminal HCS state.
+                let persisted_term_mock = std::sync::Arc::new(RealHcsInventoryTransitionBackend {
+                    initial_home: real_home.clone(),
+                    reinspected_hcs_state: hcs_term_state,
+                    retain_persisted_entry: true,
+                    open_transport_called: AtomicBool::new(false),
+                    shutdown_called: AtomicBool::new(false),
+                    cancel_called: AtomicBool::new(false),
+                });
+                assert_eq!(
+                    persisted_term_mock
+                        .inspect_warm_vm("vm-acct-race")
+                        .unwrap()
+                        .map(|w| w.state),
+                    Some("Persisted".to_string()),
+                    "real HCS inventory translation must preserve Persisted metadata alongside {hcs_term_state}"
+                );
+                let backend: std::sync::Arc<dyn berth::vm::VmBackend> = persisted_term_mock.clone();
+                let err = stop_warm_vms_with_backend(
+                    &backend,
+                    &state_dir,
+                    &real_store,
+                    Some("acct-race"),
+                    false,
+                    false,
+                )
+                .expect_err(
+                    "Running -> Persisted transition under lock MUST fail closed with LockConflict",
+                );
+                assert!(
+                    err.to_string()
+                        .contains("transitioned from live state to Persisted"),
+                    "unexpected error for Running -> Persisted transition: {err}"
+                );
+                assert!(
+                    !persisted_term_mock
+                        .open_transport_called
+                        .load(Ordering::SeqCst)
+                );
+                assert!(!persisted_term_mock.shutdown_called.load(Ordering::SeqCst));
+                assert!(
+                    !persisted_term_mock.cancel_called.load(Ordering::SeqCst),
+                    "Running -> Persisted transition MUST NOT issue cancel_persisted_warm_vm RPC"
+                );
+            }
+
+            // Also verify direct terminal states (`Stopped` / `NotFound` without marker).
+            for term_state in ["Stopped", "NotFound"] {
+                let term_mock = std::sync::Arc::new(StaleInventoryThenBusyBackend {
+                    backend_name: "hcs",
+                    initial_state: "Running",
+                    initial_runtime_id: "rt-race-1",
+                    reinspected_state: term_state,
+                    reinspected_runtime_id: "rt-race-1",
+                    busy_connections: 0,
+                    activity_known: false,
+                    has_unpreserved_projection: false,
+                    daemon_home_disk_path: Some(real_home.clone()),
+                    open_transport_called: AtomicBool::new(false),
+                    shutdown_called: AtomicBool::new(false),
+                });
+                let backend: std::sync::Arc<dyn berth::vm::VmBackend> = term_mock.clone();
+                let rep = stop_warm_vms_with_backend(
+                    &backend,
+                    &state_dir,
+                    &real_store,
+                    Some("acct-race"),
+                    false,
+                    false,
+                )
+                .expect("terminal state under lock without marker should finish cleanly");
+                assert!(!rep.stopped[0].stopped);
+                assert!(rep.stopped[0].detail.contains("already stopped"));
+                assert!(!term_mock.open_transport_called.load(Ordering::SeqCst));
+                assert!(!term_mock.shutdown_called.load(Ordering::SeqCst));
+            }
+        }
+
+        // 7. When backend internally escalates graceful shutdown to `ShutdownOutcome::Forced`,
+        //    even after guest `__shutdown_ready__`, the durable projection marker MUST NOT be cleared!
+        struct ForcedEscalationBackend {
+            inner: std::sync::Arc<berth::vm::FakeVmBackend>,
+        }
+        impl berth::vm::VmBackend for ForcedEscalationBackend {
+            fn name(&self) -> &'static str {
+                self.inner.name()
+            }
+            fn supports_persistent_warm_vm(&self) -> bool {
+                self.inner.supports_persistent_warm_vm()
+            }
+            fn probe_host(&self) -> berth::vm::HostVmCapabilities {
+                self.inner.probe_host()
+            }
+            fn ensure_vm(
+                &self,
+                spec: &berth::vm::AccountVmSpec,
+            ) -> Result<berth::vm::VmHandle, berth::vm::VmError> {
+                self.inner.ensure_vm(spec)
+            }
+            fn open_transport(
+                &self,
+                handle: &berth::vm::VmHandle,
+            ) -> Result<berth::vm::GuestTransport, berth::vm::VmError> {
+                self.inner.open_transport(handle)
+            }
+            fn configure_memory(
+                &self,
+                handle: &berth::vm::VmHandle,
+                policy: &berth::vm::MemoryPolicy,
+            ) -> Result<(), berth::vm::VmError> {
+                self.inner.configure_memory(handle, policy)
+            }
+            fn list_warm_vms_info(&self) -> Result<Vec<berth::vm::WarmVmInfo>, berth::vm::VmError> {
+                self.inner.list_warm_vms_info()
+            }
+            fn inspect_warm_vm(
+                &self,
+                vm_id: &str,
+            ) -> Result<Option<berth::vm::WarmVmInfo>, berth::vm::VmError> {
+                self.inner.inspect_warm_vm(vm_id)
+            }
+            fn shutdown_graceful(
+                &self,
+                handle: &berth::vm::VmHandle,
+                fstrim: bool,
+                grace: std::time::Duration,
+            ) -> Result<(), berth::vm::VmError> {
+                self.inner.shutdown_graceful(handle, fstrim, grace)
+            }
+            fn shutdown_graceful_outcome_for_owner(
+                &self,
+                handle: &berth::vm::VmHandle,
+                fstrim: bool,
+                grace: std::time::Duration,
+                _session_owner_token: Option<&str>,
+            ) -> Result<berth::vm::ShutdownOutcome, berth::vm::VmError> {
+                self.inner.shutdown_graceful(handle, fstrim, grace)?;
+                Ok(berth::vm::ShutdownOutcome::Forced)
+            }
+            fn force_kill(&self, handle: &berth::vm::VmHandle) -> Result<(), berth::vm::VmError> {
+                self.inner.force_kill(handle)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let store = berth::vm::ImageStore::open(tmp.path().join("store"));
+        let vm_dir = state_dir.join("cages/acct-forced/vm");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let home_img = vm_dir.join("home.img");
+        std::fs::write(&home_img, b"home").unwrap();
+
+        let fake_inner =
+            std::sync::Arc::new(berth::vm::FakeVmBackend::new().with_persistent_warm_vm(true));
+        fake_inner.set_guest_hook(std::sync::Arc::new(move |_handle, guest_tr| {
+            tokio::spawn(async move {
+                if let Some(ctrl) = guest_tr.accept_channel().await {
+                    while let Ok(Some(env)) = ctrl.recv_control().await {
+                        if matches!(env.payload, berth_protocol::ControlMessage::Shutdown { .. }) {
+                            let _ = ctrl
+                                .send_control(&berth_protocol::ControlEnvelope::new(
+                                    env.id,
+                                    berth_protocol::ControlMessage::SessionProjectionDrained {
+                                        session_id: "__shutdown_ready__".to_string(),
+                                        synced_chunks: 0,
+                                        synced_files: 0,
+                                    },
+                                ))
+                                .await;
+                            guest_tr.close().await;
+                            break;
+                        }
+                    }
+                }
+            });
+        }));
+        let spec = berth::vm::AccountVmSpec {
+            account_key: "acct-forced".into(),
+            vm_id: "vm-acct-forced".into(),
+            generation_id: "gen-f".into(),
+            layers: berth::vm::LayerDiskSpec {
+                kernel_path: tmp.path().join("vmlinux"),
+                initrd_path: None,
+                base_layer_path: tmp.path().join("base.img"),
+                base_fs_format: Some("ext4".into()),
+                base_writable: false,
+                base_verity_path: None,
+                base_verity_root_hash: None,
+                agents_layer_path: tmp.path().join("agents.img"),
+                agents_verity_path: None,
+                agents_verity_root_hash: None,
+                home_disk_path: home_img.clone(),
+                kernel_cmdline: String::new(),
+            },
+            memory: berth::vm::MemoryPolicy::default(),
+            vsock_cid: Some(9),
+            vsock_port: berth::vm::DEFAULT_GUESTD_VSOCK_PORT,
+            extra_vsock_ports: Vec::new(),
+            runtime_dir: tmp.path().join("rt"),
+            idle_timeout: std::time::Duration::from_secs(600),
+            regional_profile: None,
+        };
+        let handle = fake_inner.ensure_vm(&spec).unwrap();
+        berth::vm::write_unpreserved_projection_marker_with_runtime(
+            &home_img,
+            "vm-acct-forced",
+            Some(&handle.runtime_id),
+            "volatile data awaiting clean shutdown",
+        )
+        .unwrap();
+
+        let wrapped: std::sync::Arc<dyn berth::vm::VmBackend> =
+            std::sync::Arc::new(ForcedEscalationBackend {
+                inner: std::sync::Arc::clone(&fake_inner),
+            });
+        let report = stop_warm_vms_with_backend(
+            &wrapped,
+            &state_dir,
+            &store,
+            Some("acct-forced"),
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(report.stopped[0].stopped);
+        assert!(
+            report.stopped[0].forced,
+            "JSON `forced` field MUST truthfully report backend forced escalation"
+        );
+        assert!(
+            berth::vm::read_unpreserved_projection_marker_info(&home_img).is_some(),
+            "marker MUST be preserved when backend reports ShutdownOutcome::Forced"
+        );
+
+        // 8. R3 P1-05: Explicit `--force` stop MUST ALSO preserve historical/live
+        //    unpreserved-projection markers rather than silently deleting them!
+        let handle_force = fake_inner.ensure_vm(&spec).unwrap();
+        assert!(!handle_force.runtime_id.is_empty());
+        let force_report = stop_warm_vms_with_backend(
+            &wrapped,
+            &state_dir,
+            &store,
+            Some("acct-forced"),
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(force_report.stopped[0].stopped);
+        assert!(force_report.stopped[0].forced);
+        assert!(
+            berth::vm::read_unpreserved_projection_marker_info(&home_img).is_some(),
+            "explicit --force stop MUST preserve unpreserved-projection marker for review"
+        );
+    }
+
+    #[test]
+    fn lease_identity_drift_rejects_home_direct_under_auto_and_allows_explicit() {
+        let make_spec = |zone_pref: &str| LeaseReacquireSpec {
+            lease_id_slot: std::sync::Arc::new(std::sync::Mutex::new("lease-1".into())),
+            base_request: berth::berth::LeaseRequest {
+                agent: "codex".into(),
+                work_session_id: Some("ws-1".into()),
+                account_id: Some(26),
+                landing_node_id: Some(10),
+                account_preference: vec!["26".into()],
+                zone_preference: zone_pref.into(),
+                isolation_mode: berth::berth::IsolationMode::Vm,
+                cohort_hint: None,
+                rebind_ref: None,
+                ags_version: "2".into(),
+            },
+            pinned_account_id: Some(26),
+            pinned_cage_id: Some("cage-26".into()),
+            pinned_landing_node_id: Some(10),
+            expected_region: Some(("UTC".into(), "en_US.UTF-8".into(), "US".into())),
+        };
+        let make_resp = |zone_slug: &str| berth::berth::LeaseResponse {
+            lease_id: "lease-2".into(),
+            lease_token: "tok-2".into(),
+            work_session_id: "ws-1".into(),
+            account_id: Some(26),
+            expires_at: "2099-01-01T00:00:00Z".into(),
+            cage: berth::berth::LeaseCageProfile {
+                cage_id: "cage-26".into(),
+                gate_epoch: 1,
+                timezone: "UTC".into(),
+                country_code: "US".into(),
+                locale: "en_US.UTF-8".into(),
+                accept_language: "en-US,en;q=0.9".into(),
+                asn_class: String::new(),
+                strict_mode: true,
+            },
+            zone: berth::berth::LeaseZonePlan {
+                zone_slug: zone_slug.into(),
+                zone_source: None,
+                ingress_candidates: vec![],
+                mgmt_entries: vec![],
+                landing_node_id: Some(10),
+                landing_node_name: None,
+            },
+            landing_node: None,
+        };
+
+        let auto_spec = make_spec("auto");
+        assert!(
+            lease_identity_drift_reason(&auto_spec, &make_resp("home_direct")).is_some(),
+            "auto zone policy MUST reject renewed/reacquired home_direct leases"
+        );
+        assert!(
+            lease_identity_drift_reason(&auto_spec, &make_resp("cn_mainland")).is_none(),
+            "auto zone policy accepts public cn_mainland"
+        );
+        assert!(
+            lease_identity_drift_reason(&auto_spec, &make_resp("overseas")).is_none(),
+            "auto zone policy accepts public overseas"
+        );
+        let explicit_home = make_spec("home_direct");
+        assert!(
+            lease_identity_drift_reason(&explicit_home, &make_resp("home_direct")).is_none(),
+            "explicit home_direct preference MUST continue allowing home_direct"
+        );
+    }
+
+    #[test]
+    fn redirect_record_id_preserves_encoded_and_derived_logical_containers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_encoded = berth::store::Incarnation {
+            key: berth::store::SessionKey::new("opencode", "foo/bar"),
+            path: tmp.path().join("missing-opencode-a.db").join("foo%2Fbar"),
+            recorded_at: 0,
+            role: berth::store::Role::Derived {
+                from: berth::store::SessionKey::new("codex", "orig-1"),
+                fidelity: berth::ir::Fidelity::ConversationOnly,
+                losses: Vec::new(),
+                snapshot: None,
+            },
+        };
+        assert!(
+            incarnation_looks_like_logical_container(&missing_encoded),
+            "missing logical container with URL-encoded leaf MUST keep container identity"
+        );
+
+        let store =
+            berth::store::Store::open_at(tmp.path().join("store-logical")).expect("open store");
+        let orig_rollout = tmp.path().join("rollout-logical-orig.jsonl");
+        std::fs::write(
+            &orig_rollout,
+            concat!(
+                r#"{"timestamp":"2026-07-25T10:00:00.000Z","type":"session_meta","payload":{"id":"orig-logical-1","cwd":"/tmp"}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let rec = store
+            .ingest_origin(
+                &berth::store::SessionKey::new("codex", "orig-logical-1"),
+                &orig_rollout,
+                berth::store::OriginPolicy::Reference,
+            )
+            .expect("ingest origin");
+        let db_a = tmp.path().join("opencode-derived-a.db");
+        std::fs::write(&db_a, b"sqlite-placeholder").unwrap();
+        let derived_loc = db_a.join("sess%2Fderived-1");
+        store
+            .record_conversion(
+                &rec.id,
+                berth::store::DerivedWrite {
+                    key: berth::store::SessionKey::new("opencode", "sess/derived-1"),
+                    path: derived_loc.clone(),
+                    from: berth::store::SessionKey::new("codex", "orig-logical-1"),
+                    fidelity: berth::ir::Fidelity::ConversationOnly,
+                    losses: Vec::new(),
+                },
+            )
+            .expect("record derived logical container");
+        let redirected_derived = redirect_record_id(Some(&store), "opencode", &rec.id, None, false);
+        assert_eq!(
+            redirected_derived.source.as_deref(),
+            Some(derived_loc.to_string_lossy().as_ref()),
+            "derived logical container redirect MUST preserve its recorded DB path"
+        );
+        std::fs::remove_file(&db_a).unwrap();
+        let redirected_missing_derived =
+            redirect_record_id(Some(&store), "opencode", &rec.id, None, false);
+        assert_eq!(
+            redirected_missing_derived.source.as_deref(),
+            Some(derived_loc.to_string_lossy().as_ref()),
+            "missing derived logical container with URL-encoded leaf MUST NOT fall back to bare provider alias"
+        );
+        assert!(redirected_missing_derived.refusal.is_none());
+
+        // Legacy unanchored relative logical container path written directly to
+        // record.json MUST be refused fail-closed (never silently resolved via
+        // bare provider alias or ambient CWD).
+        let legacy_rel_path = PathBuf::from("./external/opencode.db/foo%2Fbar");
+        let legacy_rel_inc = berth::store::Incarnation {
+            key: berth::store::SessionKey::new("opencode", "foo/bar"),
+            path: legacy_rel_path.clone(),
+            recorded_at: 0,
+            role: berth::store::Role::Origin {
+                snapshot: berth::store::OriginSnapshot {
+                    sha256: "0".repeat(64),
+                    size: 1,
+                    mtime_ms: 0,
+                    archived: None,
+                    companion: None,
+                },
+            },
+        };
+        assert!(incarnation_looks_like_logical_container(&legacy_rel_inc));
+        let rec_file = tmp
+            .path()
+            .join("store-logical/records")
+            .join(&rec.id)
+            .join("record.json");
+        let mut raw_rec: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&rec_file).unwrap()).unwrap();
+        raw_rec["incarnations"][1]["path"] =
+            serde_json::Value::String("./external/opencode.db/sess%2Fderived-1".to_string());
+        std::fs::write(&rec_file, serde_json::to_string_pretty(&raw_rec).unwrap()).unwrap();
+        let rel_derived_red = redirect_record_id(Some(&store), "opencode", &rec.id, None, false);
+        assert!(
+            rel_derived_red
+                .refusal
+                .as_deref()
+                .is_some_and(|r| r.contains("unanchored relative container path")),
+            "unanchored relative logical container MUST fail closed with refusal: {rel_derived_red:?}"
+        );
     }
 }

@@ -19,6 +19,7 @@ struct CliOptions {
     ping: bool,
     timeout_ms: u32,
     help: bool,
+    version: bool,
 }
 
 fn parse_args<I, S>(args: I) -> Result<CliOptions>
@@ -34,6 +35,7 @@ where
             ping: false,
             timeout_ms: 5_000,
             help: true,
+            version: false,
         });
     }
 
@@ -52,6 +54,17 @@ where
                     ping: false,
                     timeout_ms: 5_000,
                     help: true,
+                    version: false,
+                });
+            }
+            "--version" | "-V" => {
+                return Ok(CliOptions {
+                    pipe: String::new(),
+                    auth_key_file: None,
+                    ping: false,
+                    timeout_ms: 5_000,
+                    help: false,
+                    version: true,
                 });
             }
             "--pipe" => {
@@ -90,6 +103,7 @@ where
         ping,
         timeout_ms,
         help: false,
+        version: false,
     })
 }
 
@@ -98,7 +112,9 @@ fn print_usage() {
         "berth-bridge {}\n\
          Windows Named Pipe binary interop bridge for WSL2\n\n\
          USAGE:\n\
-           berth-bridge --pipe <\\\\.\\pipe\\Berth\\<SID>> [--auth-key-file <path>] [--ping] [--timeout-ms <ms>]",
+           berth-bridge --pipe <\\\\.\\pipe\\Berth\\<SID>> [--auth-key-file <path>] [--ping] [--timeout-ms <ms>]\n\
+           berth-bridge --version | -V\n\
+           berth-bridge --help | -h",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -228,6 +244,10 @@ fn main() -> Result<()> {
         print_usage();
         return Ok(());
     }
+    if opts.version {
+        println!("berth-bridge {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
 
     #[cfg(windows)]
     {
@@ -264,6 +284,21 @@ mod tests {
         assert!(opts.ping);
         assert_eq!(opts.timeout_ms, 2500);
         assert!(!opts.help);
+        assert!(!opts.version);
+    }
+
+    #[test]
+    fn cli_parses_version_and_help_flags() {
+        for flag in ["--version", "-V"] {
+            let opts = parse_args([flag]).unwrap();
+            assert!(opts.version, "expected version=true for {flag}");
+            assert!(!opts.help, "expected help=false for {flag}");
+        }
+        for flag in ["--help", "-h"] {
+            let opts = parse_args([flag]).unwrap();
+            assert!(opts.help, "expected help=true for {flag}");
+            assert!(!opts.version, "expected version=false for {flag}");
+        }
     }
 
     #[test]

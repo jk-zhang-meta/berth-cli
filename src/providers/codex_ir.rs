@@ -102,7 +102,7 @@ pub fn read(path: &Path) -> anyhow::Result<SessionIr> {
 
         let ts = value.get("timestamp").and_then(parse_timestamp);
         match value.get("type").and_then(Value::as_str) {
-            Some("session_meta") => apply_session_meta(&mut ir, &value),
+            Some("session_meta") => apply_session_meta(&mut ir, &value, path)?,
             Some("turn_context") => builder.push_turn_context(&mut ir, source, ts, &value),
             Some("response_item") => builder.push_response_item(&mut ir, source, ts, &value),
             Some("event_msg") => builder.push_event_msg(&mut ir, source, ts, &value),
@@ -643,9 +643,20 @@ impl Builder {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn apply_session_meta(ir: &mut SessionIr, value: &Value) {
+fn apply_session_meta(ir: &mut SessionIr, value: &Value, path: &Path) -> anyhow::Result<()> {
     let payload = payload(value);
-    if let Some(id) = payload.get("id").and_then(Value::as_str) {
+    if let Some(id) = payload
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if !ir.origin.native_session_id.is_empty() && ir.origin.native_session_id != id {
+            anyhow::bail!(
+                "Codex rollout '{}' contains conflicting session_meta IDs ('{}' vs '{id}')",
+                path.display(),
+                ir.origin.native_session_id
+            );
+        }
         ir.origin.native_session_id = id.to_string();
     }
     if let Some(version) = payload.get("cli_version").and_then(Value::as_str) {
@@ -668,6 +679,7 @@ fn apply_session_meta(ir: &mut SessionIr, value: &Value) {
             .map(str::to_string);
     }
     ir.origin.captured_at = payload.get("timestamp").and_then(parse_timestamp);
+    Ok(())
 }
 
 /// The capsule binding for this session: which endpoint served it, and which

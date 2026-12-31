@@ -263,7 +263,8 @@ mod server_win {
         BridgeRelayHandle, ControlRequest, ControlResponse, LiveVmCheck, ManagedVmMetadata,
         ReconcileDecision, VMHOST_PROTOCOL_FEATURES, VmLifetimeDiskLock, VmRegistry,
         WarmVmRegistryFile, bridge_relay_endpoint_to_duplex, home_disk_lock_path_from_spec,
-        is_hcs_terminal_state, is_vm_absent_or_stopped_in_enum, now_unix_secs, read_control_frame,
+        home_disk_path_from_spec, is_hcs_clean_stopped_state, is_hcs_terminal_state,
+        is_vm_absent_or_stopped_in_enum, now_unix_secs, read_control_frame,
         reconcile_existing_vm_with_policy, write_control_frame,
     };
 
@@ -1594,6 +1595,7 @@ mod server_win {
                                                 active_connections: 0,
                                                 last_used_unix: rec.updated_at_unix,
                                                 prewarmed: false,
+                                                home_disk_path: home_disk_path_from_spec(&rec.spec),
                                             });
                                         }
                                     }
@@ -2145,6 +2147,7 @@ mod server_win {
             active_connections: 0,
             last_used_unix: now_unix_secs(),
             prewarmed: is_prewarm,
+            home_disk_path: home_disk_path_from_spec(&effective_spec),
         };
 
         let system_for_rollback = Arc::clone(&system);
@@ -2239,11 +2242,47 @@ mod server_win {
         }
     }
 
+    /// Returns true ONLY when HCS affirmatively reports the exact VM runtime
+    /// (`expected_runtime_id`) in a clean stopped state (`Stopped`/`Off`/`Exited`,
+    /// NEVER `Aborted`, `Terminated`, absent, or a replacement runtime sharing
+    /// the same `vm_id`).
+    fn is_vm_cleanly_stopped(
+        vm_id: &str,
+        expected_runtime_id: &str,
+        sys: &berth_vmhost::hcs_ffi::HcsComputeSystem,
+        hcs_api: Option<&Arc<ComputeCoreApi>>,
+    ) -> bool {
+        if let Ok(props) = sys.get_properties(3_000) {
+            return is_hcs_clean_stopped_state(&props.state);
+        }
+        let exp_norm = expected_runtime_id
+            .trim()
+            .trim_matches(|c| c == '{' || c == '}');
+        if exp_norm.is_empty() {
+            return false;
+        }
+        if let Some(api) = hcs_api
+            && let Ok(systems) = api.enumerate_compute_systems_strict(3_000)
+            && let Some(entry) = systems.iter().find(|s| {
+                s.id.eq_ignore_ascii_case(vm_id)
+                    && s.runtime_id.as_deref().is_some_and(|rid| {
+                        rid.trim()
+                            .trim_matches(|c| c == '{' || c == '}')
+                            .eq_ignore_ascii_case(exp_norm)
+                    })
+            })
+        {
+            return is_hcs_clean_stopped_state(&entry.state);
+        }
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn confirm_vm_stopped_and_remove(
         vm_id: &str,
         runtime_id: &str,
         owner_sid: &str,
+        forced: Option<bool>,
         sys: Arc<berth_vmhost::hcs_ffi::HcsComputeSystem>,
         registry: &Arc<Mutex<VmRegistry>>,
         warm_store: &WarmRegistryStore,
@@ -2270,6 +2309,7 @@ mod server_win {
             }
             ControlResponse::VmStopped {
                 vm_id: vm_id.to_string(),
+                forced,
             }
         } else {
             ControlResponse::Error {
@@ -2379,6 +2419,16 @@ mod server_win {
                         ),
                     };
                 }
+                if persisted_only && is_terminal {
+                    close_vm_hub(hubs, rt, vm_id);
+                    if let Err(message) = remove_persisted_warm_vm(warm_store, vm_id, owner_sid) {
+                        return ControlResponse::Error { message };
+                    }
+                    return ControlResponse::VmStopped {
+                        vm_id: vm_id.to_string(),
+                        forced: Some(false),
+                    };
+                }
                 if let Ok(orphan) = api.open_compute_system(vm_id) {
                     close_vm_hub(hubs, rt, vm_id);
                     let _ = orphan.terminate(15_000);
@@ -2403,12 +2453,16 @@ mod server_win {
                 }
                 return ControlResponse::VmStopped {
                     vm_id: vm_id.to_string(),
+                    forced: Some(true),
                 };
             }
             close_vm_hub(hubs, rt, vm_id);
+            // Metadata-only removal of an absent/persisted entry did NOT observe
+            // a live graceful shutdown: emit `forced: None` (fail-closed).
             return match remove_persisted_warm_vm(warm_store, vm_id, owner_sid) {
                 Ok(true) => ControlResponse::VmStopped {
                     vm_id: vm_id.to_string(),
+                    forced: None,
                 },
                 Ok(false) => ControlResponse::Error {
                     message: format!("VM '{vm_id}' is not managed by this daemon"),
@@ -2443,10 +2497,17 @@ mod server_win {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
             loop {
                 if is_vm_explicitly_terminated(vm_id, &sys, api_opt.as_ref()) {
+                    let forced_outcome =
+                        if is_vm_cleanly_stopped(vm_id, &meta.runtime_id, &sys, api_opt.as_ref()) {
+                            Some(false)
+                        } else {
+                            None
+                        };
                     return confirm_vm_stopped_and_remove(
                         vm_id,
                         &meta.runtime_id,
                         owner_sid,
+                        forced_outcome,
                         sys,
                         registry,
                         warm_store,
@@ -2461,16 +2522,40 @@ mod server_win {
             }
         }
         close_vm_hub(hubs, rt, vm_id);
-        let res = if force {
-            sys.terminate(15_000)
+        let (res, forced_outcome): (Result<(), _>, Option<bool>) = if force {
+            (sys.terminate(15_000), Some(true))
         } else {
-            sys.shutdown(5_000).or_else(|_| sys.terminate(15_000))
+            match sys.shutdown(5_000) {
+                Ok(()) => {
+                    let clean =
+                        is_vm_cleanly_stopped(vm_id, &meta.runtime_id, &sys, api_opt.as_ref());
+                    (Ok(()), if clean { Some(false) } else { None })
+                }
+                Err(berth_vmhost::hcs_ffi::HcsError::HcsCallFailed {
+                    hr: 0x8037_0110, ..
+                }) if api_opt
+                    .as_ref()
+                    .and_then(|api| api.enumerate_compute_systems_strict(3_000).ok())
+                    .is_some_and(|systems| is_vm_absent_or_stopped_in_enum(vm_id, &systems)) =>
+                {
+                    let clean =
+                        is_vm_cleanly_stopped(vm_id, &meta.runtime_id, &sys, api_opt.as_ref());
+                    (Ok(()), if clean { Some(false) } else { None })
+                }
+                Err(_) if is_vm_explicitly_terminated(vm_id, &sys, api_opt.as_ref()) => {
+                    let clean =
+                        is_vm_cleanly_stopped(vm_id, &meta.runtime_id, &sys, api_opt.as_ref());
+                    (Ok(()), if clean { Some(false) } else { None })
+                }
+                Err(_) => (sys.terminate(15_000), Some(true)),
+            }
         };
         match res {
             Ok(()) => confirm_vm_stopped_and_remove(
                 vm_id,
                 &meta.runtime_id,
                 owner_sid,
+                forced_outcome,
                 sys,
                 registry,
                 warm_store,
@@ -2484,10 +2569,16 @@ mod server_win {
                 .and_then(|api| api.enumerate_compute_systems_strict(3_000).ok())
                 .is_some_and(|systems| is_vm_absent_or_stopped_in_enum(vm_id, &systems)) =>
             {
+                let eff_forced = if forced_outcome == Some(true) {
+                    Some(true)
+                } else {
+                    None
+                };
                 confirm_vm_stopped_and_remove(
                     vm_id,
                     &meta.runtime_id,
                     owner_sid,
+                    eff_forced,
                     sys,
                     registry,
                     warm_store,
@@ -2496,10 +2587,16 @@ mod server_win {
                 )
             }
             Err(_) if is_vm_explicitly_terminated(vm_id, &sys, api_opt.as_ref()) => {
+                let eff_forced = if forced_outcome == Some(true) {
+                    Some(true)
+                } else {
+                    None
+                };
                 confirm_vm_stopped_and_remove(
                     vm_id,
                     &meta.runtime_id,
                     owner_sid,
+                    eff_forced,
                     sys,
                     registry,
                     warm_store,

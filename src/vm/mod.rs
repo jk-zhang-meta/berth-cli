@@ -38,9 +38,9 @@ pub use assets::{
 pub use backend::{
     AccountVmSpec, DEFAULT_GUESTD_VSOCK_PORT, DEFAULT_IDLE_SHUTDOWN_TIMEOUT,
     DEFAULT_SHUTDOWN_GRACE, HostVmCapabilities, LayerDiskSpec, MemoryPolicy, RegionalProfile,
-    VmBackend, VmError, VmHandle, VmHostStrategySnapshot, WarmVmInfo, build_verity_kernel_cmdline,
-    detect_hcs_mode, detect_wsl2, detect_wsl2_from_signals, select_direct_host_backend,
-    select_host_backend, validate_safe_filename, validate_safe_id,
+    ShutdownOutcome, VmBackend, VmError, VmHandle, VmHostStrategySnapshot, WarmVmInfo,
+    build_verity_kernel_cmdline, detect_hcs_mode, detect_wsl2, detect_wsl2_from_signals,
+    select_direct_host_backend, select_host_backend, validate_safe_filename, validate_safe_id,
 };
 pub use downloader::{
     DownloadOptions, DownloadPublishResult, MAX_MANIFEST_BYTES, current_host_vm_arch,
@@ -74,8 +74,9 @@ pub use hcs_backend::{
     hcs_server_handshake_async, install_vmhost_scheduled_task, load_hcs_auth_key,
     query_vmhost_service_status, read_hcs_control_frame, read_hcs_control_frame_async,
     resolve_windows_user_sid, resolve_wsl2_windows_profile_mnt, to_windows_path,
-    uninstall_vmhost_scheduled_task, validate_local_pipe_path, validate_windows_sid,
-    windows_path_to_wsl_mnt, write_hcs_control_frame, write_hcs_control_frame_async,
+    translate_hcs_warm_inventory, uninstall_vmhost_scheduled_task, validate_local_pipe_path,
+    validate_windows_sid, windows_path_to_wsl_mnt, write_hcs_control_frame,
+    write_hcs_control_frame_async,
 };
 pub use host_session_store::{
     HostSessionProjection, NON_PRIORITY_CLAUDE_SAME_SID_MAX_BYTES, ProjectedSeedFile,
@@ -88,10 +89,13 @@ pub use image_store::{
     KernelArtifact, VerityLayout, default_vm_image_signing_pubkey,
 };
 pub use manager::{
-    ActiveSessionInfo, HomeDiskLock, ManagedVmSnapshot, VmManager, VmManagerConfig, VmSessionLease,
+    ActiveSessionInfo, HomeDiskLock, ManagedVmSnapshot, UnpreservedProjectionMarker, VmManager,
+    VmManagerConfig, VmSessionLease, canonical_sidecar_disk_path,
     clear_unpreserved_projection_marker, disposable_root_ext4_path_for_home,
-    read_unpreserved_projection_marker, unpreserved_projection_marker_path,
-    write_unpreserved_projection_marker,
+    home_disk_sidecar_paths_match, read_unpreserved_projection_marker,
+    read_unpreserved_projection_marker_info, should_persist_unpreserved_marker_for_runtime,
+    unpreserved_projection_marker_path, write_unpreserved_projection_marker,
+    write_unpreserved_projection_marker_with_runtime,
 };
 pub use net_router::{
     AsyncByteStream, DEFAULT_MTU, DEFAULT_TCP_CONNECT_TIMEOUT, DisabledEgressConnector,

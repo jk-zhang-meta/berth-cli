@@ -9977,6 +9977,7 @@ async fn cold_boot_holds_exclusive_session_lock_through_open_transport_and_rollb
                 prewarmed: false,
                 has_unpreserved_projection: false,
                 control_endpoint: None,
+                home_disk_path: None,
             }))
         }
         fn warm_vm_matches_spec(
@@ -10349,6 +10350,7 @@ async fn direct_mode_no_warm_blocks_against_warm_daemon_without_touching_pins_or
                 prewarmed: false,
                 has_unpreserved_projection: false,
                 control_endpoint: None,
+                home_disk_path: None,
             }))
         }
         fn ensure_vm(&self, spec: &AccountVmSpec) -> Result<VmHandle, VmError> {
@@ -11072,6 +11074,7 @@ async fn warm_attach_self_heal_rejects_stale_runtime_id_unpreserved_flag_and_dur
                 has_unpreserved_projection: call > 0
                     && self.reinspect_unpreserved.load(Ordering::SeqCst),
                 control_endpoint: None,
+                home_disk_path: None,
             }))
         }
         fn warm_vm_matches_spec(
@@ -11366,6 +11369,7 @@ async fn warm_attach_self_heal_rejects_stale_runtime_id_unpreserved_flag_and_dur
                 prewarmed: false,
                 has_unpreserved_projection: false,
                 control_endpoint: None,
+                home_disk_path: None,
             }))
         }
         fn warm_vm_matches_spec(
@@ -13079,6 +13083,7 @@ async fn r7_p1_02_warm_vm_recycle_preflights_shutdown_capability_before_guest_sh
     use std::sync::atomic::{AtomicBool, Ordering};
 
     struct LegacyRecycleBackend {
+        home_disk_path: PathBuf,
         open_transport_called: AtomicBool,
         shutdown_called: AtomicBool,
     }
@@ -13117,6 +13122,7 @@ async fn r7_p1_02_warm_vm_recycle_preflights_shutdown_capability_before_guest_sh
                 prewarmed: true,
                 has_unpreserved_projection: false,
                 control_endpoint: Some("\\\\.\\pipe\\berth-vmhost-test".into()),
+                home_disk_path: Some(self.home_disk_path.clone()),
             }))
         }
         fn warm_vm_matches_spec(
@@ -13171,6 +13177,7 @@ async fn r7_p1_02_warm_vm_recycle_preflights_shutdown_capability_before_guest_sh
     let home_img = tmp.path().join("home.img");
     fs::write(&home_img, b"stub").unwrap();
     let mock = Arc::new(LegacyRecycleBackend {
+        home_disk_path: home_img.clone(),
         open_transport_called: AtomicBool::new(false),
         shutdown_called: AtomicBool::new(false),
     });
@@ -13200,4 +13207,521 @@ async fn r7_p1_02_warm_vm_recycle_preflights_shutdown_capability_before_guest_sh
         !mock.shutdown_called.load(Ordering::SeqCst),
         "automatic recycle MUST NOT invoke host shutdown when preflight fails"
     );
+}
+
+#[tokio::test]
+async fn unpreserved_projection_marker_runtime_id_and_no_double_wrapping() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home.vhdx");
+    fs::write(&home, b"stub").unwrap();
+
+    // 1. Runtime-tagged marker round-trips cleanly and never duplicates `(marker: ...)`.
+    crate::vm::write_unpreserved_projection_marker_with_runtime(
+        &home,
+        "vm-acct-26",
+        Some("rt-live-1"),
+        "volatile tmpfs unpreserved",
+    )
+    .unwrap();
+    let info = crate::vm::read_unpreserved_projection_marker_info(&home).unwrap();
+    assert_eq!(info.vm_id.as_deref(), Some("vm-acct-26"));
+    assert_eq!(info.runtime_id.as_deref(), Some("rt-live-1"));
+    assert_eq!(info.reason, "volatile tmpfs unpreserved");
+    assert!(!info.unreadable);
+    let formatted = info.display_reason();
+    assert_eq!(formatted.matches("(marker:").count(), 1, "got: {formatted}");
+
+    // 2. Legacy pre-wrapped marker on disk still renders `(marker: ...)` at most once.
+    let marker_path = crate::vm::unpreserved_projection_marker_path(&home);
+    let pre_wrapped = serde_json::json!({
+        "vm_id": "vm-acct-26",
+        "reason": format!("old error (marker: {}) (marker: {})", marker_path.display(), marker_path.display()),
+        "recorded_at_unix": 1798438723
+    });
+    fs::write(
+        &marker_path,
+        serde_json::to_vec_pretty(&pre_wrapped).unwrap(),
+    )
+    .unwrap();
+    let legacy_display = crate::vm::read_unpreserved_projection_marker(&home).unwrap();
+    assert_eq!(
+        legacy_display.matches("(marker:").count(),
+        1,
+        "legacy pre-wrapped marker must not duplicate path: {legacy_display}"
+    );
+    assert!(legacy_display.starts_with("old error (marker:"));
+
+    // 3. Repeated VmManager shutdown refusals AND fresh transport refusals MUST
+    //    preserve historical/different-runtime markers verbatim without overwriting
+    //    or rebinding them to a newer runtime!
+    crate::vm::write_unpreserved_projection_marker_with_runtime(
+        &home,
+        "vm-acct-wrap",
+        Some("rt-orig"),
+        "original guest refusal",
+    )
+    .unwrap();
+    let fake = Arc::new(FakeVmBackend::new().with_persistent_warm_vm(true));
+    fake.set_guest_hook(Arc::new(move |_handle, guest_tr| {
+        tokio::spawn(async move {
+            if let Some(ctrl) = guest_tr.accept_channel().await {
+                while let Ok(Some(env)) = ctrl.recv_control().await {
+                    if matches!(env.payload, berth_protocol::ControlMessage::Shutdown { .. }) {
+                        let _ = ctrl
+                            .send_control(&berth_protocol::ControlEnvelope::new(
+                                env.id,
+                                berth_protocol::ControlMessage::Error {
+                                    code: "E_SHUTDOWN_REFUSED_UNPRESERVED_DATA".to_string(),
+                                    message: "newer runtime refusal".to_string(),
+                                },
+                            ))
+                            .await;
+                        guest_tr.close().await;
+                        break;
+                    }
+                }
+            }
+        });
+    }));
+    let mgr = VmManager::new(
+        Arc::clone(&fake) as Arc<dyn VmBackend>,
+        VmManagerConfig::default(),
+    );
+    let mut spec = sample_spec(
+        tmp.path(),
+        "acct-wrap",
+        "vm-acct-wrap",
+        Duration::from_secs(60),
+    );
+    spec.layers.home_disk_path = home.clone();
+    let lease = mgr.acquire_session(&spec, "s-wrap").await.unwrap();
+    drop(lease);
+    let err1 = mgr.shutdown_all(false).await.unwrap_err();
+    assert!(matches!(err1, VmError::SessionSync(_)));
+    let after1 = crate::vm::read_unpreserved_projection_marker_info(&home).unwrap();
+    assert_eq!(
+        after1.reason, "original guest refusal",
+        "historical marker reason must NOT be overwritten by fresh refusal from a newer runtime"
+    );
+    assert_eq!(
+        after1.runtime_id.as_deref(),
+        Some("rt-orig"),
+        "historical marker runtime_id must NOT be rebound to newer runtime"
+    );
+    assert_eq!(after1.display_reason().matches("(marker:").count(), 1);
+    crate::vm::clear_unpreserved_projection_marker(&home);
+
+    // 4. UnixVmHostDaemon internal escalation from failed graceful shutdown to
+    //    `force_kill` MUST report `ShutdownOutcome::Forced` over the RPC wire so
+    //    callers NEVER clear durable projection markers after forced termination!
+    #[cfg(unix)]
+    {
+        use std::sync::atomic::AtomicBool;
+
+        use crate::vm::backend::ShutdownOutcome;
+        use crate::vm::unix_vmhost::{
+            UnixVmHostBackend, UnixVmHostDaemonConfig, probe_unix_vmhost_socket,
+            run_unix_vmhost_daemon,
+        };
+
+        let d_tmp = TempDir::new().unwrap();
+        let sock_path = d_tmp.path().join("vmhost.sock");
+        let lock_path = d_tmp.path().join("vmhost.lock");
+        let reg_path = d_tmp.path().join("warm-vms.json");
+        let fake_inner = Arc::new(FakeVmBackend::new());
+        fake_inner.set_faults(FakeFaultConfig {
+            fail_shutdown_graceful: Some("simulated graceful failure".to_string()),
+            ..FakeFaultConfig::default()
+        });
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let cfg = UnixVmHostDaemonConfig {
+            socket_path: sock_path.clone(),
+            lock_path,
+            warm_registry_path: reg_path,
+            no_prewarm: true,
+            max_prewarm: 0,
+        };
+        let d_backend = Arc::clone(&fake_inner) as Arc<dyn VmBackend>;
+        let d_stop = Arc::clone(&stop_flag);
+        let d_thread = std::thread::spawn(move || {
+            run_unix_vmhost_daemon(d_backend, cfg, d_stop, false).unwrap();
+        });
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while probe_unix_vmhost_socket(&sock_path).is_none() {
+            assert!(
+                Instant::now() < ready_deadline,
+                "unix vmhost daemon failed to start"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let client = UnixVmHostBackend::new("fake", sock_path);
+        let d_spec = sample_spec(
+            d_tmp.path(),
+            "acct-escalate",
+            "vm-acct-escalate",
+            Duration::from_secs(60),
+        );
+        let h = client.ensure_vm(&d_spec).unwrap();
+        let outcome = client
+            .shutdown_graceful_outcome_for_owner(&h, true, Duration::from_secs(2), None)
+            .expect("daemon force_kill fallback succeeds");
+        assert_eq!(
+            outcome,
+            ShutdownOutcome::Forced,
+            "daemon internal fallback from failed shutdown_graceful to force_kill MUST report Forced"
+        );
+        stop_flag.store(true, std::sync::atomic::Ordering::Release);
+        d_thread.join().unwrap();
+    }
+
+    // 5. R4 P1-04: Automatic warm-VM drift recycling MUST refuse when the live
+    //    warm VM's authoritative `home_disk_path` belongs to another store OR
+    //    when the backend reports `has_unpreserved_projection == true` (NEVER
+    //    opening guest shutdown transport or shutting down the existing VM!).
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DriftedForeignStoreBackend {
+            state: &'static str,
+            activity_known: bool,
+            daemon_home: Option<PathBuf>,
+            has_unpreserved_projection: bool,
+            open_transport_called: AtomicBool,
+            shutdown_called: AtomicBool,
+            cancel_called: AtomicBool,
+        }
+        impl VmBackend for DriftedForeignStoreBackend {
+            fn name(&self) -> &'static str {
+                "hcs"
+            }
+            fn supports_persistent_warm_vm(&self) -> bool {
+                true
+            }
+            fn supports_multi_session_vmhost(&self) -> bool {
+                true
+            }
+            fn owns_vm_lifetime_disk_lock(&self) -> bool {
+                true
+            }
+            fn probe_host(&self) -> HostVmCapabilities {
+                unreachable!()
+            }
+            fn ensure_vm(&self, _spec: &AccountVmSpec) -> Result<VmHandle, VmError> {
+                unreachable!("must not boot replacement when recycle refused")
+            }
+            fn open_transport(&self, _handle: &VmHandle) -> Result<GuestTransport, VmError> {
+                self.open_transport_called.store(true, Ordering::SeqCst);
+                unreachable!("must not open guest shutdown transport when recycle refused")
+            }
+            fn configure_memory(
+                &self,
+                _handle: &VmHandle,
+                _policy: &MemoryPolicy,
+            ) -> Result<(), VmError> {
+                Ok(())
+            }
+            fn inspect_warm_vm(&self, vm_id: &str) -> Result<Option<WarmVmInfo>, VmError> {
+                Ok(Some(WarmVmInfo {
+                    vm_id: vm_id.to_string(),
+                    runtime_id: "rt-foreign-1".to_string(),
+                    state: self.state.to_string(),
+                    generation_id: Some("gen-old".to_string()),
+                    regional_profile: None,
+                    spec_digest: "old-digest".to_string(),
+                    active_connections: 0,
+                    activity_known: self.activity_known,
+                    last_used_unix: 100,
+                    prewarmed: false,
+                    has_unpreserved_projection: self.has_unpreserved_projection,
+                    control_endpoint: Some(r"\\.\pipe\Berth-test".to_string()),
+                    home_disk_path: self.daemon_home.clone(),
+                }))
+            }
+            fn warm_vm_matches_spec(
+                &self,
+                _warm: &WarmVmInfo,
+                _spec: &AccountVmSpec,
+            ) -> Result<bool, VmError> {
+                Ok(false) // Trigger drift recycle path!
+            }
+            fn cancel_persisted_warm_vm(&self, _handle: &VmHandle) -> Result<(), VmError> {
+                self.cancel_called.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn shutdown_graceful(
+                &self,
+                _handle: &VmHandle,
+                _fstrim: bool,
+                _grace: Duration,
+            ) -> Result<(), VmError> {
+                self.shutdown_called.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn force_kill(&self, _handle: &VmHandle) -> Result<(), VmError> {
+                unreachable!()
+            }
+        }
+
+        let r_tmp = TempDir::new().unwrap();
+        let requested_home = r_tmp.path().join("store-a/accounts/acct-r/home.vhdx");
+        let foreign_home = r_tmp.path().join("store-b/accounts/acct-r/home.vhdx");
+        fs::create_dir_all(requested_home.parent().unwrap()).unwrap();
+        fs::create_dir_all(foreign_home.parent().unwrap()).unwrap();
+        fs::write(&requested_home, b"home-a").unwrap();
+        fs::write(&foreign_home, b"home-b").unwrap();
+        // Write a real unpreserved-projection marker next to `foreign_home` while
+        // `requested_home` has NO local marker.
+        crate::vm::write_unpreserved_projection_marker_with_runtime(
+            &foreign_home,
+            "vm-acct-r",
+            Some("rt-foreign-1"),
+            "foreign store unpreserved data",
+        )
+        .unwrap();
+
+        let r_store = Arc::new(ImageStore::open(r_tmp.path().join("store-a/images")));
+        fs::create_dir_all(r_store.generations_dir().join("gen-old")).unwrap();
+        fs::write(
+            r_store.generations_dir().join("gen-old/manifest.json"),
+            b"{}",
+        )
+        .unwrap();
+        fs::create_dir_all(r_store.refs_dir()).unwrap();
+        r_store.acquire_ref("vm-acct-r", Some("gen-old")).unwrap();
+
+        for (state, activity_known, daemon_home, has_marker, expected_substr) in [
+            (
+                "Running",
+                true,
+                Some(foreign_home.clone()),
+                false,
+                "does not match daemon's authoritative home disk",
+            ),
+            (
+                "Running",
+                true,
+                Some(foreign_home.clone()),
+                true,
+                "backend reports an unresolved projection marker",
+            ),
+            (
+                "Running",
+                true,
+                Some(requested_home.clone()),
+                true,
+                "backend reports an unresolved projection marker",
+            ),
+            (
+                "Running",
+                true,
+                None,
+                false,
+                "did not report an authoritative home_disk_path",
+            ),
+            (
+                "Persisted",
+                true,
+                Some(foreign_home.clone()),
+                false,
+                "does not match daemon's authoritative home disk",
+            ),
+            (
+                "Persisted",
+                true,
+                Some(requested_home.clone()),
+                true,
+                "backend reports an unresolved projection marker",
+            ),
+            (
+                "Persisted",
+                true,
+                None,
+                false,
+                "did not report an authoritative home_disk_path",
+            ),
+            (
+                "Persisted",
+                false,
+                Some(requested_home.clone()),
+                false,
+                "did not confirm session activity",
+            ),
+            (
+                "Paused",
+                true,
+                Some(requested_home.clone()),
+                false,
+                "in non-running state 'Paused'",
+            ),
+        ] {
+            let mock = Arc::new(DriftedForeignStoreBackend {
+                state,
+                activity_known,
+                daemon_home,
+                has_unpreserved_projection: has_marker,
+                open_transport_called: AtomicBool::new(false),
+                shutdown_called: AtomicBool::new(false),
+                cancel_called: AtomicBool::new(false),
+            });
+            let mgr = VmManager::new(
+                Arc::clone(&mock) as Arc<dyn VmBackend>,
+                VmManagerConfig::default(),
+            )
+            .with_image_store(r_store.clone());
+            let mut r_spec =
+                sample_spec(r_tmp.path(), "acct-r", "vm-acct-r", Duration::from_secs(60));
+            r_spec.generation_id = "gen-new".to_string();
+            r_spec.layers.home_disk_path = requested_home.clone();
+            let err = mgr
+                .acquire_session(&r_spec, "s-recycle-refuse")
+                .await
+                .expect_err(
+                    "recycle must fail closed on foreign disk, backend marker, Persisted mismatch, or Paused state",
+                );
+            assert!(
+                err.to_string().contains(expected_substr),
+                "state={state} expected {expected_substr:?}, got: {err}"
+            );
+            assert!(!mock.open_transport_called.load(Ordering::SeqCst));
+            assert!(!mock.shutdown_called.load(Ordering::SeqCst));
+            assert!(!mock.cancel_called.load(Ordering::SeqCst));
+            assert_eq!(
+                r_store
+                    .list_refs()
+                    .unwrap()
+                    .get("vm-acct-r")
+                    .map(String::as_str),
+                Some("gen-old"),
+                "rejected recycle/cancel MUST preserve generation pin intact"
+            );
+        }
+
+        // Local projection marker on `requested_home` MUST also prevent `Persisted`
+        // cancellation and preserve both daemon record and generation pin!
+        {
+            crate::vm::write_unpreserved_projection_marker_with_runtime(
+                &requested_home,
+                "vm-acct-r",
+                Some("rt-local-1"),
+                "local unresolved projection",
+            )
+            .unwrap();
+            let mock = Arc::new(DriftedForeignStoreBackend {
+                state: "Persisted",
+                activity_known: true,
+                daemon_home: Some(requested_home.clone()),
+                has_unpreserved_projection: false,
+                open_transport_called: AtomicBool::new(false),
+                shutdown_called: AtomicBool::new(false),
+                cancel_called: AtomicBool::new(false),
+            });
+            let mgr = VmManager::new(
+                Arc::clone(&mock) as Arc<dyn VmBackend>,
+                VmManagerConfig::default(),
+            )
+            .with_image_store(r_store.clone());
+            let mut r_spec =
+                sample_spec(r_tmp.path(), "acct-r", "vm-acct-r", Duration::from_secs(60));
+            r_spec.generation_id = "gen-new".to_string();
+            r_spec.layers.home_disk_path = requested_home.clone();
+            let err = mgr
+                .acquire_session(&r_spec, "s-persisted-local-marker")
+                .await
+                .expect_err("Persisted cancellation with local projection marker must fail closed");
+            assert!(
+                err.to_string().contains("unresolved projection marker"),
+                "got: {err}"
+            );
+            assert!(!mock.cancel_called.load(Ordering::SeqCst));
+            assert_eq!(
+                r_store
+                    .list_refs()
+                    .unwrap()
+                    .get("vm-acct-r")
+                    .map(String::as_str),
+                Some("gen-old")
+            );
+            crate::vm::clear_unpreserved_projection_marker(&requested_home);
+        }
+
+        // Cross-platform case-distinct store path checks (Windows & Unix):
+        // case-distinct directories MUST NEVER be blindly case-folded without
+        // filesystem-established directory identity!
+        assert!(
+            !crate::vm::home_disk_sidecar_paths_match(
+                Path::new(r"C:\CaseSensitive\Store\accounts\acct-r\home.vhdx"),
+                Path::new(r"C:\CaseSensitive\store\accounts\acct-r\home.vhdx"),
+            ),
+            "case-distinct Windows store paths must NOT match via blind ASCII case-folding"
+        );
+        assert!(
+            !crate::vm::home_disk_sidecar_paths_match(
+                Path::new("/mnt/case-sensitive-test/Store/home.vhdx"),
+                Path::new("/mnt/case-sensitive-test/store/home.vhdx"),
+            ),
+            "paths under /mnt/ must NOT be blindly case-folded without kernel inode identity"
+        );
+        assert!(
+            !crate::vm::home_disk_sidecar_paths_match(
+                &requested_home,
+                &requested_home.with_file_name("HOME.VHDX"),
+            ),
+            "distinct leaf filename casing must fail closed"
+        );
+
+        // Symlinked `home.vhdx` in another store MUST be rejected both by
+        // `home_disk_sidecar_paths_match` and by automatic warm-VM recycling!
+        #[cfg(unix)]
+        {
+            let symlink_home = r_tmp.path().join("store-symlink/accounts/acct-r/home.vhdx");
+            fs::create_dir_all(symlink_home.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&foreign_home, &symlink_home).unwrap();
+            assert!(
+                !crate::vm::home_disk_sidecar_paths_match(&symlink_home, &foreign_home),
+                "symlinked home.vhdx in another store must NEVER match authoritative disk"
+            );
+            let dir_link = r_tmp.path().join("dir-alias");
+            std::os::unix::fs::symlink(foreign_home.parent().unwrap(), &dir_link).unwrap();
+            assert!(
+                crate::vm::home_disk_sidecar_paths_match(
+                    &dir_link.join("home.vhdx"),
+                    &foreign_home,
+                ),
+                "same sidecar directory accessed through a parent directory symlink MUST match"
+            );
+
+            let sym_mock = Arc::new(DriftedForeignStoreBackend {
+                state: "Running",
+                activity_known: true,
+                daemon_home: Some(foreign_home.clone()),
+                has_unpreserved_projection: false,
+                open_transport_called: AtomicBool::new(false),
+                shutdown_called: AtomicBool::new(false),
+                cancel_called: AtomicBool::new(false),
+            });
+            let sym_mgr = VmManager::new(
+                Arc::clone(&sym_mock) as Arc<dyn VmBackend>,
+                VmManagerConfig::default(),
+            );
+            let mut sym_spec =
+                sample_spec(r_tmp.path(), "acct-r", "vm-acct-r", Duration::from_secs(60));
+            sym_spec.layers.home_disk_path = symlink_home;
+            let sym_err = sym_mgr
+                .acquire_session(&sym_spec, "s-recycle-symlink")
+                .await
+                .expect_err("symlinked home.vhdx in another store MUST fail closed on recycle");
+            assert!(
+                sym_err
+                    .to_string()
+                    .contains("does not match daemon's authoritative home disk"),
+                "got: {sym_err}"
+            );
+            assert!(!sym_mock.open_transport_called.load(Ordering::SeqCst));
+            assert!(!sym_mock.shutdown_called.load(Ordering::SeqCst));
+        }
+        assert!(
+            crate::vm::read_unpreserved_projection_marker_info(&foreign_home).is_some(),
+            "foreign store's projection marker MUST remain untouched"
+        );
+    }
 }

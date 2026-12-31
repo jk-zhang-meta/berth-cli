@@ -24,7 +24,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::vm::backend::{
-    AccountVmSpec, HostVmCapabilities, MemoryPolicy, VmBackend, VmError, VmHandle,
+    AccountVmSpec, HostVmCapabilities, MemoryPolicy, ShutdownOutcome, VmBackend, VmError, VmHandle,
     build_verity_kernel_cmdline,
 };
 use crate::vm::transport::GuestTransport;
@@ -994,12 +994,13 @@ impl VmBackend for FirecrackerBackend {
         }
 
         let pid = child.id();
+        let runtime_id = format!("fc-pid-{pid}-{}", uuid::Uuid::new_v4().simple());
         let handle = VmHandle {
             vm_id: spec.vm_id.clone(),
             account_key: spec.account_key.clone(),
             backend_name: BACKEND_NAME.to_string(),
             generation_id: spec.generation_id.clone(),
-            runtime_id: format!("fc-pid-{pid}"),
+            runtime_id,
             control_endpoint: plan.vsock_uds_path.to_string_lossy().into_owned(),
             vsock_cid: Some(plan.vsock.guest_cid),
             vsock_port: spec.vsock_port,
@@ -1049,14 +1050,34 @@ impl VmBackend for FirecrackerBackend {
     fn shutdown_graceful(
         &self,
         handle: &VmHandle,
-        _fstrim: bool,
+        fstrim: bool,
         grace: Duration,
     ) -> Result<(), VmError> {
+        self.shutdown_graceful_outcome_for_owner(handle, fstrim, grace, None)
+            .map(|_| ())
+    }
+
+    fn shutdown_graceful_outcome_for_owner(
+        &self,
+        handle: &VmHandle,
+        _fstrim: bool,
+        grace: Duration,
+        _session_owner_token: Option<&str>,
+    ) -> Result<ShutdownOutcome, VmError> {
         // Keep the entry in `self.vms` until `child.wait()` confirms exit so
         // concurrent `is_vm_alive` probes never mistake an exiting hypervisor
         // for dead and release `<home>.lock` prematurely.
         let extracted = {
             let mut guard = self.vms.lock().expect("firecracker vms lock poisoned");
+            if let Some(m) = guard.get(&handle.vm_id)
+                && !handle.runtime_id.trim().is_empty()
+                && m.handle.runtime_id != handle.runtime_id
+            {
+                return Err(VmError::LockConflict(format!(
+                    "VM '{}' runtime_id mismatch (expected '{}', live '{}'); refusing to stop replacement VM",
+                    handle.vm_id, handle.runtime_id, m.handle.runtime_id
+                )));
+            }
             guard.get_mut(&handle.vm_id).map(|m| {
                 (
                     m.child.take(),
@@ -1066,6 +1087,10 @@ impl VmBackend for FirecrackerBackend {
             })
         };
 
+        // Fail-closed default: ONLY report `Graceful` when we actually owned
+        // the hypervisor child process and observed a clean zero exit status
+        // (`status.success()`) within the grace window.
+        let mut outcome = ShutdownOutcome::Forced;
         if let Some((mut child_opt, api_socket_path, vsock_uds_path)) = extracted {
             if api_socket_path.exists() {
                 let body = serde_json::to_value(FirecrackerAction {
@@ -1079,13 +1104,17 @@ impl VmBackend for FirecrackerBackend {
                 let mut exited = false;
                 let deadline = Instant::now() + grace;
                 while Instant::now() < deadline {
-                    if let Ok(Some(_)) = child.try_wait() {
+                    if let Ok(Some(status)) = child.try_wait() {
                         exited = true;
+                        if status.success() {
+                            outcome = ShutdownOutcome::Graceful;
+                        }
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(25));
                 }
                 if !exited {
+                    outcome = ShutdownOutcome::Forced;
                     if let Err(err) = child.kill()
                         && err.kind() != std::io::ErrorKind::InvalidInput
                     {
@@ -1125,12 +1154,21 @@ impl VmBackend for FirecrackerBackend {
                 .expect("firecracker vms lock poisoned")
                 .remove(&handle.vm_id);
         }
-        Ok(())
+        Ok(outcome)
     }
 
     fn force_kill(&self, handle: &VmHandle) -> Result<(), VmError> {
         let extracted = {
             let mut guard = self.vms.lock().expect("firecracker vms lock poisoned");
+            if let Some(m) = guard.get(&handle.vm_id)
+                && !handle.runtime_id.trim().is_empty()
+                && m.handle.runtime_id != handle.runtime_id
+            {
+                return Err(VmError::LockConflict(format!(
+                    "VM '{}' runtime_id mismatch (expected '{}', live '{}'); refusing to force-kill replacement VM",
+                    handle.vm_id, handle.runtime_id, m.handle.runtime_id
+                )));
+            }
             guard.get_mut(&handle.vm_id).map(|m| {
                 (
                     m.child.take(),

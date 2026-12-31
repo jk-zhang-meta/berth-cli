@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use crate::vm::backend::{
     AccountVmSpec, DEFAULT_IDLE_SHUTDOWN_TIMEOUT, DEFAULT_SHUTDOWN_GRACE, RegionalProfile,
-    VmBackend, VmError, VmHandle,
+    ShutdownOutcome, VmBackend, VmError, VmHandle,
 };
 use crate::vm::image_store::ImageStore;
 use crate::vm::transport::{GuestTransport, ShutdownWaitError};
@@ -433,6 +433,90 @@ pub fn disposable_root_ext4_path_for_home(home_disk_path: &Path) -> PathBuf {
     home_disk_path.with_file_name(format!("{home_name}.root-rw.ext4"))
 }
 
+#[cfg(unix)]
+fn same_sidecar_parent_dir(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => {
+            ma.is_dir() && mb.is_dir() && ma.dev() == mb.dev() && ma.ino() == mb.ino()
+        }
+        (Err(_), Err(_)) => a == b,
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn normalize_windows_path_for_cmp(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    stripped
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// Returns `path` with its parent directory canonicalized (when existing) while
+/// preserving the exact leaf filename so lock/marker sidecars always anchor to
+/// one canonical sidecar directory without following a symlinked disk file itself.
+pub fn canonical_sidecar_disk_path(path: &Path) -> PathBuf {
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && !parent.as_os_str().is_empty()
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    path.to_path_buf()
+}
+
+/// Validates that two home-disk paths refer to the exact same sidecar directory
+/// and filename (so `.lock`, `.session.lock`, and `.unpreserved-projection.json`
+/// siblings are guaranteed identical).
+///
+/// Rejects symlinks on the disk path itself (preventing a symlinked `home.vhdx`
+/// in another store from passing identity checks while using a different sidecar
+/// directory!), establishes true sidecar parent directory identity (kernel
+/// `(dev, ino)` on Unix; exact canonicalized `GetFinalPathNameByHandleW` path
+/// equality on Windows — matching case-insensitive NTFS aliases while rejecting
+/// per-directory case-sensitive `Store` vs `store` directories without blind
+/// case-folding), and requires exact leaf filenames.
+pub fn home_disk_sidecar_paths_match(a: &Path, b: &Path) -> bool {
+    if std::fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink())
+        || std::fs::symlink_metadata(b).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return false;
+    }
+    let (Some(parent_a), Some(name_a)) = (a.parent(), a.file_name()) else {
+        return false;
+    };
+    let (Some(parent_b), Some(name_b)) = (b.parent(), b.file_name()) else {
+        return false;
+    };
+    if parent_a.as_os_str().is_empty() || parent_b.as_os_str().is_empty() {
+        return false;
+    }
+    if name_a != name_b {
+        return false;
+    }
+
+    #[cfg(unix)]
+    {
+        same_sidecar_parent_dir(parent_a, parent_b)
+    }
+    #[cfg(windows)]
+    {
+        match (
+            std::fs::canonicalize(parent_a),
+            std::fs::canonicalize(parent_b),
+        ) {
+            (Ok(ca), Ok(cb)) => ca == cb,
+            (Err(_), Err(_)) => {
+                normalize_windows_path_for_cmp(parent_a) == normalize_windows_path_for_cmp(parent_b)
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Computes the host-side durable marker path recording unresolved volatile
 /// projection data for an account VM so cross-launch recycling / non-forced
 /// stop fail closed even after CLI process exit.
@@ -445,12 +529,71 @@ pub fn unpreserved_projection_marker_path(home_disk_path: &Path) -> PathBuf {
     home_disk_path.with_file_name(format!("{home_name}.unpreserved-projection.json"))
 }
 
+/// Parsed host-side unresolved-projection marker metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnpreservedProjectionMarker {
+    pub vm_id: Option<String>,
+    pub runtime_id: Option<String>,
+    pub reason: String,
+    pub recorded_at_unix: Option<i64>,
+    pub unreadable: bool,
+    pub marker_path: PathBuf,
+}
+
+impl UnpreservedProjectionMarker {
+    /// Formats the marker reason with its filesystem location appended at most once.
+    pub fn display_reason(&self) -> String {
+        if self.unreadable {
+            return self.reason.clone();
+        }
+        format!(
+            "{} (marker: {})",
+            strip_trailing_marker_suffix(&self.reason),
+            self.marker_path.display()
+        )
+    }
+}
+
+/// Strips any accidentally persisted trailing ` (marker: ...)` suffix(es) from
+/// legacy marker files so diagnostic messages never duplicate the marker path.
+fn strip_trailing_marker_suffix(mut raw: &str) -> &str {
+    loop {
+        let trimmed = raw.trim_end();
+        let Some(idx) = trimmed.rfind(" (marker: ") else {
+            return trimmed;
+        };
+        if !trimmed.ends_with(')') {
+            return trimmed;
+        }
+        raw = &trimmed[..idx];
+    }
+}
+
+/// Returns true ONLY when persisting a refusal/unresolved marker for
+/// `runtime_id` is safe without overwriting or rebinding a historical,
+/// legacy (`runtime_id: None`), unreadable, or different-runtime incident.
+pub fn should_persist_unpreserved_marker_for_runtime(
+    existing: Option<&UnpreservedProjectionMarker>,
+    runtime_id: Option<&str>,
+) -> bool {
+    match existing {
+        None => true,
+        Some(m) if m.unreadable => false,
+        Some(m) => {
+            let norm_rt = runtime_id.map(str::trim).filter(|s| !s.is_empty());
+            m.runtime_id.as_deref().is_some() && m.runtime_id.as_deref() == norm_rt
+        }
+    }
+}
+
 /// Atomically persists a host-side `0600` marker recording unpreserved volatile
-/// projection data for `vm_id`. Returns `Err` if creation, writing, syncing, or
-/// atomic rename fails so callers never fail open silently.
-pub fn write_unpreserved_projection_marker(
+/// projection data for `vm_id`, optionally tagged with the live VM's `runtime_id`.
+/// Returns `Err` if creation, writing, syncing, or atomic rename fails so callers
+/// never fail open silently.
+pub fn write_unpreserved_projection_marker_with_runtime(
     home_disk_path: &Path,
     vm_id: &str,
+    runtime_id: Option<&str>,
     reason: &str,
 ) -> Result<(), VmError> {
     use std::io::Write;
@@ -461,11 +604,19 @@ pub fn write_unpreserved_projection_marker(
     {
         std::fs::create_dir_all(parent)?;
     }
-    let payload = serde_json::json!({
+    let clean_reason = strip_trailing_marker_suffix(reason);
+    let normalized_runtime = runtime_id.map(str::trim).filter(|s| !s.is_empty());
+    let mut payload = serde_json::json!({
         "vm_id": vm_id,
-        "reason": reason,
+        "reason": clean_reason,
         "recorded_at_unix": chrono::Utc::now().timestamp(),
     });
+    if let (Some(rt), Some(obj)) = (normalized_runtime, payload.as_object_mut()) {
+        obj.insert(
+            "runtime_id".to_string(),
+            serde_json::Value::String(rt.to_string()),
+        );
+    }
     let mut bytes = serde_json::to_vec_pretty(&payload)
         .map_err(|e| VmError::SessionSync(format!("serialize projection marker: {e}")))?;
     bytes.push(b'\n');
@@ -505,32 +656,88 @@ pub fn write_unpreserved_projection_marker(
     Ok(())
 }
 
+/// Atomically persists a host-side `0600` marker recording unpreserved volatile
+/// projection data for `vm_id`. Returns `Err` if creation, writing, syncing, or
+/// atomic rename fails so callers never fail open silently.
+pub fn write_unpreserved_projection_marker(
+    home_disk_path: &Path,
+    vm_id: &str,
+    reason: &str,
+) -> Result<(), VmError> {
+    write_unpreserved_projection_marker_with_runtime(home_disk_path, vm_id, None, reason)
+}
+
+/// Reads structured host-side unresolved-projection marker metadata for `home_disk_path`.
+///
+/// Strictly distinguishes `NotFound` (`None`) from ALL other I/O/permission/parse
+/// errors (returning `Some(UnpreservedProjectionMarker { unreadable: true, .. })`
+/// so protection ALWAYS fails closed!).
+pub fn read_unpreserved_projection_marker_info(
+    home_disk_path: &Path,
+) -> Option<UnpreservedProjectionMarker> {
+    let marker_path = unpreserved_projection_marker_path(home_disk_path);
+    let raw = match std::fs::read_to_string(&marker_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            return Some(UnpreservedProjectionMarker {
+                vm_id: None,
+                runtime_id: None,
+                reason: format!(
+                    "unreadable projection marker at {} ({e}); failing closed to protect volatile data",
+                    marker_path.display()
+                ),
+                recorded_at_unix: None,
+                unreadable: true,
+                marker_path,
+            });
+        }
+    };
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(reason) = val.get("reason").and_then(|v| v.as_str())
+    {
+        let vm_id = val
+            .get("vm_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let runtime_id = val
+            .get("runtime_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let recorded_at_unix = val.get("recorded_at_unix").and_then(|v| v.as_i64());
+        return Some(UnpreservedProjectionMarker {
+            vm_id,
+            runtime_id,
+            reason: strip_trailing_marker_suffix(reason).to_string(),
+            recorded_at_unix,
+            unreadable: false,
+            marker_path,
+        });
+    }
+    Some(UnpreservedProjectionMarker {
+        vm_id: None,
+        runtime_id: None,
+        reason: format!(
+            "unpreserved volatile projection marker present at {}",
+            marker_path.display()
+        ),
+        recorded_at_unix: None,
+        unreadable: true,
+        marker_path,
+    })
+}
+
 /// Reads any host-side unresolved-projection marker for `home_disk_path`.
 ///
 /// Strictly distinguishes `NotFound` (`None`) from ALL other I/O/permission
 /// errors (returning `Some("unreadable projection marker ...")` so protection
 /// ALWAYS fails closed!).
 pub fn read_unpreserved_projection_marker(home_disk_path: &Path) -> Option<String> {
-    let marker_path = unpreserved_projection_marker_path(home_disk_path);
-    let raw = match std::fs::read_to_string(&marker_path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(e) => {
-            return Some(format!(
-                "unreadable projection marker at {} ({e}); failing closed to protect volatile data",
-                marker_path.display()
-            ));
-        }
-    };
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-        && let Some(reason) = val.get("reason").and_then(|v| v.as_str())
-    {
-        return Some(format!("{reason} (marker: {})", marker_path.display()));
-    }
-    Some(format!(
-        "unpreserved volatile projection marker present at {}",
-        marker_path.display()
-    ))
+    read_unpreserved_projection_marker_info(home_disk_path).map(|m| m.display_reason())
 }
 
 /// Removes the host-side unresolved-projection marker (called only on explicit
@@ -1482,9 +1689,62 @@ impl VmManager {
                         }
 
                         if warm.state.eq_ignore_ascii_case("Running") {
-                            if let Some(marker_reason) = read_unpreserved_projection_marker(
-                                &spec_owned.layers.home_disk_path,
-                            ) {
+                            // Verify authoritative daemon disk, activity, & marker state
+                            // BEFORE attempting automatic drift recycling so a mismatched
+                            // `--store-dir`, unknown activity, or backend-reported unresolved
+                            // marker can NEVER trigger shutdown against another store's live VM!
+                            if !warm.activity_known {
+                                drop(home_lock);
+                                let _ = reply_tx.send(Err(VmError::LockConflict(format!(
+                                    "refusing to recycle warm VM '{}': host daemon did not confirm session activity",
+                                    spec_owned.vm_id
+                                ))));
+                                return;
+                            }
+                            if warm.has_unpreserved_projection {
+                                drop(home_lock);
+                                let _ = reply_tx.send(Err(VmError::SessionSync(format!(
+                                    "refusing to recycle warm VM '{}': backend reports an unresolved projection marker on the live VM",
+                                    spec_owned.vm_id
+                                ))));
+                                return;
+                            }
+                            match warm.home_disk_path.as_deref() {
+                                Some(daemon_home)
+                                    if !home_disk_sidecar_paths_match(
+                                        &spec_owned.layers.home_disk_path,
+                                        daemon_home,
+                                    ) =>
+                                {
+                                    drop(home_lock);
+                                    let _ = reply_tx.send(Err(VmError::LockConflict(format!(
+                                        "refusing to recycle warm VM '{}': requested home disk '{}' does not match daemon's authoritative home disk '{}'",
+                                        spec_owned.vm_id,
+                                        spec_owned.layers.home_disk_path.display(),
+                                        daemon_home.display()
+                                    ))));
+                                    return;
+                                }
+                                None if backend.name() == "hcs" => {
+                                    drop(home_lock);
+                                    let _ = reply_tx.send(Err(VmError::LockConflict(format!(
+                                        "refusing to recycle HCS warm VM '{}': daemon did not report an authoritative home_disk_path",
+                                        spec_owned.vm_id
+                                    ))));
+                                    return;
+                                }
+                                _ => {}
+                            }
+                            let recycle_home_disk = warm
+                                .home_disk_path
+                                .as_deref()
+                                .map(canonical_sidecar_disk_path)
+                                .unwrap_or_else(|| {
+                                    canonical_sidecar_disk_path(&spec_owned.layers.home_disk_path)
+                                });
+                            if let Some(marker_reason) =
+                                read_unpreserved_projection_marker(&recycle_home_disk)
+                            {
                                 drop(home_lock);
                                 let _ = reply_tx.send(Err(VmError::SessionSync(format!(
                                     "refusing to recycle warm VM '{}' due to unresolved projection marker: {marker_reason}",
@@ -1535,6 +1795,7 @@ impl VmManager {
                             }
                             // Send graceful guest Shutdown (with fstrim) and wait strictly
                             // beyond guestd's 13s refusal window before recycling!
+                            let mut guest_shutdown_confirmed = false;
                             if backend.name() == "hcs"
                                 || (!old_handle.control_endpoint.is_empty()
                                     && backend.name() != "fake")
@@ -1612,7 +1873,9 @@ impl VmManager {
                                 }
                                 old_tr.close().await;
                                 match outcome {
-                                    Ok(()) => {}
+                                    Ok(()) => {
+                                        guest_shutdown_confirmed = true;
+                                    }
                                     Err(ShutdownWaitError::VmBusy(reason)) => {
                                         drop(home_lock);
                                         let _ = reply_tx.send(Err(VmError::LockConflict(format!(
@@ -1623,11 +1886,22 @@ impl VmManager {
                                     }
                                     Err(ShutdownWaitError::UnpreservedData(refusal)) => {
                                         let mut marker_note = String::new();
-                                        if let Err(m_err) = write_unpreserved_projection_marker(
-                                            &spec_owned.layers.home_disk_path,
-                                            &spec_owned.vm_id,
-                                            &refusal,
-                                        ) {
+                                        let old_rt_opt = (!old_handle.runtime_id.trim().is_empty())
+                                            .then_some(old_handle.runtime_id.as_str());
+                                        let existing = read_unpreserved_projection_marker_info(
+                                            &recycle_home_disk,
+                                        );
+                                        if should_persist_unpreserved_marker_for_runtime(
+                                            existing.as_ref(),
+                                            old_rt_opt,
+                                        ) && let Err(m_err) =
+                                            write_unpreserved_projection_marker_with_runtime(
+                                                &recycle_home_disk,
+                                                &spec_owned.vm_id,
+                                                old_rt_opt,
+                                                &refusal,
+                                            )
+                                        {
                                             marker_note = format!("; warning: {m_err}");
                                         }
                                         drop(home_lock);
@@ -1646,16 +1920,18 @@ impl VmManager {
                                         return;
                                     }
                                 }
-                                clear_unpreserved_projection_marker(
-                                    &spec_owned.layers.home_disk_path,
-                                );
                             }
                             let rb = Arc::clone(&backend);
                             let rh = old_handle.clone();
                             let rt_tok = session_owner_token.clone();
                             let grace = config.shutdown_grace.min(Duration::from_secs(5));
                             let recycle_res = tokio::task::spawn_blocking(move || {
-                                rb.shutdown_graceful_for_owner(&rh, true, grace, rt_tok.as_deref())
+                                rb.shutdown_graceful_outcome_for_owner(
+                                    &rh,
+                                    true,
+                                    grace,
+                                    rt_tok.as_deref(),
+                                )
                             })
                             .await
                             .map_err(|e| VmError::Backend {
@@ -1663,10 +1939,28 @@ impl VmManager {
                                 message: format!("warm VM recycle shutdown task failed: {e}"),
                             })
                             .and_then(|r| r);
-                            if let Err(err) = recycle_res {
-                                drop(home_lock);
-                                let _ = reply_tx.send(Err(err));
-                                return;
+                            let shutdown_outcome = match recycle_res {
+                                Ok(outcome) => outcome,
+                                Err(err) => {
+                                    drop(home_lock);
+                                    let _ = reply_tx.send(Err(err));
+                                    return;
+                                }
+                            };
+                            // Apply the exact same runtime-bound, post-graceful-termination
+                            // clearance invariant as normal shutdown: NEVER clear markers
+                            // before host shutdown succeeds or after forced termination!
+                            let old_rt_opt = (!old_handle.runtime_id.trim().is_empty())
+                                .then_some(old_handle.runtime_id.as_str());
+                            if guest_shutdown_confirmed
+                                && shutdown_outcome == ShutdownOutcome::Graceful
+                                && let Some(ref marker) =
+                                    read_unpreserved_projection_marker_info(&recycle_home_disk)
+                                && !marker.unreadable
+                                && marker.runtime_id.as_deref().is_some()
+                                && marker.runtime_id.as_deref() == old_rt_opt
+                            {
+                                clear_unpreserved_projection_marker(&recycle_home_disk);
                             }
                             if use_session_lock
                                 && spec_owned
@@ -1688,19 +1982,74 @@ impl VmManager {
                                 let _ = store.release_ref(&spec_owned.vm_id);
                             }
                             break 'preflight;
-                        } else {
+                        } else if warm.state.eq_ignore_ascii_case("Persisted") {
+                            if !warm.activity_known {
+                                drop(home_lock);
+                                let _ = reply_tx.send(Err(VmError::LockConflict(format!(
+                                    "refusing to cancel persisted warm VM '{}': host daemon did not confirm session activity",
+                                    spec_owned.vm_id
+                                ))));
+                                return;
+                            }
+                            if warm.has_unpreserved_projection {
+                                drop(home_lock);
+                                let _ = reply_tx.send(Err(VmError::SessionSync(format!(
+                                    "refusing to cancel persisted warm VM '{}': backend reports an unresolved projection marker",
+                                    spec_owned.vm_id
+                                ))));
+                                return;
+                            }
+                            match warm.home_disk_path.as_deref() {
+                                Some(daemon_home)
+                                    if !home_disk_sidecar_paths_match(
+                                        &spec_owned.layers.home_disk_path,
+                                        daemon_home,
+                                    ) =>
+                                {
+                                    drop(home_lock);
+                                    let _ = reply_tx.send(Err(VmError::LockConflict(format!(
+                                        "refusing to cancel persisted warm VM '{}': requested home disk '{}' does not match daemon's authoritative home disk '{}'",
+                                        spec_owned.vm_id,
+                                        spec_owned.layers.home_disk_path.display(),
+                                        daemon_home.display()
+                                    ))));
+                                    return;
+                                }
+                                None if backend.name() == "hcs" => {
+                                    drop(home_lock);
+                                    let _ = reply_tx.send(Err(VmError::LockConflict(format!(
+                                        "refusing to cancel persisted HCS warm VM '{}': daemon did not report an authoritative home_disk_path",
+                                        spec_owned.vm_id
+                                    ))));
+                                    return;
+                                }
+                                _ => {}
+                            }
+                            let persisted_home_disk = warm
+                                .home_disk_path
+                                .as_deref()
+                                .map(canonical_sidecar_disk_path)
+                                .unwrap_or_else(|| {
+                                    canonical_sidecar_disk_path(&spec_owned.layers.home_disk_path)
+                                });
+                            if let Some(marker_reason) =
+                                read_unpreserved_projection_marker(&persisted_home_disk)
+                            {
+                                drop(home_lock);
+                                let _ = reply_tx.send(Err(VmError::SessionSync(format!(
+                                    "refusing to cancel persisted warm VM '{}' due to unresolved projection marker: {marker_reason}",
+                                    spec_owned.vm_id
+                                ))));
+                                return;
+                            }
                             // Persisted non-running record whose generation or spec drifted:
                             // hold the actual VM-lifetime `<home>.lock` atomically across
                             // stale-entry cancellation + pin replacement so a direct-first
                             // VM can NEVER lose its pin or race acquisition!
                             if use_session_lock
-                                && spec_owned
-                                    .layers
-                                    .home_disk_path
-                                    .parent()
-                                    .is_some_and(Path::is_dir)
+                                && persisted_home_disk.parent().is_some_and(Path::is_dir)
                             {
-                                match HomeDiskLock::acquire(&spec_owned.layers.home_disk_path) {
+                                match HomeDiskLock::acquire(&persisted_home_disk) {
                                     Ok(guard) => lifetime_pin_guard = Some(guard),
                                     Err(err) => {
                                         drop(home_lock);
@@ -1758,6 +2107,13 @@ impl VmManager {
                                 let _ = store.release_ref(&spec_owned.vm_id);
                             }
                             break 'preflight;
+                        } else {
+                            drop(home_lock);
+                            let _ = reply_tx.send(Err(VmError::LockConflict(format!(
+                                "refusing to recycle warm VM '{}' in non-running state '{}'; wait for it to return to Running/Stopped or stop it explicitly",
+                                spec_owned.vm_id, warm.state
+                            ))));
+                            return;
                         }
                     } else if inspection_confirmed_absent {
                         // Cold boot path: MUST hold EXCLUSIVE `.session.lock` BEFORE
@@ -3126,6 +3482,12 @@ fn release_session_in_map(
     removed
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminationOutcome {
+    GracefulConfirmed,
+    Forced,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn terminate_vm_confirmed(
     backend: &Arc<dyn VmBackend>,
@@ -3137,7 +3499,7 @@ async fn terminate_vm_confirmed(
     session_owner_token: Option<&str>,
     durable_projection_marker: Option<&str>,
     require_guest_shutdown_confirm: bool,
-) -> Result<(), VmError> {
+) -> Result<TerminationOutcome, VmError> {
     if (durable_projection_marker.is_some() || require_guest_shutdown_confirm)
         && (force_only || transport.is_none() || transport.is_some_and(|t| t.is_closed()))
         && !transport.is_some_and(|t| t.shutdown_confirmed_ready())
@@ -3333,11 +3695,12 @@ async fn terminate_vm_confirmed(
         let h = handle.clone();
         let tok = session_owner_token.map(str::to_string);
         match tokio::task::spawn_blocking(move || {
-            b.shutdown_graceful_for_owner(&h, fstrim, grace, tok.as_deref())
+            b.shutdown_graceful_outcome_for_owner(&h, fstrim, grace, tok.as_deref())
         })
         .await
         {
-            Ok(Ok(())) => return Ok(()),
+            Ok(Ok(ShutdownOutcome::Graceful)) => return Ok(TerminationOutcome::GracefulConfirmed),
+            Ok(Ok(ShutdownOutcome::Forced)) => return Ok(TerminationOutcome::Forced),
             // NEVER escalate an active-session conflict (`LockConflict` / `E_VM_BUSY`)
             // or unpreserved-data refusal (`SessionSync`) to `force_kill` (P1-2)!
             Ok(Err(err @ (VmError::LockConflict(_) | VmError::SessionSync(_)))) => {
@@ -3363,7 +3726,7 @@ async fn terminate_vm_confirmed(
     let b = Arc::clone(backend);
     let h = handle.clone();
     match tokio::task::spawn_blocking(move || b.force_kill(&h)).await {
-        Ok(Ok(())) => Ok(()),
+        Ok(Ok(())) => Ok(TerminationOutcome::Forced),
         Ok(Err(kill_err)) => {
             if let Some(g_err) = graceful_err {
                 Err(VmError::Backend {
@@ -3385,21 +3748,48 @@ async fn terminate_vm_confirmed(
     }
 }
 
+/// Preservation reason plus whether it represents a fresh transport incident
+/// that should be persisted (as opposed to an already-existing durable marker
+/// that must be preserved verbatim without re-wrapping).
+struct PreservationReason {
+    reason: String,
+    should_persist: bool,
+}
+
 fn unresolved_projection_reason_for_preservation(
     vm_id: &str,
     transport: Option<&GuestTransport>,
     home_disk: Option<&Path>,
     context_err: &VmError,
-) -> Option<String> {
+) -> Option<PreservationReason> {
     if let Some(reason) = transport.and_then(GuestTransport::unpreserved_data_refusal) {
-        return Some(reason);
+        return Some(PreservationReason {
+            reason,
+            should_persist: true,
+        });
     }
+    let existing = home_disk.and_then(read_unpreserved_projection_marker_info);
     if transport.is_some_and(|t| t.projection_unresolved() && !t.shutdown_confirmed_ready()) {
-        return Some(format!(
-            "unresolved session projection recovery for VM '{vm_id}' while relinquishing shared ownership ({context_err})"
-        ));
+        // If an earlier durable marker already recorded a specific incident,
+        // preserve that original marker verbatim instead of overwriting it
+        // with a generic lock-contention wrapper.
+        if let Some(marker) = existing {
+            return Some(PreservationReason {
+                reason: marker.display_reason(),
+                should_persist: false,
+            });
+        }
+        return Some(PreservationReason {
+            reason: format!(
+                "unresolved session projection recovery for VM '{vm_id}' while relinquishing shared ownership ({context_err})"
+            ),
+            should_persist: true,
+        });
     }
-    home_disk.and_then(read_unpreserved_projection_marker)
+    existing.map(|marker| PreservationReason {
+        reason: marker.display_reason(),
+        should_persist: false,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3416,6 +3806,8 @@ async fn terminate_and_release_or_retain(
     unpublished_cold_rollback: bool,
 ) -> Result<(), VmError> {
     let home_disk = resources.home_disk_path().map(Path::to_path_buf);
+    let runtime_id_opt =
+        (!handle.runtime_id.trim().is_empty()).then_some(handle.runtime_id.as_str());
 
     // Publish durable unresolved-projection protection BEFORE `try_upgrade_shared_home_lock`
     // momentarily releases the shared lock so NO concurrent sibling can acquire exclusive
@@ -3428,14 +3820,24 @@ async fn terminate_and_release_or_retain(
         && (tr.unpreserved_data_refusal().is_some()
             || (tr.projection_unresolved() && !tr.shutdown_confirmed_ready()))
     {
-        let pre_reason = tr.unpreserved_data_refusal().unwrap_or_else(|| {
+        let existing_marker = read_unpreserved_projection_marker_info(home_path);
+        let fresh_refusal = tr.unpreserved_data_refusal();
+        let pre_reason = fresh_refusal.clone().unwrap_or_else(|| {
             format!(
                 "unresolved session projection recovery for VM '{}'",
                 handle.vm_id
             )
         });
-        if let Err(m_err) =
-            write_unpreserved_projection_marker(home_path, &handle.vm_id, &pre_reason)
+        let should_write =
+            should_persist_unpreserved_marker_for_runtime(existing_marker.as_ref(), runtime_id_opt)
+                && (existing_marker.is_none() || fresh_refusal.is_some());
+        if should_write
+            && let Err(m_err) = write_unpreserved_projection_marker_with_runtime(
+                home_path,
+                &handle.vm_id,
+                runtime_id_opt,
+                &pre_reason,
+            )
         {
             tracing::error!(
                 vm_id = %handle.vm_id,
@@ -3479,15 +3881,24 @@ async fn terminate_and_release_or_retain(
         }
         // Persist unresolved-projection recovery state BEFORE closing transport or
         // relinquishing ownership (P1-10)!
-        if let Some(reason) = unresolved_projection_reason_for_preservation(
+        if let Some(pres) = unresolved_projection_reason_for_preservation(
             &handle.vm_id,
             transport,
             home_disk.as_deref(),
             &err,
         ) {
-            if let Some(ref home_path) = home_disk
-                && let Err(m_err) =
-                    write_unpreserved_projection_marker(home_path, &handle.vm_id, &reason)
+            if pres.should_persist
+                && let Some(ref home_path) = home_disk
+                && should_persist_unpreserved_marker_for_runtime(
+                    read_unpreserved_projection_marker_info(home_path).as_ref(),
+                    runtime_id_opt,
+                )
+                && let Err(m_err) = write_unpreserved_projection_marker_with_runtime(
+                    home_path,
+                    &handle.vm_id,
+                    runtime_id_opt,
+                    &pres.reason,
+                )
             {
                 tracing::error!(
                     vm_id = %handle.vm_id,
@@ -3504,14 +3915,14 @@ async fn terminate_and_release_or_retain(
                         account_key: handle.account_key.clone(),
                         handle: handle.clone(),
                         resources,
-                        protected_unpreserved_reason: Some(reason.clone()),
+                        protected_unpreserved_reason: Some(pres.reason.clone()),
                         unpublished_cold_rollback: false,
                     },
                 );
             if let Some(tr) = transport {
                 tr.close().await;
             }
-            return Err(VmError::SessionSync(reason));
+            return Err(VmError::SessionSync(pres.reason));
         }
         if let Some(tr) = transport {
             tr.close().await;
@@ -3524,9 +3935,12 @@ async fn terminate_and_release_or_retain(
     }
 
     let owner_token = resources.session_owner_token().map(str::to_string);
-    let durable_marker = home_disk
+    let durable_marker_info = home_disk
         .as_deref()
-        .and_then(read_unpreserved_projection_marker);
+        .and_then(read_unpreserved_projection_marker_info);
+    let durable_marker = durable_marker_info
+        .as_ref()
+        .map(UnpreservedProjectionMarker::display_reason);
     let term_res = terminate_vm_confirmed(
         backend,
         handle,
@@ -3548,12 +3962,25 @@ async fn terminate_and_release_or_retain(
     }
 
     match term_res {
-        Ok(()) => {
-            if let Some(ref home_path) = home_disk
-                && (durable_marker.is_none()
-                    || transport.is_some_and(|t| t.shutdown_confirmed_ready()))
-            {
-                clear_unpreserved_projection_marker(home_path);
+        Ok(outcome) => {
+            if let Some(ref home_path) = home_disk {
+                // Only clear an existing durable marker after BOTH explicit guest
+                // `__shutdown_ready__` AND graceful backend shutdown (never after
+                // fallback `force_kill`), and ONLY when the marker's `runtime_id`
+                // matches this live VM (preserving unbound historical markers!).
+                let clear_allowed = match durable_marker_info.as_ref() {
+                    None => false,
+                    Some(m) if m.unreadable => false,
+                    Some(m) => {
+                        outcome == TerminationOutcome::GracefulConfirmed
+                            && m.runtime_id.as_deref().is_some()
+                            && m.runtime_id.as_deref() == runtime_id_opt
+                            && transport.is_some_and(|t| t.shutdown_confirmed_ready())
+                    }
+                };
+                if clear_allowed {
+                    clear_unpreserved_projection_marker(home_path);
+                }
             }
             resources.release_confirmed();
             Ok(())
@@ -3562,15 +3989,24 @@ async fn terminate_and_release_or_retain(
             // Active-session / `E_VM_BUSY` conflict: NEVER retain for future
             // `force_kill` escalation (P1-2); still persist unresolved projection
             // recovery state if present (P1-10) before detaching!
-            if let Some(reason) = unresolved_projection_reason_for_preservation(
+            if let Some(pres) = unresolved_projection_reason_for_preservation(
                 &handle.vm_id,
                 transport,
                 home_disk.as_deref(),
                 &err,
             ) {
-                if let Some(ref home_path) = home_disk
-                    && let Err(m_err) =
-                        write_unpreserved_projection_marker(home_path, &handle.vm_id, &reason)
+                if pres.should_persist
+                    && let Some(ref home_path) = home_disk
+                    && should_persist_unpreserved_marker_for_runtime(
+                        read_unpreserved_projection_marker_info(home_path).as_ref(),
+                        runtime_id_opt,
+                    )
+                    && let Err(m_err) = write_unpreserved_projection_marker_with_runtime(
+                        home_path,
+                        &handle.vm_id,
+                        runtime_id_opt,
+                        &pres.reason,
+                    )
                 {
                     tracing::error!(
                         vm_id = %handle.vm_id,
@@ -3587,14 +4023,14 @@ async fn terminate_and_release_or_retain(
                             account_key: handle.account_key.clone(),
                             handle: handle.clone(),
                             resources,
-                            protected_unpreserved_reason: Some(reason.clone()),
+                            protected_unpreserved_reason: Some(pres.reason.clone()),
                             unpublished_cold_rollback: false,
                         },
                     );
                 if let Some(tr) = transport {
                     tr.close().await;
                 }
-                return Err(VmError::SessionSync(reason));
+                return Err(VmError::SessionSync(pres.reason));
             }
             if let Some(tr) = transport {
                 tr.close().await;
@@ -3605,15 +4041,37 @@ async fn terminate_and_release_or_retain(
         Err(err) => {
             let protected_unpreserved_reason = match &err {
                 VmError::SessionSync(msg) => {
+                    // Never overwrite a historical/unreadable/different-runtime durable
+                    // marker OR re-wrap an existing marker with an outer error string.
+                    let fresh_refusal =
+                        transport.and_then(GuestTransport::unpreserved_data_refusal);
                     if let Some(ref home_path) = home_disk
-                        && let Err(m_err) =
-                            write_unpreserved_projection_marker(home_path, &handle.vm_id, msg)
+                        && should_persist_unpreserved_marker_for_runtime(
+                            durable_marker_info.as_ref(),
+                            runtime_id_opt,
+                        )
                     {
-                        tracing::error!(
-                            vm_id = %handle.vm_id,
-                            error = %m_err,
-                            "durable projection marker write failed; VM retained alive in memory"
-                        );
+                        let persist_reason = if let Some(ref refusal) = fresh_refusal {
+                            Some(refusal.as_str())
+                        } else if durable_marker_info.is_none() {
+                            Some(msg.as_str())
+                        } else {
+                            None
+                        };
+                        if let Some(reason_to_write) = persist_reason
+                            && let Err(m_err) = write_unpreserved_projection_marker_with_runtime(
+                                home_path,
+                                &handle.vm_id,
+                                runtime_id_opt,
+                                reason_to_write,
+                            )
+                        {
+                            tracing::error!(
+                                vm_id = %handle.vm_id,
+                                error = %m_err,
+                                "durable projection marker write failed; VM retained alive in memory"
+                            );
+                        }
                     }
                     Some(msg.clone())
                 }
