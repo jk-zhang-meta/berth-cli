@@ -184,8 +184,8 @@ pub struct StoreIndexFile {
     /// True once `pending_reconcile_min_seq` uses strictly per-ID evidence (never feed-wide
     /// `last_change_seq` written by legacy R10 PushOnly 409). Legacy indexes without this marker
     /// automatically heal inflated per-ID floors on load so real server winners always converge!
-    #[serde(default)]
-    pub reconcile_min_seq_per_id_v2: bool,
+    #[serde(default, rename = "reconcile_min_seq_per_id_v2")]
+    pub reconcile_min_seq_per_id: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1518,7 +1518,7 @@ pub fn local_dir_load_index(dir: &Path) -> Result<StoreIndexFile> {
             pending_reconcile_vault_ids: BTreeSet::new(),
             pending_reconcile_min_seq: BTreeMap::new(),
             pending_reconcile_gen: BTreeMap::new(),
-            reconcile_min_seq_per_id_v2: true,
+            reconcile_min_seq_per_id: true,
         });
     }
     let raw = String::from_utf8(read_regular_file_no_symlink(&idx_path)?)?;
@@ -1529,7 +1529,7 @@ pub fn local_dir_load_index(dir: &Path) -> Result<StoreIndexFile> {
     // subsequent pull to reject a valid server winner whose `change_seq < last_change_seq`.
     // Deterministically clamp any legacy floor on a settled (or absent) tombstone down to
     // per-ID evidence (`source_change_seq + 1`), keep `vid` queued, and bump generation!
-    if !idx.reconcile_min_seq_per_id_v2 {
+    if !idx.reconcile_min_seq_per_id {
         let legacy_entries: Vec<(String, i64)> = idx
             .pending_reconcile_min_seq
             .iter()
@@ -1568,7 +1568,7 @@ pub fn local_dir_load_index(dir: &Path) -> Result<StoreIndexFile> {
                 Some(_) => {}
             }
         }
-        idx.reconcile_min_seq_per_id_v2 = true;
+        idx.reconcile_min_seq_per_id = true;
     }
     Ok(idx)
 }
@@ -1577,7 +1577,7 @@ pub fn local_dir_save_index(dir: &Path, idx: &StoreIndexFile) -> Result<()> {
     validate_store_index(idx)?;
     fs::create_dir_all(dir)?;
     let mut to_save = idx.clone();
-    to_save.reconcile_min_seq_per_id_v2 = true;
+    to_save.reconcile_min_seq_per_id = true;
     let bytes = serde_json::to_vec_pretty(&to_save)?;
     write_private_file_atomic(&dir.join(LOCAL_INDEX_FILE), &bytes)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -2450,7 +2450,7 @@ pub fn sync_sftp_store(
             pending_reconcile_vault_ids: BTreeSet::new(),
             pending_reconcile_min_seq: BTreeMap::new(),
             pending_reconcile_gen: BTreeMap::new(),
-            reconcile_min_seq_per_id_v2: true,
+            reconcile_min_seq_per_id: true,
         }
     };
     let local_idx = local_dir_load_index(&local_cache)?;
@@ -4577,7 +4577,7 @@ mod tests {
             pending_reconcile_vault_ids: BTreeSet::new(),
             pending_reconcile_min_seq: BTreeMap::new(),
             pending_reconcile_gen: BTreeMap::new(),
-            reconcile_min_seq_per_id_v2: true,
+            reconcile_min_seq_per_id: true,
         };
         idx.tombstones.insert(
             "vlt_r7_sync_winner".into(),
@@ -4619,7 +4619,7 @@ mod tests {
             pending_reconcile_vault_ids: BTreeSet::new(),
             pending_reconcile_min_seq: BTreeMap::new(),
             pending_reconcile_gen: BTreeMap::new(),
-            reconcile_min_seq_per_id_v2: true,
+            reconcile_min_seq_per_id: true,
         };
         idx2.tombstones.insert(
             built.sha256.clone(),
@@ -4659,7 +4659,7 @@ mod tests {
             pending_reconcile_vault_ids: BTreeSet::new(),
             pending_reconcile_min_seq: BTreeMap::new(),
             pending_reconcile_gen: BTreeMap::new(),
-            reconcile_min_seq_per_id_v2: true,
+            reconcile_min_seq_per_id: true,
         };
         idx3.tombstones.insert(
             "vlt_r7_sync_winner".into(),
@@ -4944,7 +4944,7 @@ mod tests {
                 pending_reconcile_vault_ids: BTreeSet::from(["vlt_r9_race".to_string()]),
                 pending_reconcile_min_seq: BTreeMap::new(),
                 pending_reconcile_gen: BTreeMap::new(),
-                reconcile_min_seq_per_id_v2: true,
+                reconcile_min_seq_per_id: true,
             };
             init_idx.tombstones.insert(
                 "vlt_r9_race".into(),
@@ -5216,7 +5216,7 @@ mod tests {
                 "legacy R10 floor=50 must heal on load to per-ID floor source_change_seq+1=6"
             );
             assert_eq!(healed.pending_reconcile_gen.get("vlt_r10_upgrade").copied(), Some(2));
-            assert!(healed.reconcile_min_seq_per_id_v2);
+            assert!(healed.reconcile_min_seq_per_id);
 
             let winner_item = make_sib("vlt_r10_upgrade", "claude-code:r10-upgrade-winner", 11);
             let bytes_srv = built.bytes.clone();
@@ -5446,7 +5446,7 @@ mod tests {
             let mut idx = StoreIndexFile::default();
             idx.schema_version = 1;
             idx.updated_at = Utc::now();
-            idx.reconcile_min_seq_per_id_v2 = true;
+            idx.reconcile_min_seq_per_id = true;
             idx.last_change_seq = 5;
             idx.pending_reconcile_vault_ids.insert("vlt_r14_ts".into());
             idx.pending_reconcile_min_seq.insert("vlt_r14_ts".into(), 10);
@@ -5571,7 +5571,7 @@ mod tests {
             let mut idx0 = StoreIndexFile::default();
             idx0.schema_version = 1;
             idx0.updated_at = Utc::now();
-            idx0.reconcile_min_seq_per_id_v2 = true;
+            idx0.reconcile_min_seq_per_id = true;
             idx0.last_change_seq = 10;
             local_dir_save_index(&owner_cache, &idx0).unwrap();
 
